@@ -142,9 +142,44 @@ pub async fn node_run(home: &Home, out: Output) -> Result<u8, Failure> {
     Ok(0)
 }
 
+/// Waits for a request to stop: Ctrl+C, also Ctrl+Break on Windows (the console event a
+/// program can send to another process group, which is how scripts and tests stop
+/// `up`), and SIGTERM on Unix (what service managers send).
 async fn wait_for_ctrl_c() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        tracing::error!("cannot listen for Ctrl+C ({e}); stopping");
+    #[cfg(windows)]
+    let other = async {
+        match tokio::signal::windows::ctrl_break() {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for Ctrl+Break: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(unix)]
+    let other = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(any(windows, unix)))]
+    let other = std::future::pending::<()>();
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            if let Err(e) = result {
+                tracing::error!("cannot listen for Ctrl+C ({e}); stopping");
+            }
+        }
+        () = other => {}
     }
 }
 

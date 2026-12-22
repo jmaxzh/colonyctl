@@ -39,3 +39,6 @@ rmcp = { workspace = true, default-features = false, features = ["server", "clie
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Ctrl+Break to a `colonyctl up` child in the CLI end-to-end test.
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }

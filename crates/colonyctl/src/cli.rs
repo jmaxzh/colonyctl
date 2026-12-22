@@ -38,7 +38,8 @@ pub struct Cli {
 /// The commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the hub and the built-in local node in the foreground (Ctrl+C stops them).
+    /// Run the hub and the built-in local node in the foreground (Ctrl+C or Ctrl+Break
+    /// stops them).
     Up(UpArgs),
     /// Stop a hub started with `up --install` (not available yet).
     Down(LaterArgs),
