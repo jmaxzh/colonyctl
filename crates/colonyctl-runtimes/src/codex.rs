@@ -1,20 +1,47 @@
 //! The Codex runtime: drives `codex app-server` over JSON-RPC on stdio (architecture §4
 //! and §8; the table in the crate documentation shows how it maps onto [`Runtime`]).
 //!
-//! Status: M1a scaffolding. The interface is fixed; the bodies return
-//! [`RuntimeError::NotImplemented`].
+//! - Discovery finds the Codex the user actually runs (on Windows inside the Codex app
+//!   package, on macOS bundled with the desktop apps, otherwise on `PATH`); the newest
+//!   wins and duplicates are reported. [`CodexOptions::executable`] (or
+//!   `[runtimes.codex] executable` in `node.toml`, through [`crate::default_registry`])
+//!   overrides it.
+//! - [`Runtime::prepare`] builds the command line validated in spike S1: per-job MCP
+//!   servers, every other configured MCP server switched off, apps, plugins, analytics and
+//!   telemetry exporters off, and the MCP servers' variables hidden from the agent's
+//!   commands.
+//! - [`Runtime::start`] spawns Codex as a process tree, initializes it, starts a thread
+//!   (its id is the session id) and refuses to run when an MCP server other than the
+//!   job's own is active.
+//! - Every line in both directions goes to the raw archive; notifications become steps
+//!   leniently (parser `codex-app-server/1`); server requests are answered at once from
+//!   the [`crate::ApprovalPolicy`].
+//!
+//! `resume` (M3) is not implemented yet. Telemetry exporters stay off until M1b, when
+//! jobs get their own receiver.
 //!
 //! Tests point [`CodexOptions::executable`] at the `fake-codex` test double
 //! (`crates/colonyctl-testkit`) and [`CodexOptions::codex_home`] at a temporary
 //! directory; no test runs the real Codex CLI.
 
+mod args;
+mod discover;
+mod parse;
+mod rpc;
+mod session;
+
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::ids::ArtifactName;
+use colonyctl_protocol::node::ArtifactKind;
+use serde_json::{Value, json};
 
 use crate::RuntimeError;
-use crate::info::{QuotaSnapshot, RuntimeInfo};
+use crate::info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
 use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
@@ -67,13 +94,18 @@ impl CodexOptions {
 #[derive(Debug, Clone)]
 pub struct CodexRuntime {
     options: CodexOptions,
+    /// The executable found by the last discovery, when no override is set.
+    discovered: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl CodexRuntime {
     /// A Codex runtime with `options`. Does not touch the file system; problems are
     /// reported by [`Runtime::detect`].
     pub fn new(options: CodexOptions) -> Self {
-        Self { options }
+        Self {
+            options,
+            discovered: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// The options the runtime was created with.
@@ -85,6 +117,86 @@ impl CodexRuntime {
     pub fn executable(&self) -> Option<&Path> {
         self.options.executable.as_deref()
     }
+
+    /// Codex's configuration directory: the option, `CODEX_HOME`, or `~/.codex`.
+    fn codex_home(&self) -> Option<PathBuf> {
+        self.options
+            .codex_home
+            .clone()
+            .or_else(discover::default_codex_home)
+    }
+
+    /// The executable to run: the override, or the one found by discovery (which runs
+    /// once if [`Runtime::detect`] has not run yet).
+    async fn program(&self) -> Result<PathBuf, RuntimeError> {
+        if let Some(path) = &self.options.executable {
+            return if path.is_file() {
+                Ok(path.clone())
+            } else {
+                Err(RuntimeError::NotInstalled { runtime: self.id() })
+            };
+        }
+        let cached = self
+            .discovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(path) = cached.filter(|p| p.is_file()) {
+            return Ok(path);
+        }
+        let discovery = discover::discover(None).await;
+        let path = discovery.chosen.map(|found| found.path);
+        self.discovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&path);
+        path.ok_or(RuntimeError::NotInstalled { runtime: self.id() })
+    }
+
+    /// The arguments of a short-lived app-server for `detect` and `quota`.
+    fn probe_args() -> Vec<String> {
+        let mut args = args::isolation_args();
+        args.push(args::APP_SERVER.to_owned());
+        args
+    }
+}
+
+/// Login state and billing from an `account/read` answer. The account's e-mail address
+/// is not looked at.
+fn account_state(answer: &Value) -> (LoginState, BillingMode) {
+    match answer["account"]["type"].as_str() {
+        Some("chatgpt") => (LoginState::LoggedIn, BillingMode::Subscription),
+        Some("apiKey") => (LoginState::LoggedIn, BillingMode::Api),
+        Some(_) => (LoginState::LoggedIn, BillingMode::Unknown),
+        None if answer["requiresOpenaiAuth"].as_bool() == Some(true) => {
+            (LoginState::LoggedOut, BillingMode::Unknown)
+        }
+        None => (LoginState::Unknown, BillingMode::Unknown),
+    }
+}
+
+/// A quota snapshot from an `account/rateLimits/read` answer.
+fn quota_snapshot(answer: Value) -> Option<QuotaSnapshot> {
+    let observed_at = Timestamp::now();
+    let main = answer.get("rateLimits")?;
+    let (plan, mut windows) = parse::rate_limit_windows(main, observed_at).ok()?;
+    let main_id = main["limitId"].as_str().map(str::to_owned);
+    if let Some(others) = answer["rateLimitsByLimitId"].as_object() {
+        for (id, snapshot) in others {
+            if Some(id) != main_id.as_ref()
+                && let Ok((_, more)) = parse::rate_limit_windows(snapshot, observed_at)
+            {
+                windows.extend(more);
+            }
+        }
+    }
+    Some(QuotaSnapshot {
+        runtime: RuntimeId::Codex,
+        observed_at,
+        plan,
+        windows,
+        raw: answer,
+    })
 }
 
 #[async_trait]
@@ -94,26 +206,93 @@ impl Runtime for CodexRuntime {
     }
 
     async fn detect(&self) -> RuntimeInfo {
+        let discovery = discover::discover(self.options.executable.as_deref()).await;
         let mut info = RuntimeInfo::not_installed(self.id());
-        info.warnings
-            .push("the Codex runtime is not implemented yet".to_owned());
+        info.warnings = discovery.warnings;
+        let Some(found) = discovery.chosen else {
+            return info;
+        };
+        if self.options.executable.is_none() {
+            *self
+                .discovered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(found.path.clone());
+        }
+        info.installed = true;
+        info.version = Some(found.version);
+        match session::app_server_call(
+            &found.path,
+            self.options.codex_home.as_deref(),
+            Self::probe_args(),
+            "account/read",
+            json!({ "refreshToken": false }),
+        )
+        .await
+        {
+            Ok(answer) => (info.login, info.billing) = account_state(&answer),
+            Err(e) => info
+                .warnings
+                .push(format!("cannot read Codex's login state: {e}")),
+        }
+        info.executable = Some(found.path);
         info
     }
 
     async fn quota(&self) -> Option<QuotaSnapshot> {
-        None
+        let program = self.program().await.ok()?;
+        let answer = session::app_server_call(
+            &program,
+            self.options.codex_home.as_deref(),
+            Self::probe_args(),
+            "account/rateLimits/read",
+            json!({}),
+        )
+        .await
+        .ok()?;
+        quota_snapshot(answer)
     }
 
-    async fn prepare(&self, _job: &JobSpec, _dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
-        Err(RuntimeError::NotImplemented("CodexRuntime::prepare"))
+    async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
+        let program = self.program().await?;
+        let mut config_files = vec![job.working_dir.join(".codex").join(args::CONFIG_FILE_NAME)];
+        if let Some(home) = self.codex_home() {
+            config_files.insert(0, home.join(args::CONFIG_FILE_NAME));
+        }
+        let user = args::UserConfig::read(&config_files)?;
+        for skill in &job.definition().skills {
+            let found = dir
+                .skill_dir(&skill.name)
+                .map(|d| d.join(args::SKILL_FILE_NAME))
+                .is_some_and(|file| file.is_file());
+            if !found {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "skill `{}` has no {} in the job directory",
+                    skill.name,
+                    args::SKILL_FILE_NAME
+                )));
+            }
+        }
+        args::build_plan(
+            job,
+            dir,
+            &program,
+            self.options.codex_home.as_deref(),
+            &user,
+        )
     }
 
     async fn start(
         &self,
-        _plan: LaunchPlan,
-        _io: SessionIo,
+        plan: LaunchPlan,
+        io: SessionIo,
     ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("CodexRuntime::start"))
+        if plan.runtime != RuntimeId::Codex {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "the Codex runtime cannot start a `{}` plan",
+                plan.runtime
+            )));
+        }
+        Ok(Box::new(session::start(plan, io).await?))
     }
 
     async fn resume(
@@ -125,14 +304,87 @@ impl Runtime for CodexRuntime {
         Err(RuntimeError::NotImplemented("CodexRuntime::resume"))
     }
 
-    async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("CodexRuntime::collect"))
+    /// The rollout file `thread/start` reported, if it lies inside Codex's `sessions`
+    /// directory and is not a credential file.
+    async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
+        let (Some(transcript), Some(home)) = (&session.transcript, self.codex_home()) else {
+            return Ok(Vec::new());
+        };
+        let resolve = |path: &Path| {
+            std::path::absolute(path)
+                .and_then(|p| colonyctl_platform::paths::resolve(&p))
+                .ok()
+        };
+        let (Some(file), Some(sessions)) = (resolve(transcript), resolve(&home.join("sessions")))
+        else {
+            return Ok(Vec::new());
+        };
+        let is_credential = file
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("auth.json"));
+        if !colonyctl_platform::paths::is_within(&file, &sessions)
+            || is_credential
+            || !file.is_file()
+        {
+            return Ok(Vec::new());
+        }
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<ArtifactName>().ok())
+            .unwrap_or_else(|| ArtifactName::new("rollout.jsonl"));
+        Ok(vec![Artifact {
+            kind: ArtifactKind::Transcript,
+            name,
+            path: file,
+            media_type: Some("application/x-ndjson".to_owned()),
+        }])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_state_from_account_read() {
+        let chatgpt = json!({"account": {"type": "chatgpt", "email": "user@example.test", "planType": "pro"}, "requiresOpenaiAuth": true});
+        assert_eq!(
+            account_state(&chatgpt),
+            (LoginState::LoggedIn, BillingMode::Subscription)
+        );
+        let api = json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true});
+        assert_eq!(
+            account_state(&api),
+            (LoginState::LoggedIn, BillingMode::Api)
+        );
+        let none = json!({"account": null, "requiresOpenaiAuth": true});
+        assert_eq!(
+            account_state(&none),
+            (LoginState::LoggedOut, BillingMode::Unknown)
+        );
+        let other = json!({"account": null, "requiresOpenaiAuth": false});
+        assert_eq!(
+            account_state(&other),
+            (LoginState::Unknown, BillingMode::Unknown)
+        );
+    }
+
+    #[test]
+    fn quota_from_rate_limits() {
+        let answer = json!({
+            "rateLimits": {"limitId": "codex", "planType": "pro", "primary": {"usedPercent": 100, "windowDurationMins": 300}},
+            "rateLimitsByLimitId": {
+                "codex": {"limitId": "codex", "primary": {"usedPercent": 100}},
+                "codex_other": {"limitId": "codex_other", "secondary": {"usedPercent": 5}}
+            }
+        });
+        let quota = quota_snapshot(answer).unwrap_or_else(|| panic!("no quota"));
+        assert_eq!(quota.plan.as_deref(), Some("pro"));
+        assert_eq!(quota.windows.len(), 2);
+        assert!(quota.is_exhausted());
+        assert!(quota_snapshot(json!({})).is_none());
+    }
 
     #[test]
     fn options_build() {
