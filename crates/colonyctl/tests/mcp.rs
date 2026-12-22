@@ -404,6 +404,22 @@ async fn wait_is_checked_before_it_is_sent() {
     assert!(is_error);
     assert_eq!(value["code"], "invalid_request");
     assert_eq!(value["field"], "timeout_s");
+    // Said with the MCP parameter's name.
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("timeout_s") && !m.contains("timeoutS")),
+        "{value}"
+    );
+    // A bad value is not a field name.
+    let (value, is_error) =
+        result_json(&call(&client, tools::LIST_JOBS, json!({"state": "done"})).await);
+    assert!(is_error);
+    assert_eq!(value["code"], "invalid_request");
+    assert_eq!(value["field"], Value::Null, "{value}");
+    let (value, _) =
+        result_json(&call(&client, tools::LIST_JOBS, json!({"stat": "running"})).await);
+    assert_eq!(value["field"], "stat", "{value}");
     let (value, is_error) = result_json(
         &call(
             &client,

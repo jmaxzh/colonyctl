@@ -108,12 +108,19 @@ impl ColonyMcp {
             tools::WAIT_JOBS => {
                 let params: WaitJobsParams = parse(name, arguments)?;
                 let request = WaitRequest::from(params);
-                request.validate().map_err(|e| {
-                    let field = match e {
-                        WaitRequestError::Target => "jobs",
-                        WaitRequestError::Timeout => "timeout_s",
-                    };
-                    Failure::invalid(Some(field), e.to_string())
+                request.validate().map_err(|e| match e {
+                    // Said with the MCP parameter names, not the HTTP API's.
+                    WaitRequestError::Target => Failure::invalid(
+                        Some("jobs"),
+                        "give exactly one of jobs (non-empty) and task",
+                    ),
+                    WaitRequestError::Timeout => Failure::invalid(
+                        Some("timeout_s"),
+                        format!(
+                            "timeout_s must be between 1 and {}",
+                            colonyctl_protocol::api::MAX_WAIT_TIMEOUT_S
+                        ),
+                    ),
                 })?;
                 let budget =
                     std::time::Duration::from_secs(u64::from(request.timeout_s)) + WAIT_MARGIN;
@@ -276,8 +283,13 @@ fn to_text(value: &Value) -> String {
 fn parse<T: DeserializeOwned>(tool: &str, arguments: JsonObject) -> Result<T, Failure> {
     serde_json::from_value(Value::Object(arguments)).map_err(|e| {
         let message = e.to_string();
-        // serde names the field in backticks: "unknown field `x`", "missing field `x`".
-        let field = message.split('`').nth(1).map(str::to_owned);
+        // Only these messages name a field in backticks; others quote the value
+        // ("unknown variant `done`"), which is not a field.
+        let field = ["unknown field `", "missing field `"]
+            .iter()
+            .find_map(|prefix| message.strip_prefix(prefix))
+            .and_then(|rest| rest.split('`').next())
+            .map(str::to_owned);
         Failure::invalid(
             field.as_deref(),
             format!("invalid arguments for {tool}: {message}"),
