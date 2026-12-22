@@ -53,11 +53,11 @@ pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
             .policy
             .workspace_roots
             .iter()
+            // The hub compares these lexically with the paths dispatchers send, so they go
+            // out in plain form (never Windows' internal `\\?\` form).
             .map(|root| {
-                paths::resolve(root)
-                    .unwrap_or_else(|_| root.clone())
-                    .to_string_lossy()
-                    .into_owned()
+                let resolved = paths::resolve(root).unwrap_or_else(|_| root.clone());
+                paths::plain(&resolved).to_string_lossy().into_owned()
             })
             .collect(),
     }

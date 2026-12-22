@@ -107,6 +107,27 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The plain form of a path for people and for the wire. On Windows, the `\\?\` prefix
+/// that [`resolve`] produces is removed from drive and UNC paths (`\\?\C:\x` becomes
+/// `C:\x`, `\\?\UNC\server\share` becomes `\\server\share`); other verbatim forms and
+/// paths on other platforms are returned unchanged. Use [`resolve`] for containment
+/// checks and this for anything another program compares lexically.
+pub fn plain(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Whether file names on this platform compare without regard to case (Windows, macOS).
 pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 
@@ -140,6 +161,29 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_drops_the_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let resolved = resolve(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        let shown = plain(&resolved).to_string_lossy().into_owned();
+        assert!(!shown.starts_with(r"\\?\"), "{shown}");
+        assert!(is_within(
+            &resolve(Path::new(&shown)).unwrap_or_else(|e| panic!("{e}")),
+            &resolved
+        ));
+        #[cfg(windows)]
+        {
+            assert_eq!(plain(Path::new(r"\\?\C:\work")), PathBuf::from(r"C:\work"));
+            assert_eq!(
+                plain(Path::new(r"\\?\UNC\server\share\x")),
+                PathBuf::from(r"\\server\share\x")
+            );
+            let volume = r"\\?\Volume{0}\x";
+            assert_eq!(plain(Path::new(volume)), PathBuf::from(volume));
+        }
+        assert_eq!(plain(Path::new("/srv/work")), PathBuf::from("/srv/work"));
+    }
 
     #[test]
     fn containment_resolves_links_and_case() {

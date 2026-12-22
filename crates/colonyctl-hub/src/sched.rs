@@ -181,6 +181,14 @@ pub(crate) fn unsatisfiable(nodes: &[NodeCaps], needs: &Needs) -> Option<Vec<Mis
 pub(crate) fn path_within(path: &str, root: &str, case_insensitive: bool) -> bool {
     let norm = |p: &str| {
         let mut p = p.replace('\\', "/");
+        // Windows' verbatim forms, which a node may report for its roots.
+        if let Some(rest) = p.strip_prefix("//?/UNC/") {
+            p = format!("//{rest}");
+        } else if let Some(rest) = p.strip_prefix("//?/")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            p = rest.to_owned();
+        }
         while p.len() > 1 && p.ends_with('/') {
             p.pop();
         }
@@ -869,6 +877,14 @@ mod tests {
         assert!(!path_within("/Work/x", "/work", false));
         assert!(path_within("/", "/", false));
         assert!(path_within("/a", "/", false));
+        // Roots a Windows node reports in verbatim form.
+        assert!(path_within("C:\\work\\repo", "\\\\?\\C:\\work", true));
+        assert!(path_within(
+            "\\\\server\\share\\x",
+            "\\\\?\\UNC\\server\\share",
+            true
+        ));
+        assert!(!path_within("C:\\other", "\\\\?\\C:\\work", true));
     }
 
     #[test]
