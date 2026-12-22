@@ -556,3 +556,40 @@ async fn the_event_stream_starts_with_a_snapshot_and_follows_changes() -> TestRe
     assert!(text.contains("event: task"));
     hub.shutdown().await
 }
+
+#[tokio::test]
+async fn one_hub_per_data_directory_and_the_token_survives_restarts() -> TestResult {
+    let hub = TestHub::start().await?;
+    let config = colonyctl_protocol::config::HubConfig::from_toml_str(common::DEFAULT_CONFIG)?;
+    let mut options = colonyctl_hub::HubOptions::new(hub.data_dir(), config);
+    options.api_addr = "127.0.0.1:0".parse()?;
+    options.node_addr = "127.0.0.1:0".parse()?;
+    let second = colonyctl_hub::Hub::start(options).await;
+    assert!(
+        matches!(
+            second,
+            Err(colonyctl_hub::HubError::Platform(
+                colonyctl_platform::PlatformError::Locked { .. }
+            ))
+        ),
+        "{second:?}"
+    );
+    let token = hub.api.token.clone();
+    hub.node("win-laptop", node_info(&[]))
+        .await?
+        .close()
+        .await?;
+    let job = hub.api.dispatch_ok("tester", "survive a restart").await?;
+    let TestHub {
+        hub: handle, dir, ..
+    } = hub;
+    handle.shutdown().await?;
+    let again = TestHub::start_in(dir, common::DEFAULT_CONFIG).await?;
+    assert_eq!(again.api.token, token);
+    assert_eq!(again.api.job(job).await?["state"], "queued");
+    let bad =
+        TestHub::start_with("[agents.x]\nruntime = \"codex\"\ninstructions = \"missing.md\"\n")
+            .await;
+    assert!(matches!(bad, Err(e) if e.to_string().contains("missing.md")));
+    again.shutdown().await
+}
