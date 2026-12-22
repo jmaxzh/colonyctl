@@ -37,6 +37,23 @@ pub(crate) const MAX_BLOB_BYTES_PER_NODE: u64 = 64 * 1024 * 1024 * 1024;
 /// How long an abandoned partial upload is kept, in milliseconds.
 const PARTIAL_UPLOAD_TTL_MS: i64 = 24 * 3600 * 1000;
 
+/// The free space the hub keeps on its data directory's disk: uploads that would leave
+/// less (counting what unfinished uploads still have to send) are refused, so that the
+/// database can always be written.
+pub(crate) const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Whether `incoming` more bytes, plus what unfinished uploads still have to send
+/// (`pending`), would leave the disk under [`MIN_FREE_DISK_BYTES`]. A disk whose free
+/// space cannot be read is not held against the upload.
+fn disk_too_full(core: &Core, pending: u64, incoming: u64) -> bool {
+    colonyctl_platform::free_disk_bytes(&core.data_dir)
+        .is_ok_and(|free| leaves_too_little(free, pending, incoming))
+}
+
+fn leaves_too_little(free: u64, pending: u64, incoming: u64) -> bool {
+    free.saturating_sub(pending.saturating_add(incoming)) < MIN_FREE_DISK_BYTES
+}
+
 /// How long one chunk (at most 8 MiB) may take to arrive: 64 KiB/s at least.
 const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(128);
 
@@ -287,6 +304,14 @@ pub(crate) async fn upload(
                     || u64_of(node_bytes) + query.size > MAX_BLOB_BYTES_PER_NODE
                 {
                     return Ok(Err(error(StatusCode::PAYLOAD_TOO_LARGE, BlobErrorCode::TooLarge, "the job's or the node's blob budget is used up", Some(current))));
+                }
+                let pending: i64 = tx.query_row(
+                    "SELECT coalesce(sum(size - received), 0) FROM blob_uploads",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if disk_too_full(&core, u64_of(pending), query.size) {
+                    return Ok(Err(error(StatusCode::PAYLOAD_TOO_LARGE, BlobErrorCode::TooLarge, "the hub's disk is almost full", Some(current))));
                 }
                 let now = now_ms();
                 tx.execute(
@@ -566,6 +591,15 @@ pub(crate) fn cleanup(core: &Core) -> Result<(), Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_keep_a_gigabyte_free_counting_unfinished_ones() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(!leaves_too_little(10 * GIB, 0, GIB));
+        assert!(leaves_too_little(2 * GIB, 0, GIB + 1));
+        assert!(leaves_too_little(10 * GIB, 8 * GIB, GIB + 1));
+        assert!(leaves_too_little(GIB, u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn ranges() {
