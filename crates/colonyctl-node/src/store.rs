@@ -280,11 +280,14 @@ impl Store {
                 (instance_id, stream, renew)
             }
         };
+        // Rows already in the outbox may have been sent by the previous run (the hub may
+        // hold them unacknowledged): they are never rewritten under backlog pressure.
+        let sent = stream.next_seq.saturating_sub(1);
         let store = Self {
             inner: Mutex::new(Inner {
                 conn,
                 stream,
-                max_sent: [0; 3],
+                max_sent: [sent; 3],
                 dropped_events: 0,
                 commits: 0,
             }),

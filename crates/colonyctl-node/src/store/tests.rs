@@ -306,6 +306,42 @@ fn sent_events_are_never_rewritten() {
     assert_eq!(stored(&store, 2)["kind"], "dropped");
 }
 
+/// After a restart the node cannot know which rows it sent before: none of them is
+/// rewritten under backlog pressure (the hub may hold them, and would read a changed
+/// row as a restored outbox).
+#[test]
+fn rows_of_an_earlier_run_are_never_rewritten() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = dir.path().join(db::DB_FILE_NAME);
+    let open = || {
+        let conn = db::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        Store::open(
+            conn,
+            BootId::new("boot-1"),
+            Redactor::default(),
+            OutboxLimits {
+                max_bytes: 4 * 1024,
+                ..OutboxLimits::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let first = open();
+    first
+        .append(vec![telemetry(&"a".repeat(1024))])
+        .unwrap_or_default();
+    let mut cursor = first.cursor(None);
+    assert!(first.next_batch(&mut cursor).ok().flatten().is_some());
+    drop(first);
+
+    let second = open();
+    second
+        .append(vec![telemetry(&"b".repeat(4 * 1024))])
+        .unwrap_or_default();
+    assert_eq!(stored(&second, 1)["kind"], "notice", "possibly sent");
+    assert_eq!(stored(&second, 2)["kind"], "dropped");
+}
+
 #[test]
 fn secrets_are_masked_in_strings_and_keys() {
     let redactor = Redactor::default();
