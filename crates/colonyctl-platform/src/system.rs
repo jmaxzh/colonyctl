@@ -34,7 +34,9 @@ mod imp {
 
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
 
     use crate::PlatformError;
 
@@ -149,7 +151,10 @@ mod imp {
                 io::Error::last_os_error(),
             ));
         }
-        #[allow(clippy::useless_conversion, reason = "the field types differ by platform")]
+        #[allow(
+            clippy::useless_conversion,
+            reason = "the field types differ by platform"
+        )]
         let available = u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize));
         Ok(available)
     }
