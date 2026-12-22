@@ -593,9 +593,21 @@ impl Executor {
             ));
         }
         if !command.bundles.is_empty() || !command.agent.definition.skills.is_empty() {
+            // Skills (bundles fetched from the hub, `skills/extraRoots/set`) come with M1b.
+            let names: Vec<&str> = command
+                .agent
+                .definition
+                .skills
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect();
             return Err(Rejection::new(
                 RejectReason::UnsupportedOption,
-                "skill bundles are not supported by this node yet",
+                format!(
+                    "skills are not supported by colonyctl M1a nodes (planned for M1b); \
+                     the agent uses: {}",
+                    names.join(", ")
+                ),
             ));
         }
         let working_dir =

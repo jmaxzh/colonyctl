@@ -176,3 +176,46 @@ async fn agent_pids(cluster: &TestCluster) -> TestResult<(u32, u32)> {
     })
     .await
 }
+
+/// M1a nodes do not support skills (M1b): a job of an agent with skills is refused
+/// explicitly and, with no other node, ends as `infra_error` naming the reason.
+#[tokio::test]
+async fn a_job_with_skills_is_refused_until_m1b() -> TestResult {
+    let mut config = hub_config()?;
+    let text = "[agents.skilled]\nruntime = \"codex\"\npermissions = \"workspace-write\"\nskills = [\"api-kit\"]\n";
+    let skilled = colonyctl_protocol::config::HubConfig::from_toml_str(text)?;
+    config.agents.extend(skilled.agents);
+    let cluster = TestCluster::start_prepared(&fake_codex!(), config, |home| {
+        let skill = home.join("skills").join("api-kit");
+        std::fs::create_dir_all(&skill)?;
+        std::fs::write(skill.join("SKILL.md"), "# API kit\n")?;
+        Ok(())
+    })
+    .await?;
+    cluster.node_online().await?;
+    let api = cluster.api()?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let job = api
+        .dispatch("skilled", "Use the kit.", &repo, json!({}))
+        .await?;
+    let view = api.finished(job).await?;
+    assert_eq!(view["outcome"], "infra_error", "{view}");
+    assert_eq!(
+        view["lastRejection"]["reason"], "unsupported_option",
+        "{view}"
+    );
+    let error = view["untrusted"]["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("unsupported_option: skills"), "{error}");
+    assert!(
+        error.contains("M1b") && error.contains("api-kit"),
+        "{error}"
+    );
+    let runs = cluster
+        .fake_codex_log()
+        .into_iter()
+        .filter(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
+        .count();
+    assert_eq!(runs, 0, "nothing ran");
+    cluster.shutdown().await
+}

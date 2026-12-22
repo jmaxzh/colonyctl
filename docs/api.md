@@ -97,6 +97,11 @@ listing for each missing requirement the nodes that do have it: runtime, resourc
 MCP command (against the nodes' `mcpCommands`) and workspace (a directory under no node's `workspaceRoots`). A
 dispatch whose `start_job` frame would exceed 1 MiB (long instructions or prompt) fails with `payload_too_large`.
 
+**Skills before M1b.** The hub packs an agent's `skills` into bundles, but nodes of M1a do not run skills yet (that is
+M1b work): they reject such an attempt with `unsupported_option` ("skills are not supported by colonyctl M1a nodes
+..."), so with no other node the job finishes as `infra_error` with that error, and the hub logs a warning at start
+for every agent that names skills.
+
 ### 3.2 Jobs and outcomes
 
 `JobView.state` is `queued`, `assigned`, `running`, `stopping` or `finished`. `outcome` is non-null exactly when
