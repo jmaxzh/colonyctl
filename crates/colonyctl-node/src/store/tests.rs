@@ -342,6 +342,49 @@ fn rows_of_an_earlier_run_are_never_rewritten() {
     assert_eq!(stored(&second, 2)["kind"], "dropped");
 }
 
+/// The backlog's size is kept in memory; it always equals the rows' sum.
+#[test]
+fn the_backlog_size_follows_commits_rewrites_acks_and_new_streams() {
+    let store = store_with(
+        OutboxLimits {
+            max_bytes: 8 * 1024,
+            ..OutboxLimits::default()
+        },
+        Redactor::default(),
+    );
+    let check = |store: &Store| {
+        let summed: i64 = store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT coalesce(sum(bytes), 0) FROM outbox
+                      WHERE stream_id = (SELECT stream_id FROM node_identity)",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        let stats = store.stats().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stats.pending_bytes, summed as u64);
+    };
+    store
+        .append(vec![lifecycle(1), telemetry("a"), output("b")])
+        .unwrap_or_default();
+    check(&store);
+    store
+        .append(vec![
+            telemetry(&"c".repeat(6 * 1024)),
+            output(&"d".repeat(6 * 1024)),
+        ])
+        .unwrap_or_default();
+    check(&store);
+    assert!(matches!(ack(&store, 2), AckOutcome::Acked { .. }));
+    check(&store);
+    store.start_new_stream().unwrap_or_else(|e| panic!("{e}"));
+    check(&store);
+    store.append(vec![output("e")]).unwrap_or_default();
+    check(&store);
+}
+
 #[test]
 fn secrets_are_masked_in_strings_and_keys() {
     let redactor = Redactor::default();

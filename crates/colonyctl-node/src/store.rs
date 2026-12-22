@@ -167,9 +167,18 @@ struct Inner {
     /// may be in the hub already and are never rewritten (a resent event whose content
     /// differs would make the hub treat the outbox as restored).
     max_sent: [u64; 3],
+    /// The bytes of the current stream's rows, kept as they change (summing them from
+    /// the table reads every row whole, overflow pages included).
+    bytes: u64,
+    /// When the free disk space was last checked, and whether it was below the
+    /// watermark then.
+    disk_checked: Option<(std::time::Instant, bool)>,
     dropped_events: u64,
     commits: u64,
 }
+
+/// How long a free disk space reading is reused.
+const DISK_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The node's database, shared by the hub connection and job execution.
 pub(crate) struct Store {
@@ -283,11 +292,18 @@ impl Store {
         // Rows already in the outbox may have been sent by the previous run (the hub may
         // hold them unacknowledged): they are never rewritten under backlog pressure.
         let sent = stream.next_seq.saturating_sub(1);
+        let bytes = to_u64(conn.query_row(
+            "SELECT coalesce(sum(bytes), 0) FROM outbox WHERE stream_id = ?1",
+            [stream.stream_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )?);
         let store = Self {
             inner: Mutex::new(Inner {
                 conn,
                 stream,
                 max_sent: [sent; 3],
+                bytes,
+                disk_checked: None,
                 dropped_events: 0,
                 commits: 0,
             }),
@@ -408,9 +424,11 @@ impl Store {
             stream,
             dropped_events,
             commits,
+            bytes,
             ..
         } = &mut *inner;
         let tx = conn.transaction()?;
+        let added: u64 = prepared.iter().map(|e| e.json.len() as u64).sum();
         let mut seqs = Vec::with_capacity(count);
         let mut next = stream.next_seq;
         let mut dropped = 0;
@@ -450,6 +468,7 @@ impl Store {
         let result = extra(&tx, &seqs)?;
         tx.commit()?;
         stream.next_seq = next;
+        *bytes += added;
         *dropped_events += dropped;
         if count > 0 {
             *commits += 1;
@@ -475,18 +494,30 @@ impl Store {
         Ok(f(&self.lock().conn)?)
     }
 
-    /// Whether the backlog is over its limit or the disk under its watermark.
-    fn under_pressure(&self, bytes: u64) -> bool {
-        if self.limits.max_bytes > 0 && bytes > self.limits.max_bytes {
-            return true;
+    /// Whether the backlog is over its limit or the disk under its watermark
+    /// (`disk_low`, read once per enforcement).
+    fn under_pressure(&self, bytes: u64, disk_low: bool) -> bool {
+        (self.limits.max_bytes > 0 && bytes > self.limits.max_bytes) || disk_low
+    }
+
+    /// Whether the disk is under its watermark; a reading is reused for
+    /// [`DISK_CHECK_INTERVAL`].
+    fn disk_low(&self, inner: &mut Inner) -> bool {
+        let now = std::time::Instant::now();
+        if let Some((at, low)) = inner.disk_checked
+            && now.duration_since(at) < DISK_CHECK_INTERVAL
+        {
+            return low;
         }
-        match &self.limits.disk_path {
+        let low = match &self.limits.disk_path {
             Some(path) if self.limits.min_free_disk > 0 => {
                 colonyctl_platform::free_disk_bytes(path)
                     .is_ok_and(|free| free < self.limits.min_free_disk)
             }
             _ => false,
-        }
+        };
+        inner.disk_checked = Some((now, low));
+        low
     }
 
     /// Reduces the backlog while it is over its limit: telemetry rows become `dropped`
@@ -495,12 +526,9 @@ impl Store {
     fn enforce_backlog(&self) -> Result<(), DbError> {
         let mut inner = self.lock();
         let stream = inner.stream.stream_id.to_string();
-        let mut bytes = to_u64(inner.conn.query_row(
-            "SELECT coalesce(sum(bytes), 0) FROM outbox WHERE stream_id = ?1",
-            [&stream],
-            |row| row.get::<_, i64>(0),
-        )?);
-        if !self.under_pressure(bytes) {
+        let mut bytes = inner.bytes;
+        let disk_low = self.disk_low(&mut inner);
+        if !self.under_pressure(bytes, disk_low) {
             return Ok(());
         }
         let max_sent = inner.max_sent;
@@ -527,7 +555,7 @@ impl Store {
                     .collect::<rusqlite::Result<_>>()?
             };
             for (seq, json, old_bytes) in rows {
-                if !self.under_pressure(bytes) {
+                if !self.under_pressure(bytes, disk_low) {
                     break;
                 }
                 let mut value: Value = serde_json::from_str(&json).map_err(corrupt)?;
@@ -567,6 +595,7 @@ impl Store {
         }
         tx.commit()?;
         *dropped_events += dropped;
+        inner.bytes = bytes;
         if dropped > 0 {
             tracing::warn!(
                 dropped,
@@ -733,16 +762,28 @@ impl Store {
     fn purge_acked(&self) -> Result<usize, DbError> {
         let mut total = 0;
         loop {
-            let inner = self.lock();
-            let deleted = inner.conn.execute(
-                "DELETE FROM outbox WHERE stream_id = ?1 AND seq IN (
-                     SELECT seq FROM outbox WHERE stream_id = ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)",
-                params![
-                    inner.stream.stream_id.to_string(),
-                    to_i64(inner.stream.acked_seq),
-                    DELETE_CHUNK as i64
-                ],
-            )?;
+            let mut inner = self.lock();
+            let freed: Vec<i64> = {
+                let mut delete = inner.conn.prepare_cached(
+                    "DELETE FROM outbox WHERE stream_id = ?1 AND seq IN (
+                         SELECT seq FROM outbox WHERE stream_id = ?1 AND seq <= ?2 ORDER BY seq LIMIT ?3)
+                     RETURNING bytes",
+                )?;
+                delete
+                    .query_map(
+                        params![
+                            inner.stream.stream_id.to_string(),
+                            to_i64(inner.stream.acked_seq),
+                            DELETE_CHUNK as i64
+                        ],
+                        |row| row.get(0),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let deleted = freed.len();
+            inner.bytes = inner
+                .bytes
+                .saturating_sub(freed.iter().map(|b| to_u64(*b)).sum::<u64>());
             drop(inner);
             total += deleted;
             if deleted < DELETE_CHUNK {
@@ -827,15 +868,14 @@ impl Store {
     /// The backlog, for heartbeats.
     pub fn stats(&self) -> Result<OutboxStats, DbError> {
         let inner = self.lock();
-        let (count, bytes, oldest): (i64, i64, Option<i64>) = inner.conn.query_row(
-            "SELECT count(*), coalesce(sum(bytes), 0), min(node_time_ms) FROM outbox
-              WHERE stream_id = ?1",
+        let (count, oldest): (i64, Option<i64>) = inner.conn.query_row(
+            "SELECT count(*), min(node_time_ms) FROM outbox WHERE stream_id = ?1",
             [inner.stream.stream_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok(OutboxStats {
             pending_events: to_u64(count),
-            pending_bytes: to_u64(bytes),
+            pending_bytes: inner.bytes,
             oldest_pending: oldest.and_then(|ms| Timestamp::from_unix_millis(ms).ok()),
             dropped_events: inner.dropped_events,
         })

@@ -747,15 +747,25 @@ impl Executor {
         let working_dir = prepared.spec.working_dir.to_string_lossy().into_owned();
         let runtime = command.agent.definition.runtime.to_string();
         let marker = prepared.spec.marker.value().to_owned();
-        let result = {
+        // The phase is decided under the attempts lock; the commit runs outside it, so
+        // heartbeats and stop_job never wait for the database. A stop that arrives in
+        // between is seen by the run like any later stop.
+        let launching = {
             let mut attempts = self.attempts();
             let Some(attempt) = attempts.get_mut(&ids.epoch.get()) else {
                 return false;
             };
             if attempt.stop_requested() {
-                None
+                false
             } else {
                 attempt.phase = AttemptPhase::Launching;
+                true
+            }
+        };
+        let result = if !launching {
+            None
+        } else {
+            {
                 let event = KnownEvent::JobAccepted(JobAccepted {
                     job: ids.job,
                     attempt: ids.attempt,
