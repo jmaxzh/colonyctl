@@ -1,0 +1,205 @@
+/* GitLab-style table: horizontal separators only, no outer frame, no vertical lines. */
+
+.table :global(table) {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.table :global(.semi-table-thead > .semi-table-row > .semi-table-row-head) {
+  padding: 6px 8px;
+  background: var(--board-surface);
+  border-bottom: 1px solid var(--board-divider);
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.table :global(.semi-table-tbody > .semi-table-row > .semi-table-row-cell) {
+  height: 40px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--board-row-divider);
+  vertical-align: middle;
+  font-size: 13px;
+}
+
+.table :global(.semi-table-row > .semi-table-row-head:first-child),
+.table :global(.semi-table-tbody > .semi-table-row > .semi-table-row-cell:first-child) {
+  padding-left: 12px;
+}
+
+.table :global(.semi-table-tbody > .semi-table-row:last-child > .semi-table-row-cell) {
+  border-bottom: 0;
+}
+
+/* Task group header rows. */
+.table :global(.semi-table-tbody > .semi-table-row-section > .semi-table-row-cell) {
+  height: 40px;
+  padding: 0 12px 0 8px;
+  background: var(--board-section-bg);
+  border-top: 1px solid var(--board-divider);
+  border-bottom: 1px solid var(--board-divider);
+  cursor: pointer;
+}
+
+.table :global(.semi-table-tbody > .semi-table-row-section:first-child > .semi-table-row-cell) {
+  border-top: 0;
+}
+
+.table :global(.semi-table-tbody > .semi-table-row-section .semi-table-section-inner) {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.table :global(.semi-table-section-inner .semi-table-expand-icon) {
+  flex: none;
+  margin-right: 4px;
+  color: var(--semi-color-text-2);
+}
+
+/* Hover: a translucent fill that works on both light and dark surfaces. */
+.table :global(.semi-table-tbody > .semi-table-row:hover > .semi-table-row-cell) {
+  background-color: transparent;
+  background-image: linear-gradient(0deg, var(--semi-color-fill-0), var(--semi-color-fill-0));
+}
+
+.row {
+  cursor: pointer;
+}
+
+/* A running job that went quiet: warm tint plus an accent on the leading edge. */
+.table :global(.semi-table-tbody) > .quietRow > :global(.semi-table-row-cell),
+.table :global(.semi-table-tbody) > .quietRow:hover > :global(.semi-table-row-cell) {
+  background-color: var(--board-quiet-tint);
+}
+
+.table :global(.semi-table-tbody) > .quietRow > :global(.semi-table-row-cell:first-child) {
+  box-shadow: inset 3px 0 0 var(--semi-color-warning);
+}
+
+.titleCell {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--semi-color-text-0);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.title:hover,
+.title:focus-visible {
+  color: var(--semi-color-link);
+  text-decoration: underline;
+}
+
+.jobId {
+  flex: none;
+  color: var(--semi-color-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--semi-color-text-1);
+}
+
+.num {
+  color: var(--semi-color-text-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.muted {
+  color: var(--semi-color-text-3);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Compact layout: two lines per job. */
+
+.isCompact :global(.semi-table-tbody > .semi-table-row > .semi-table-row-cell) {
+  height: auto;
+  padding: 8px 12px;
+}
+
+.isCompact :global(.semi-table-tbody > .semi-table-row-section > .semi-table-row-cell) {
+  height: auto;
+  padding: 8px 12px 8px 8px;
+}
+
+.isCompact :global(.semi-table-tbody > .semi-table-row-section .semi-table-section-inner) {
+  align-items: flex-start;
+}
+
+.isCompact :global(.semi-table-section-inner .semi-table-expand-icon) {
+  margin-top: 2px;
+}
+
+.compact {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compactTop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.compactTop > :global(*) {
+  flex: none;
+}
+
+.compactTop > .titleCell {
+  flex: 1 1 auto;
+}
+
+.compactMeta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+}
+
+.compactFacts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.compactMeta > :last-child {
+  flex: 1 1 auto;
+}
+
+.compactFacts::after {
+  content: '·';
+  margin-left: 2px;
+}

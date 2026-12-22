@@ -1,0 +1,17 @@
+.verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+  color: var(--semi-color-text-1);
+  font-size: 13px;
+}
+
+.icon {
+  display: inline-flex;
+  font-size: 14px;
+}
+
+.none {
+  color: var(--semi-color-text-3);
+}

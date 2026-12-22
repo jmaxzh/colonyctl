@@ -1,0 +1,134 @@
+.bar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  height: 48px;
+  padding: 0 16px 0 24px;
+  background: var(--board-surface);
+  border-bottom: 1px solid var(--board-divider);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+
+.name {
+  color: var(--semi-color-text-0);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.liveDot {
+  display: inline-flex;
+}
+
+.liveDot :global(.semi-badge-dot) {
+  position: static;
+  transform: none;
+  border: 0;
+}
+
+.liveText {
+  font-variant-numeric: tabular-nums;
+}
+
+.counts {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  margin-left: auto;
+}
+
+.count {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 4px;
+  color: var(--semi-color-text-2);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.countIcon {
+  display: inline-flex;
+  font-size: 14px;
+  color: var(--semi-color-text-3);
+}
+
+.countValue {
+  color: var(--semi-color-text-0);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.count[data-zero] .countValue {
+  color: var(--semi-color-text-3);
+  font-weight: 500;
+}
+
+.count[data-alert='warning'] {
+  background: rgba(var(--semi-orange-5), 0.12);
+  color: rgba(var(--semi-orange-8), 1);
+}
+
+.count[data-alert='danger'] {
+  background: rgba(var(--semi-red-5), 0.1);
+  color: rgba(var(--semi-red-8), 1);
+}
+
+.count[data-alert] .countValue {
+  color: inherit;
+}
+
+.themeToggle {
+  flex: none;
+}
+
+@media (max-width: 719px) {
+  .bar {
+    flex-wrap: wrap;
+    height: auto;
+    row-gap: 0;
+    padding: 8px 8px 4px 16px;
+  }
+
+  .brand {
+    flex: 1 1 auto;
+  }
+
+  .liveAge {
+    display: none;
+  }
+
+  .counts {
+    order: 3;
+    flex: 1 1 100%;
+    justify-content: space-between;
+    gap: 4px;
+    margin: 4px 0 0 -8px;
+  }
+
+  .count {
+    padding: 0 6px;
+    font-size: 12px;
+  }
+}

@@ -1,0 +1,26 @@
+.wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.bar {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.segment {
+  display: block;
+  width: 16px;
+  height: 6px;
+  border-radius: 2px;
+}
+
+.count {
+  min-width: 28px;
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}

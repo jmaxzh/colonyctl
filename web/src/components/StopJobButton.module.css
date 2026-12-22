@@ -1,0 +1,21 @@
+.iconButton:global(.semi-button) {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-color: var(--board-divider);
+  color: var(--semi-color-text-2);
+}
+
+.iconButton:global(.semi-button) :global(.semi-icon) {
+  font-size: 12px;
+}
+
+.iconButton:global(.semi-button):hover {
+  border-color: var(--semi-color-danger);
+  color: var(--semi-color-danger);
+  background-color: var(--board-error-tint);
+}
+
+.wrap {
+  display: inline-flex;
+}

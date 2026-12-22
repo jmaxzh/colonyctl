@@ -1,0 +1,27 @@
+.line {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--semi-color-text-1);
+}
+
+.command {
+  font-family: var(--board-font-mono);
+  font-size: 12px;
+}
+
+.prompt {
+  margin-right: 6px;
+  color: var(--semi-color-text-3);
+  user-select: none;
+}
+
+.muted {
+  color: var(--semi-color-text-2);
+}
+
+.danger {
+  color: var(--semi-color-danger);
+}

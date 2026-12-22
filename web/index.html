@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:," />
+    <title>colonyctl</title>
+  </head>
+  <body>
+    <script>
+      // Apply the theme before first paint so dark mode never flashes white.
+      // Keep in sync with src/hooks/useThemeMode.ts.
+      (function () {
+        try {
+          var q = new URLSearchParams(location.search).get('theme');
+          var saved = q === 'dark' || q === 'light' ? q : localStorage.getItem('colonyctl.theme');
+          var dark = saved ? saved === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+          if (dark) document.body.setAttribute('theme-mode', 'dark');
+        } catch (e) {}
+      })();
+    </script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

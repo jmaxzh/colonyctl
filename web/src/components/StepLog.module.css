@@ -1,0 +1,187 @@
+/*
+ * Semi Timeline restyled as a log: a fixed timestamp gutter, the step icon on
+ * the rail, then one line of text. Positions below are relative to the item.
+ */
+.log:global(.semi-timeline) {
+  padding: 0;
+}
+
+.item:global(.semi-timeline-item) {
+  padding: 0;
+}
+
+.item :global(.semi-timeline-item-tail) {
+  top: 22px;
+  left: 79px;
+  height: calc(100% - 20px);
+  border-left: 1px solid var(--board-divider);
+}
+
+.item :global(.semi-timeline-item-head-custom) {
+  top: 14px;
+  left: 80px;
+  font-size: 14px;
+}
+
+.item :global(.semi-timeline-item-head-custom.semi-timeline-item-head-default) {
+  color: var(--semi-color-text-3);
+}
+
+.item :global(.semi-timeline-item-content) {
+  position: relative;
+  min-height: 28px;
+  margin-left: 96px;
+  padding: 4px 0;
+  color: var(--semi-color-text-0);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.time {
+  position: absolute;
+  top: 4px;
+  left: -96px;
+  width: 64px;
+  color: var(--semi-color-text-3);
+  font-family: var(--board-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.errorItem :global(.semi-timeline-item-content) {
+  margin-right: 0;
+}
+
+.muted {
+  color: var(--semi-color-text-2);
+}
+
+.thinking:global(.semi-typography) {
+  margin: 0;
+  color: var(--semi-color-text-2);
+  font-size: 13px;
+  line-height: 20px;
+  font-style: italic;
+}
+
+.thinking :global(.semi-typography-ellipsis-expand) {
+  font-style: normal;
+}
+
+.message {
+  padding: 8px 12px;
+  border-left: 2px solid var(--semi-color-primary);
+  background: var(--board-surface);
+  border-radius: 0 6px 6px 0;
+}
+
+.command {
+  min-width: 0;
+}
+
+.commandHead {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.commandText {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--semi-color-text-0);
+  font-size: 12.5px;
+  line-height: 20px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.prompt {
+  margin-right: 6px;
+  color: var(--semi-color-text-3);
+  user-select: none;
+}
+
+.commandMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.duration {
+  color: var(--semi-color-text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.output {
+  margin-top: 4px;
+}
+
+.pre {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--board-code-bg);
+  color: var(--semi-color-text-1);
+  font-family: var(--board-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+.cursor {
+  display: inline-block;
+  width: 7px;
+  height: 13px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: var(--semi-color-text-2);
+}
+
+.toggle:global(.semi-button) {
+  height: 22px;
+  margin-top: 2px;
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.fileChange {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.path {
+  color: var(--semi-color-text-0);
+  font-size: 12.5px;
+}
+
+.additions,
+.deletions {
+  font-family: var(--board-font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.additions {
+  color: var(--semi-color-success);
+}
+
+.deletions {
+  color: var(--semi-color-danger);
+}
+
+.error {
+  display: block;
+  margin: 0 0 0 -8px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--board-error-tint);
+  color: var(--semi-color-danger);
+}

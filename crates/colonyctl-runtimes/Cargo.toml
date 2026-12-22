@@ -1,0 +1,12 @@
+[package]
+name = "colonyctl-runtimes"
+description = "Runtime adapters that launch and drive coding agents: Codex (app-server), Claude Code (the user's own claude CLI, stream-json) and any ACP agent. Forked from vibe-kanban's executors crate (Apache-2.0) in M1."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+colonyctl-core = { path = "../colonyctl-core" }
+colonyctl-platform = { path = "../colonyctl-platform" }

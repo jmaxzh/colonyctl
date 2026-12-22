@@ -1,0 +1,26 @@
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.avatar {
+  flex: none;
+  background-color: var(--board-avatar-bg);
+  color: var(--board-avatar-fg);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.none {
+  color: var(--semi-color-text-3);
+}

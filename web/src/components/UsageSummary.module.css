@@ -1,0 +1,16 @@
+/* Semi's small row layout uses 48px gaps and 16px values; tighten both for the drawer. */
+.usage:global(.semi-descriptions-double-small) :global(.semi-descriptions-item) {
+  padding-right: 28px;
+}
+
+.usage :global(.semi-descriptions-key) {
+  color: var(--semi-color-text-2);
+}
+
+.usage:global(.semi-descriptions-double-small) :global(.semi-descriptions-value) {
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

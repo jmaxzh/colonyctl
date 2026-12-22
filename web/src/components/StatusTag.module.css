@@ -1,0 +1,13 @@
+.tag {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.tag :global(.semi-tag-prefix-icon) {
+  display: inline-flex;
+  margin-right: 4px;
+}
+
+.tag :global(.semi-icon) {
+  font-size: 13px;
+}

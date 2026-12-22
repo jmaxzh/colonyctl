@@ -1,0 +1,218 @@
+/*
+ * colonyctl theme: Feishu (Lark) colour and type tokens on top of Semi Design.
+ *
+ * Semi declares its variables on `body` and `body[theme-mode="dark"]`; the
+ * `html body` prefix below wins regardless of stylesheet order (Semi's CSS is
+ * split per component and some of it loads lazily with the drawer chunk).
+ * Board-specific tokens use the `--board-` prefix.
+ */
+
+html body {
+  /* Type */
+  --board-font-sans: Inter, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --board-font-mono: 'JetBrains Mono', Menlo, Consolas, monospace;
+
+  /* Surfaces */
+  --board-page-bg: #f5f6f7;
+  --board-surface: #ffffff;
+  --board-divider: #dee0e3;
+  --board-row-divider: #eceef0;
+  --board-section-bg: #f8f9fa;
+  --board-log-bg: #f7f8fa;
+  --board-code-bg: rgba(31, 35, 41, 0.05);
+  --board-quiet-tint: rgba(255, 136, 0, 0.07);
+  --board-error-tint: rgba(245, 74, 69, 0.07);
+  --board-segment-empty: #dee0e3;
+  --board-avatar-bg: #eff0f1;
+  --board-avatar-fg: #51565d;
+
+  /* Feishu palette, as Semi `r, g, b` triplets (light mode). */
+  --semi-blue-0: 240, 244, 255;
+  --semi-blue-1: 225, 234, 255;
+  --semi-blue-2: 186, 206, 253;
+  --semi-blue-3: 130, 167, 252;
+  --semi-blue-4: 78, 131, 253;
+  --semi-blue-5: 20, 86, 240;
+  --semi-blue-6: 16, 70, 204;
+  --semi-blue-7: 12, 56, 168;
+  --semi-blue-8: 10, 46, 135;
+  --semi-blue-9: 8, 33, 98;
+
+  --semi-green-0: 240, 251, 239;
+  --semi-green-1: 217, 245, 214;
+  --semi-green-2: 183, 237, 177;
+  --semi-green-3: 142, 224, 133;
+  --semi-green-4: 98, 210, 86;
+  --semi-green-5: 52, 199, 36;
+  --semi-green-6: 46, 161, 33;
+  --semi-green-7: 35, 123, 25;
+  --semi-green-8: 24, 96, 16;
+  --semi-green-9: 11, 66, 7;
+
+  --semi-orange-0: 255, 245, 235;
+  --semi-orange-1: 254, 234, 210;
+  --semi-orange-2: 254, 212, 164;
+  --semi-orange-3: 255, 186, 107;
+  --semi-orange-4: 255, 157, 46;
+  --semi-orange-5: 255, 136, 0;
+  --semi-orange-6: 222, 120, 2;
+  --semi-orange-7: 178, 98, 6;
+  --semi-orange-8: 143, 79, 4;
+  --semi-orange-9: 107, 57, 0;
+
+  --semi-red-0: 254, 241, 241;
+  --semi-red-1: 253, 226, 226;
+  --semi-red-2: 251, 191, 188;
+  --semi-red-3: 249, 142, 139;
+  --semi-red-4: 247, 105, 100;
+  --semi-red-5: 245, 74, 69;
+  --semi-red-6: 216, 57, 49;
+  --semi-red-7: 172, 47, 40;
+  --semi-red-8: 129, 37, 32;
+  --semi-red-9: 98, 28, 24;
+
+  --semi-grey-0: 245, 246, 247;
+  --semi-grey-1: 239, 240, 241;
+  --semi-grey-2: 222, 224, 227;
+  --semi-grey-3: 187, 191, 196;
+  --semi-grey-4: 143, 149, 158;
+  --semi-grey-5: 100, 106, 115;
+  --semi-grey-6: 81, 86, 93;
+  --semi-grey-7: 55, 60, 67;
+  --semi-grey-8: 43, 47, 54;
+  --semi-grey-9: 31, 35, 41;
+
+  /* Semantic colours */
+  --semi-color-primary: #1456f0;
+  --semi-color-primary-hover: #1046cc;
+  --semi-color-primary-active: #0c38a8;
+  --semi-color-primary-disabled: #bacefd;
+  --semi-color-primary-light-default: #f0f4ff;
+  --semi-color-primary-light-hover: #e1eaff;
+  --semi-color-primary-light-active: #bacefd;
+  --semi-color-link: #1456f0;
+  --semi-color-link-hover: #1046cc;
+  --semi-color-link-active: #0c38a8;
+  --semi-color-link-visited: #1456f0;
+  --semi-color-focus-border: #1456f0;
+  --semi-color-info: #1456f0;
+  /* Feishu G600 / O500 / R500: the brighter G500 is too faint for icons on white. */
+  --semi-color-success: #2ea121;
+  --semi-color-warning: #ff8800;
+  --semi-color-danger: #f54a45;
+
+  --semi-color-text-0: #1f2329;
+  --semi-color-text-1: #1f2329;
+  --semi-color-text-2: #646a73;
+  --semi-color-text-3: #8f959e;
+  --semi-color-border: #dee0e3;
+  --semi-color-fill-0: rgba(31, 35, 41, 0.05);
+  --semi-color-fill-1: rgba(31, 35, 41, 0.08);
+  --semi-color-fill-2: rgba(31, 35, 41, 0.12);
+  --semi-color-bg-0: #ffffff;
+  --semi-color-bg-1: #ffffff;
+  --semi-color-bg-2: #ffffff;
+  --semi-color-bg-3: #ffffff;
+  --semi-color-bg-4: #ffffff;
+  --semi-color-nav-bg: #ffffff;
+  --semi-color-overlay-bg: rgba(31, 35, 41, 0.4);
+  --semi-color-shadow: rgba(31, 35, 41, 0.08);
+  --semi-shadow-elevated: 0 4px 16px rgba(31, 35, 41, 0.12);
+
+  /* Radius: 4px for tags and buttons, 6px for inputs, 8px for cards and the drawer. */
+  --semi-border-radius-extra-small: 4px;
+  --semi-border-radius-small: 4px;
+  --semi-border-radius-medium: 6px;
+  --semi-border-radius-large: 8px;
+}
+
+html body[theme-mode='dark'] {
+  --board-page-bg: #16161a;
+  --board-surface: #232429;
+  --board-divider: #37393f;
+  --board-row-divider: #2f3136;
+  --board-section-bg: #1d1e22;
+  --board-log-bg: #1b1c20;
+  --board-code-bg: rgba(255, 255, 255, 0.08);
+  --board-quiet-tint: rgba(255, 146, 20, 0.1);
+  --board-error-tint: rgba(251, 73, 50, 0.1);
+  --board-segment-empty: #43454b;
+  --board-avatar-bg: #36383e;
+  --board-avatar-fg: #c9ccd1;
+
+  --semi-color-primary: #3370eb;
+  --semi-color-primary-hover: #4e83fd;
+  --semi-color-primary-active: #245bdb;
+  --semi-color-primary-disabled: rgba(51, 112, 235, 0.4);
+  --semi-color-primary-light-default: rgba(51, 112, 235, 0.16);
+  --semi-color-primary-light-hover: rgba(51, 112, 235, 0.24);
+  --semi-color-primary-light-active: rgba(51, 112, 235, 0.32);
+  --semi-color-link: #4e83fd;
+  --semi-color-link-hover: #82a7fc;
+  --semi-color-link-active: #3370eb;
+  --semi-color-link-visited: #4e83fd;
+  --semi-color-focus-border: #3370eb;
+  --semi-color-info: #3370eb;
+  --semi-color-success: #4cbf3c;
+  --semi-color-warning: #ff9d2e;
+  --semi-color-danger: #f76964;
+
+  --semi-color-text-0: #e8e9eb;
+  --semi-color-text-1: #e8e9eb;
+  --semi-color-text-2: #a4a8ae;
+  --semi-color-text-3: #767a81;
+  --semi-color-border: #37393f;
+  --semi-color-fill-0: rgba(255, 255, 255, 0.05);
+  --semi-color-fill-1: rgba(255, 255, 255, 0.08);
+  --semi-color-fill-2: rgba(255, 255, 255, 0.12);
+  --semi-color-bg-0: #16161a;
+  --semi-color-bg-1: #232429;
+  --semi-color-bg-2: #232429;
+  --semi-color-bg-3: #2c2d33;
+  --semi-color-bg-4: #35363c;
+  --semi-color-nav-bg: #232429;
+  --semi-color-overlay-bg: rgba(0, 0, 0, 0.5);
+  --semi-shadow-elevated: 0 4px 16px rgba(0, 0, 0, 0.4);
+
+  color-scheme: dark;
+}
+
+/*
+ * Semi hard-codes its font stack per component (Microsoft YaHei before
+ * Segoe UI). Point every Semi element at ours; the doubled attribute selector
+ * outranks Semi's two-class rules such as `.semi-avatar .semi-avatar-label`.
+ */
+html body,
+html body[theme-mode='dark'],
+html body [class*='semi-'][class] {
+  font-family: var(--board-font-sans);
+}
+
+html body,
+html body[theme-mode='dark'] {
+  margin: 0;
+  background: var(--board-page-bg);
+  color: var(--semi-color-text-0);
+  font-size: 14px;
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--board-font-mono);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+/* Semi elements that must stay monospaced despite the override above. */
+html body .semi-markdownRender-simple-code[class],
+html body .semi-typography code {
+  font-family: var(--board-font-mono);
+}

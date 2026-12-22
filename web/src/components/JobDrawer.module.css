@@ -1,0 +1,219 @@
+.sheet :global(.semi-sidesheet-inner) {
+  border-radius: 8px 0 0 8px;
+}
+
+.sheet :global(.semi-sidesheet-header) {
+  align-items: flex-start;
+  padding: 16px 16px 12px 24px;
+  border-bottom: 1px solid var(--board-divider);
+}
+
+.sheet :global(.semi-sidesheet-title) {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.titleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--semi-color-text-0);
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.jobId {
+  flex: none;
+  color: var(--semi-color-text-3);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.headerAction {
+  margin-left: auto;
+  padding-left: 8px;
+  flex: none;
+}
+
+.facts :global(.semi-descriptions-item) {
+  padding-bottom: 2px;
+}
+
+.facts :global(th.semi-descriptions-item) {
+  width: 76px;
+  padding-right: 12px;
+}
+
+.facts :global(.semi-descriptions-key),
+.facts :global(.semi-descriptions-value) {
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.facts :global(.semi-descriptions-value) {
+  color: var(--semi-color-text-0);
+}
+
+.subtle {
+  color: var(--semi-color-text-2);
+}
+
+.numeric {
+  font-variant-numeric: tabular-nums;
+}
+
+.nodeValue {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.path:global(.semi-typography) {
+  font-family: var(--board-font-mono);
+  font-size: 12.5px;
+  color: var(--semi-color-text-0);
+  word-break: break-all;
+}
+
+.scroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 16px 24px 24px;
+  background: var(--board-page-bg);
+}
+
+.banner {
+  margin-bottom: 12px;
+}
+
+.card {
+  margin-bottom: 12px;
+  padding: 12px 16px 14px;
+  background: var(--board-surface);
+  border: 1px solid var(--board-divider);
+  border-radius: 8px;
+}
+
+.cardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 12px;
+  margin-bottom: 8px;
+}
+
+.cardMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sectionTitle {
+  margin: 0;
+  color: var(--semi-color-text-0);
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 600;
+}
+
+.section {
+  margin-bottom: 12px;
+  padding: 12px 16px 4px;
+  background: var(--board-surface);
+  border: 1px solid var(--board-divider);
+  border-radius: 8px;
+}
+
+.section > .sectionTitle {
+  margin-bottom: 6px;
+}
+
+.logSection {
+  background: var(--board-surface);
+  border: 1px solid var(--board-divider);
+  border-radius: 8px;
+}
+
+.logHeader {
+  position: sticky;
+  top: -16px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 8px 0 16px;
+  background: var(--board-surface);
+  border-bottom: 1px solid var(--board-row-divider);
+  border-radius: 8px 8px 0 0;
+}
+
+.logSection > :global(.semi-timeline) {
+  padding: 8px 16px 12px 0;
+}
+
+.count {
+  margin-left: 6px;
+  color: var(--semi-color-text-3);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+@media (max-width: 759px) {
+  .sheet :global(.semi-sidesheet-inner) {
+    border-radius: 0;
+  }
+
+  .sheet :global(.semi-sidesheet-header) {
+    padding: 12px 8px 10px 16px;
+  }
+
+  .scroll {
+    padding: 12px;
+  }
+
+  .titleRow {
+    flex-wrap: wrap;
+  }
+
+  .title {
+    white-space: normal;
+  }
+}
+
+.inlineCode {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--board-code-bg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.emptyCard {
+  padding: 10px 16px;
+  font-size: 13px;
+}
