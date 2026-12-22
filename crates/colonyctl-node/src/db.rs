@@ -51,6 +51,35 @@ pub enum DbError {
     Corrupt(String),
 }
 
+impl DbError {
+    /// Whether the same write may succeed later: the disk is full, an I/O error, the
+    /// database is busy or locked, or memory ran out. Writes that must not be lost are
+    /// retried on these; other errors would fail again the same way.
+    pub fn is_transient(&self) -> bool {
+        use rusqlite::ErrorCode;
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    ErrorCode::DiskFull
+                        | ErrorCode::SystemIoFailure
+                        | ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::OutOfMemory
+                        | ErrorCode::CannotOpen
+                )
+        )
+    }
+}
+
+/// The pause before retrying a write that failed with a transient error, after `failures`
+/// failures: from 100 ms, doubling, at most 30 s.
+pub(crate) fn retry_delay(failures: u32) -> std::time::Duration {
+    let ms = 100u64.saturating_mul(1u64 << failures.min(9));
+    std::time::Duration::from_millis(ms.min(30_000))
+}
+
 /// Opens (creating if needed) the database at `path`, configures it and applies pending
 /// migrations.
 pub fn open(path: &Path) -> Result<Connection, DbError> {

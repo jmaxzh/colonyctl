@@ -276,11 +276,25 @@ impl Executor {
         }
     }
 
-    /// Commits events directly (outside the batch writer), after what is queued.
+    /// Commits events directly (outside the batch writer), after what is queued. A
+    /// transient failure (a full disk, an I/O error) is retried until the commit
+    /// succeeds: these are lifecycle events, which are never dropped.
     async fn commit_now(&self, events: Vec<NewEvent>) {
         self.ctx.events.flush().await;
-        if let Err(e) = self.ctx.store.append(events) {
-            tracing::error!(error = %e, "cannot commit events");
+        let mut failures = 0u32;
+        loop {
+            match self.ctx.store.append(events.clone()) {
+                Ok(_) => return,
+                Err(e) if e.is_transient() => {
+                    tracing::error!(error = %e, failures, "cannot commit events; retrying");
+                    tokio::time::sleep(crate::db::retry_delay(failures)).await;
+                    failures = failures.saturating_add(1);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot commit events");
+                    return;
+                }
+            }
         }
     }
 
@@ -1240,7 +1254,12 @@ impl Executor {
         let exit_signal = end.exit.as_ref().and_then(|e| e.signal.clone());
         let process_end = end.exit.as_ref().and_then(|e| wire_name(&e.end));
         let epoch = epoch_i64(ids.epoch);
-        let result = self.ctx.store.commit(vec![event.into()], |tx, seqs| {
+        // Retried while the failure is transient (a full disk, an I/O error): the
+        // attempt stays active meanwhile (reported running, its resources held), and
+        // its end is never lost.
+        let mut failures = 0u32;
+        let result = loop {
+            let result = self.ctx.store.commit(vec![event.clone().into()], |tx, seqs| {
             let seq = seqs.first().map(|s| i64::try_from(s.get()).unwrap_or(i64::MAX));
             match &unaccepted {
                 Some(row) => tx.execute(
@@ -1291,7 +1310,16 @@ impl Executor {
                     ],
                 ),
             }
-        });
+            });
+            match result {
+                Err(e) if e.is_transient() => {
+                    tracing::error!(error = %e, failures, "cannot commit job_finished; retrying");
+                    tokio::time::sleep(crate::db::retry_delay(failures)).await;
+                    failures = failures.saturating_add(1);
+                }
+                other => break other,
+            }
+        };
         match result {
             Ok((seqs, _)) => {
                 if let Some(attempt) = self.attempts().get_mut(&ids.epoch.get()) {
