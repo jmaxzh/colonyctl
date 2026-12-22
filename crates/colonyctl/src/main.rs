@@ -30,7 +30,10 @@ use crate::identity::Environment;
 use crate::output::Output;
 
 fn main() -> ExitCode {
-    let mut cli = Cli::parse();
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => return usage_error(&e),
+    };
     cli.json = cli.wants_json();
     init_logging(&cli.command);
     let out = Output { json: cli.json };
@@ -54,6 +57,27 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
+}
+
+/// A command line clap cannot parse. With `--json` anywhere on it, the failure is the
+/// usual `ApiError` JSON (`invalid_request`, exit 2, api §8); help and version requests
+/// and everything else are printed by clap as usual.
+fn usage_error(error: &clap::Error) -> ExitCode {
+    use clap::error::ErrorKind;
+    let informational = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if !informational && std::env::args().skip(1).any(|a| a == "--json") {
+        let message = error.render().to_string();
+        let message = message.trim().trim_start_matches("error: ").to_owned();
+        Output { json: true }.print_failure(&Failure::invalid(None, message));
+        return ExitCode::from(2);
+    }
+    let _ = error.print();
+    ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
 }
 
 /// Logs to stderr: `RUST_LOG` if set, otherwise `info` for the long-running programs and

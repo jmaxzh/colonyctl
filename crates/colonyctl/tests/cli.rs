@@ -584,3 +584,22 @@ fn text_errors_carry_their_details() {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(stderr.contains("known agents: coder, tester"), "{stderr}");
 }
+
+/// With `--json`, a command line that cannot be parsed fails with the usual error JSON.
+#[test]
+fn usage_errors_are_json_with_json() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    for args in [
+        &["status", "--bogus", "--json"][..],
+        &["--json", "wait"][..],
+    ] {
+        let output = run(home.path(), args);
+        assert_eq!(code(&output), 2);
+        let error = stderr_json(&output);
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+    // Help still prints help.
+    let output = run(home.path(), &["--json", "--help"]);
+    assert_eq!(code(&output), 0);
+}

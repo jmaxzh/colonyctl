@@ -259,7 +259,8 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 ## 8. CLI
 
 The CLI uses the same API and the same identity rules (§6). Every command takes `--json`: it then prints the API type
-of the result exactly as the API returns it, and on failure the `ApiError` JSON on stderr. Exit codes are fixed:
+of the result exactly as the API returns it, and on failure the `ApiError` JSON on stderr (a command line that cannot be
+parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text). Exit codes are fixed:
 
 | Exit code | Meaning |
 |---|---|
