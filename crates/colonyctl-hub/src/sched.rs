@@ -227,6 +227,8 @@ pub(crate) struct NodeState {
     pub last_heartbeat_ms: i64,
     /// When its `node_info` last changed.
     pub info_changed_ms: i64,
+    /// When the hub last reconciled the attempts it reports.
+    pub reconciled_at_ms: i64,
 }
 
 /// A rejection of a job by a node.
@@ -244,8 +246,27 @@ pub(crate) struct PastRejection {
 pub(crate) fn excluded_by(rejection: &PastRejection, state: &NodeState) -> bool {
     match rejection.reason.handling() {
         RejectHandling::ExcludeNode => state.info_changed_ms <= rejection.at_ms,
+        RejectHandling::Reconcile => state.reconciled_at_ms <= rejection.at_ms,
         _ => state.last_heartbeat_ms <= rejection.at_ms,
     }
+}
+
+/// The node that rejected the job with `stale_epoch` and has not been reconciled since,
+/// if any. Such a job is offered to no node until then (protocol §7.3): the node knows a
+/// later attempt of it, which reconciliation adopts if it still runs.
+pub(crate) fn awaiting_reconciliation<'a>(
+    rejections: &'a [PastRejection],
+    states: &HashMap<String, NodeState>,
+) -> Option<&'a str> {
+    rejections
+        .iter()
+        .find(|r| {
+            r.reason.handling() == RejectHandling::Reconcile
+                && states
+                    .get(&r.node)
+                    .is_none_or(|state| excluded_by(r, state))
+        })
+        .map(|r| r.node.as_str())
 }
 
 /// Whether a lasting rejection keeps the node away from the job.
@@ -468,6 +489,7 @@ pub(crate) fn node_states(
             state.ready = node.conn.as_ref().is_some_and(|c| c.ready && c.compatible);
             state.accepts = state.accepts && !node.draining;
             state.last_heartbeat_ms = node.last_heartbeat_ms;
+            state.reconciled_at_ms = node.reconciled_at_ms;
             state.resources = node
                 .resources
                 .iter()
@@ -491,6 +513,18 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
                 continue;
             };
             let rejections = rejections(tx, job.id)?;
+            if let Some(node) = awaiting_reconciliation(&rejections, &states) {
+                waiting.insert(
+                    job.id,
+                    WaitingFor {
+                        reason: WaitReason::Rejected,
+                        resource: None,
+                        node: Some(NodeName::new(node)),
+                        held_by: None,
+                    },
+                );
+                continue;
+            }
             let capable: Vec<&NodeCaps> = caps
                 .iter()
                 .filter(|c| c.info.is_some() && failed_requirements(c, &needs).is_empty())

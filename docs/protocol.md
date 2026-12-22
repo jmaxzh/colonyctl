@@ -337,7 +337,7 @@ backlog are applied first).
   |---|---|
   | `resource_busy`, `capacity`, `draining`, `disk_full` | temporary: back to the queue (`waitingFor.reason = rejected`); not offered to this node again until its next heartbeat or probe result |
   | `resource_missing`, `runtime_unavailable`, `runtime_not_logged_in`, `policy_denied`, `unsupported_option`, `workspace_unavailable`, `invalid_request`, and reasons it does not know | lasting for this node: back to the queue, but not offered to this node again until its `node_info` changes; when no eligible node remains, the job finishes as `infra_error` with the error `<reason>: <detail>` |
-  | `stale_epoch` | the hub's view is older than the node's: no requeue; the hub reconciles with the node before it assigns the job again |
+  | `stale_epoch` | the hub's view is older than the node's (the node ran a later attempt of the job, which the hub lost, for example after a restore): no requeue. The job waits (`waitingFor.reason = rejected`) and is offered to no node, not even another one, until the hub has reconciled with the rejecting node (§7.2, at its next heartbeat or connection). A later attempt the node still runs is then adopted; otherwise the job is assigned again with a new attempt and epoch |
 
 - **Ending a process tree.** `job_finished` is sent once the process tree is confirmed gone. If the node cannot end it
   by its deadline (a process stuck in the kernel, a group member it may not signal), it still sends `job_finished`,

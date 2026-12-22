@@ -92,16 +92,16 @@ pub(crate) fn reconcile(
         }
         Ok(revoked)
     })?;
-    if !revoked.is_empty() {
+    {
         let mut live = core.live();
-        if let Some(conn) = live
-            .get_mut(node)
-            .and_then(|n| n.conn.as_mut())
-            .filter(|c| c.id == conn_id)
-        {
+        let entry = live.entry(node.to_owned()).or_default();
+        entry.reconciled_at_ms = now_ms();
+        if let Some(conn) = entry.conn.as_mut().filter(|c| c.id == conn_id) {
             conn.revoked_sent.extend(revoked);
         }
     }
+    // Jobs this node rejected with `stale_epoch` may be assigned again now.
+    core.kick.notify_one();
     Ok(())
 }
 

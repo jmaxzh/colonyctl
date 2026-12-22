@@ -161,6 +161,9 @@ pub(crate) struct NodeLive {
     pub offline_since_ms: i64,
     /// When the latest heartbeat or probe result arrived (hub clock).
     pub last_heartbeat_ms: i64,
+    /// When the attempts the node reports were last reconciled with the hub's (hub
+    /// clock; protocol §7.2). A job a node rejected with `stale_epoch` waits for this.
+    pub reconciled_at_ms: i64,
     /// Resource states from the latest heartbeat.
     pub resources: Vec<ResourceStatus>,
     /// Quotas from the latest heartbeat.

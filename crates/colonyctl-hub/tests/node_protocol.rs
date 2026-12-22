@@ -396,6 +396,64 @@ async fn rejections_are_handled_by_reason() -> TestResult {
     hub.shutdown().await
 }
 
+/// `stale_epoch`: the node knows a later attempt of the job. The job is offered to no
+/// node until the hub has reconciled with that node; a later attempt it still runs is
+/// adopted, otherwise the job is assigned again (protocol §7.3).
+#[tokio::test]
+async fn a_stale_epoch_rejection_waits_for_reconciliation() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let mut other = hub.node("node-b", node_info(&[])).await?;
+
+    // Nothing runs on the node: after reconciling, the job is assigned again.
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let (first, mut owner, mut spare) = tokio::select! {
+        start = start_job(&mut node) => (start?, node, other),
+        start = start_job(&mut other) => (start?, other, node),
+    };
+    owner
+        .events(vec![rejected(&first, RejectReason::StaleEpoch)])
+        .await?;
+    let view = hub.api.job_until(job, |j| j["state"] == "queued").await?;
+    assert_eq!(view["lastRejection"]["reason"], "stale_epoch");
+    // Not requeued: no node gets it, not even one that never rejected it.
+    spare.heartbeat(vec![]).await?;
+    spare.no_command(Duration::from_millis(500)).await?;
+    owner.no_command(Duration::from_millis(300)).await?;
+    let view = hub.api.job(job).await?;
+    assert_eq!(view["waitingFor"]["reason"], "rejected", "{view}");
+    owner.heartbeat(vec![]).await?;
+    let second = tokio::select! {
+        start = start_job(&mut owner) => start?,
+        start = start_job(&mut spare) => start?,
+    };
+    assert_eq!(second.attempt.get(), 2);
+    assert!(second.lease_epoch > first.lease_epoch);
+
+    // The node still runs a later attempt the hub does not know: it is adopted.
+    let job = hub.api.dispatch_ok("tester", "y").await?;
+    let (start, mut owner) = tokio::select! {
+        start = start_job(&mut owner) => (start?, owner),
+        start = start_job(&mut spare) => (start?, spare),
+    };
+    owner
+        .events(vec![rejected(&start, RejectReason::StaleEpoch)])
+        .await?;
+    hub.api.job_until(job, |j| j["state"] == "queued").await?;
+    let later = StartJob {
+        attempt: AttemptNo::new(start.attempt.get() + 1),
+        lease_epoch: LeaseEpoch::new(start.lease_epoch.get() + 100),
+        ..start.clone()
+    };
+    owner
+        .heartbeat(vec![running(&later, AttemptPhase::Running)])
+        .await?;
+    let view = hub.api.job_until(job, |j| j["state"] == "running").await?;
+    assert_eq!(view["attempts"], later.attempt.get(), "{view}");
+    owner.no_command(Duration::from_millis(300)).await?;
+    hub.shutdown().await
+}
+
 /// The hub asks for the raw output archive of every attempt whose process ran, when it
 /// applies the `job_finished`, and again on the next connection until it arrived.
 #[tokio::test]
