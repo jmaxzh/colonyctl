@@ -17,6 +17,7 @@
 //! - [`session`]: whether the program runs in an interactive desktop session.
 //! - [`process`]: process trees, process identities that survive pid reuse, attempt
 //!   markers, and ending a recorded tree after a restart.
+//! - [`system`]: the machine's boot id and free disk space.
 
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -27,6 +28,7 @@ pub mod paths;
 pub mod private_file;
 pub mod process;
 pub mod session;
+pub mod system;
 
 pub use error::PlatformError;
 pub use lock::DataDirLock;
@@ -37,3 +39,4 @@ pub use process::{
     RecordedTree, kill_recorded_tree, process_identity,
 };
 pub use session::interactive_session;
+pub use system::{boot_id, free_disk_bytes};

@@ -17,7 +17,10 @@ use rusqlite::Connection;
 pub const DB_FILE_NAME: &str = "node.db";
 
 /// The migrations in order; migration `i` (0-based) brings the schema to version `i + 1`.
-pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_finished_event.sql"),
+];
 
 /// The schema version this build writes and reads.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -43,6 +46,9 @@ pub enum DbError {
     /// WAL mode could not be enabled.
     #[error("cannot enable WAL mode (journal mode is `{0}`)")]
     NoWal(String),
+    /// A stored value cannot be read (for example an event that is not valid JSON).
+    #[error("the node database holds an invalid value: {0}")]
+    Corrupt(String),
 }
 
 /// Opens (creating if needed) the database at `path`, configures it and applies pending

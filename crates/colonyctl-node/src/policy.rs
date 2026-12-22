@@ -1,0 +1,453 @@
+//! What the node's owner allows (`node.toml`), checked on every `start_job` using the
+//! definition snapshot's content only (`docs/protocol.md` §8.2, §10): a hub that holds
+//! the node's key can send anything, so the policy is what bounds it.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use colonyctl_platform::paths;
+use colonyctl_protocol::config::{NodeConfig, ResourceDef};
+use colonyctl_protocol::domain::{AgentDefSnapshot, Platform, WorkspaceSpec};
+use colonyctl_protocol::ids::ResourceName;
+use colonyctl_protocol::node::{RejectReason, ResourceState};
+use tokio::process::Command;
+
+/// Why an attempt is refused while it is being prepared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rejection {
+    /// The reason code.
+    pub reason: RejectReason,
+    /// Details for people.
+    pub detail: String,
+}
+
+impl Rejection {
+    pub fn new(reason: RejectReason, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Checks the definition against the policy: runtime, permission level, inline
+/// definitions, MCP server commands and the required platform.
+pub(crate) fn check_definition(
+    config: &NodeConfig,
+    agent: &AgentDefSnapshot,
+) -> Result<(), Rejection> {
+    let policy = &config.policy;
+    let definition = &agent.definition;
+    if !policy.allows_runtime(&definition.runtime) {
+        return Err(Rejection::new(
+            RejectReason::PolicyDenied,
+            format!(
+                "runtime `{}` is not allowed on this node",
+                definition.runtime
+            ),
+        ));
+    }
+    if !policy.allows_permissions(definition.permissions) {
+        return Err(Rejection::new(
+            RejectReason::PolicyDenied,
+            format!(
+                "permissions `{}` exceed this node's maximum `{}`",
+                permissions_name(definition.permissions),
+                permissions_name(policy.max_permissions)
+            ),
+        ));
+    }
+    if agent.inline && !policy.accept_inline_definitions {
+        return Err(Rejection::new(
+            RejectReason::PolicyDenied,
+            "inline agent definitions are not accepted on this node",
+        ));
+    }
+    for (name, server) in &definition.mcp {
+        if let Some(command) = &server.command
+            && !policy.allows_mcp_command(command)
+        {
+            return Err(Rejection::new(
+                RejectReason::PolicyDenied,
+                format!("MCP server `{name}`: command `{command}` is not allowed on this node"),
+            ));
+        }
+    }
+    if let Some(platform) = definition.requires.platform
+        && Some(platform) != Platform::current()
+    {
+        return Err(Rejection::new(
+            RejectReason::ResourceMissing,
+            format!(
+                "the definition requires platform `{}`",
+                platform_name(platform)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn permissions_name(permissions: colonyctl_protocol::domain::Permissions) -> String {
+    serde_json::to_value(permissions)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn platform_name(platform: Platform) -> String {
+    serde_json::to_value(platform)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Directories no workspace may overlap: the node's data directory, colonyctl's data
+/// directory (its configuration) and the runtimes' configuration and credentials.
+fn protected_dirs(node_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![node_dir.to_path_buf()];
+    if let Some(parent) = node_dir.parent()
+        && node_dir.file_name() == Some(crate::layout::NODE_DIR_NAME.as_ref())
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        dirs.push(home.join(".codex"));
+        dirs.push(home.join(".claude"));
+    }
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
+        dirs.push(PathBuf::from(codex_home));
+    }
+    dirs
+}
+
+/// The working directory for a workspace: a directory under one of `[policy]
+/// workspace_roots`, resolved (links, junctions, case), not overlapping protected
+/// directories, and existing. Git worktrees come after M1a.
+pub(crate) fn resolve_workspace(
+    config: &NodeConfig,
+    node_dir: &Path,
+    workspace: &WorkspaceSpec,
+) -> Result<PathBuf, Rejection> {
+    let path = match workspace {
+        WorkspaceSpec::Directory { path } => PathBuf::from(path),
+        WorkspaceSpec::GitWorktree { .. } => {
+            return Err(Rejection::new(
+                RejectReason::UnsupportedOption,
+                "git worktree workspaces are not supported by this node yet",
+            ));
+        }
+        _ => {
+            return Err(Rejection::new(
+                RejectReason::UnsupportedOption,
+                "unknown workspace kind",
+            ));
+        }
+    };
+    let denied = |detail: String| Rejection::new(RejectReason::PolicyDenied, detail);
+    let resolved = paths::resolve(&path)
+        .map_err(|e| denied(format!("workspace `{}`: {e}", path.display())))?;
+    let inside = config
+        .policy
+        .workspace_roots
+        .iter()
+        .any(|root| paths::resolve(root).is_ok_and(|root| paths::is_within(&resolved, &root)));
+    if !inside {
+        return Err(denied(format!(
+            "workspace `{}` is not under one of this node's workspace roots",
+            path.display()
+        )));
+    }
+    for protected in protected_dirs(node_dir) {
+        if let Ok(protected) = paths::resolve(&protected)
+            && paths::overlaps(&resolved, &protected)
+        {
+            return Err(denied(format!(
+                "workspace `{}` overlaps a directory colonyctl or an agent keeps its configuration in",
+                path.display()
+            )));
+        }
+    }
+    if !resolved.is_dir() {
+        return Err(Rejection::new(
+            RejectReason::WorkspaceUnavailable,
+            format!(
+                "workspace `{}` is not an existing directory",
+                path.display()
+            ),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// The result of a resource probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeOutcome {
+    pub state: ResourceState,
+    pub detail: Option<String>,
+}
+
+/// Runs a probe or pre-use command (no shell) with the resource's timeout: exit code 0
+/// means free, 1 in use outside colonyctl, anything else (also failing to start or
+/// timing out) missing. The first output line is the detail.
+pub(crate) async fn run_probe(def: &ResourceDef, command: &[String]) -> ProbeOutcome {
+    let Some((program, args)) = command.split_first() else {
+        return ProbeOutcome {
+            state: ResourceState::Free,
+            detail: None,
+        };
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let timeout = Duration::from_secs(u64::from(def.probe_timeout_s.max(1)));
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            return ProbeOutcome {
+                state: ResourceState::Missing,
+                detail: Some(format!("cannot run the probe: {e}")),
+            };
+        }
+        Err(_) => {
+            return ProbeOutcome {
+                state: ResourceState::Missing,
+                detail: Some("the probe timed out".to_owned()),
+            };
+        }
+    };
+    let detail = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(|line| line.trim().chars().take(512).collect::<String>())
+        .filter(|line| !line.is_empty());
+    let state = match output.status.code() {
+        Some(0) => ResourceState::Free,
+        Some(1) => ResourceState::Busy,
+        _ => ResourceState::Missing,
+    };
+    ProbeOutcome { state, detail }
+}
+
+/// Probes one declared resource (no probe: always present and free).
+pub(crate) async fn probe_resource(def: &ResourceDef) -> ProbeOutcome {
+    match &def.probe {
+        Some(command) => run_probe(def, command).await,
+        None => ProbeOutcome {
+            state: ResourceState::Free,
+            detail: None,
+        },
+    }
+}
+
+/// Re-probes the resources an attempt needs and runs their pre-use commands. `held`
+/// are the resources other attempts on this node hold.
+pub(crate) async fn take_resources(
+    config: &NodeConfig,
+    wanted: &[ResourceName],
+    held: &[ResourceName],
+) -> Result<(), Rejection> {
+    for name in wanted {
+        let Some(def) = config.resources.get(name) else {
+            return Err(Rejection::new(
+                RejectReason::ResourceMissing,
+                format!("resource `{name}` is not declared on this node"),
+            ));
+        };
+        if held.contains(name) {
+            return Err(Rejection::new(
+                RejectReason::ResourceBusy,
+                format!("resource `{name}` is held by another attempt"),
+            ));
+        }
+        let probe = probe_resource(def).await;
+        let detail = |what: &str| {
+            format!(
+                "resource `{name}` {what}{}",
+                probe
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default()
+            )
+        };
+        match probe.state {
+            ResourceState::Free => {}
+            ResourceState::Busy | ResourceState::Held => {
+                return Err(Rejection::new(
+                    RejectReason::ResourceBusy,
+                    detail("is in use"),
+                ));
+            }
+            _ => {
+                return Err(Rejection::new(
+                    RejectReason::ResourceMissing,
+                    detail("is missing"),
+                ));
+            }
+        }
+        if let Some(pre_use) = &def.pre_use {
+            let outcome = run_probe(def, pre_use).await;
+            if outcome.state != ResourceState::Free {
+                return Err(Rejection::new(
+                    RejectReason::ResourceBusy,
+                    format!("resource `{name}`: the pre-use command failed"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use colonyctl_protocol::domain::{
+        Permissions, ResolvedAgentDef, RuntimeId, SnapshotMcpServer, SnapshotRequirements,
+        VerdictMode,
+    };
+    use colonyctl_protocol::ids::AgentName;
+
+    use super::*;
+
+    fn snapshot(permissions: Permissions, command: Option<&str>) -> AgentDefSnapshot {
+        let mut mcp = std::collections::BTreeMap::new();
+        if let Some(command) = command {
+            mcp.insert(
+                "m".to_owned(),
+                SnapshotMcpServer {
+                    command: Some(command.to_owned()),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+        }
+        let definition = ResolvedAgentDef {
+            runtime: RuntimeId::Codex,
+            model: None,
+            effort: None,
+            instructions: None,
+            skills: vec![],
+            mcp,
+            permissions,
+            requires: SnapshotRequirements::default(),
+            verdict: VerdictMode::Off,
+        };
+        AgentDefSnapshot::new(AgentName::new("a"), false, definition)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn config(root: &Path) -> NodeConfig {
+        let mut config = NodeConfig::default();
+        config.policy.allowed_runtimes = vec![RuntimeId::Codex];
+        config.policy.max_permissions = Permissions::WorkspaceWrite;
+        config.policy.workspace_roots = vec![root.to_path_buf()];
+        config.policy.mcp_commands = vec!["ok-mcp".into()];
+        config
+    }
+
+    #[test]
+    fn definitions_are_bounded_by_the_policy() {
+        let config = config(Path::new("/"));
+        assert!(check_definition(&config, &snapshot(Permissions::ReadOnly, None)).is_ok());
+        let reason = |s: &AgentDefSnapshot| check_definition(&config, s).err().map(|r| r.reason);
+        assert_eq!(
+            reason(&snapshot(Permissions::FullAccess, None)),
+            Some(RejectReason::PolicyDenied)
+        );
+        assert_eq!(
+            reason(&snapshot(Permissions::ReadOnly, Some("npx"))),
+            Some(RejectReason::PolicyDenied)
+        );
+        assert!(reason(&snapshot(Permissions::ReadOnly, Some("ok-mcp"))).is_none());
+        let mut inline = snapshot(Permissions::ReadOnly, None);
+        inline.inline = true;
+        assert_eq!(reason(&inline), Some(RejectReason::PolicyDenied));
+        let mut no_codex = config.clone();
+        no_codex.policy.allowed_runtimes.clear();
+        assert_eq!(
+            check_definition(&no_codex, &snapshot(Permissions::ReadOnly, None))
+                .err()
+                .map(|r| r.reason),
+            Some(RejectReason::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn workspaces_must_lie_under_a_root_and_away_from_the_data_dir() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let work = dir.path().join("work");
+        let inside = work.join("repo");
+        let home = dir.path().join("home");
+        let node_dir = home.join("node");
+        for d in [&inside, &node_dir] {
+            std::fs::create_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let config = config(&work);
+        let dirspec = |p: &Path| WorkspaceSpec::Directory {
+            path: p.to_string_lossy().into_owned(),
+        };
+        assert!(resolve_workspace(&config, &node_dir, &dirspec(&inside)).is_ok());
+        let reason = |config: &NodeConfig, p: &Path| {
+            resolve_workspace(config, &node_dir, &dirspec(p))
+                .err()
+                .map(|r| r.reason)
+        };
+        assert_eq!(reason(&config, &home), Some(RejectReason::PolicyDenied));
+        assert_eq!(
+            reason(&config, &work.join("missing")),
+            Some(RejectReason::WorkspaceUnavailable)
+        );
+        assert_eq!(
+            reason(&config, &inside.join("..").join("..")),
+            Some(RejectReason::PolicyDenied)
+        );
+        // A root that contains the node's data directory still refuses it.
+        let wide = self::config(dir.path());
+        assert_eq!(reason(&wide, &node_dir), Some(RejectReason::PolicyDenied));
+        assert_eq!(reason(&wide, &home), Some(RejectReason::PolicyDenied));
+        assert!(reason(&wide, &inside).is_none());
+    }
+
+    #[tokio::test]
+    async fn undeclared_and_held_resources_are_refused() {
+        let mut config = NodeConfig::default();
+        config.resources.insert(
+            ResourceName::new("phone"),
+            ResourceDef {
+                description: None,
+                probe: None,
+                pre_use: None,
+                probe_timeout_s: 1,
+            },
+        );
+        let phone = ResourceName::new("phone");
+        assert!(
+            take_resources(&config, std::slice::from_ref(&phone), &[])
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            take_resources(
+                &config,
+                std::slice::from_ref(&phone),
+                std::slice::from_ref(&phone)
+            )
+            .await
+            .err()
+            .map(|r| r.reason),
+            Some(RejectReason::ResourceBusy)
+        );
+        assert_eq!(
+            take_resources(&config, &[ResourceName::new("screen")], &[])
+                .await
+                .err()
+                .map(|r| r.reason),
+            Some(RejectReason::ResourceMissing)
+        );
+    }
+}

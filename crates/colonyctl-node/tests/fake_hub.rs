@@ -1,0 +1,1035 @@
+//! The node program against a scripted fake hub: a WebSocket server on
+//! `127.0.0.1:0` that speaks the hub's side of `docs/protocol.md` frame by frame, as each
+//! test tells it, plus a minimal blob endpoint. The runtime is a test double; no process
+//! is started.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
+use colonyctl_node::{Node, NodeError, NodeHandle, NodeOptions};
+use colonyctl_platform::PlatformError;
+use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::domain::{
+    AgentDefSnapshot, Permissions, ResolvedAgentDef, RuntimeId, SnapshotRequirements, VerdictMode,
+    WorkspaceSpec,
+};
+use colonyctl_protocol::ids::{
+    AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, NodeName, Seq, SessionId, TaskId,
+};
+use colonyctl_protocol::node::auth::{
+    AuthRole, AuthTranscript, BlobToken, NodeAuthKey, NodeToken, Nonce,
+};
+use colonyctl_protocol::node::blob::{BlobState, BlobStatus};
+use colonyctl_protocol::node::{
+    Ack, Authenticate, Challenge, Collect, CollectItem, ExitInfo, Hello, HubFrame,
+    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, RejectCode, Rejected, StartJob, StopJob,
+    StopReason, Welcome,
+};
+use colonyctl_protocol::steps::StepPayload;
+use colonyctl_protocol::{Sha256Digest, Timestamp};
+use colonyctl_runtimes::io::VerdictOutcome;
+use colonyctl_runtimes::{
+    AgentRequest, AgentSession, Artifact, Decision, JobDir, JobSpec, LaunchPlan, LoginState,
+    QuotaSnapshot, Runtime, RuntimeError, RuntimeInfo, RuntimeRegistry, SessionEvent, SessionExit,
+    SessionIo, SessionRef, TurnEnd, TurnStatus,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::sync::{Notify, mpsc};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// How long a test waits for the node to do something.
+const WAIT: Duration = Duration::from_secs(15);
+
+// ---------------------------------------------------------------------------------------
+// The fake hub
+
+#[derive(Default)]
+struct Blobs {
+    data: HashMap<String, Vec<u8>>,
+    complete: HashMap<String, bool>,
+}
+
+struct Shared {
+    connections: mpsc::UnboundedSender<HubConn>,
+    blob_token: BlobToken,
+    blobs: Mutex<Blobs>,
+}
+
+/// One WebSocket connection as the hub sees it.
+struct HubConn {
+    incoming: mpsc::UnboundedReceiver<Value>,
+    outgoing: mpsc::UnboundedSender<Option<String>>,
+}
+
+struct FakeHub {
+    addr: SocketAddr,
+    connections: mpsc::UnboundedReceiver<HubConn>,
+    shared: Arc<Shared>,
+    instance: InstanceId,
+}
+
+impl FakeHub {
+    async fn start() -> TestResult<Self> {
+        let (connections_tx, connections) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            connections: connections_tx,
+            blob_token: BlobToken::random(),
+            blobs: Mutex::new(Blobs::default()),
+        });
+        let app = Router::new()
+            .route("/v1/node", get(ws_handler))
+            .route("/v1/blobs/{sha}/status", get(blob_status))
+            .route("/v1/blobs/{sha}", put(blob_put))
+            .with_state(shared.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self {
+            addr,
+            connections,
+            shared,
+            instance: InstanceId::new_random(),
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("ws://{}/v1/node", self.addr)
+    }
+
+    /// The node's next connection.
+    async fn connection(&mut self) -> HubConn {
+        tokio::time::timeout(WAIT, self.connections.recv())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| panic!("the node did not connect"))
+    }
+
+    /// A full handshake with correct proofs; `welcome` may adjust the answer.
+    async fn accept(
+        &self,
+        conn: &mut HubConn,
+        key: &NodeAuthKey,
+        welcome: impl FnOnce(&Authenticate, &mut Welcome),
+    ) -> (Hello, Authenticate) {
+        let hello: Hello = conn.expect("hello").await;
+        let hub_nonce = Nonce::random();
+        let transcript = transcript(&hello, hub_nonce, self.instance);
+        let hub_proof = transcript
+            .prove(key, AuthRole::Hub)
+            .unwrap_or_else(|e| panic!("{e}"));
+        conn.send(&HubFrame::Challenge(Challenge {
+            protocol: PROTOCOL_VERSION,
+            hub_instance: self.instance,
+            hub_nonce,
+            hub_proof,
+        }));
+        let authenticate: Authenticate = conn.expect("authenticate").await;
+        assert!(
+            transcript
+                .verify(key, AuthRole::Node, &authenticate.node_proof)
+                .is_ok(),
+            "the node's proof is wrong"
+        );
+        let mut answer = Welcome {
+            node: NodeName::new("local"),
+            protocol: Some(PROTOCOL_VERSION),
+            last_acked_seq: authenticate.acked_seq,
+            accepts_new_work: true,
+            paused_reason: None,
+            heartbeat_interval_s: 1,
+            hub_time: Timestamp::now(),
+            blob_token: self.shared.blob_token,
+            account_hmac_key: None,
+        };
+        welcome(&authenticate, &mut answer);
+        conn.send(&HubFrame::Welcome(answer));
+        (hello, authenticate)
+    }
+}
+
+fn transcript(hello: &Hello, hub_nonce: Nonce, hub_instance: InstanceId) -> AuthTranscript {
+    AuthTranscript {
+        token_id: hello.token_id.clone(),
+        node_version: hello.protocol,
+        hub_version: PROTOCOL_VERSION,
+        node_nonce: hello.node_nonce,
+        hub_nonce,
+        node_instance: hello.node_instance,
+        hub_instance,
+        boot_id: hello.boot_id.clone(),
+        stream_id: hello.stream_id,
+        generation: hello.generation,
+    }
+}
+
+impl HubConn {
+    fn send(&self, frame: &HubFrame) {
+        let text = serde_json::to_string(frame).unwrap_or_else(|e| panic!("{e}"));
+        let _ = self.outgoing.send(Some(text));
+    }
+
+    fn send_value(&self, value: &Value) {
+        let _ = self.outgoing.send(Some(value.to_string()));
+    }
+
+    fn close(&self) {
+        let _ = self.outgoing.send(None);
+    }
+
+    /// The next frame, or `None` when the node closed the connection.
+    async fn next(&mut self) -> Option<Value> {
+        tokio::time::timeout(WAIT, self.incoming.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no frame from the node in time"))
+    }
+
+    /// The next frame of type `kind`, skipping heartbeats and other latest-only frames.
+    async fn expect<T: serde::de::DeserializeOwned>(&mut self, kind: &str) -> T {
+        loop {
+            let frame = self
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("the node closed the connection, expected `{kind}`"));
+            if frame["type"] == kind {
+                return serde_json::from_value(frame).unwrap_or_else(|e| panic!("{e}"));
+            }
+            assert!(
+                ["heartbeat", "node_info", "event_batch", "probe_result"]
+                    .contains(&frame["type"].as_str().unwrap_or_default()),
+                "unexpected frame while waiting for `{kind}`: {frame}"
+            );
+        }
+    }
+
+    /// Events from `event_batch` frames until `done` holds for the events seen so far.
+    async fn events_until(&mut self, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let mut events = Vec::new();
+        while !done(&events) {
+            let frame = self
+                .next()
+                .await
+                .unwrap_or_else(|| panic!("the node closed the connection; events: {events:?}"));
+            if frame["type"] == "event_batch" {
+                let batch = frame["events"].as_array().cloned().unwrap_or_default();
+                assert!(batch.len() <= 128);
+                events.extend(batch);
+            }
+        }
+        events
+    }
+
+    /// The next heartbeat.
+    async fn heartbeat(&mut self) -> Value {
+        self.expect::<Value>("heartbeat").await
+    }
+}
+
+fn has_kind(events: &[Value], kind: &str) -> bool {
+    events.iter().any(|e| e["event"]["kind"] == kind)
+}
+
+fn count_kind(events: &[Value], kind: &str) -> usize {
+    events.iter().filter(|e| e["event"]["kind"] == kind).count()
+}
+
+fn max_seq(events: &[Value]) -> u64 {
+    events
+        .iter()
+        .filter_map(|e| e["seq"].as_u64())
+        .max()
+        .unwrap_or_default()
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(shared): State<Arc<Shared>>) -> Response {
+    ws.on_upgrade(move |socket| serve_socket(socket, shared))
+}
+
+async fn serve_socket(socket: WebSocket, shared: Arc<Shared>) {
+    let (mut sink, mut stream) = socket.split();
+    let (incoming_tx, incoming) = mpsc::unbounded_channel();
+    let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let _ = shared.connections.send(HubConn { incoming, outgoing });
+    let writer = tokio::spawn(async move {
+        while let Some(message) = outgoing_rx.recv().await {
+            match message {
+                Some(text) => {
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let _ = sink.close().await;
+                    break;
+                }
+            }
+        }
+    });
+    while let Some(Ok(message)) = stream.next().await {
+        match message {
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                let _ = incoming_tx.send(value);
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    writer.abort();
+}
+
+fn authorized(shared: &Shared, headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == format!("Bearer {}", shared.blob_token.to_hex()))
+}
+
+fn status_of(blobs: &Blobs, sha: &str, size: Option<u64>) -> BlobStatus {
+    let received = blobs.data.get(sha).map_or(0, |d| d.len() as u64);
+    let complete = blobs.complete.get(sha).copied().unwrap_or(false);
+    BlobStatus {
+        sha256: sha.parse().unwrap_or_else(|_| Sha256Digest::of(b"")),
+        state: if complete {
+            BlobState::Complete
+        } else if received > 0 {
+            BlobState::Partial
+        } else {
+            BlobState::Missing
+        },
+        received,
+        size,
+    }
+}
+
+async fn blob_status(
+    State(shared): State<Arc<Shared>>,
+    UrlPath(sha): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&shared, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let blobs = shared.blobs.lock().unwrap_or_else(|e| e.into_inner());
+    axum::Json(status_of(&blobs, &sha, None)).into_response()
+}
+
+async fn blob_put(
+    State(shared): State<Arc<Shared>>,
+    UrlPath(sha): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&shared, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    for key in ["job", "attempt", "leaseEpoch", "offset", "size"] {
+        if !query.contains_key(key) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    }
+    let offset: u64 = query["offset"].parse().unwrap_or(u64::MAX);
+    let size: u64 = query["size"].parse().unwrap_or_default();
+    let mut blobs = shared.blobs.lock().unwrap_or_else(|e| e.into_inner());
+    let data = blobs.data.entry(sha.clone()).or_default();
+    if offset != data.len() as u64 {
+        return StatusCode::CONFLICT.into_response();
+    }
+    data.extend_from_slice(&body);
+    if data.len() as u64 == size {
+        let ok = Sha256Digest::of(&data[..]).to_hex() == sha;
+        blobs.complete.insert(sha.clone(), ok);
+    }
+    axum::Json(status_of(&blobs, &sha, Some(size))).into_response()
+}
+
+// ---------------------------------------------------------------------------------------
+// A runtime test double
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Complete,
+    Hang,
+}
+
+struct FakeRuntime {
+    script: Script,
+    gate: Option<Arc<Notify>>,
+    starts: AtomicUsize,
+}
+
+struct FakeSession {
+    io: SessionIo,
+    script: Script,
+    session: SessionRef,
+}
+
+#[async_trait]
+impl Runtime for FakeRuntime {
+    fn id(&self) -> RuntimeId {
+        RuntimeId::Codex
+    }
+
+    async fn detect(&self) -> RuntimeInfo {
+        RuntimeInfo {
+            installed: true,
+            version: Some("0.0.1".into()),
+            login: LoginState::LoggedIn,
+            ..RuntimeInfo::not_installed(self.id())
+        }
+    }
+
+    async fn quota(&self) -> Option<QuotaSnapshot> {
+        None
+    }
+
+    async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
+        if let Some(gate) = &self.gate {
+            gate.notified().await;
+        }
+        Ok(LaunchPlan {
+            runtime: self.id(),
+            program: PathBuf::from("fake-agent"),
+            args: vec![],
+            env: job.base_env().into_iter().collect(),
+            mcp_env: BTreeMap::new(),
+            env_remove: vec![],
+            cwd: job.working_dir.clone(),
+            files: vec![],
+            session: serde_json::json!({ "jobDir": dir.path() }),
+        })
+    }
+
+    async fn start(
+        &self,
+        plan: LaunchPlan,
+        io: SessionIo,
+    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        io.events
+            .emit(SessionEvent::Spawned {
+                process: ProcessIdentity {
+                    pid: 0,
+                    start_time: 0,
+                },
+            })
+            .await?;
+        let session_id = SessionId::new("thread-1");
+        io.events
+            .emit(SessionEvent::SessionStarted {
+                session_id: session_id.clone(),
+                runtime_version: Some("0.0.1".into()),
+                transcript: None,
+            })
+            .await?;
+        let job_dir: PathBuf = serde_json::from_value(plan.session["jobDir"].clone())
+            .map_err(|e| RuntimeError::InvalidPlan(e.to_string()))?;
+        Ok(Box::new(FakeSession {
+            io,
+            script: self.script,
+            session: SessionRef {
+                runtime: RuntimeId::Codex,
+                job: JobId::new(1),
+                attempt: AttemptNo::FIRST,
+                lease_epoch: LeaseEpoch::new(1),
+                session_id,
+                job_dir,
+                working_dir: plan.cwd,
+                transcript: None,
+                runtime_version: None,
+            },
+        }))
+    }
+
+    async fn resume(
+        &self,
+        _plan: LaunchPlan,
+        _previous: &SessionRef,
+        _io: SessionIo,
+    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
+        Err(RuntimeError::NotImplemented("resume"))
+    }
+
+    async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
+        Ok(Vec::new())
+    }
+}
+
+#[async_trait]
+impl AgentSession for FakeSession {
+    fn session_id(&self) -> &SessionId {
+        &self.session.session_id
+    }
+
+    fn session_ref(&self) -> SessionRef {
+        self.session.clone()
+    }
+
+    async fn send(&mut self, prompt: &str) -> Result<(), RuntimeError> {
+        self.io
+            .archive
+            .append(colonyctl_runtimes::Direction::Sent, prompt.as_bytes())?;
+        if self.script == Script::Hang {
+            return Ok(());
+        }
+        let span = self
+            .io
+            .archive
+            .append(colonyctl_runtimes::Direction::Recv, br#"{"done":true}"#)?;
+        self.io
+            .events
+            .step(
+                Some(span),
+                "fake/1",
+                StepPayload::Message {
+                    markdown: "done".into(),
+                },
+            )
+            .await?;
+        self.io
+            .events
+            .emit(SessionEvent::Verdict(VerdictOutcome::parse(Some(
+                r#"{"verdict":"passed","summary":"ok"}"#,
+            ))))
+            .await?;
+        self.io
+            .events
+            .emit(SessionEvent::TurnEnded(TurnEnd {
+                turn_id: None,
+                status: TurnStatus::Completed,
+                error: None,
+            }))
+            .await
+    }
+
+    async fn interrupt(&mut self) -> Result<(), RuntimeError> {
+        self.io
+            .events
+            .emit(SessionEvent::TurnEnded(TurnEnd {
+                turn_id: None,
+                status: TurnStatus::Interrupted,
+                error: None,
+            }))
+            .await
+    }
+
+    async fn on_request(&mut self, request: AgentRequest) -> Result<Decision, RuntimeError> {
+        Ok(self.io.approvals.decide(&request))
+    }
+
+    async fn dispose(self: Box<Self>, _grace: Duration) -> Result<SessionExit, RuntimeError> {
+        Ok(SessionExit {
+            exit: ExitInfo {
+                code: Some(0),
+                signal: None,
+                end: ProcessEnd::Exited,
+            },
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Node setup
+
+struct Setup {
+    dir: tempfile::TempDir,
+    token: NodeToken,
+    runtime: Arc<FakeRuntime>,
+}
+
+impl Setup {
+    fn new(script: Script, gate: Option<Arc<Notify>>) -> TestResult<Self> {
+        let dir = tempfile::Builder::new().prefix("cn").tempdir()?;
+        std::fs::create_dir_all(dir.path().join("work"))?;
+        Ok(Self {
+            dir,
+            token: NodeToken::generate(),
+            runtime: Arc::new(FakeRuntime {
+                script,
+                gate,
+                starts: AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    fn key(&self) -> NodeAuthKey {
+        self.token.auth_key()
+    }
+
+    fn node_dir(&self) -> PathBuf {
+        self.dir.path().join("home").join("node")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    async fn start(&self, hub: &FakeHub) -> Result<NodeHandle, NodeError> {
+        let mut config = NodeConfig::default();
+        config.policy.allowed_runtimes = vec![RuntimeId::Codex];
+        config.policy.max_permissions = Permissions::WorkspaceWrite;
+        config.policy.workspace_roots = vec![self.work()];
+        config.node.min_free_disk_bytes = 0;
+        let mut runtimes = RuntimeRegistry::new();
+        runtimes.register(self.runtime.clone());
+        Node::start(NodeOptions::new(
+            self.node_dir(),
+            hub.url(),
+            self.token.clone(),
+            config,
+            runtimes,
+        ))
+        .await
+    }
+
+    fn start_job(&self, job: u64, epoch: u64) -> Value {
+        start_job(&self.work(), job, epoch)
+    }
+}
+
+fn start_job(work: &Path, job: u64, epoch: u64) -> Value {
+    let definition = ResolvedAgentDef {
+        runtime: RuntimeId::Codex,
+        model: None,
+        effort: None,
+        instructions: None,
+        skills: vec![],
+        mcp: BTreeMap::new(),
+        permissions: Permissions::WorkspaceWrite,
+        requires: SnapshotRequirements::default(),
+        verdict: VerdictMode::Structured,
+    };
+    let command = StartJob {
+        job: JobId::new(job),
+        task: TaskId::new("cli:1"),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(epoch),
+        agent: AgentDefSnapshot::new(AgentName::new("tester"), false, definition)
+            .unwrap_or_else(|e| panic!("{e}")),
+        workspace: WorkspaceSpec::Directory {
+            path: work.to_string_lossy().into_owned(),
+        },
+        prompt: "Check the login page.".into(),
+        bundles: vec![],
+        resources: vec![],
+        timeout_s: None,
+    };
+    let mut value = serde_json::to_value(command).unwrap_or_default();
+    value["type"] = "start_job".into();
+    value
+}
+
+fn stop_job(job: u64, epoch: u64) -> HubFrame {
+    HubFrame::StopJob(StopJob {
+        job: JobId::new(job),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(epoch),
+        reason: StopReason::Requested,
+        grace_s: 5,
+    })
+}
+
+fn ack(hello: &Hello, upto: u64) -> HubFrame {
+    HubFrame::Ack(Ack {
+        stream_id: hello.stream_id,
+        generation: hello.generation,
+        upto_seq: Seq::new(upto),
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+
+#[tokio::test]
+async fn handshake_run_and_acknowledge() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(hello.token_id, *setup.token.id());
+    assert_eq!(hello.generation.get(), 1);
+    assert_eq!(authenticate.highest_seq, None);
+    assert_eq!(authenticate.acked_seq, None);
+    assert!(authenticate.running.is_empty());
+    assert_eq!(authenticate.info.max_parallel, 1);
+    assert_eq!(authenticate.info.runtimes.len(), 1);
+
+    conn.send_value(&setup.start_job(1, 1));
+    let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    for kind in [
+        "job_accepted",
+        "job_started",
+        "step",
+        "turn_ended",
+        "job_finished",
+    ] {
+        assert_eq!(count_kind(&events, kind), 1, "{kind}: {events:?}");
+    }
+    let finished = events
+        .iter()
+        .find(|e| e["event"]["kind"] == "job_finished")
+        .map(|e| e["event"].clone())
+        .unwrap_or_default();
+    assert_eq!(finished["outcome"], "completed");
+    assert_eq!(finished["verdict"]["verdict"], "passed");
+    for event in &events {
+        assert_eq!(event["bootId"], hello.boot_id.as_str());
+    }
+
+    // Reported until acknowledged.
+    let heartbeat = conn.heartbeat().await;
+    assert_eq!(heartbeat["running"][0]["phase"], "ended");
+    conn.send(&ack(&hello, max_seq(&events)));
+    let mut cleared = false;
+    for _ in 0..5 {
+        let heartbeat = conn.heartbeat().await;
+        if heartbeat["running"].as_array().is_some_and(Vec::is_empty) {
+            assert_eq!(heartbeat["outbox"]["pendingEvents"], 0);
+            cleared = true;
+            break;
+        }
+    }
+    assert!(cleared, "the attempt was still reported after the ack");
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forged_hub_proof_gets_no_answer() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let hello: Hello = conn.expect("hello").await;
+    // A party without K: a proof over the right transcript with another key.
+    let forged = transcript(&hello, Nonce::random(), hub.instance)
+        .prove(&NodeAuthKey::from_bytes([7; 32]), AuthRole::Hub)?;
+    conn.send(&HubFrame::Challenge(Challenge {
+        protocol: PROTOCOL_VERSION,
+        hub_instance: hub.instance,
+        hub_nonce: Nonce::random(),
+        hub_proof: forged,
+    }));
+    assert_eq!(conn.next().await, None, "the node answered a forged proof");
+    let closed = tokio::time::Instant::now();
+
+    // It reconnects after at least the minimum delay, with the same stream.
+    let mut conn = hub.connection().await;
+    assert!(closed.elapsed() >= Duration::from_millis(4500));
+    let (again, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(again.stream_id, hello.stream_id);
+    assert_eq!(again.generation, hello.generation);
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unauthenticated_rejection_changes_nothing() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let hello: Hello = conn.expect("hello").await;
+    conn.send(&HubFrame::Rejected(Rejected {
+        code: RejectCode::StaleStream,
+        message: "not really".into(),
+        retry_after_s: None,
+    }));
+    let started = tokio::time::Instant::now();
+    let mut conn = hub.connection().await;
+    assert!(started.elapsed() >= Duration::from_millis(4500));
+    let (again, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(again.stream_id, hello.stream_id, "the stream was switched");
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn acks_with_gaps_and_reconnects() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let highest = max_seq(&events);
+    assert_eq!(highest, 5);
+    // Lifecycle events overtake output, so the hub has 1, 2, 5 first; it acknowledges below
+    // the gap. An ack for another generation is ignored.
+    conn.send(&HubFrame::Ack(Ack {
+        stream_id: hello.stream_id,
+        generation: colonyctl_protocol::ids::Generation::new(99),
+        upto_seq: Seq::new(5),
+    }));
+    conn.send(&ack(&hello, 2));
+    conn.heartbeat().await;
+    conn.heartbeat().await;
+    conn.close();
+
+    let mut conn = hub.connection().await;
+    let (again, authenticate) = hub
+        .accept(&mut conn, &setup.key(), |_, welcome| {
+            // This hub has committed up to 3 since.
+            welcome.last_acked_seq = Some(Seq::new(3));
+        })
+        .await;
+    assert_eq!(again.stream_id, hello.stream_id);
+    assert_eq!(authenticate.acked_seq, Some(Seq::new(2)));
+    assert_eq!(authenticate.highest_seq, Some(Seq::new(highest)));
+    assert_eq!(authenticate.running.len(), 1);
+    let resent = conn.events_until(|e| e.len() >= 2).await;
+    let mut seqs: Vec<u64> = resent.iter().filter_map(|e| e["seq"].as_u64()).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, vec![4, 5], "only what follows lastAckedSeq is resent");
+    conn.send(&ack(&hello, 5));
+    conn.heartbeat().await;
+    conn.heartbeat().await;
+    node.shutdown().await?;
+
+    // The position survives a restart; the generation goes up.
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (restarted, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(restarted.stream_id, hello.stream_id);
+    assert_eq!(restarted.generation.get(), 2);
+    assert_eq!(authenticate.acked_seq, Some(Seq::new(5)));
+    assert!(authenticate.running.is_empty());
+    assert_eq!(authenticate.highest_lease_epoch, Some(LeaseEpoch::new(1)));
+    assert_eq!(authenticate.highest_job_id, Some(JobId::new(1)));
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stale_stream_moves_unsent_events_to_a_new_stream() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    conn.send(&ack(&hello, 2));
+    conn.heartbeat().await;
+    conn.close();
+
+    // The next hub says the outbox was restored: rejected after authentication.
+    let mut conn = hub.connection().await;
+    let hello2: Hello = conn.expect("hello").await;
+    let nonce = Nonce::random();
+    let t = transcript(&hello2, nonce, hub.instance);
+    conn.send(&HubFrame::Challenge(Challenge {
+        protocol: PROTOCOL_VERSION,
+        hub_instance: hub.instance,
+        hub_nonce: nonce,
+        hub_proof: t.prove(&setup.key(), AuthRole::Hub)?,
+    }));
+    let _: Authenticate = conn.expect("authenticate").await;
+    conn.send(&HubFrame::Rejected(Rejected {
+        code: RejectCode::StaleStream,
+        message: "restored outbox".into(),
+        retry_after_s: Some(5),
+    }));
+
+    let mut conn = hub.connection().await;
+    let (moved, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_ne!(moved.stream_id, hello.stream_id);
+    assert_eq!(moved.generation.get(), 1);
+    assert_eq!(authenticate.highest_seq, Some(Seq::new(3)));
+    assert_eq!(authenticate.acked_seq, None);
+    let events = conn.events_until(|e| e.len() >= 3).await;
+    for event in &events {
+        assert_eq!(event["movedFrom"]["streamId"], hello.stream_id.to_string());
+        assert!(event["movedFrom"]["seq"].as_u64().is_some_and(|s| s > 2));
+    }
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_start_job_never_runs_twice() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Hang, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    let mut events = conn.events_until(|e| has_kind(e, "job_started")).await;
+    conn.send_value(&setup.start_job(1, 1));
+    let heartbeat = conn.heartbeat().await;
+    assert_eq!(heartbeat["running"][0]["phase"], "running");
+    conn.send(&stop_job(1, 1));
+    events.extend(conn.events_until(|e| has_kind(e, "job_finished")).await);
+    conn.send_value(&setup.start_job(1, 1));
+    events.extend(conn.events_until(|e| has_kind(e, "job_finished")).await);
+    assert_eq!(count_kind(&events, "job_accepted"), 1);
+    assert_eq!(count_kind(&events, "job_finished"), 2);
+    let finished: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "job_finished")
+        .collect();
+    assert_ne!(finished[0]["seq"], finished[1]["seq"]);
+    assert_eq!(finished[0]["event"], finished[1]["event"]);
+    assert_eq!(finished[0]["event"]["outcome"], "stopped");
+    assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_before_accepting_reports_stopped_not_started() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let gate = Arc::new(Notify::new());
+    let setup = Setup::new(Script::Complete, Some(gate.clone()))?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    let mut preparing = false;
+    for _ in 0..5 {
+        let heartbeat = conn.heartbeat().await;
+        if heartbeat["running"][0]["phase"] == "preparing" {
+            preparing = true;
+            break;
+        }
+    }
+    assert!(preparing, "the attempt was not reported as preparing");
+    conn.send(&stop_job(1, 1));
+    let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    assert_eq!(count_kind(&events, "job_accepted"), 0);
+    assert_eq!(count_kind(&events, "job_rejected"), 0);
+    let finished = &events[0]["event"];
+    assert_eq!(finished["outcome"], "stopped");
+    assert_eq!(finished["exit"]["end"], "not_started");
+    gate.notify_waiters();
+    assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 0);
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn attempts_left_by_a_crash_are_reported_lost() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Hang, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(4, 9));
+    let events = conn.events_until(|e| has_kind(e, "job_started")).await;
+    conn.send(&ack(&hello, max_seq(&events)));
+    conn.heartbeat().await;
+    // A crash: the handle is dropped without shutdown.
+    drop(node);
+    drop(conn);
+
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (restarted, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(restarted.generation.get(), 2);
+    assert_eq!(authenticate.running.len(), 1);
+    assert_eq!(
+        serde_json::to_value(authenticate.running[0].phase)?,
+        "ended"
+    );
+    let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let finished = &events
+        .iter()
+        .find(|e| e["event"]["kind"] == "job_finished")
+        .map(|e| e["event"].clone())
+        .unwrap_or_default();
+    assert_eq!(finished["outcome"], "lost");
+    assert_eq!(finished["leaseEpoch"], 9);
+    assert_eq!(finished["treeGone"], true);
+    // Never run again, even when the hub asks.
+    conn.send_value(&setup.start_job(4, 9));
+    let again = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    assert_eq!(count_kind(&again, "job_accepted"), 0);
+    assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn collect_uploads_the_raw_archive() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    conn.send(&HubFrame::Collect(Collect {
+        job: JobId::new(1),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(1),
+        items: vec![CollectItem::RawOutput],
+    }));
+    let events = conn.events_until(|e| has_kind(e, "artifact")).await;
+    let artifact = &events
+        .iter()
+        .find(|e| e["event"]["kind"] == "artifact")
+        .map(|e| e["event"].clone())
+        .unwrap_or_default();
+    assert_eq!(artifact["artifactKind"], "raw_output");
+    assert_eq!(artifact["name"], "protocol.ndjson");
+    let sha = artifact["sha256"].as_str().unwrap_or_default().to_owned();
+    let archive = std::fs::read(
+        JobDir::for_attempt(
+            &setup.node_dir(),
+            JobId::new(1),
+            AttemptNo::FIRST,
+            LeaseEpoch::new(1),
+        )
+        .raw_archive(),
+    )?;
+    let (complete, stored) = {
+        let blobs = hub.shared.blobs.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            blobs.complete.get(&sha).copied(),
+            blobs.data.get(&sha).cloned(),
+        )
+    };
+    assert_eq!(complete, Some(true));
+    assert_eq!(stored, Some(archive));
+    node.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_node_program_is_refused() -> TestResult {
+    let hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let second = setup.start(&hub).await;
+    assert!(
+        matches!(
+            second,
+            Err(NodeError::Platform(PlatformError::Locked { .. }))
+        ),
+        "{second:?}"
+    );
+    node.shutdown().await?;
+    // Released on shutdown.
+    let again = setup.start(&hub).await?;
+    again.shutdown().await?;
+    Ok(())
+}

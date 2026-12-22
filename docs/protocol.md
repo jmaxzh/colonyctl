@@ -240,9 +240,10 @@ Why it cannot be replayed or reflected:
 | output | `step`, `turn_ended` (and unknown kinds) | last | text cut to a summary next (`truncated: true`) |
 
 A dropped event keeps its `seq`: the node rewrites the row as `dropped {originalKind, originalBytes, job, attempt,
-leaseEpoch}`, so the stream never has gaps the hub would wait for. Raw output is archived separately, so steps and
-usage can be rebuilt with `colonyctl reprocess`. The backlog limit and the disk watermark are `[node]
-max_outbox_bytes` and `min_free_disk_bytes` in `node.toml`.
+leaseEpoch}`, so the stream never has gaps the hub would wait for. Only rows the node has not sent yet are rewritten (or
+cut): a sent row may already be in the hub, which would read a resent row with other content as a restored outbox
+(§6.1). Raw output is archived separately, so steps and usage can be rebuilt with `colonyctl reprocess`. The backlog
+limit and the disk watermark are `[node] max_outbox_bytes` and `min_free_disk_bytes` in `node.toml`.
 
 No event is larger than 256 KiB serialised (§10). The node enforces it when it writes the outbox: output text is cut;
 a telemetry event that is still too large is written as `dropped`; lifecycle events cannot exceed it, because their
@@ -284,7 +285,7 @@ After authentication, in this order:
 | The hub has lost state | It raises its job id and lease epoch counters above every value nodes report, replaces its instance id with a new one, records when, and pauses new work (`reconciling`) until its view matches the attempts nodes report. |
 | the hub has received a higher `seq` on this stream than `authenticate.highestSeq` | The node's outbox was restored or copied: `rejected stale_stream`. The node starts a new stream (new `streamId`, generation 1), moves its unsent events to it with new sequence numbers and `movedFrom` set, and reconnects. The same applies when a resent event's content differs from what the hub stored. |
 | `rejected stale_generation` (after authentication) | Another process already spoke for this stream with a higher generation. Since the data directory is locked, that was an earlier run of this node program; the node starts a new stream as above and reconnects. |
-| `welcome.lastAckedSeq` (at least `ackedSeq`) is below the node's highest seq | the node resends every event after it, then continues |
+| `welcome.lastAckedSeq` (at least `ackedSeq`) is below the node's highest seq | the node treats it as an `ack` (deletes the rows up to it), resends every event after it, then continues |
 | `welcome.lastAckedSeq` is `null` | the hub has nothing from this stream: the node sends its whole outbox |
 | `hubInstance` differs from the one the node last saw (new hub data directory, or the hub found it lost state) | the node keeps everything and resends from `lastAckedSeq`; the hub pauses new work (`reconciling`) until its view matches the reported attempts |
 | `nodeInstance` differs from the one the hub knows | the hub pauses new work (`reconciling`); attempts it believed running on the old instance become `lost` once the new instance reports it does not run them |
