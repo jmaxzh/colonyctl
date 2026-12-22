@@ -1,0 +1,51 @@
+//! The node program's files in its data directory (`docs/development.md`, "Data
+//! directory").
+//!
+//! A node's data directory is the `node` subdirectory of colonyctl's data directory
+//! ([`node_data_dir`]), on every machine: next to the hub's files on the hub's machine
+//! (the built-in local node of `colonyctl up`), alone on other machines. So `colonyctl up`
+//! and `colonyctl node run` on one machine are the same node, and its lock keeps them
+//! from running at once.
+//!
+//! | Path | Content |
+//! |---|---|
+//! | `node.toml` | the node configuration ([`NODE_CONFIG_FILE_NAME`]) |
+//! | `node.db` | identity, outbox, launch records ([`DB_FILE_NAME`], `docs/data-model.md` §6) |
+//! | `node.lock` | the lock that keeps a second node program off the directory ([`NODE_LOCK_FILE_NAME`]) |
+//! | `node-token` | the node token, user-only ([`NODE_TOKEN_FILE_NAME`]); `[node] token_file` may point elsewhere |
+//! | `secrets.toml` | values of `${node:NAME}` secret references, user-only ([`SECRETS_FILE_NAME`], [`crate::secrets`]) |
+//! | `jobs/<job>-<attempt>-<epoch>/` | attempt directories ([`colonyctl_runtimes::JobDir`]) |
+//! | `worktrees/` | git worktrees for jobs (`[node] worktree_root`; after M1a) |
+
+use std::path::{Path, PathBuf};
+
+pub use colonyctl_platform::lock::NODE_LOCK_FILE_NAME;
+pub use colonyctl_protocol::config::NODE_CONFIG_FILE_NAME;
+
+pub use crate::db::DB_FILE_NAME;
+pub use crate::secrets::SECRETS_FILE_NAME;
+
+/// The subdirectory of colonyctl's data directory that is the node's data directory.
+pub const NODE_DIR_NAME: &str = "node";
+
+/// The node token's default file name in the node's data directory.
+pub const NODE_TOKEN_FILE_NAME: &str = "node-token";
+
+/// The node's data directory for colonyctl's data directory `colonyctl_data_dir`
+/// (`COLONYCTL_HOME` or the platform default): `<colonyctl_data_dir>/node`.
+pub fn node_data_dir(colonyctl_data_dir: &Path) -> PathBuf {
+    colonyctl_data_dir.join(NODE_DIR_NAME)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_node_lives_below_the_data_dir() {
+        assert_eq!(
+            node_data_dir(Path::new("home")),
+            Path::new("home").join("node")
+        );
+    }
+}
