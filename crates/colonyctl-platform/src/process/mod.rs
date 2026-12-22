@@ -253,6 +253,12 @@ impl ProcessTree {
             .to_string_lossy()
             .into_owned();
         let mut wrap = CommandWrap::from(command);
+        // A console of its own, without a window: Ctrl+C and Ctrl+Break in the node's
+        // console reach the node only, which then ends the tree in order.
+        #[cfg(windows)]
+        wrap.wrap(process_wrap::tokio::CreationFlags(
+            windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        ));
         #[cfg(windows)]
         wrap.wrap(process_wrap::tokio::JobObject);
         #[cfg(unix)]

@@ -46,6 +46,7 @@ fn main() -> ExitCode {
     match std::env::var(ROLE_ENV).as_deref() {
         Ok("owner") => run_owner(),
         Ok("child") => run_child(),
+        Ok("console") => run_console(),
         Ok("grandchild") => {
             std::thread::sleep(Duration::from_secs(120));
             ExitCode::SUCCESS
@@ -110,6 +111,20 @@ fn run_child() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Prints how many processes share this process's console (Windows), then exits.
+fn run_console() -> ExitCode {
+    #[cfg(windows)]
+    let count = {
+        let mut list = [0u32; 16];
+        // SAFETY: `list` is a writable buffer of 16 process ids.
+        unsafe { windows_sys::Win32::System::Console::GetConsoleProcessList(list.as_mut_ptr(), 16) }
+    };
+    #[cfg(not(windows))]
+    let count = 1;
+    println!("console {count}");
+    ExitCode::SUCCESS
+}
+
 fn run_tests() -> ExitCode {
     let filter: Vec<String> = std::env::args()
         .skip(1)
@@ -125,7 +140,7 @@ fn run_tests() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tests: [(&str, TestFn); 9] = [
+    let tests: [(&str, TestFn); 10] = [
         ("kill_tree_ends_child_and_grandchild", || {
             Box::pin(kill_tree_ends_child_and_grandchild())
         }),
@@ -150,6 +165,9 @@ fn run_tests() -> ExitCode {
         ("another_boot_is_gone", || Box::pin(another_boot_is_gone())),
         ("a_grandchild_outside_the_group_is_ended", || {
             Box::pin(a_grandchild_outside_the_group_is_ended())
+        }),
+        ("the_tree_has_a_console_of_its_own", || {
+            Box::pin(the_tree_has_a_console_of_its_own())
         }),
     ];
     let mut failed = 0;
@@ -245,6 +263,35 @@ async fn kill_tree_ends_child_and_grandchild() -> TestResult {
         .await
         .map_err(|e| e.to_string())?;
     assert_gone(&[child, grandchild]).await
+}
+
+/// The tree's root does not share the owner's console (Windows), so the owner's
+/// Ctrl+C or Ctrl+Break does not reach the agent before the owner ends it in order.
+async fn the_tree_has_a_console_of_its_own() -> TestResult {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = Command::new(exe);
+    command
+        .env(ROLE_ENV, "console")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut tree = ProcessTree::spawn(command).map_err(|e| e.to_string())?;
+    let stdout = tree.take_stdout().ok_or("no stdout")?;
+    let mut line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        BufReader::new(stdout).read_line(&mut line),
+    )
+    .await
+    .map_err(|_| "no answer".to_owned())?
+    .map_err(|e| e.to_string())?;
+    tree.kill_tree(GONE_WITHIN)
+        .await
+        .map_err(|e| e.to_string())?;
+    if line.trim() != "console 1" {
+        return Err(format!("the console is shared: {line:?}"));
+    }
+    Ok(())
 }
 
 /// A grandchild in a process group of its own (Unix) is found by the marker.
