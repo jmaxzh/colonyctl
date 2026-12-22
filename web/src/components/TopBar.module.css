@@ -63,9 +63,26 @@
   padding: 0 8px;
   border-radius: 4px;
   color: var(--semi-color-text-2);
+  border: 0;
+  background: transparent;
+  font-family: inherit;
   font-size: 13px;
   white-space: nowrap;
   cursor: default;
+}
+
+/* Non-zero counts jump to the matching row. */
+.count:not([data-zero]) {
+  cursor: pointer;
+}
+
+.count:not([data-zero]):not([data-alert]):hover {
+  background: var(--semi-color-fill-0);
+}
+
+.count:focus-visible {
+  outline: 2px solid var(--semi-color-focus-border);
+  outline-offset: 1px;
 }
 
 .countIcon {

@@ -1,11 +1,12 @@
-import type { Verdict } from '../types';
+import type { Verdict } from '../api/types';
 import { VERDICT_META } from './statusMeta';
 import styles from './VerdictLabel.module.css';
 
+/** The verdict column: the agent's own report, independent of the outcome. */
 export function VerdictLabel({ verdict }: { verdict: Verdict | null }) {
   if (verdict === null) {
     return (
-      <span className={styles.none} aria-label="No verdict yet">
+      <span className={styles.none} aria-label="No verdict">
         —
       </span>
     );

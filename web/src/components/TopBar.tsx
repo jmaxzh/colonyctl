@@ -1,24 +1,29 @@
 import type { ReactNode } from 'react';
 import { Badge, Button, Tooltip } from '@douyinfe/semi-ui-19';
 import { IconMoonStroked, IconSunStroked } from '@douyinfe/semi-icons';
-import type { BoardCounts } from '../lib/jobs';
-import { formatAgo } from '../lib/format';
+import type { ConnectionStatus } from '../api/client';
+import type { BoardCounts } from '../api/types';
+import { activeRunning, type CountKind } from '../lib/board';
+import { formatAgo, formatSpan } from '../lib/format';
 import type { ThemeMode } from '../hooks/useThemeMode';
-import { STATE_META } from './statusMeta';
+import { STATUS_META } from './statusMeta';
 import styles from './TopBar.module.css';
-
-/** Data older than this is shown as stale rather than live. */
-const STALE_AFTER_MS = 15_000;
 
 interface TopBarProps {
   counts: BoardCounts;
-  syncedAgoMs: number;
+  quietAfterS: number;
+  status: ConnectionStatus;
+  /** Time since the last update, `null` before the first. */
+  syncedAgoMs: number | null;
+  mock: boolean;
   theme: ThemeMode;
   followsSystem: boolean;
   onToggleTheme: () => void;
+  onJump: (kind: CountKind) => void;
 }
 
 interface CountProps {
+  kind: CountKind;
   icon: ReactNode;
   ink: string;
   value: number;
@@ -26,73 +31,112 @@ interface CountProps {
   hint: string;
   /** Emphasise when non-zero: these need a look. */
   alert?: 'warning' | 'danger';
+  onJump: (kind: CountKind) => void;
 }
 
-function Count({ icon, ink, value, label, hint, alert }: CountProps) {
+function Count({ kind, icon, ink, value, label, hint, alert, onJump }: CountProps) {
   const active = value > 0;
   return (
-    <Tooltip content={hint} position="bottom">
-      <span
+    <Tooltip content={active ? `${hint} · click to show` : hint} position="bottom">
+      <button
+        type="button"
         className={styles.count}
         data-alert={active && alert ? alert : undefined}
         data-zero={active ? undefined : true}
         aria-label={`${value} ${label}`}
+        aria-disabled={!active}
+        onClick={() => {
+          if (active) onJump(kind);
+        }}
       >
         <span className={styles.countIcon} style={{ color: active ? ink : undefined }} aria-hidden>
           {icon}
         </span>
         <span className={styles.countValue}>{value}</span>
         <span className={styles.countLabel}>{label}</span>
-      </span>
+      </button>
     </Tooltip>
   );
 }
 
-export function TopBar({ counts, syncedAgoMs, theme, followsSystem, onToggleTheme }: TopBarProps) {
-  const stale = syncedAgoMs > STALE_AFTER_MS;
+function connectionText(status: ConnectionStatus, mock: boolean): { text: string; ok: boolean } {
+  if (mock) return { text: 'Demo data', ok: true };
+  switch (status) {
+    case 'live':
+      return { text: 'Live', ok: true };
+    case 'connecting':
+      return { text: 'Connecting', ok: false };
+    case 'reconnecting':
+      return { text: 'Reconnecting', ok: false };
+    case 'unauthorized':
+      return { text: 'Not signed in', ok: false };
+  }
+}
+
+export function TopBar({
+  counts,
+  quietAfterS,
+  status,
+  syncedAgoMs,
+  mock,
+  theme,
+  followsSystem,
+  onToggleTheme,
+  onJump,
+}: TopBarProps) {
+  const connection = connectionText(status, mock);
+  const live = connection.ok && status === 'live';
   const next = theme === 'dark' ? 'light' : 'dark';
   return (
     <header className={styles.bar}>
       <div className={styles.brand}>
         <span className={styles.name}>colonyctl</span>
         <span className={styles.live} aria-live="polite">
-          <Badge dot type={stale ? 'warning' : 'success'} className={styles.liveDot} />
+          <Badge dot type={live ? 'success' : 'warning'} className={styles.liveDot} />
           <span className={styles.liveText}>
-            {stale ? 'Reconnecting' : 'Live'}
-            <span className={styles.liveAge}> · updated {formatAgo(syncedAgoMs)}</span>
+            {connection.text}
+            {syncedAgoMs !== null && <span className={styles.liveAge}> · updated {formatAgo(syncedAgoMs)}</span>}
           </span>
         </span>
       </div>
       <nav className={styles.counts} aria-label="Job counts">
         <Count
-          icon={STATE_META.running.icon}
-          ink={STATE_META.running.ink}
-          value={counts.running}
+          kind="running"
+          icon={STATUS_META.running.icon}
+          ink={STATUS_META.running.ink}
+          value={activeRunning(counts)}
           label="running"
           hint="Running and reporting steps"
+          onJump={onJump}
         />
         <Count
-          icon={STATE_META.quiet.icon}
-          ink={STATE_META.quiet.ink}
+          kind="quiet"
+          icon={STATUS_META.quiet.icon}
+          ink={STATUS_META.quiet.ink}
           value={counts.quiet}
           label="stuck"
           alert="warning"
-          hint="Running, but no new step for over 10 minutes"
+          hint={`Quiet, may be stuck: running, but no new step for over ${formatSpan(quietAfterS * 1_000)}`}
+          onJump={onJump}
         />
         <Count
-          icon={STATE_META.queued.icon}
-          ink={STATE_META.queued.ink}
+          kind="queued"
+          icon={STATUS_META.queued.icon}
+          ink={STATUS_META.queued.ink}
           value={counts.queued}
           label="queued"
           hint="Waiting for a node or a locked resource"
+          onJump={onJump}
         />
         <Count
-          icon={STATE_META.failed.icon}
-          ink={STATE_META.failed.ink}
+          kind="failedToday"
+          icon={STATUS_META.errored.icon}
+          ink={STATUS_META.errored.ink}
           value={counts.failedToday}
           label="failed today"
           alert="danger"
-          hint="Jobs that finished as failed since midnight"
+          hint="Finished in the last 24 hours with an error, lost, or with the verdict failed"
+          onJump={onJump}
         />
       </nav>
       <Tooltip

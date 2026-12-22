@@ -45,10 +45,6 @@ export function formatExactNumber(n: number): string {
   return n.toLocaleString('en-US');
 }
 
-export function formatUsd(usd: number): string {
-  return `$${usd.toFixed(2)}`;
-}
-
 const clockFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false });
 const clockSecondsFormat = new Intl.DateTimeFormat('en-GB', {
   hour: '2-digit',

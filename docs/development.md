@@ -196,6 +196,7 @@ The board (CI's web job):
 cd web
 pnpm install --frozen-lockfile
 pnpm build          # type checks and builds web/dist
+pnpm test           # unit tests of the browsing rules, the event stream parser and the links (vitest)
 ```
 
 ## 7. Running locally
@@ -215,11 +216,18 @@ To work on the board itself:
 
 ```sh
 cd web
-pnpm dev            # the board with fixture data, no hub needed
+pnpm dev            # the board with fixture data (web/src/fixtures, served by web/src/api/mock.ts), no hub needed
+pnpm dev:hub        # the live board against a running hub
 ```
 
-Against a running hub, the dev server proxies `/api` and `/board` to it (address in `COLONYCTL_API`, default
+With `pnpm dev:hub` the dev server proxies `/api` and `/board` to the hub (address in `COLONYCTL_API`, default
 `http://127.0.0.1:7600`) and rewrites `Host` and `Origin` to the hub's, which the hub's request checks require
-(api.md §2). Open the login link with the dev server's origin instead of the hub's (same path and code).
+(api.md §2). Open the login link with the dev server's origin instead of the hub's (same path and code). Whether the
+board uses fixture data is decided at build time: `pnpm build` (what the hub embeds) never contains the fixtures.
 
-Design-review screenshots of the board: see `web/scripts/screenshots.mjs`.
+The board's page loads `theme-init.js` (from `web/public/`) before its bundle, as a file rather than an inline
+script, because the hub's `Content-Security-Policy` (`default-src 'self'`) blocks inline scripts; the hub serves
+every file of `web/dist`.
+
+Design-review screenshots of the board, with fixture data: `pnpm build:mock`, then see
+`web/scripts/screenshots.mjs`.

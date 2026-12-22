@@ -8,18 +8,7 @@
     <title>colonyctl</title>
   </head>
   <body>
-    <script>
-      // Apply the theme before first paint so dark mode never flashes white.
-      // Keep in sync with src/hooks/useThemeMode.ts.
-      (function () {
-        try {
-          var q = new URLSearchParams(location.search).get('theme');
-          var saved = q === 'dark' || q === 'light' ? q : localStorage.getItem('colonyctl.theme');
-          var dark = saved ? saved === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
-          if (dark) document.body.setAttribute('theme-mode', 'dark');
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

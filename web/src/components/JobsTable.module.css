@@ -79,6 +79,23 @@
   box-shadow: inset 3px 0 0 var(--semi-color-warning);
 }
 
+/* A row or task header a top-bar count or a deep link points at: a brief tint plus an accent. */
+@keyframes flash {
+  from {
+    background-color: var(--semi-color-primary-light-active);
+  }
+}
+
+.table :global(.semi-table-tbody) > .highlightRow > :global(.semi-table-row-cell),
+.table :global(.semi-table-tbody > .semi-table-row-section:has([data-highlighted])) > :global(.semi-table-row-cell) {
+  animation: flash 2.4s ease-out;
+}
+
+.table :global(.semi-table-tbody) > .highlightRow > :global(.semi-table-row-cell:first-child),
+.table :global(.semi-table-tbody > .semi-table-row-section:has([data-highlighted])) > :global(.semi-table-row-cell:first-child) {
+  box-shadow: inset 3px 0 0 var(--semi-color-primary);
+}
+
 .titleCell {
   display: flex;
   align-items: baseline;
