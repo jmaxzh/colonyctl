@@ -135,15 +135,25 @@ impl ApiClient {
     }
 
     fn transport_error(&self, error: &reqwest::Error) -> Failure {
-        let what = if error.is_timeout() {
-            "no answer in time"
-        } else {
-            "cannot connect"
-        };
-        Failure::unreachable(format!(
-            "{what}: the colonyctl API at {} ({error}); is `colonyctl up` running?",
+        if error.is_timeout() {
+            return Failure::unreachable(format!(
+                "no answer in time: the colonyctl API at {} ({error}); is `colonyctl up` running?",
+                self.base
+            ));
+        }
+        if error.is_connect() {
+            return Failure::unreachable(format!(
+                "cannot connect: the colonyctl API at {} ({error}); is `colonyctl up` running?",
+                self.base
+            ));
+        }
+        // The request reached the API, then the connection went away.
+        let mut failure = Failure::unreachable(format!(
+            "the connection to the colonyctl API at {} was lost ({error}); the hub may be restarting",
             self.base
-        ))
+        ));
+        failure.connection_lost = true;
+        failure
     }
 }
 
@@ -157,6 +167,7 @@ pub fn error_from_response(status: u16, body: &[u8]) -> Failure {
         return Failure {
             error,
             raw: Some(raw),
+            connection_lost: false,
         };
     }
     let text = String::from_utf8_lossy(body);

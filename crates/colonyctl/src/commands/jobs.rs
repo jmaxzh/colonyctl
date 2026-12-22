@@ -260,8 +260,9 @@ pub async fn board_link(client: &ApiClient, out: Output) -> Result<u8, Failure> 
 /// `colonyctl wait`: long-polls `POST /api/v1/wait` (at most 280 s per call), continuing
 /// with the previous response's `pending`, until the jobs are done or `--timeout` has
 /// passed. Prints a [`WaitResponse`] whose `finished` gathers every call's; exits with 9
-/// when it timed out with jobs still pending. After a first successful call, a hub that
-/// goes away is waited for (it may be restarting) until the timeout.
+/// when it timed out with jobs still pending. After a first successful call, or when the
+/// connection was lost after the hub took the request, a hub that goes away is waited
+/// for (it may be restarting) until the timeout.
 pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8, Failure> {
     let mode = if args.all {
         WaitMode::All
@@ -293,7 +294,9 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
         let budget = Duration::from_secs(u64::from(timeout_s)) + WAIT_MARGIN;
         let value = match client.post(&["api", "v1", "wait"], &request, budget).await {
             Ok(value) => value,
-            Err(failure) if answered && is_transient(&failure) => {
+            // A hub that answered once, or that took the request and then went away,
+            // may be restarting; one that cannot be reached at all is not running.
+            Err(failure) if (answered || failure.connection_lost) && is_transient(&failure) => {
                 tracing::warn!("{failure}; retrying");
                 tokio::time::sleep(backoff.min(remaining)).await;
                 backoff = (backoff * 2).min(MAX_WAIT_BACKOFF);
@@ -374,4 +377,113 @@ fn print<T: serde::de::DeserializeOwned>(
         print!("{}", text(decode(value)?));
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Reads one HTTP request (headers and a body of `Content-Length` bytes).
+    async fn read_request(stream: &mut tokio::net::TcpStream) {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok(n) = stream.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            data.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&data);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A hub that takes the first wait and goes away (a restart), then answers: the
+    /// wait goes on, also when the very first call was the one interrupted.
+    #[tokio::test]
+    async fn wait_survives_a_hub_restart_during_its_first_call() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let server = tokio::spawn(async move {
+            // The first request is read, then the connection drops without an answer.
+            let (mut first, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
+            read_request(&mut first).await;
+            drop(first);
+            let (mut second, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
+            read_request(&mut second).await;
+            let body = r#"{"finished":[],"pending":[],"timedOut":false,"retryAfterS":null}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = second.write_all(response.as_bytes()).await;
+        });
+        let client = ApiClient::new(
+            url::Url::parse(&format!("http://{addr}")).unwrap_or_else(|e| panic!("{e}")),
+            "token",
+        )
+        .unwrap_or_else(|e| panic!("{}", e.error.message));
+        let args = WaitArgs {
+            jobs: vec![JobId::new(1)],
+            task: None,
+            any: false,
+            all: false,
+            timeout: Duration::from_secs(20),
+        };
+        let code = wait(&client, args, Output { json: true }).await;
+        assert!(
+            matches!(code, Ok(0)),
+            "{:?}",
+            code.err().map(|f| f.error.message)
+        );
+        server.await.unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Nothing listening is no restart: the first call fails at once.
+    #[tokio::test]
+    async fn wait_fails_at_once_without_a_hub() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let client = ApiClient::new(
+            url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap_or_else(|e| panic!("{e}")),
+            "token",
+        )
+        .unwrap_or_else(|e| panic!("{}", e.error.message));
+        let args = WaitArgs {
+            jobs: vec![JobId::new(1)],
+            task: None,
+            any: false,
+            all: false,
+            timeout: Duration::from_secs(20),
+        };
+        let started = Instant::now();
+        let failure = wait(&client, args, Output { json: true })
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("the wait succeeded"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!failure.connection_lost);
+        assert!(failure.error.message.contains("cannot connect"));
+    }
 }

@@ -15,6 +15,9 @@ pub struct Failure {
     pub error: ApiError,
     /// The hub's response body, if the error came from the hub.
     pub raw: Option<Value>,
+    /// Whether the connection to the API was established and then lost before the
+    /// answer (the hub may be restarting), as opposed to no connection at all.
+    pub connection_lost: bool,
 }
 
 impl Failure {
@@ -23,6 +26,7 @@ impl Failure {
         Self {
             error: ApiError::new(detail, message),
             raw: None,
+            connection_lost: false,
         }
     }
 

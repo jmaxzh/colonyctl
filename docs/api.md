@@ -242,7 +242,8 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 - `dispatch_job` accepts named agents only; inline definitions need an explicit CLI flag and are never available
   through MCP. Unsatisfiable requirements fail immediately. The MCP server fills in `dispatcher` from the call (§6),
   and `by` of stop and cancel requests the same way.
-- `wait_jobs`: continue with `jobs` = the previous result's `pending` (§3.4).
+- `wait_jobs`: continue with `jobs` = the previous result's `pending` (§3.4). `hub_unreachable` and `unavailable` are
+  temporary (a restarting hub): call again with the same jobs; retry `dispatch_job` with the same `client_request_id`.
 - For how a job ended, `get_job` (with `untrusted.finalMessage`) is usually enough; `get_job_steps` with `tail` and
   `kinds` gets the last steps without paging through the whole attempt.
 
@@ -282,7 +283,9 @@ of the result exactly as the API returns it, and on failure the `ApiError` JSON 
   `hub_unreachable`.
 - `wait` repeats `POST /api/v1/wait` (at most 280 s per call), continuing with `pending`, until the jobs are done or
   `--timeout` (default 4 h) has passed, and prints one `WaitResponse` whose `finished` gathers every call's. After a
-  first answer it keeps retrying through `unavailable` and `hub_unreachable` (a restarting hub) until the timeout.
+  first answer, or when the connection is lost after the hub took the request, it keeps retrying through `unavailable`
+  and `hub_unreachable` (a restarting hub) until the timeout; a hub that cannot be reached at all on the first call
+  fails at once (`colonyctl up` is not running).
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
   current directory.
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
