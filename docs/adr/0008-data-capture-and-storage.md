@@ -1,6 +1,6 @@
 # 0008. Data capture: four sources, raw archive, SQLite, Parquet via arrow
 
-- Status: Accepted
+- Status: Accepted, amended by [0016](0016-data-model.md) (no Parquet export in v0.1)
 - Date: 2026-12-21
 
 ## Context

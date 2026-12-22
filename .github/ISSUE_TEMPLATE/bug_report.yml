@@ -1,0 +1,34 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Commands, configuration (remove secrets) and agent definitions involved.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: colonyctl version
+      placeholder: colonyctl --version
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS and version for the hub and the affected nodes, agent CLI versions, and the output of `colonyctl doctor` if available.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines. Please remove prompts, transcripts and secrets you do not want to share.
+      render: text

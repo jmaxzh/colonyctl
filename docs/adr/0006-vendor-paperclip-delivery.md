@@ -1,6 +1,6 @@
 # 0006. Adapt Paperclip's durable transport for hub ⇄ node delivery
 
-- Status: Accepted
+- Status: Superseded by [0013](0013-sqlite-outbox-and-reconciliation.md)
 - Date: 2026-12-21
 
 ## Context

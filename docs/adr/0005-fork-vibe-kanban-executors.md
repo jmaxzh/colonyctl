@@ -1,6 +1,6 @@
 # 0005. Fork vibe-kanban's executors as the runtime layer
 
-- Status: Accepted
+- Status: Superseded by [0012](0012-write-runtimes-directly.md)
 - Date: 2026-12-21
 
 ## Context

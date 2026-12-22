@@ -1,0 +1,113 @@
+# Validation log
+
+Spikes that test the design's load-bearing assumptions on real machines before milestone code is written. Each entry
+records what was tested, on what, and what changed in the design as a result.
+
+Machines: a Mac mini (macOS 26), a Windows 11 Home laptop and a Windows 11 Pro desktop, all running Codex 0.179.0;
+the hub's own Windows 11 Pro workstation runs Claude Code 2.1.312.
+
+## S1 — Codex: per-job MCP, skills, telemetry (2026-12-22): passed
+
+A minimal Node.js client drove `codex app-server` on macOS (Codex 0.179.0 and 0.144.5) and on Windows over SSH
+(Codex 0.179.0, session 0).
+
+| Check | Result |
+|---|---|
+| Protocol | `initialize`, `thread/start`, `turn/start`, `turn/interrupt`, `skills/extraRoots/set`, `mcpServerStatus/list`, `account/rateLimits/read` exist with the same parameters in 0.144.5 and 0.179.0 |
+| Per-job MCP server | works with `default_tools_approval_mode="approve"`; without it the `never` approval policy rejects every MCP call |
+| Disabling global MCP servers | works with bare TOML keys; a quoted name creates a new empty entry and Codex refuses to start |
+| Isolation from ChatGPT apps and plugins | needed: otherwise the apps connector (about 300 tools, including payments) and the computer-use plugin load into the job |
+| Skills | `skills/extraRoots/set` plus a `skill` input item works |
+| Structured verdict | `outputSchema` makes the final message JSON |
+| Telemetry redirect | logs and metrics reach a local receiver; `OTEL_RESOURCE_ATTRIBUTES` tags them with the job id; records contain `user.email`, `user.account_id` and `user.id` (must be filtered); JSON encoding is large (845 KB for one metrics batch), use protobuf; the last metrics batch is only sent on graceful exit |
+| Transcript location | `thread/start` returns the rollout file path |
+| Orchestrator identity | MCP tool calls carry `_meta.x-codex-turn-metadata` with `thread_id` and `turn_id` |
+| Version spread | 0.144.5 speaks the same protocol but fails turns when it shares `~/.codex` with 0.179.0 (models cache format) |
+| Session 0 on Windows | Codex's sandboxed command execution times out after 15 s; agents must run in the interactive session (see S3) |
+
+## S5 — Claude Code headless flags (2026-12-22): partly passed, not continued
+
+| Check | Result |
+|---|---|
+| `--session-id` | the init message and transcript file use the given id |
+| `--mcp-config` + `--strict-mcp-config` | only the given server is loaded |
+| `--plugin-dir` | plugin and its skill are loaded; the skill is named `<plugin>:<skill>` |
+| Success detection | `subtype` can be `success` while `is_error` is `true`; use `is_error` |
+| Prompt passing | variadic flags swallow a trailing positional prompt; always pass the prompt on stdin |
+| Skill invocation, `--json-schema`, interrupt control request | not run: the project's spikes and tests do not run the `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)) |
+
+Claude Code support stays in the product. The open items are handled without the real CLI (field names checked against
+the CLI reference and the Agent SDK TypeScript reference on 2026-12-22):
+
+- Skills: plugin skills are known to load; whether a model uses a given skill depends on the model and the prompt, and
+  was never something colonyctl could guarantee.
+- `--json-schema` (print mode only): the verdict is read from `structured_output` in the result message; if it is
+  missing, the verdict stays empty and the outcome is decided as usual.
+- Interrupt: the control request works in streaming input mode only, which is the mode the runtime uses; a turn that
+  has not ended after a grace period is ended together with its process tree (see S3).
+- Tests: hand-written fixtures and the `fake-claude` test double ([architecture §14](architecture.md#14-testing)).
+
+## S4 — Telemetry egress and token reconciliation (2026-12-22): passed, one limitation
+
+| Check | Result |
+|---|---|
+| Egress | With the Windows DNS client log filtered to the Codex process we started, Codex queried only `chatgpt.com` (the model API) — both with our telemetry settings and with Codex defaults. `ab.chatgpt.com` seen in a packet capture came from the Codex desktop app running on the same machine. **Limitation:** DNS shows hosts, not paths on the same host; we still set `analytics.enabled=false` and local exporters explicitly. |
+| Reconciliation | Protocol cumulative totals (input 27,192, cached 13,432, output 137) equal the sum of the two transcript `token_usage_record` entries exactly; telemetry matches both per request and adds one 2-token auxiliary request. Transcript records carry `response_id`; telemetry carries no request id. |
+
+## S2 — SQLite outbox on slow Windows disks (2026-12-22): passed for the default data directory
+
+Real event samples (4,390 events, median 644 bytes, max 6.9 KB) replayed with `synchronous=FULL`, batches of 128 events
+or 100 ms, no acknowledgements until the backlog reached 50 MB.
+
+| Location | Batch commit p50 / p99 / max | At 50 MB backlog | Deleting 37k acknowledged rows |
+|---|---|---|---|
+| Laptop, C: (default data directory) | 1.6 / 18.5 / 22.5 ms | unchanged | 240 ms |
+| Desktop, C: (default data directory) | 5.0 / 34 / 400 ms (one outlier) | unchanged | 271 ms |
+| Desktop, slow secondary disk | 24.7 / 119 / 200 ms | unchanged | 1.3 s |
+| Same slow disk, `synchronous=NORMAL` | 0.3 / 190 / 256 ms | — | 1.3 s |
+
+- Commit time does not grow with the backlog.
+- 100 random hard kills of the writer on each machine: zero acknowledged events lost, no gaps or duplicates, integrity
+  check always `ok`.
+- Consequences: keep `synchronous=FULL`; keep the data directory on the system disk by default; delete acknowledged rows
+  in small chunks; `doctor` measures write latency of the data directory's disk.
+
+## S3 — Windows Home: autostart session, process trees, in-place upgrade (2026-12-22): passed
+
+On a Windows 11 Home laptop:
+
+- A scheduled task registered over SSH from XML (logon trigger, interactive token, `ExecutionTimeLimit=PT0S`,
+  `IgnoreNew`, battery conditions off, restart on failure) kept all settings; when started it ran in session 1 (the
+  desktop). The logon trigger itself was not exercised (that would log the owner out); existing tasks with the same
+  trigger on that machine work.
+- Codex started inside a Job Object (`process-wrap`) with a 90-second command running in its sandbox: the whole tree
+  (client, `codex.exe`, MCP server, code-mode host, command runner, the PowerShell running the command) stayed inside
+  the tree and in session 1, where the sandbox works (it times out in session 0). **Ten seconds after hard-killing the
+  owner, none of the ten processes were alive.**
+- A running executable cannot be deleted or overwritten but can be renamed; renaming to `.old`, placing the new binary
+  and starting it works, and `.old` is deletable once the old process exits. `self-update` uses this.
+
+## S6 — Reverse tunnels (2026-12-22): partly passed, design amended
+
+| Scenario | Result |
+|---|---|
+| A second forward (7601) next to the existing one, on all three nodes | works |
+| Tunnel process killed (connection closed cleanly) | reachable again after 2.6–3.8 s |
+| Silent drop (local ssh suspended, so the node never sees the connection close) | **fails**: the node's sshd keeps the stale session and its listener; a new tunnel is accepted but requests go to the stale listener and hang. None of the nodes set `ClientAlive*`, so a real silent drop can last hours. |
+
+Design change: `node install` configures sshd keep-alives on the node, and the node program terminates a stale sshd
+session holding its port when the hub is unreachable. To be re-tested in M2.
+
+## Summary
+
+| Spike | Result | Design changes |
+|---|---|---|
+| S1 Codex per-job configuration | passed | approve per-job MCP tools; bare TOML keys; disable apps and plugins; verify active MCP servers; tag telemetry via environment, protobuf, graceful exit; locate the Codex actually in use; orchestrator thread id from MCP `_meta` |
+| S2 outbox on slow disks | passed (default data directory) | `synchronous=FULL`; data directory on the system disk; chunked deletes; `doctor` disk check |
+| S3 Windows Home | passed (logon trigger not exercised) | rename-to-`.old` upgrades |
+| S4 egress and reconciliation | passed (DNS-level) | transcript records are authoritative for Codex usage; reconciliation rules |
+| S5 Claude Code flags | partly passed, not continued | prompt on stdin; `is_error`; the rest is built from the CLI reference and SDK types and tested with fixtures and a test double (ADR 0018) |
+| S6 tunnels | partly passed | sshd keep-alives on nodes; node-side self-healing |
+
+Still open: the logon trigger (S3) and silent drops (S6) are re-tested when nodes are installed in M2, and an ACP spike
+(S7) runs before M3. The questions that had to be answered before writing M1 code are answered.

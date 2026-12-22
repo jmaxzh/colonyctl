@@ -1,271 +1,405 @@
 # Architecture
 
-> Status: frozen for v0.1 (M0). Decisions and their reasons live in [adr/](adr/). This document describes *what* we are
-> building; when it changes, the change comes with a new ADR.
+> Status: v3, revised after a multi-angle review (reliability, security, architecture, data, product, delivery) on
+> 2026-12-22. Decisions and their reasons live in [adr/](adr/). When this document changes, the change comes with an ADR.
 
 ## 1. Goals and non-goals
 
 **Goals**
 
-- One orchestrator agent can dispatch work to many agents on many machines, wait for results and stop jobs.
+- One orchestrator agent dispatches work to many agents on many machines, waits for results and stops jobs.
 - Each job can use a different agent configuration: CLI, model, effort, instructions, MCP servers, skills, permissions.
-- Exclusive devices (an attached phone, a screen used for GUI automation) are never used by two jobs at once, and
-  machines busy with their owner's own work are left alone.
-- A person can see at a glance what every job did, how long it took, whether it is stuck and what the verdict was.
-- Capture enough data, consistently linked, for session analysis, cost analysis and A/B experiments.
-- Nothing is lost when the hub, a node or the network restarts.
-- Windows, macOS and Linux are first-class. On Windows, agents run in the logged-in user's interactive desktop session
-  (Session 0 breaks Codex's sandbox and GUI automation).
+- Exclusive devices (an attached phone, a screen used for GUI automation) are never used by two jobs at once; machines
+  busy with their owner's own work are left alone.
+- A person sees at a glance what every job did, how long it took, whether it is quiet (possibly stuck) and the verdict.
+- Enough data, consistently keyed, for session analysis, cost analysis and A/B experiments.
+- No data loss and no double execution when the hub, a node or the network fails or restarts.
+- Windows, macOS and Linux are first-class. On Windows, agents run in the logged-in user's interactive desktop session.
 
 **Non-goals**
 
-- An IDE or a chat UI. The board only shows and stops; analysis happens on exported data.
-- Multi-tenant access control (v0.1 targets one person or a small team and their own machines).
-- Installing agents or handling agent logins. colonyctl launches the CLIs the user installed and logged in to.
+- An IDE or chat UI. The board shows and stops; analysis happens by querying the database.
+- Multi-user access control (v0.1).
+- Installing agents or handling agent logins.
 
 ## 2. Concepts
 
-| Concept | Meaning | Example |
-|---|---|---|
-| Hub | The central program: scheduling, leases, storage, API, MCP, board | `colonyctl up` on a workstation |
-| Node | A machine running the node program | `win-laptop`, `mac-mini` |
-| Node program | Long-running program on each node that launches agents and collects data | `colonyctl node run`, started at login |
-| Runtime | An agent CLI plus the adapter that drives it | Codex, Claude Code, any ACP agent |
-| Agent | A named agent definition: runtime + model + effort + instructions + MCP + skills + permissions + requirements | `android-tester` |
-| Resource | Something only one job may use at a time, attached to a node | `phone` on `win-laptop`, `screen` |
-| Task | One unit of work of an orchestrator; groups jobs. Defaults to one per orchestrator session | "Checkout flow regression on Android" |
-| Job | One dispatch of one agent on one node | "run the regression suite with `android-tester`" |
-| Step | One record inside a job: thinking, tool call, tool result, file change, message, usage | `git fetch` and its output |
+| Concept | Meaning |
+|---|---|
+| Hub | Central program: scheduling, leases, storage, API, MCP backend, board |
+| Node | A machine running the node program |
+| Runtime | An agent CLI plus the code that drives it: Codex, Claude Code, any ACP agent |
+| Agent | A named agent definition (runtime, model, effort, instructions, MCP, skills, permissions, requirements) |
+| Resource | Something only one job may use at a time, attached to a node (`phone`, `screen`) |
+| Task | One unit of an orchestrator's work; groups jobs. Defaults to the orchestrator session, can be set explicitly |
+| Job | One dispatch of one agent |
+| Attempt | One execution of a job on a node; a retry is a new attempt |
+| Outcome | Decided by the hub: `completed`, `agent_error`, `infra_error`, `quota_exhausted`, `timeout`, `stopped`, `lost` |
+| Verdict | The agent's judgement of the thing under test: `passed`, `failed`, `blocked` — reported in a structured way |
+| Step | One record inside an attempt: thinking, tool call, tool result, file change, message, usage |
+
+A failed test is `outcome = completed, verdict = failed`. A crashed agent is `outcome = agent_error` with no verdict.
 
 ## 3. Overview
 
 ```text
- orchestrator (Claude / Codex session)                 person
-        │ CLI / MCP                                     │ browser: view and stop
-        ▼                                               ▼
-┌──────────────────────────── hub ────────────────────────────┐
-│ scheduler · leases · agent definitions · storage · HTTP API  │
-│ · MCP · board (embedded)            restart at any time       │
-└────────────────────────────▲────────────────────────────────┘
-                             │ WebSocket, node dials the hub
-                             │ (loopback over an SSH reverse tunnel, or LAN with TLS + token)
-┌────────────────────────────┴────────────────────────────────┐
-│ node program (one per machine, in the user's login session) │
-│ · runtimes: Codex app-server, Claude Code stream-json, ACP  │
-│ · per-job agent materialisation · OTLP receiver             │
-│ · native transcript collection · local outbox               │
-└─────────────────────────────────────────────────────────────┘
+ orchestrator (Claude / Codex session)                person
+   │ CLI / MCP (token)                                 │ browser: view and stop
+   ▼                                                   ▼
+┌──────────── hub: 127.0.0.1:7600 (API, board, MCP backend) ────────────┐
+│ scheduler · leases · agent definitions · SQLite (state, events,        │
+│ inbound progress in one transaction) · keeps SSH tunnels up             │
+└──────────────────────────────▲────────────────────────────────────────┘
+                               │ node protocol on a separate port, 7601 —
+                               │ the only port forwarded over SSH or exposed on a LAN
+┌──────────────────────────────┴────────────────────────────────────────┐
+│ node program (one per machine, in the user's login session)            │
+│ runtimes: Codex · Claude Code · ACP · raw agent output archive          │
+│ OTLP receiver · native transcript collection · local SQLite outbox      │
+└───────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Two programs, one binary.** `colonyctl` contains the hub, the node program, the CLI and the MCP server as
-  subcommands. The board (React) is embedded.
-- **Reliable delivery instead of a gateway.** Both sides persist outgoing frames before sending and delete them only
-  after a cumulative acknowledgement; commands are idempotent. Restarting the hub therefore loses nothing and no extra
-  "always-on" relay process is needed ([ADR 0003](adr/0003-own-node-program.md)).
-- **Nodes dial in.** Nodes open no ports. The hub listens on `127.0.0.1:7600` by default; remote nodes reach it through
-  an SSH reverse tunnel, or the hub is explicitly exposed on the LAN with TLS and per-node tokens.
-- **The event log is the source of truth.** Current state in SQLite can always be rebuilt from it.
+- **Two programs, one binary.** `colonyctl` contains hub, node, CLI and MCP server. The board is embedded.
+- **Two ports.** 7600 serves the API, board and MCP backend on loopback only and requires a token. 7601 serves the node
+  protocol with mutual authentication; it is the only port forwarded through SSH reverse tunnels. A process on a node
+  that reaches 7601 can only speak the node protocol and cannot dispatch jobs ([ADR 0014](adr/0014-security-boundary.md)).
+- **The hub keeps tunnels up** (`ssh -N -R 7601:127.0.0.1:7601 <node>` with keep-alives and reconnects). LAN mode with
+  TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session and its listener on 7601
+  (spike S6), so `node install` sets `ClientAliveInterval 15` / `ClientAliveCountMax 3` on the node's sshd (with the
+  owner's consent), and the node program terminates a stale sshd session holding 7601 when the hub is unreachable.
+- **One SQLite database on the hub** holds job state, events, leases and inbound progress, committed in one transaction
+  before anything is acknowledged. The raw archive is written alongside and is not a source of truth for state.
 
 ## 4. Agent definitions
 
-Defined in `colonyctl.toml` on the hub ([ADR 0010](adr/0010-toml-configuration.md)):
-
 ```toml
 [agents.android-tester]
-runtime = "codex"                         # or "claude-code", or "acp:gemini"
+runtime = "codex"                          # or "claude-code", or "acp:gemini"
 model = "gpt-6.2-sol"
 effort = "medium"
-instructions = "prompts/android-tester.md" # appended to the system/developer prompt
-skills = ["api-test-kit"]                  # folders from the skill library (SKILL.md format)
-mcp = ["mobile"]                           # entries from the MCP library
-permissions = "workspace-write"            # mapped to each runtime's own permission settings
+instructions = "prompts/android-tester.md"
+skills = ["api-test-kit"]
+mcp = ["mobile"]
+permissions = "workspace-write"
 requires = { resources = ["phone"] }
+verdict = "structured"                     # the agent must report its verdict in a fixed format
 
 [mcp.mobile]
 command = "npx"
 args = ["-y", "some-mobile-mcp"]
-env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node; secrets never pass through the hub
+env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from the OS credential store
 ```
 
-- Codex and Claude Code share the `SKILL.md` skill format, so one skill library serves both.
-- A dispatch can add skills, MCP servers or prompt text, or define an agent inline.
-- Every dispatch stores an immutable snapshot (full prompt text, content hashes of skills and MCP config). Analysis
-  always knows exactly which configuration a job used.
-
-How a definition is applied per job:
+How a definition is applied per job (items marked *spike* are verified before implementation, see §15):
 
 | | Codex (`codex app-server`) | Claude Code (user's `claude -p`) | ACP agents |
 |---|---|---|---|
-| Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option` (`model`, `thought_level`) |
-| Instructions | `thread/start.developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` (if supported) |
-| MCP | `-c mcp_servers.<name>…` at process start | `--mcp-config <job file> --strict-mcp-config` | `session/new.mcpServers` |
-| Skills | `skills/extraRoots/set` with the job's skill dir | job skills packaged as a plugin dir, `--plugin-dir` | placed where the agent looks in the working dir |
-| Permissions | `approvalPolicy`, `sandbox` | `--permission-mode`, `--allowedTools` | answer `session/request_permission` per definition |
-| Working dir | `cwd` (optionally a fresh git worktree) | process cwd (optionally a fresh git worktree) | `session/new.cwd` |
+| Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option`, if the agent offers the option |
+| Instructions | `developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` if the agent advertises it, otherwise prepended to the first prompt |
+| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers from the user's global config that are not part of the job get `enabled=false` (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | `--mcp-config <job file> --strict-mcp-config` | `session/new.mcpServers` |
+| Skills | `skills/extraRoots/set` plus a `skill` input item | packaged as a plugin dir, `--plugin-dir` (skills are namespaced `<plugin>:<skill>`) | placed where the agent looks in the working dir |
+| Session id | from `thread/start` | chosen up front with `--session-id` | `sessionId` |
+| Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
+| Permissions | `approvalPolicy`, `sandbox` | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
 
-Each job gets its own directory with its skills, MCP config and prompt files. Codex runs one app-server process per
-job so MCP servers and telemetry attributes are per job. Codex keeps the machine's normal login; jobs are isolated by
-working directory and parameters, not by separate Codex homes.
+- Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
+- After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
+  own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
+  including payment and deployment tools) into every job.
+- Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
+  trailing positional prompt.
+- The Claude Code column is verified in part: spike S5 confirmed `--session-id`, `--mcp-config` with
+  `--strict-mcp-config`, `--plugin-dir` loading, prompts on stdin and `is_error` against the real CLI. The rest follows
+  the CLI reference and the types documented for Anthropic's Agent SDK. The project's spikes and tests do not run the
+  `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before M3.
+- Every dispatch stores an immutable snapshot (full prompt, definition, content hashes of skills and MCP config) and an
+  environment fingerprint (§9.6).
+- Unattended approval requests are answered automatically from the definition; anything beyond it is denied and recorded
+  as a step. Nothing waits for a human.
 
 ## 5. Scheduling
 
-Jobs state requirements instead of naming machines (naming a node is still allowed):
+- Filter nodes: online; runtime installed and logged in; platform and labels match; resources present; under the
+  concurrency limit; quota not exhausted. Order by priority (the hub's own machine is lowest), then by fewest running jobs.
+- Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
+- **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
+  `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
+- Nodes report agent quota in heartbeats; nodes close to their quota are ranked last.
 
-```toml
-requires = { resources = ["phone"] }   # only nodes that have a phone
-requires = { platform = "macos" }
-node = "win-desktop"
-```
+## 6. Node protocol
 
-On every change (new job, job finished, node status) and every 5 s the scheduler:
+The node protocol is the adaptation point for "how we reach agents" ([ADR 0017](adr/0017-adapter-points.md)). It is
+specified in `docs/protocol.md` with JSON Schemas and a conformance test suite; future bridges (for example to
+cc-connect or Orca) speak this protocol.
 
-1. takes queued jobs in creation order;
-2. filters nodes: online; runtime installed and logged in; platform and labels match; required resources exist, are
-   not leased and probe as free; under the node's concurrency limit; agent quota not exhausted;
-3. picks the highest-priority node (the hub's own machine defaults to lowest), ties broken by fewest running jobs;
-4. persists the resource lease, then sends `start_job`. Jobs that cannot be placed stay queued; past the dispatcher's
-   maximum wait they fail with an explicit reason.
+- **Connection and authentication.** Nodes dial the hub over WebSocket on 7601. Hub and node authenticate each other
+  with HMAC challenges over the node token. Node identity comes from the token, never from a self-reported name; events
+  must refer to jobs assigned to that node. The hub stores token hashes only. `node install` reads the token from a file
+  or stdin, never from the command line. Both sides send instance IDs; a changed instance (new data directory, hub
+  restored from backup) triggers reconciliation before new work is assigned.
+- **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
+  events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.
+  Each event carries `(stream_id, generation, seq)`. The hub inserts with `UNIQUE(node, stream_id, seq)` and sends a
+  cumulative ack after commit. Lifecycle events have priority over telemetry and large output; backlog limits drop
+  telemetry first, then large output bodies (keeping summaries), never lifecycle events. Heartbeats, probes and node
+  info are not queued — only the latest is sent.
+- **Hub → node: state reconciliation, not command replay.** Nodes report running attempts in the handshake and in every
+  heartbeat; the hub compares with its desired state and re-sends what is missing. Commands carry the attempt number and
+  lease epoch; nodes reject stale ones, so a node that reconnects after hours never starts a job that has since timed out
+  or been reassigned.
+- **Large payloads** (skill bundles, raw output, transcripts) go through a separate resumable HTTP endpoint,
+  content-addressed; the message stream carries references only. Frames, attachments, jobs and nodes have byte limits.
+- **Versions.** Incompatible nodes may still upload their backlog but receive no new work. Unknown event kinds are
+  archived, not rejected.
 
-**Leases** (resource + node + job + time) are stored in SQLite and survive restarts; they are released when the job
-ends or the node reports the job gone. **Probes** are per-resource commands on the node that report whether the owner
-is using the resource. A job running longer than 10 minutes without a new step is marked *quiet* (configurable).
+| Hub → node | Node → hub |
+|---|---|
+| `start_job` (attempt, lease epoch, definition snapshot, bundle refs), `stop_job`, `collect`, `probe`, `config` | `job_accepted`, `job_rejected` (reason), `job_started` (session id, process info), `step`, `usage`, `rate_limit`, `otel`, `artifact`, `job_finished` (outcome, verdict) |
+
+## 7. Execution semantics
+
+See [ADR 0015](adr/0015-execution-semantics.md).
+
+- **At most once per attempt.** Before spawning, the node commits `launching(job, attempt, lease_epoch)`; after spawning
+  it records the process id and creation time. After a node crash, an attempt with `launching` but no end is
+  indeterminate: the node confirms the process tree is gone and reports `lost`. Nothing is retried automatically; the
+  orchestrator decides.
+- **Process trees die with the node.** On Windows, every agent runs in a Job Object with kill-on-close (`process-wrap`);
+  on macOS and Linux the node records the process group and, after a restart, kills it after checking the creation time.
+- **Who is authoritative.** The hub owns intent and history (assignment, stop requests, leases). The node owns execution
+  facts (running or not, resource occupancy, how it ended). On disagreement, execution facts win.
+- **States.**
 
 ```text
-queued ─► assigned ─► running ─► finishing ─► done | failed
-   └──────────┴──────────┴─► stopping ─► stopped
-running + node offline > 2 min ⇒ shown as "node offline"; events are replayed on reconnect
+queued ─► assigned ─► running ─► completed | agent_error | infra_error | quota_exhausted | timeout
+   │         │  └ rejected ─► queued         └ node offline beyond threshold ─► lost
+   └─────────┴── stop ──► stopping ──► stopped (or lost if the node never returns)
 ```
 
-## 6. Hub ⇄ node protocol
+- `job_finished` (process tree confirmed gone) releases the lease and wakes waiters; transcript collection continues
+  independently. Events arriving after the end are stored but do not change state. When a stop and a finish race, the
+  node's report of how it ended wins and the stop request is recorded separately.
+- **Time.** Events carry node time and node boot id; the hub records receive time and estimates clock skew from
+  heartbeats. Durations use node time; "quiet for N minutes" only counts while the node is online.
+- **Idempotent dispatch** via `client_request_id`. **Upgrades** via `node drain` and `self-update`; on Windows the running
+  binary is renamed to `.old`, the new one put in place and started, and `.old` removed on the next start.
 
-- WebSocket at `/v1/node`. First frame `hello` carries the node token and resume positions; both sides negotiate the
-  highest common protocol version and refuse incompatible peers with a clear message.
-- Frames are JSON objects: `hello`, `cmd` (hub → node), `evt` (node → hub), `ack`, `ping`/`pong`.
-- Each direction has its own sequence. `ack` is cumulative. Senders persist before sending and replay everything after
-  the peer's last ack on reconnect. Commands carry a `cmd_id`; nodes ignore duplicates (but still ack).
-- Large payloads (outputs over 64 KB, transcripts) travel as chunked, acknowledged attachments referenced from events.
+## 8. Runtimes
 
-| Commands (hub → node) | Events (node → hub) |
-|---|---|
-| `start_job`, `stop_job`, `collect`, `probe`, `config` | `node_info`, `heartbeat` (15 s), `job_accepted`, `job_started`, `step`, `usage`, `rate_limit`, `otel`, `artifact`, `job_finished` |
-
-All message types are defined in `colonyctl-protocol`, which generates the public JSON Schemas in `schemas/`. The
-delivery implementation is adapted from Paperclip's runner ([ADR 0006](adr/0006-vendor-paperclip-delivery.md)).
-
-## 7. Runtimes
-
-| Runtime | Driven through | End of turn | Interrupt | Data |
-|---|---|---|---|---|
-| Codex | `codex app-server` JSON-RPC, official `codex-app-server-protocol` crate pinned to a Codex release tag | `turn/completed` (`interrupted` when stopped) | `turn/interrupt`, then kill the process tree | per-response tokens, rate limits, transcript |
-| Claude Code | the user's own `claude -p --input-format stream-json --output-format stream-json --verbose` | `type: "result"`; success from `is_error` | interrupt the turn, then kill the process tree | per-turn usage, estimated cost, transcript |
-| ACP agents | official ACP Rust SDK, stable v1 | `session/prompt` → `stopReason` | `session/cancel` | steps; usage limited to what ACP v1 offers |
-
-The runtime layer is forked from vibe-kanban's `executors` crate ([ADR 0005](adr/0005-fork-vibe-kanban-executors.md)) and
-exposes one trait:
+See [ADR 0012](adr/0012-write-runtimes-directly.md).
 
 ```rust
 #[async_trait]
 pub trait Runtime: Send + Sync {
-    fn id(&self) -> &'static str;
-    async fn detect(&self) -> RuntimeInfo;                       // installed? version? logged in?
-    async fn prepare(&self, job: &Job, agent: &AgentDef, dir: &JobDir) -> Result<LaunchPlan>;
-    async fn start(&self, plan: LaunchPlan, events: EventSink) -> Result<Box<dyn AgentSession>>;
-    async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>; // transcripts, quotas
-    fn telemetry(&self, job: &Job) -> TelemetrySetup;            // how to point the agent's OTel at the node
+    fn id(&self) -> RuntimeId;                                   // may carry a parameter, e.g. acp:gemini
+    async fn detect(&self) -> RuntimeInfo;                       // installed, version, login, billing mode
+    async fn quota(&self) -> Option<QuotaSnapshot>;
+    async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan>;
+    async fn start(&self, plan: LaunchPlan, io: SessionIo) -> Result<Box<dyn AgentSession>>;
+    async fn resume(&self, session: &SessionRef, io: SessionIo) -> Result<Box<dyn AgentSession>>;
+    async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>;
+}
+
+#[async_trait]
+pub trait AgentSession: Send {
+    fn session_id(&self) -> &str;
+    async fn send(&mut self, prompt: &str) -> Result<()>;
+    async fn interrupt(&mut self) -> Result<()>;
+    async fn on_request(&mut self, req: AgentRequest) -> Result<Decision>; // approvals and questions, answered per definition
+    async fn dispose(self: Box<Self>) -> Result<()>;                       // ends the whole process tree
 }
 ```
 
-Steps use one event type whose categories follow ACP's `SessionUpdate`, extended with usage, rate limits and exit
-codes, so Codex and Claude Code can move to ACP later without changing consumers.
+Every runtime does two things:
 
-**Adding agents without Rust**: any ACP agent works by configuring its launch command. Others can implement the
-*external adapter protocol* (newline-delimited JSON over stdio, specified in `docs/` with JSON Schemas) in any language.
+1. **Archive the agent's raw output** byte for byte (`protocol.ndjson`, with node receive time) and upload it as an
+   attachment. This is what makes re-parsing possible when vendor formats change.
+2. **Parse leniently into steps.** Known fields are parsed, unknown ones kept; a parse failure is recorded and never
+   fails the job.
 
-## 8. Data capture
+| | End of turn | Interrupt | Versions |
+|---|---|---|---|
+| Codex | `turn/completed` (`interrupted` when stopped) | `turn/interrupt`, then close stdin and wait for exit (killing loses the final telemetry flush); end the tree only after a grace period | Types written from the JSON Schema published in openai/codex, only the fields we need; `doctor` compares with the installed CLI's `generate-json-schema`; unknown versions warn, never refuse. The node must find the Codex the user actually runs (on Windows inside the Codex app package, not on `PATH`; on macOS bundled with the ChatGPT app, possibly next to a stale copy in `~/.local/bin`); older versions sharing `~/.codex` with newer ones fail, so the newest is used and `doctor` warns about duplicates |
+| Claude Code | `type: "result"`; success from `is_error` | stream-json control request `interrupt` (all platforms; streaming input mode only, which is the mode used); if the turn has not ended after a grace period, the node ends the process tree | version check, plus the Agent SDK type version the runtime follows; warn when `ANTHROPIC_API_KEY` would switch to API billing |
+| ACP | `stopReason` of `session/prompt` (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`) | `session/cancel` notification; the turn ends with `cancelled`, or the process tree is ended after a grace period | official Rust SDK, current major version |
 
-| Source | Contents | How |
-|---|---|---|
-| Job records | dispatcher, agent snapshot, node, OS, agent version, timings, verdict, all steps, experiment labels | written by the hub |
-| Runtime protocol events | steps; usage per turn / model call; Codex rate-limit changes | node, from app-server / stream-json / ACP |
-| Agents' OpenTelemetry | per-request tokens, latency, estimated cost; tool decisions and results; errors | node starts each agent with OTel pointed at its local OTLP receiver |
-| Native transcripts | the full conversation including tool output | node collects and archives them after the job (`~/.codex/sessions/`, `~/.claude/projects/`) |
+The crates.io packages named `codex-app-server-protocol` and `codex-protocol` are published by a third party and are
+not used. Agents other than Codex and Claude Code are added by speaking ACP; there is no separate adapter protocol.
 
-- **Linking IDs**: job ID, agent session ID (Codex thread id, Claude Code `session_id`, ACP `sessionId`), node, agent
-  definition hash.
-- **Scope**: by default only jobs dispatched by colonyctl. Per node, an opt-in setting collects *all* agent sessions on
-  that machine (needed for real quota analysis; off by default because it includes personal sessions).
-- **Raw archive**: everything as received, under `<data>/raw/<job>/` — re-parseable when formats change.
-- **SQLite** (`rusqlite_migration`): `tasks`, `jobs`, `agent_defs`, `sessions`, `steps`, `usage`, `rate_limits`,
-  `otel_events`, `nodes`, `leases`. The same usage may arrive from three sources; all are kept with their source and a
-  reconciliation check reports large mismatches. Accounts are stored as hashes only. The schema is versioned and
-  documented in `docs/data-model.md` as a public contract.
-- **Export**: `colonyctl export` writes one Parquet file per table using the Apache `arrow`/`parquet` crates
-  ([ADR 0008](adr/0008-data-capture-and-storage.md)); analyse with DuckDB, pandas or Polars.
-- **A/B**: jobs carry `experiment` and `variant`; `dispatch --matrix` sends the same task with several variants to
-  equivalent nodes.
-- **Privacy**: data stays on the user's machines. Codex's telemetry would by default send metrics to the vendor and
-  include the account e-mail; the node configures Codex to export only to its local receiver and strips identity
-  fields before storage. Prompt text is not in telemetry by default (both vendors); transcripts contain it and stay local.
-- Reported costs are client-side estimates, not bills.
+## 9. Data
 
-## 9. Cross-platform
+See [ADR 0016](adr/0016-data-model.md).
+
+### 9.1 Sources and keys
+
+| Source | How |
+|---|---|
+| Job records | written by the hub |
+| Raw agent output (`protocol.ndjson`) | archived by the node, uploaded as an attachment |
+| Agent OpenTelemetry | enabled per job; one receiver endpoint per job, so data is attributed by endpoint |
+| Native transcripts | collected by the node; read incrementally by file offset because resumed sessions append |
+
+Keys: job, attempt, agent session id (chosen up front for Claude), node, definition hash, environment fingerprint hash.
+Claude telemetry gets the resource attribute `colonyctl.job_id` with `OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES=false`.
+Codex gets it through the `OTEL_RESOURCE_ATTRIBUTES` environment variable (Codex 0.179 rejects `otel.resource_attributes`
+via `-c`). The receiver accepts protobuf: JSON-encoded metrics from a single short turn reached 845 KB.
+
+### 9.2 Usage: one row per API request
+
+Deduplicated by `(source, request_id)` (Claude `request_id`/`requestId`; for Codex the rollout's `token_usage_record`, which
+carries `response_id`, is authoritative — Codex telemetry has no request id and is matched by conversation id, order and
+token values, for cross-checking and latency only). Normalised columns:
+`input_uncached`, `cache_read`, `cache_write`, `output`, `reasoning` (nullable, part of output), `model_requested`,
+`model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Codex
+cumulative totals are stored separately for reconciliation only. Reconciliation (measured in spike S4): protocol
+totals must equal the sum of transcript records exactly; matched telemetry requests must equal too; unmatched small
+telemetry requests are auxiliary and not billed to the job. Codex `input_tokens` include cached tokens, so
+`input_uncached = input - cached`. ACP itself reports only `usage_update` (context used and size, optionally cost);
+per-request usage for an ACP agent comes from its own telemetry or transcripts where it has them.
+
+### 9.3 Tables
+
+`tasks`, `jobs`, `attempts` (outcome, self-reported verdict, environment fingerprint, quota snapshots at start and end,
+concurrent jobs on the same account), `agent_defs` (append-only), `sessions` (CLI version, billing mode, account HMAC),
+`turns`, `steps` (node time, receive time, parser version, source offset), `usage_requests`, `rate_limits`,
+`otel_events` (allow-listed attributes), `evaluations` (append-only: human / script / LLM judge, versioned rubric),
+`cases`, `experiments`, `assignments`, `price_book` (valid-from/valid-to), `node_snapshots`, plus operational tables.
+The schema is versioned and documented in `docs/data-model.md` as a public contract. `colonyctl reprocess` rebuilds
+derived tables from the raw archive.
+
+### 9.4 Experiments
+
+Experiments are created first (hypothesis, primary metric, guardrails, planned sample size); the hub generates and
+persists assignments before dispatching. Variants of the same case run on the same node in blocks, in randomised or
+ABBA order, spread over time; deviations are recorded with reasons. `colonyctl exp check` tests for sample-ratio
+mismatch and reports A/A runs.
+
+### 9.5 Metrics catalogue
+
+`docs/metrics.sql` (versioned views): outcome and verdict metrics, five token classes and estimated cost with price-book
+version, quota deltas (only valid without concurrency), queue/wall/API/tool/approval-wait times, time to first token,
+API retries, turns, requests, tool calls and errors by kind, compactions, peak context, files changed, and experiment
+health (planned vs valid per arm, deviation rate, error rate).
+
+### 9.6 Confounders
+
+Each attempt records an environment fingerprint: hashes of user-level agent configuration (with secrets removed), visible
+skills and plugins, MCP inventory, worktree commit and dirtiness, and Claude's `system/init` message. Experiment mode
+disables Codex cross-session memory and loads only project settings for Claude, and records that it did.
+
+### 9.7 Scope and privacy
+
+- By default only jobs dispatched by colonyctl are captured. Per node, two opt-in switches collect *all* agent sessions:
+  metadata and usage, and full text. Non-dispatched sessions are stored separately with their origin. Only session
+  directories are read; credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`) never are.
+- Telemetry attributes are allow-listed; accounts are stored as HMACs with a per-installation key. Known secret values are
+  replaced before data leaves the node. Retention is configurable; `colonyctl purge` deletes by age or job.
+- Reported costs are client-side estimates; for subscription users the real cost is quota.
+
+### 9.8 Analysis
+
+v0.1 has no export step: DuckDB reads the SQLite database directly (`ATTACH 'colonyctl.db' (TYPE sqlite)`), as do pandas
+and Polars.
+
+## 10. Security
+
+See [ADR 0014](adr/0014-security-boundary.md).
+
+| Threat | Mitigation |
+|---|---|
+| Processes on a node (including prompt-injected agents) calling the API | API on loopback 7600 only, never tunnelled; token required (file readable only by the user) |
+| Cross-site requests, DNS rebinding | Host allow-list and Origin checks; the board exchanges a one-time link printed by `up` for a `SameSite=Strict` cookie |
+| Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
+| Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; per-task job limits |
+| Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn |
+| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, MCP command allow-list, whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated |
+| Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'` |
+| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only; replaced before data leaves the node |
+| Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
+| Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |
+| Disk exhaustion | byte limits per frame, attachment, job and node; disk watermarks |
+
+## 11. Cross-platform
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Start at login | Task Scheduler, logon trigger, `InteractiveToken` | LaunchAgent | systemd user service |
-| Process tree | Job Object (`windows` crate) | process group | process group |
-| Interrupt a turn | protocol for Codex/ACP; Claude Code to be verified on real machines, falls back to killing the tree | SIGINT | SIGINT |
+| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off, restart on failure | LaunchAgent | systemd user service |
+| Process tree | Job Object with kill-on-close (`process-wrap`) | process group | process group |
 
-`colonyctl doctor` checks, among others, that the node runs in an interactive session on Windows, whether Git for
-Windows is present for Claude Code, Codex's Windows sandbox readiness, and whether `ANTHROPIC_API_KEY` would silently
-switch Claude Code to API billing. Data lives in the platform data directory (overridable with `COLONYCTL_HOME`).
+`doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
+Windows sandbox readiness, `ANTHROPIC_API_KEY`, free disk space and data-directory location. `colonyctl up` runs in the
+foreground with a built-in local node; `up --install` registers autostart. `COLONYCTL_HOME` overrides the data directory.
 
-## 10. Interfaces
+## 12. Interfaces
 
-- **CLI**: `up`, `down`, `node install|run`, `dispatch`, `wait`, `stop`, `status`, `logs`, `export`, `doctor`, `init`, `mcp`.
-- **HTTP API** (`/api/v1`): dispatch jobs (including A/B matrices), job details, paged steps, long-poll `wait`
-  (≤ 10 min), stop, tasks, nodes, and a server-sent-events stream for the board.
-- **MCP** (stdio, official `rmcp`): `list_agents`, `list_nodes`, `dispatch_job`, `get_job`, `wait_job`, `stop_job`, `list_jobs`.
-- **Board**: Vite + React + TypeScript + Semi Design, embedded in the binary; view and stop only
-  ([ADR 0009](adr/0009-semi-design-board.md)). TypeScript types are generated from Rust with `ts-rs`.
+- **CLI**: `up [--install]`, `down`, `node install|run|drain|forget`, `dispatch`, `wait`, `stop`, `status`, `logs`,
+  `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`.
+- **MCP** (`rmcp`, stdio): `list_agents`, `list_nodes`, `list_jobs`, `get_job`, `get_job_steps`, `dispatch_job` (named
+  agents only; `task`, `client_request_id`; unsatisfiable requirements fail immediately), `wait_jobs` (ids or task, any
+  or all, `timeout_s` ≤ 280 because Codex's default MCP tool timeout is 300 s; returns finished, pending and a retry
+  hint), `stop_job`, `cancel_job`. For hour-long waits, run `colonyctl wait --any` in the background. The dispatching
+  session is identified from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs (CLI dispatch),
+  and from `_meta.x-codex-turn-metadata.thread_id`, which Codex attaches to every MCP tool call. Whether a Claude Code
+  MCP server process sees the current session id is checked in M1a; without an id, the orchestrator passes `task`.
+- **Board** (approved look; browsing rules added): each task shows unfinished jobs plus the latest three finished ones;
+  tasks idle for 6 h collapse; older than 3 days move to "Earlier"; tasks with quiet or failed jobs sort first; top-bar
+  counts jump to the matching row; queued jobs can be cancelled; the status column shows the outcome and a separate
+  column shows the verdict; `?task=`/`?s=` and `?job=` deep links.
 
-## 11. Workspace layout
+## 13. Workspace layout
 
 ```text
-crates/
-  colonyctl-protocol   wire types, JSON Schemas
-  colonyctl-core       domain types, configuration
-  colonyctl-delivery   persisted outbox, acks, replay
-  colonyctl-platform   autostart, process trees, paths
-  colonyctl-runtimes   codex / claude-code / acp
-  colonyctl-node       node program
-  colonyctl-hub        hub
-  colonyctl-mcp        MCP server
-  colonyctl            the binary
-web/                   board
-schemas/  docs/
+colonyctl            CLI, MCP server, wiring
+├─ colonyctl-hub     scheduler, leases, storage, API, board, tunnels
+├─ colonyctl-node    node program, OTLP receiver, transcript collection, outbox
+│  └─ colonyctl-runtimes   codex / claude-code / acp
+├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
+└─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
 ```
 
-Dependencies only point downwards: `colonyctl` → `hub` / `node` / `mcp` → `runtimes` / `delivery` / `platform` →
-`core` → `protocol`.
+The current skeleton still has the nine crates of the first draft; it is reorganised at the start of M1a.
 
-## 12. Testing
+## 14. Testing
 
-- Unit tests per crate (`cargo nextest`).
-- Contract tests: recorded, scrubbed real outputs of Codex, Claude Code and an ACP agent replayed through each runtime;
-  snapshots (`insta`) of the resulting steps, usage and end-of-turn decisions.
-- Delivery tests: kill the hub mid-stream, drop the network, restart the node; both sides must agree on every event and
-  no command may run twice.
-- End-to-end tests on Windows, macOS and Linux in CI with fake agents that replay recordings.
-- Board screenshot tests (Playwright).
-- Before each release, smoke tests with real agents on real Windows, macOS and Linux machines.
+- Unit tests (`cargo nextest`).
+- Runtime contract tests, replayed with `insta` snapshots of steps, usage and end-of-turn decisions. Codex and ACP
+  agents: raw output recorded from the real CLIs in a clean HOME against a fictional repository, scanned before
+  commit. Claude Code: hand-written stream-json fixtures based on the CLI reference and the Agent SDK types (init,
+  assistant and tool messages, results with and without `structured_output`, `subtype: success` with
+  `is_error: true`, error endings) ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- `fake-claude`, a scripted test double that accepts the real CLI's arguments, checks what the runtime passes
+  (including the prompt on stdin), emits stream-json, answers the interrupt control request and can also hang or
+  ignore it. CI runs it on all three platforms. No spike or test runs the real `claude` CLI.
+- Node-protocol conformance suite, reused by any future bridge.
+- Delivery and execution tests: kill the hub, drop the network, kill the node, swap the data directory, restore the hub
+  from backup — events agree, no attempt runs twice, no lease leaks.
+- End-to-end tests on Windows, macOS and Linux with fake agents replaying recordings; board screenshot tests.
+- Real-agent smoke tests with Codex on real Windows (Pro and Home), macOS and Linux before each release.
 
-## 13. Risks
+## 15. Plan
+
+Six spikes run before milestone code (results in [validation.md](validation.md)): Codex per-job MCP, skills and telemetry across installed versions (S1); SQLite
+outbox throughput on a slow Windows disk (S2); autostart in the interactive session on Windows Home, Job Object
+containment, in-place upgrade (S3); telemetry egress and three-source token deltas (S4); Claude Code flags
+(S5, stopped short of the real CLI by decision, see [ADR 0018](adr/0018-claude-code-without-real-cli.md)); tunnel
+coexistence and recovery (S6). An ACP spike (S7) runs before M3.
+
+| Milestone | Scope |
+|---|---|
+| M1a | One machine, Codex only: hub, node, outbox, execution semantics, raw archive, CLI and MCP, read-only live board |
+| M1b | Claude Code (tested with fixtures and a test double), telemetry and transcripts, three-source usage reconciliation, per-job MCP and skills, fingerprints |
+| M2 | Multiple machines: autostart, tunnels, leases and probes, quotas, drain and self-update |
+| M3 | ACP runtime (after spike S7), experiments, evaluations, metrics catalogue, analysis guide |
+| v0.1.0 | Docs site, third-party notices, release pipeline, quickstart verified on Windows, macOS and Linux |
+
+## 16. Risks
 
 | Risk | Mitigation |
 |---|---|
-| Codex app-server is marked experimental | pin the protocol crate to a Codex release tag, check the installed version, update contract tests with each upgrade |
-| Claude Code transcripts use an internal format | archive raw files, never fail a job on parse errors, contract tests |
-| Vendor login policies | launch only the user's own CLIs; never handle credentials; document it |
-| The forked runtime layer's upstream is community-maintained | keep only three runtimes; track the upstream commit in `UPSTREAM.md` |
-| Interrupting Claude Code on Windows is unverified | test on real Windows machines in M1; fall back to killing the process tree |
+| Codex app-server is experimental and changes quickly | only the fields we need, unknown fields kept, unknown versions warn; raw output archived and re-processable |
+| Claude Code transcripts use an internal format | archived raw; parse errors never fail a job; contract tests |
+| The project does not run the real `claude` CLI | flags confirmed in S5 are used as tested; the rest follows the CLI reference and SDK types; raw output is archived so reports can be reproduced with `reprocess`; an interrupt that does not take effect falls back to ending the process tree; the README states how Claude Code support is tested |
+| A spike fails | each spike has a documented fallback |
+| Slow disks | spike S2 first; batched commits; backlog limits and disk watermarks |
+| Vendor login terms | only the user's own unmodified CLIs; credentials are never handled; documented in the README |
