@@ -112,6 +112,17 @@ pub(crate) struct Executor {
     /// them (the hub asks again on every new connection until the artifact arrives) is
     /// ignored rather than uploading the same file twice at once.
     collecting: Mutex<HashSet<u64>>,
+    /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
+    /// epoch: their resources stay busy until the remaining processes are gone.
+    lingering: Mutex<BTreeMap<u64, Lingering>>,
+}
+
+/// An ended attempt whose process tree may still run.
+#[derive(Debug, Clone)]
+struct Lingering {
+    job: JobId,
+    resources: Vec<ResourceName>,
+    recorded: RecordedLaunch,
 }
 
 /// What preparing an attempt produced.
@@ -231,7 +242,45 @@ impl Executor {
             attempts: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(Vec::new()),
             collecting: Mutex::new(HashSet::new()),
+            lingering: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn lingering(&self) -> MutexGuard<'_, BTreeMap<u64, Lingering>> {
+        self.lingering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets lingering trees that are gone now; called with every heartbeat and probe.
+    pub fn check_lingering(&self) {
+        let boot = self.ctx.store.boot_id().as_str().to_owned();
+        let entries: Vec<(u64, RecordedLaunch)> = self
+            .lingering()
+            .iter()
+            .map(|(epoch, l)| (*epoch, l.recorded.clone()))
+            .collect();
+        for (epoch, recorded) in entries {
+            // An error reading the process table keeps the resources busy.
+            if matches!(
+                colonyctl_platform::recorded_tree_alive(&recorded, &boot),
+                Ok(false)
+            ) {
+                tracing::info!(
+                    epoch,
+                    "the remaining processes of an ended attempt are gone"
+                );
+                self.lingering().remove(&epoch);
+            }
+        }
+    }
+
+    /// The job whose ended attempt still has processes running on `resource`, if any.
+    pub fn lingering_holder_of(&self, resource: &ResourceName) -> Option<JobId> {
+        self.lingering()
+            .values()
+            .find(|l| l.resources.contains(resource))
+            .map(|l| l.job)
     }
 
     fn attempts(&self) -> MutexGuard<'_, BTreeMap<u64, Attempt>> {
@@ -1205,6 +1254,35 @@ impl Executor {
     }
 
     async fn finish(&self, ids: AttemptIds, end: End) {
+        if !end.tree_gone {
+            // Kept busy before the end is committed, so the resources are never free
+            // in between.
+            let attempt = self
+                .attempts()
+                .get(&ids.epoch.get())
+                .map(|a| (a.process, a.resources.clone()));
+            if let Some((process, resources)) = attempt {
+                let recorded = RecordedLaunch {
+                    root: process.map(|p| colonyctl_platform::ProcessIdentity {
+                        pid: p.pid,
+                        start_time: p.start_time,
+                    }),
+                    boot_id: self.ctx.store.boot_id().as_str().to_owned(),
+                    marker: AttemptMarker::new(
+                        &self.ctx.store.instance_id().to_string(),
+                        ids.epoch.get(),
+                    ),
+                };
+                self.lingering().insert(
+                    ids.epoch.get(),
+                    Lingering {
+                        job: ids.job,
+                        resources,
+                        recorded,
+                    },
+                );
+            }
+        }
         self.commit_finished(ids, end, None, "ended").await;
     }
 
@@ -1616,21 +1694,31 @@ impl Executor {
             .retain(|_, a| a.is_active() || a.finished_seq.is_none_or(|seq| seq > upto));
     }
 
-    /// Resources held by active attempts (except `except`).
+    /// Resources held by active attempts (except `except`) and by ended attempts whose
+    /// process tree still runs.
     pub fn held_resources(&self, except: Option<LeaseEpoch>) -> Vec<ResourceName> {
-        self.attempts()
+        let mut held: Vec<ResourceName> = self
+            .attempts()
             .values()
             .filter(|a| a.is_active() && Some(a.ids.epoch) != except)
             .flat_map(|a| a.resources.iter().cloned())
-            .collect()
+            .collect();
+        held.extend(
+            self.lingering()
+                .values()
+                .flat_map(|l| l.resources.iter().cloned()),
+        );
+        held
     }
 
-    /// The job holding a resource, if any.
+    /// The job holding a resource, if any: an active attempt, or an ended one whose
+    /// process tree still runs.
     pub fn holder_of(&self, resource: &ResourceName) -> Option<JobId> {
         self.attempts()
             .values()
             .find(|a| a.is_active() && a.resources.contains(resource))
             .map(|a| a.ids.job)
+            .or_else(|| self.lingering_holder_of(resource))
     }
 
     /// Startup recovery: every attempt left in `launching`, `running` or `stopping` by an
@@ -1665,6 +1753,16 @@ impl Executor {
             let tree_gone = matches!(tree, Ok(RecordedTree::Gone | RecordedTree::Killed));
             if let Err(e) = &tree {
                 tracing::warn!(error = %e, epoch = row.lease_epoch, "a recorded process tree may still run");
+            }
+            if !tree_gone {
+                self.lingering().insert(
+                    row.lease_epoch,
+                    Lingering {
+                        job: JobId::new(row.job),
+                        resources: row.resources.iter().map(ResourceName::new).collect(),
+                        recorded: recorded.clone(),
+                    },
+                );
             }
             let ids = AttemptIds {
                 job: JobId::new(row.job),

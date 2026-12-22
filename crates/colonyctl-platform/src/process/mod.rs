@@ -187,6 +187,23 @@ pub async fn kill_recorded_tree(
     Ok(outcome)
 }
 
+/// Whether processes of a recorded tree may still run: the root with its recorded start
+/// time, or (Windows) descendants of it, (Unix) members of its process group; without a
+/// recorded root, processes carrying the attempt's marker. Nothing of a tree launched in
+/// another boot runs.
+pub fn recorded_tree_alive(
+    recorded: &RecordedLaunch,
+    current_boot: &str,
+) -> Result<bool, PlatformError> {
+    if recorded.boot_id != current_boot {
+        return Ok(false);
+    }
+    match recorded.root {
+        Some(root) => imp::recorded_tree_alive(root),
+        None => imp::marked_alive(&recorded.marker),
+    }
+}
+
 /// A process started so that its whole tree can be ended at once, and that is ended when
 /// this value is dropped.
 ///

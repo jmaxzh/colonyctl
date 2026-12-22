@@ -741,3 +741,77 @@ async fn unfinished_launches_are_reported_lost_after_a_crash() {
     assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
     assert_eq!(h.of_kind("job_finished").len(), 3);
 }
+
+/// An ended attempt whose process tree could not be ended keeps its resources busy (in
+/// heartbeats and for new attempts) until its processes are gone.
+#[tokio::test]
+async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
+    let phone = ResourceName::new("phone");
+    let h = harness_with(FakeRuntime::new(Script::Complete), |config| {
+        config.resources.insert(
+            ResourceName::new("phone"),
+            colonyctl_protocol::config::ResourceDef {
+                description: None,
+                probe: None,
+                pre_use: None,
+                probe_timeout_s: 1,
+            },
+        );
+    });
+    let state = |h: &Harness| {
+        crate::info::heartbeat(&h.ctx, &h.executor)
+            .resources
+            .into_iter()
+            .find(|r| r.name.as_str() == "phone")
+            .map(|r| (r.state, r.held_by))
+    };
+    assert_eq!(
+        state(&h),
+        Some((colonyctl_protocol::node::ResourceState::Free, None))
+    );
+
+    // A tree whose root is still running (this test process stands in for it).
+    let me = colonyctl_platform::process_identity(std::process::id())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("no identity of this process"));
+    let recorded = RecordedLaunch {
+        root: Some(me),
+        boot_id: "boot-1".into(),
+        marker: AttemptMarker::new("node", 7),
+    };
+    h.executor.lingering().insert(
+        7,
+        Lingering {
+            job: JobId::new(3),
+            resources: vec![phone.clone()],
+            recorded: recorded.clone(),
+        },
+    );
+    assert_eq!(
+        state(&h),
+        Some((
+            colonyctl_protocol::node::ResourceState::Busy,
+            Some(JobId::new(3))
+        ))
+    );
+    assert!(h.executor.held_resources(None).contains(&phone));
+
+    // Gone (launched in another boot): the resource is free again.
+    h.executor.lingering().insert(
+        7,
+        Lingering {
+            job: JobId::new(3),
+            resources: vec![phone.clone()],
+            recorded: RecordedLaunch {
+                boot_id: "boot-0".into(),
+                ..recorded
+            },
+        },
+    );
+    assert_eq!(
+        state(&h),
+        Some((colonyctl_protocol::node::ResourceState::Free, None))
+    );
+    assert!(h.executor.held_resources(None).is_empty());
+}

@@ -64,24 +64,31 @@ pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
 }
 
 /// The state of every declared resource as far as the node knows without probing: held
-/// by an attempt, free if it has no probe, unknown otherwise.
+/// by an attempt, busy while an ended attempt's process tree still runs, free if it has
+/// no probe, unknown otherwise.
 fn resource_states(ctx: &Context, executor: &Executor) -> Vec<ResourceStatus> {
     let now = Timestamp::now();
+    executor.check_lingering();
     ctx.config
         .resources
         .iter()
         .map(|(name, def)| {
+            let lingering = executor.lingering_holder_of(name);
             let holder = executor.holder_of(name);
-            let state = match (holder, &def.probe) {
-                (Some(_), _) => ResourceState::Held,
-                (None, None) => ResourceState::Free,
-                (None, Some(_)) => ResourceState::Unknown,
+            let (state, detail) = match (holder, lingering, &def.probe) {
+                (_, Some(_), _) => (
+                    ResourceState::Busy,
+                    Some("processes of an ended attempt still run".to_owned()),
+                ),
+                (Some(_), None, _) => (ResourceState::Held, None),
+                (None, None, None) => (ResourceState::Free, None),
+                (None, None, Some(_)) => (ResourceState::Unknown, None),
             };
             ResourceStatus {
                 name: name.clone(),
                 state,
                 held_by: holder,
-                detail: None,
+                detail,
                 checked_at: now,
             }
         })
@@ -137,6 +144,16 @@ async fn probe_one(
     name: &ResourceName,
     def: &colonyctl_protocol::config::ResourceDef,
 ) -> ResourceStatus {
+    executor.check_lingering();
+    if let Some(job) = executor.lingering_holder_of(name) {
+        return ResourceStatus {
+            name: name.clone(),
+            state: ResourceState::Busy,
+            held_by: Some(job),
+            detail: Some("processes of an ended attempt still run".to_owned()),
+            checked_at: Timestamp::now(),
+        };
+    }
     if let Some(job) = executor.holder_of(name) {
         return ResourceStatus {
             name: name.clone(),

@@ -36,7 +36,7 @@ pub use paths::{HOME_ENV_VAR, data_dir};
 pub use private_file::{create_private_dir, is_private_file, write_private_file};
 pub use process::{
     ATTEMPT_MARKER_ENV_VAR, AttemptMarker, ProcessIdentity, ProcessTree, RecordedLaunch,
-    RecordedTree, kill_recorded_tree, process_identity,
+    RecordedTree, kill_recorded_tree, process_identity, recorded_tree_alive,
 };
 pub use session::interactive_session;
 pub use system::{boot_id, free_disk_bytes};
