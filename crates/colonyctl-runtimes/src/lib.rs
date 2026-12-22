@@ -61,5 +61,5 @@ pub use io::{EventSink, SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd
 pub use job::{JobDir, JobSpec, TelemetryEndpoint};
 pub use plan::{EnvValue, LaunchPlan, PlannedFile, SecretSource};
 pub use redact::Redactor;
-pub use registry::{RuntimeRegistry, default_registry};
+pub use registry::{RuntimeRegistry, codex_options, default_registry};
 pub use runtime::{AgentSession, Artifact, Runtime, SessionRef};

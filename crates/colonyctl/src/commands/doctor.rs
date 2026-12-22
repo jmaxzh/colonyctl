@@ -89,8 +89,12 @@ pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
     Ok(u8::from(failed))
 }
 
-/// The checks, with Codex detected by a Codex runtime with `codex`.
+/// The checks. Codex is found the way the node finds it: the executable `node.toml`
+/// sets in `[runtimes.codex] executable`, otherwise with `codex` (the default options in
+/// `colonyctl doctor`).
 pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
+    let mut codex = codex;
+    let mut codex_source = "found automatically";
     let mut checks = Vec::new();
 
     // Data directory.
@@ -192,6 +196,10 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
     };
     match home.read_node_config() {
         Ok(Some(config)) => {
+            if config.runtimes.codex.executable.is_some() {
+                codex = colonyctl_runtimes::codex_options(&config);
+                codex_source = "from node.toml";
+            }
             let runtimes: Vec<String> = config
                 .policy
                 .allowed_runtimes
@@ -235,6 +243,7 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
     });
 
     // Codex, found the way the node finds it.
+    let configured = codex.executable.clone();
     let info = CodexRuntime::new(codex).detect().await;
     if info.installed {
         let login = match info.login {
@@ -250,7 +259,7 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
                 Status::Ok
             },
             format!(
-                "{} at {} ({login})",
+                "{} at {} ({login}; {codex_source})",
                 info.version.as_deref().unwrap_or("unknown version"),
                 info.executable
                     .as_deref()
@@ -259,7 +268,14 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
             ),
         ));
     } else {
-        checks.push(check("codex", Status::Warn, "not found"));
+        let detail = match configured.as_deref() {
+            Some(path) if codex_source == "from node.toml" => format!(
+                "not found at {} (node.toml `[runtimes.codex] executable`)",
+                path.display()
+            ),
+            _ => "not found".to_owned(),
+        };
+        checks.push(check("codex", Status::Warn, detail));
     }
     for warning in &info.warnings {
         checks.push(check("codex", Status::Warn, warning.clone()));
@@ -386,6 +402,37 @@ mod tests {
             CodexOptions::new().with_executable(dir.path().join("x")),
         )
         .await;
+        let api_port_status = checks
+            .iter()
+            .find(|c| c.name == "api port")
+            .map(|c| c.status);
+        assert_eq!(api_port_status, Some(Status::Fail));
+
+        // The executable node.toml names is the one checked, as the node uses it.
+        let configured = dir.path().join("configured-codex");
+        if let Some(parent) = home.node_config_path().parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
+        }
+        std::fs::write(
+            home.node_config_path(),
+            format!(
+                "[runtimes.codex]\nexecutable = '{}'\n",
+                configured.display()
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let checks = run_checks(
+            &home,
+            CodexOptions::new().with_executable(dir.path().join("x")),
+        )
+        .await;
+        let codex = checks
+            .iter()
+            .find(|c| c.name == "codex")
+            .map(|c| c.detail.clone())
+            .unwrap_or_default();
+        assert!(codex.contains("configured-codex"), "{codex}");
+        assert!(codex.contains("node.toml"), "{codex}");
         let api_port = checks
             .iter()
             .find(|c| c.name == "api port")

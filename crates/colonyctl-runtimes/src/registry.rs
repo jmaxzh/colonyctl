@@ -85,16 +85,22 @@ pub fn default_registry(config: &NodeConfig) -> RuntimeRegistry {
     for runtime in &config.policy.allowed_runtimes {
         match runtime {
             RuntimeId::Codex => {
-                let mut options = CodexOptions::new();
-                if let Some(executable) = &config.runtimes.codex.executable {
-                    options = options.with_executable(executable);
-                }
-                registry.register(Arc::new(CodexRuntime::new(options)));
+                registry.register(Arc::new(CodexRuntime::new(codex_options(config))));
             }
             RuntimeId::ClaudeCode | RuntimeId::Acp(_) => {}
         }
     }
     registry
+}
+
+/// The options the node finds Codex with: the executable set in `[runtimes.codex]
+/// executable`, otherwise Codex as the user runs it. `colonyctl doctor` uses the same.
+pub fn codex_options(config: &NodeConfig) -> CodexOptions {
+    let options = CodexOptions::new();
+    match &config.runtimes.codex.executable {
+        Some(executable) => options.with_executable(executable),
+        None => options,
+    }
 }
 
 #[cfg(test)]
