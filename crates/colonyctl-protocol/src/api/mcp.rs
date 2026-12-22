@@ -104,16 +104,20 @@ pub struct GetJobStepsParams {
     /// Only steps after this sequence number.
     #[serde(default)]
     pub after_seq: Option<u64>,
-    /// Only the last this many steps (for example `tail: 5` for how the job ended).
+    /// Only the last this many steps (for example `tail: 5` for how the job ended), at
+    /// most 1000.
     #[serde(default)]
     pub tail: Option<u32>,
     /// Only steps of these kinds, for example `["message", "error"]`.
     #[serde(default)]
     pub kinds: Vec<StepKind>,
-    /// At most this many (default 20).
+    /// At most this many (default 20, or `tail` when it is given).
     #[serde(default)]
     pub limit: Option<u32>,
 }
+
+/// The most steps `get_job_steps` asks for at once (the API's limit).
+pub const MAX_STEPS_LIMIT: u32 = 1000;
 
 impl From<&GetJobStepsParams> for StepsQuery {
     fn from(p: &GetJobStepsParams) -> Self {
@@ -122,7 +126,11 @@ impl From<&GetJobStepsParams> for StepsQuery {
             after_seq: p.after_seq,
             tail: p.tail,
             kinds: (!p.kinds.is_empty()).then(|| StepKindList(p.kinds.clone())),
-            limit: Some(p.limit.unwrap_or(DEFAULT_STEPS_LIMIT)),
+            // A tail without a limit is the whole tail, not the default page of it.
+            limit: Some(p.limit.unwrap_or_else(|| {
+                p.tail
+                    .map_or(DEFAULT_STEPS_LIMIT, |tail| tail.min(MAX_STEPS_LIMIT))
+            })),
         }
     }
 }

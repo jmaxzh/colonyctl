@@ -238,7 +238,7 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `list_nodes` | none | `NodeView[]` |
 | `list_jobs` | `task?`, `state?`, `limit?` (default 20), `before?` | `JobList`; each `untrusted` text cut to 1 KiB (`untrusted.truncated`, `finalMessageTruncated`); `get_job` has it whole |
 | `get_job` | `job` | `JobView` |
-| `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?`, `kinds?`, `limit?` (default 20) | `StepList`; text fields cut to 4 KiB (`truncated`) |
+| `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
 | `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace`, `requires?`, `timeout_s?` | `DispatchResponse` |
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `timeout_s` (≤ 280) | `WaitResponse` |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |

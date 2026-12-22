@@ -236,7 +236,8 @@ async fn reads_map_onto_the_api() {
     let steps = steps.unwrap_or_else(|| panic!("no steps request"));
     assert_eq!(steps.query("tail"), Some("5"));
     assert_eq!(steps.query("kinds"), Some("message,error"));
-    assert_eq!(steps.query("limit"), Some("20"));
+    // A tail without a limit asks for the whole tail.
+    assert_eq!(steps.query("limit"), Some("5"));
     // The failed parse never reached the API.
     assert_eq!(
         requests

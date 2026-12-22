@@ -39,7 +39,7 @@
       }
     },
     "limit": {
-      "description": "At most this many (default 20).",
+      "description": "At most this many (default 20, or `tail` when it is given).",
       "type": [
         "integer",
         "null"
@@ -49,7 +49,7 @@
       "minimum": 0
     },
     "tail": {
-      "description": "Only the last this many steps (for example `tail: 5` for how the job ended).",
+      "description": "Only the last this many steps (for example `tail: 5` for how the job ended), at\nmost 1000.",
       "type": [
         "integer",
         "null"
