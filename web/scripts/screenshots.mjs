@@ -1,8 +1,11 @@
-// Design-review screenshots of the board, taken with the locally installed
-// Microsoft Edge (or Chrome) through playwright-core; nothing is downloaded.
+// Design-review screenshots of the board with demo data (mock mode, no hub needed),
+// taken with the locally installed Microsoft Edge (or Chrome) through playwright-core;
+// nothing is downloaded.
 //
-//   pnpm build && pnpm preview --port 4319 --strictPort
+//   pnpm build:mock && pnpm preview --outDir dist-mock --port 4319 --strictPort
 //   pnpm shots -- --base http://127.0.0.1:4319 --out ./screenshots
+//
+// wide-light.png is the image in docs/assets/board-design-mock.png.
 //
 // Options: --base <url>, --out <dir>, --channel msedge|chrome, --only <name,...>
 import { mkdir } from 'node:fs/promises';
@@ -51,7 +54,8 @@ try {
     const url = new URL(values.base);
     for (const [key, value] of Object.entries(shot.query)) url.searchParams.set(key, String(value));
     await page.goto(url.href, { waitUntil: 'networkidle' });
-    await page.waitForSelector('main');
+    // The demo data arrives through the mock event stream.
+    await page.waitForSelector('[data-task-id]');
     if (shot.query.job !== undefined) {
       await page.waitForSelector('.semi-sidesheet-inner');
       // Let the slide-in animation and the async Markdown render settle.
