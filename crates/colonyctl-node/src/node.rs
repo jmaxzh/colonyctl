@@ -4,12 +4,27 @@
 //! node program through these and nothing else.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use colonyctl_platform::DataDirLock;
+use colonyctl_platform::lock::NODE_LOCK_FILE_NAME;
 use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::ids::BootId;
 use colonyctl_protocol::node::auth::NodeToken;
-use colonyctl_runtimes::RuntimeRegistry;
+use colonyctl_runtimes::{Redactor, RuntimeRegistry, SecretSource};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use url::Url;
 
 use crate::NodeError;
+use crate::blob::BlobClient;
+use crate::connection::Connector;
+use crate::context::Context;
+use crate::db;
+use crate::executor::Executor;
+use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
+use crate::store::{OutboxLimits, Store};
+use crate::writer::EventQueue;
 
 /// What [`Node::start`] needs.
 ///
@@ -75,8 +90,74 @@ impl Node {
     /// It does not wait for the hub: an unreachable hub is not an error, the node keeps
     /// reconnecting. Tests that need the node online poll the hub (`GET /api/v1/nodes`).
     pub async fn start(options: NodeOptions) -> Result<NodeHandle, NodeError> {
-        let _ = options;
-        Err(NodeError::NotImplemented("Node::start"))
+        let NodeOptions {
+            data_dir,
+            hub_url,
+            token,
+            config,
+            runtimes,
+        } = options;
+        let url = Url::parse(&hub_url)
+            .map_err(|e| NodeError::InvalidOptions(format!("hub_url `{hub_url}`: {e}")))?;
+        if url.scheme() != "ws" {
+            return Err(NodeError::InvalidOptions(format!(
+                "hub_url `{hub_url}` must be a ws:// URL (TLS comes after v0.1)"
+            )));
+        }
+        config
+            .validate()
+            .map_err(|e| NodeError::InvalidOptions(e.to_string()))?;
+        if !data_dir.is_absolute() {
+            return Err(NodeError::InvalidOptions(format!(
+                "data_dir `{}` must be an absolute path",
+                data_dir.display()
+            )));
+        }
+
+        colonyctl_platform::create_private_dir(&data_dir)?;
+        let lock = DataDirLock::acquire(&data_dir, NODE_LOCK_FILE_NAME)?;
+        let conn = db::open(&data_dir.join(db::DB_FILE_NAME))?;
+        let boot_id = colonyctl_platform::boot_id().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the boot id cannot be read");
+            "unknown".to_owned()
+        });
+        let redactor = Redactor::default();
+        // Every value of the secrets file is masked, referenced or not.
+        match FileSecrets::load(&data_dir.join(SECRETS_FILE_NAME)) {
+            Ok(secrets) => {
+                for name in secrets.names() {
+                    if let Some(value) = secrets.secret(name) {
+                        redactor.add(&value);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "the secrets file cannot be read"),
+        }
+        let limits = OutboxLimits {
+            max_bytes: config.node.max_outbox_bytes,
+            min_free_disk: config.node.min_free_disk_bytes,
+            disk_path: Some(data_dir.clone()),
+        };
+        let store = Arc::new(Store::open(conn, BootId::new(boot_id), redactor, limits)?);
+        let (events, writer) = EventQueue::start(store.clone());
+        let blobs = BlobClient::new(&url);
+        let ctx = Arc::new(Context::new(
+            store, events, config, data_dir, runtimes, blobs,
+        ));
+        let executor = Executor::new(ctx.clone());
+        executor.recover().await;
+
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let connector = Connector::new(ctx.clone(), executor.clone(), url, token);
+        let connection = tokio::spawn(connector.run(shutdown_rx));
+        Ok(NodeHandle {
+            shutdown,
+            connection: Some(connection),
+            writer: Some(writer),
+            executor: Some(executor),
+            ctx: Some(ctx),
+            lock: Some(lock),
+        })
     }
 }
 
@@ -85,15 +166,51 @@ impl Node {
 /// `shutdown` to stop cleanly. The handle is `Send + Sync`.
 #[derive(Debug)]
 pub struct NodeHandle {
-    _private: (),
+    shutdown: watch::Sender<bool>,
+    connection: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+    executor: Option<Arc<Executor>>,
+    ctx: Option<Arc<Context>>,
+    lock: Option<DataDirLock>,
 }
 
 impl NodeHandle {
     /// Stops the node program: closes the hub connection, ends the process trees of
     /// running attempts (which are then reported like after a crash, on the next start),
     /// commits the outbox and releases the lock.
-    pub async fn shutdown(self) -> Result<(), NodeError> {
-        Err(NodeError::NotImplemented("NodeHandle::shutdown"))
+    pub async fn shutdown(mut self) -> Result<(), NodeError> {
+        self.shutdown.send_replace(true);
+        if let Some(connection) = self.connection.take() {
+            let _ = connection.await;
+        }
+        if let Some(executor) = self.executor.take() {
+            executor.shutdown();
+        }
+        if let Some(ctx) = self.ctx.take() {
+            ctx.events.flush().await;
+        }
+        // The writer ends once the last queue clone is gone (attempt tasks were aborted).
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+            let _ = writer.await;
+        }
+        self.lock.take();
+        Ok(())
+    }
+}
+
+impl Drop for NodeHandle {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+        if let Some(connection) = self.connection.take() {
+            connection.abort();
+        }
+        if let Some(executor) = self.executor.take() {
+            executor.shutdown();
+        }
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
     }
 }
 

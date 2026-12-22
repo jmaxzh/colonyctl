@@ -2,7 +2,7 @@
 //! until the hub acknowledges them, runs jobs at most once per attempt, archives the
 //! agent's raw output, and (from M1b) receives OpenTelemetry and collects transcripts.
 //!
-//! Status: M1a in progress. See docs/architecture.md §6 and §7.
+//! Status: M1a. See docs/architecture.md §6 and §7 and docs/protocol.md.
 //!
 //! # Entry points
 //!
@@ -12,11 +12,19 @@
 
 #![warn(missing_docs)]
 
+mod blob;
+mod connection;
+mod context;
 pub mod db;
 mod error;
+mod executor;
+mod info;
 pub mod layout;
 mod node;
+mod policy;
 pub mod secrets;
+mod store;
+mod writer;
 
 pub use error::NodeError;
 pub use node::{Node, NodeHandle, NodeOptions};
