@@ -76,8 +76,8 @@ node.shutdown().await?;
 2. Read `colonyctl.toml` from it and `node/node.toml` below it; a missing file means the defaults (the default node
    policy allows no runtime, so `up` suggests `colonyctl init`, which writes starting files).
 3. `Hub::start(HubOptions::new(data_dir, hub_config))`.
-4. `provision_node(LOCAL_NODE_NAME)` and write the token to `node/node-token` (`write_private_file`). This happens on
-   every start; the previous token is revoked.
+4. `provision_node(LOCAL_NODE_NAME)` and write the token to `node/node-token`, or to `[node] token_file` when set
+   (`write_private_file`), where `node run` reads it. This happens on every start; the previous token is revoked.
 5. `Node::start` with `node/`, `hub.node_url()`, the token, the node configuration and `default_registry`.
 6. Print `board_login_url()`; on Ctrl-C shut down the node, then the hub.
 

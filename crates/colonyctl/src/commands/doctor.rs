@@ -1,0 +1,395 @@
+//! `colonyctl doctor`: checks the data directory and its locks, the configuration, the
+//! interactive session, Codex (through the runtime's own detection), the ports and the
+//! API (architecture §11).
+
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::Path;
+
+use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
+use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
+use colonyctl_platform::{DataDirLock, PlatformError, interactive_session, is_private_file};
+use colonyctl_protocol::config::HubConfig;
+use colonyctl_runtimes::{CodexOptions, CodexRuntime, LoginState, Runtime};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::failure::Failure;
+use crate::home::Home;
+use crate::output::{Output, wire};
+
+/// The result of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Fine.
+    Ok,
+    /// Worth a look; colonyctl still works.
+    Warn,
+    /// Something colonyctl needs is broken.
+    Fail,
+}
+
+/// One check.
+#[derive(Debug, Clone, Serialize)]
+pub struct Check {
+    /// What was checked.
+    pub name: &'static str,
+    /// The result.
+    pub status: Status,
+    /// What was found.
+    pub detail: String,
+}
+
+fn check(name: &'static str, status: Status, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        status,
+        detail: detail.into(),
+    }
+}
+
+/// Whether a lock is held by another process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Yes,
+    No,
+    Unknown,
+}
+
+fn lock_state(dir: &Path, file: &str) -> Held {
+    if !dir.is_dir() {
+        return Held::No;
+    }
+    match DataDirLock::acquire(dir, file) {
+        Ok(lock) => {
+            drop(lock);
+            Held::No
+        }
+        Err(PlatformError::Locked { .. }) => Held::Yes,
+        Err(_) => Held::Unknown,
+    }
+}
+
+/// Runs every check, finding Codex the way the node does; exits with 1 when one failed.
+pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
+    let checks = run_checks(home, CodexOptions::new()).await;
+    let failed = checks.iter().any(|c| c.status == Status::Fail);
+    if out.json {
+        out.print_json(&json!({ "checks": checks }));
+    } else {
+        for c in &checks {
+            let mark = match c.status {
+                Status::Ok => "ok  ",
+                Status::Warn => "warn",
+                Status::Fail => "FAIL",
+            };
+            println!("{mark}  {:<15} {}", c.name, c.detail);
+        }
+    }
+    Ok(u8::from(failed))
+}
+
+/// The checks, with Codex detected by a Codex runtime with `codex`.
+pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
+    let mut checks = Vec::new();
+
+    // Data directory.
+    let source = if home.from_env {
+        "COLONYCTL_HOME"
+    } else {
+        "platform default"
+    };
+    if home.dir.is_dir() {
+        match is_private_file(&home.dir) {
+            Ok(true) => checks.push(check(
+                "data directory",
+                Status::Ok,
+                format!("{} ({source}), user-only", home.dir.display()),
+            )),
+            Ok(false) => checks.push(check(
+                "data directory",
+                Status::Warn,
+                format!(
+                    "{} ({source}) is accessible to other users; it holds the API token",
+                    home.dir.display()
+                ),
+            )),
+            Err(e) => checks.push(check(
+                "data directory",
+                Status::Warn,
+                format!(
+                    "{} ({source}): cannot check access: {e}",
+                    home.dir.display()
+                ),
+            )),
+        }
+    } else {
+        checks.push(check(
+            "data directory",
+            Status::Warn,
+            format!(
+                "{} ({source}) does not exist yet; `colonyctl init` or `colonyctl up` creates it",
+                home.dir.display()
+            ),
+        ));
+    }
+
+    // Locks.
+    let hub_running = lock_state(&home.dir, HUB_LOCK_FILE_NAME);
+    checks.push(match hub_running {
+        Held::Yes => check(
+            "hub lock",
+            Status::Ok,
+            "held: a hub is running on this directory",
+        ),
+        Held::No => check(
+            "hub lock",
+            Status::Ok,
+            "free: no hub is running on this directory",
+        ),
+        Held::Unknown => check("hub lock", Status::Warn, "cannot be checked"),
+    });
+    checks.push(match lock_state(&home.node_dir(), NODE_LOCK_FILE_NAME) {
+        Held::Yes => check("node lock", Status::Ok, "held: the node program is running"),
+        Held::No => check("node lock", Status::Ok, "free: no node program is running"),
+        Held::Unknown => check("node lock", Status::Warn, "cannot be checked"),
+    });
+
+    // Configuration.
+    let hub_config = match home.read_hub_config() {
+        Ok(Some(config)) => {
+            let names: Vec<&str> = config.agents.keys().map(|a| a.as_str()).collect();
+            checks.push(check(
+                "colonyctl.toml",
+                if names.is_empty() {
+                    Status::Warn
+                } else {
+                    Status::Ok
+                },
+                format!(
+                    "agents: {}",
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+            ));
+            config
+        }
+        Ok(None) => {
+            checks.push(check(
+                "colonyctl.toml",
+                Status::Warn,
+                "missing: defaults, no agents (`colonyctl init` writes one)",
+            ));
+            HubConfig::default()
+        }
+        Err(e) => {
+            checks.push(check("colonyctl.toml", Status::Fail, format!("{e:#}")));
+            HubConfig::default()
+        }
+    };
+    match home.read_node_config() {
+        Ok(Some(config)) => {
+            let runtimes: Vec<String> = config
+                .policy
+                .allowed_runtimes
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let usable = !runtimes.is_empty() && !config.policy.workspace_roots.is_empty();
+            checks.push(check(
+                "node.toml",
+                if usable { Status::Ok } else { Status::Warn },
+                format!(
+                    "runtimes: {}; workspace roots: {}; max permissions: {}",
+                    if runtimes.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        runtimes.join(", ")
+                    },
+                    config.policy.workspace_roots.len(),
+                    wire(&config.policy.max_permissions)
+                ),
+            ));
+        }
+        Ok(None) => checks.push(check(
+            "node.toml",
+            Status::Warn,
+            "missing: the local node allows no runtime (`colonyctl init` writes one)",
+        )),
+        Err(e) => checks.push(check("node.toml", Status::Fail, format!("{e:#}"))),
+    }
+
+    // Interactive session.
+    checks.push(match interactive_session() {
+        Some(true) => check("session", Status::Ok, "interactive"),
+        Some(false) => check(
+            "session",
+            Status::Fail,
+            "not interactive (Windows session 0): Codex's sandboxed commands time out; \
+             run colonyctl in the desktop session",
+        ),
+        None => check("session", Status::Warn, "cannot be checked"),
+    });
+
+    // Codex, found the way the node finds it.
+    let info = CodexRuntime::new(codex).detect().await;
+    if info.installed {
+        let login = match info.login {
+            LoginState::LoggedIn => "logged in",
+            LoginState::LoggedOut => "not logged in",
+            _ => "login unknown",
+        };
+        checks.push(check(
+            "codex",
+            if matches!(info.login, LoginState::LoggedOut) {
+                Status::Warn
+            } else {
+                Status::Ok
+            },
+            format!(
+                "{} at {} ({login})",
+                info.version.as_deref().unwrap_or("unknown version"),
+                info.executable
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "?".to_owned())
+            ),
+        ));
+    } else {
+        checks.push(check("codex", Status::Warn, "not found"));
+    }
+    for warning in &info.warnings {
+        checks.push(check("codex", Status::Warn, warning.clone()));
+    }
+
+    // Ports.
+    for (name, port) in [
+        ("api port", hub_config.hub.api_port),
+        ("node port", hub_config.hub.node_port),
+    ] {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        checks.push(match TcpListener::bind(addr) {
+            Ok(listener) => {
+                drop(listener);
+                check(name, Status::Ok, format!("{addr} is free"))
+            }
+            Err(_) if hub_running == Held::Yes => check(
+                name,
+                Status::Ok,
+                format!("{addr} is in use (by the running hub)"),
+            ),
+            Err(e) => check(
+                name,
+                Status::Fail,
+                format!("{addr} cannot be used ({e}); another program holds it"),
+            ),
+        });
+    }
+
+    // API.
+    checks.push(match home.api_client() {
+        Err(failure) if hub_running != Held::Yes => {
+            check("api", Status::Warn, failure.error.message)
+        }
+        Err(failure) => check("api", Status::Fail, failure.to_string()),
+        Ok(client) => match client.health().await {
+            Err(_) if hub_running != Held::Yes => check(
+                "api",
+                Status::Warn,
+                format!("not reachable at {} (no hub running)", client.base_url()),
+            ),
+            Err(failure) => check("api", Status::Fail, failure.to_string()),
+            Ok(()) => match client.get(&["api", "v1", "agents"], &[]).await {
+                Ok(_) => check(
+                    "api",
+                    Status::Ok,
+                    format!("{} answers and accepts the token", client.base_url()),
+                ),
+                Err(failure) => check(
+                    "api",
+                    Status::Fail,
+                    format!("{} answers but: {failure}", client.base_url()),
+                ),
+            },
+        },
+    });
+
+    checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn checks_without_a_hub() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = Home {
+            dir: dir.path().join("h"),
+            from_env: true,
+        };
+        std::fs::create_dir_all(&home.dir).unwrap_or_else(|e| panic!("{e}"));
+        // Ports nothing listens on, so the result does not depend on this machine.
+        let free = || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let (api_port, node_port) = (free(), free());
+        std::fs::write(
+            home.hub_config_path(),
+            format!("[hub]\napi_port = {api_port}\nnode_port = {node_port}\n"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // A Codex executable that does not exist: no real Codex runs in tests.
+        let codex = CodexOptions::new().with_executable(dir.path().join("no-codex"));
+        let checks = run_checks(&home, codex).await;
+        let status = |name: &str| {
+            checks
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.status)
+                .unwrap_or_else(|| panic!("no check {name}: {checks:?}"))
+        };
+        assert_eq!(status("hub lock"), Status::Ok);
+        assert_eq!(status("node lock"), Status::Ok);
+        assert_eq!(status("colonyctl.toml"), Status::Warn); // no agents
+        assert_eq!(status("node.toml"), Status::Warn); // missing
+        assert_eq!(status("api port"), Status::Ok);
+        assert_eq!(status("node port"), Status::Ok);
+        assert_eq!(status("codex"), Status::Warn);
+        // No hub runs here: unreachable is expected, not a failure.
+        assert_eq!(status("api"), Status::Warn);
+        assert!(
+            checks
+                .iter()
+                .all(|c| c.status != Status::Fail || c.name == "session")
+        );
+
+        // A port held by another program fails.
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap_or_else(|e| panic!("{e}"));
+        let port = held
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            home.hub_config_path(),
+            format!("[hub]\napi_port = {port}\nnode_port = {node_port}\n"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let checks = run_checks(
+            &home,
+            CodexOptions::new().with_executable(dir.path().join("x")),
+        )
+        .await;
+        let api_port = checks
+            .iter()
+            .find(|c| c.name == "api port")
+            .map(|c| c.status);
+        assert_eq!(api_port, Some(Status::Fail));
+    }
+}
