@@ -154,6 +154,39 @@ impl CodexRuntime {
     }
 
     /// The arguments of a short-lived app-server for `detect` and `quota`.
+    /// The user's configuration as this job's Codex will see it: `config/read` from the
+    /// job's working directory returns every layer Codex loads (user, system, managed,
+    /// the trusted project's `.codex/` directories between the working directory and the
+    /// project root) merged. A Codex without `config/read` falls back to the two files
+    /// colonyctl can name itself; the isolation check after start stays the backstop.
+    async fn user_config(
+        &self,
+        program: &Path,
+        job: &JobSpec,
+    ) -> Result<args::UserConfig, RuntimeError> {
+        let cwd = colonyctl_platform::paths::plain(&job.working_dir);
+        let answer = session::app_server_call(
+            program,
+            self.options.codex_home.as_deref(),
+            Self::probe_args(),
+            "config/read",
+            json!({ "cwd": cwd, "includeLayers": false }),
+        )
+        .await;
+        match answer {
+            Ok(answer) if answer["config"].is_object() => {
+                Ok(args::UserConfig::from_effective(&answer["config"]))
+            }
+            _ => {
+                let mut files = vec![job.working_dir.join(".codex").join(args::CONFIG_FILE_NAME)];
+                if let Some(home) = self.codex_home() {
+                    files.insert(0, home.join(args::CONFIG_FILE_NAME));
+                }
+                args::UserConfig::read(&files)
+            }
+        }
+    }
+
     fn probe_args() -> Vec<String> {
         let mut args = args::isolation_args();
         args.push(args::APP_SERVER.to_owned());
@@ -254,11 +287,7 @@ impl Runtime for CodexRuntime {
 
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
         let program = self.program().await?;
-        let mut config_files = vec![job.working_dir.join(".codex").join(args::CONFIG_FILE_NAME)];
-        if let Some(home) = self.codex_home() {
-            config_files.insert(0, home.join(args::CONFIG_FILE_NAME));
-        }
-        let user = args::UserConfig::read(&config_files)?;
+        let user = self.user_config(&program, job).await?;
         for skill in &job.definition().skills {
             let found = dir
                 .skill_dir(&skill.name)

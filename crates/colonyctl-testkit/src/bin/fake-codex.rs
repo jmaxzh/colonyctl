@@ -147,6 +147,7 @@ fn app_server(args: &[String]) -> ExitCode {
     let mut fake = Fake {
         scenario,
         home,
+        untrusted_project: settings["untrustedProject"] == Value::Bool(true),
         log,
         overrides,
         input: spawn_reader(),
@@ -159,11 +160,48 @@ fn app_server(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    // `"grandchild": true` in fake-codex.json leaves a grandchild in any scenario.
-    if scenario == Scenario::IgnoreStdin || settings["grandchild"] == Value::Bool(true) {
+    // Like Codex, switching off a server no configuration layer defines leaves an
+    // entry without a transport, which fails to load.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let effective = fake.effective_config(&cwd);
+    let defined = effective.get("mcp_servers").and_then(|v| v.as_table());
+    for (key, _) in &fake.overrides {
+        let parts: Vec<&str> = key.split('.').collect();
+        if parts.len() == 3
+            && parts[0] == "mcp_servers"
+            && parts[2] == "enabled"
+            && !defined.is_some_and(|d| d.contains_key(parts[1]))
+            && !fake.overrides.iter().any(|(k, _)| {
+                k.starts_with(&format!("mcp_servers.{}.", parts[1])) && !k.ends_with(".enabled")
+            })
+        {
+            eprintln!(
+                "Error loading config.toml: invalid transport in `mcp_servers.{}`",
+                parts[1]
+            );
+            return ExitCode::from(1);
+        }
+    }
+    // `"grandchild": true` in fake-codex.json leaves a grandchild in any scenario; only
+    // a job's Codex gets one, not the short-lived app-servers colonyctl asks questions.
+    let in_job = std::env::var_os("COLONYCTL_JOB_ID").is_some();
+    if in_job && (scenario == Scenario::IgnoreStdin || settings["grandchild"] == Value::Bool(true))
+    {
         fake.spawn_grandchild();
     }
     fake.serve()
+}
+
+/// Merges `layer` into `base`: tables merge, anything else is replaced.
+fn merge(base: &mut toml::Table, layer: toml::Table) {
+    for (key, value) in layer {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(layer)) => merge(base, layer),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
 }
 
 /// The `-c key=value` overrides, in order. Refuses keys with quotes like Codex, which
@@ -225,6 +263,9 @@ enum Next {
 struct Fake {
     scenario: Scenario,
     home: PathBuf,
+    /// Whether project `.codex/` layers are left out, like Codex does for a project it
+    /// does not trust (`"untrustedProject": true` in fake-codex.json).
+    untrusted_project: bool,
     log: PathBuf,
     overrides: Vec<(String, String)>,
     input: Receiver<Option<String>>,
@@ -366,6 +407,16 @@ impl Fake {
             "skills/extraRoots/set" => self.respond(&id, json!({})),
             "thread/start" => self.thread_start(&id, params),
             "mcpServerStatus/list" => self.mcp_status(&id),
+            "config/read" => {
+                let cwd = params["cwd"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let config = serde_json::to_value(self.effective_config(&cwd))
+                    .unwrap_or(Value::Null);
+                self.respond(&id, json!({ "config": config, "origins": {} }));
+            }
             "turn/start" => return self.turn_start(&id, params),
             "turn/interrupt" => self.respond(&id, json!({})),
             "account/read" => self.respond(
@@ -479,13 +530,47 @@ impl Fake {
 
     /// The MCP servers Codex would start: those of the overrides and of
     /// `CODEX_HOME/config.toml`, minus those switched off.
+    /// The configuration Codex would use from `cwd`: `CODEX_HOME/config.toml`, then the
+    /// `.codex/config.toml` of every directory from the project root (the nearest
+    /// ancestor with `.git`, else `cwd` itself) down to `cwd`, unless the project is
+    /// untrusted; later layers win.
+    fn effective_config(&self, cwd: &Path) -> toml::Table {
+        let mut layers = vec![self.home.join("config.toml")];
+        if !self.untrusted_project {
+            let root = cwd
+                .ancestors()
+                .find(|dir| dir.join(".git").exists())
+                .unwrap_or(cwd);
+            let mut dirs: Vec<&Path> = cwd.ancestors().take_while(|d| *d != root).collect();
+            dirs.push(root);
+            dirs.reverse();
+            layers.extend(dirs.iter().map(|d| d.join(".codex").join("config.toml")));
+        }
+        let mut merged = toml::Table::new();
+        for layer in layers {
+            if let Ok(text) = std::fs::read_to_string(&layer)
+                && let Ok(table) = text.parse::<toml::Table>()
+            {
+                merge(&mut merged, table);
+            }
+        }
+        merged
+    }
+
     fn mcp_status(&self, id: &Value) {
         let mut servers = BTreeSet::new();
-        if let Ok(text) = std::fs::read_to_string(self.home.join("config.toml"))
-            && let Ok(table) = text.parse::<toml::Table>()
-            && let Some(configured) = table.get("mcp_servers").and_then(|v| v.as_table())
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if let Some(configured) = self
+            .effective_config(&cwd)
+            .get("mcp_servers")
+            .and_then(|v| v.as_table())
         {
-            servers.extend(configured.keys().cloned());
+            servers.extend(
+                configured
+                    .iter()
+                    .filter(|(_, v)| v.get("enabled").and_then(toml::Value::as_bool) != Some(false))
+                    .map(|(name, _)| name.clone()),
+            );
         }
         let mut disabled = BTreeSet::new();
         for (key, value) in &self.overrides {

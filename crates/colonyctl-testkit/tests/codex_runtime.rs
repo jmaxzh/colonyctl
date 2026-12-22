@@ -144,13 +144,21 @@ impl Attempt {
     /// What fake-codex logged: its start entry, then every message it received.
     fn log(&self) -> TestResult<(Value, Vec<Value>)> {
         let text = std::fs::read_to_string(self.codex_home().join(FAKE_CODEX_LOG_FILE_NAME))?;
-        let mut lines = text
+        let lines = text
             .lines()
             .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter();
-        let start = lines.next().ok_or("empty log")?;
-        Ok((start, lines.map(|l| l["recv"].clone()).collect()))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The job's Codex is the last one started (short-lived app-servers answer
+        // `config/read` before it).
+        let at = lines
+            .iter()
+            .rposition(|l| l["argv"].is_array())
+            .ok_or("empty log")?;
+        let start = lines[at].clone();
+        Ok((
+            start,
+            lines[at + 1..].iter().map(|l| l["recv"].clone()).collect(),
+        ))
     }
 }
 
@@ -226,7 +234,15 @@ async fn detect_and_quota_use_short_lived_app_servers() -> TestResult {
     assert_eq!(quota.highest_used_percent(), Some(42.0));
     assert!(!quota.is_exhausted());
 
-    let (_, received) = attempt.log()?;
+    // Each question is a short-lived app-server of its own.
+    let text = std::fs::read_to_string(attempt.codex_home().join(FAKE_CODEX_LOG_FILE_NAME))?;
+    let received = text
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|l| l["recv"].clone())
+        .collect::<Vec<_>>();
     let methods = methods(&received);
     assert!(methods.contains(&"account/read"));
     assert!(methods.contains(&"account/rateLimits/read"));
@@ -642,6 +658,71 @@ async fn the_users_sandbox_settings_do_not_widen_a_job() -> TestResult {
         plan.args
             .iter()
             .any(|a| a == "sandbox_workspace_write.network_access=false")
+    );
+    session.send("Go.").await?;
+    events_until(&mut events, turn_ended).await?;
+    session.dispose(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
+/// MCP servers are switched off as Codex's effective configuration has them: also those
+/// of a project layer above the working directory (up to the repository root).
+#[tokio::test]
+async fn servers_of_a_parent_project_layer_are_switched_off() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let mut attempt = Attempt::new("success", definition)?;
+    let repo = attempt.dir.path().join("work").join("repo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(repo.join(".git"))?;
+    std::fs::create_dir_all(repo.join(".codex"))?;
+    std::fs::create_dir_all(&sub)?;
+    std::fs::write(
+        repo.join(".codex").join("config.toml"),
+        "[mcp_servers.repo_tool]\ncommand = \"repo-tool\"\n",
+    )?;
+    attempt.spec.working_dir = sub;
+    let (mut session, mut events, plan) = attempt.start().await?;
+    assert!(
+        plan.args
+            .iter()
+            .any(|a| a == "mcp_servers.repo_tool.enabled=false"),
+        "{:?}",
+        plan.args
+    );
+    session.send("Go.").await?;
+    events_until(&mut events, turn_ended).await?;
+    session.dispose(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
+/// A project layer Codex does not load (an untrusted project) gets no switches: switching
+/// off a server Codex does not know would stop it from starting.
+#[tokio::test]
+async fn servers_of_a_layer_codex_does_not_load_are_left_alone() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let attempt = Attempt::new("success", definition)?;
+    std::fs::write(
+        attempt.codex_home().join("fake-codex.json"),
+        json!({"scenario": "success", "untrustedProject": true}).to_string(),
+    )?;
+    let work = attempt.dir.path().join("work");
+    std::fs::create_dir_all(work.join(".codex"))?;
+    std::fs::write(
+        work.join(".codex").join("config.toml"),
+        "[mcp_servers.proj_tool]\ncommand = \"proj-tool\"\n",
+    )?;
+    let (mut session, mut events, plan) = attempt.start().await?;
+    assert!(
+        !plan.args.iter().any(|a| a.contains("proj_tool")),
+        "{:?}",
+        plan.args
+    );
+    assert!(
+        plan.args
+            .iter()
+            .any(|a| a == "mcp_servers.node_repl.enabled=false")
     );
     session.send("Go.").await?;
     events_until(&mut events, turn_ended).await?;

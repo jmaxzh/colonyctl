@@ -8,9 +8,12 @@
 //!   `env_vars`, together with `COLONYCTL_JOB_ID` and the attempt marker. URL servers get
 //!   headers that hold secrets through `env_http_headers`.
 //! - `shell_environment_policy.exclude` keeps those variables out of the agent's commands.
-//! - Every MCP server configured for the user's Codex that is not part of the job gets
-//!   `enabled=false`. Keys are written bare: Codex splits `-c` keys at dots and does not
-//!   unquote them, so a quoted name would create a new, invalid entry.
+//! - Every enabled MCP server of Codex's effective configuration (`config/read` from the
+//!   job's working directory: the user's, system, managed and trusted project layers)
+//!   that is not part of the job gets `enabled=false`; a server no loaded layer defines
+//!   gets nothing, since switching it off would create an entry without a transport,
+//!   which stops Codex from starting. Keys are written bare: Codex splits `-c` keys at
+//!   dots and does not unquote them, so a quoted name would create a new, invalid entry.
 //! - ChatGPT apps, plugins and computer use are switched off, and so are analytics and the
 //!   telemetry exporters (job telemetry is redirected from M1b on).
 
@@ -146,8 +149,35 @@ pub(crate) struct UserConfig {
 }
 
 impl UserConfig {
+    /// What Codex's effective configuration (`config/read`'s `config`, every layer
+    /// merged as Codex sees it from the job's working directory) says: the MCP servers
+    /// that are enabled, and the shell environment policy.
+    pub(crate) fn from_effective(config: &Value) -> Self {
+        let mut user = Self::default();
+        if let Some(servers) = config.get("mcp_servers").and_then(Value::as_object) {
+            user.mcp_servers.extend(
+                servers
+                    .iter()
+                    .filter(|(_, server)| server.get("enabled") != Some(&Value::Bool(false)))
+                    .map(|(name, _)| name.clone()),
+            );
+        }
+        if let Some(policy) = config
+            .get("shell_environment_policy")
+            .and_then(Value::as_object)
+        {
+            if let Some(exclude) = policy.get("exclude").and_then(Value::as_array) {
+                user.shell_exclude
+                    .extend(exclude.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            user.shell_filters = policy.get("filters").is_some_and(|f| !f.is_null());
+        }
+        user
+    }
+
     /// Reads the configuration files that exist among `paths` (`CODEX_HOME/config.toml`
     /// and the working directory's `.codex/config.toml`). A missing file is no error.
+    /// Only for a Codex without `config/read`: it misses Codex's other layers.
     pub(crate) fn read(paths: &[PathBuf]) -> Result<Self, RuntimeError> {
         let mut config = Self::default();
         for path in paths {
