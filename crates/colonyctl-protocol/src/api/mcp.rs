@@ -147,8 +147,9 @@ pub struct DispatchJobParams {
     /// A short title for the board.
     #[serde(default)]
     pub title: Option<String>,
-    /// The task to join; defaults to the calling session when it can be identified.
-    /// Pass it explicitly when it cannot.
+    /// The task to join; defaults to the calling session when it can be identified. A
+    /// result whose task ends in `:job-<id>` means the session was not identified: pass
+    /// that task explicitly in later dispatches to keep the jobs together.
     #[serde(default)]
     pub task: Option<TaskId>,
     /// A title for the task if this call creates it.

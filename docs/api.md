@@ -219,6 +219,8 @@ session is unknown, the hub creates a new task for the job (`<kind>:job-<job id>
 | MCP otherwise | `other` | `null` | `null` |
 
 Whether a Claude Code MCP server process sees the session id is checked in M1a; without it, orchestrators pass `task`.
+A dispatch result whose task ends in `:job-<id>` shows that no session was identified; the `dispatch_job` description
+tells orchestrators to pass that task in later dispatches.
 The API trusts the dispatcher identity its token holder sends; counts per dispatcher are therefore no limit, and the
 global `[hub] max_unfinished_jobs` is what bounds a dispatcher that invents task names.
 

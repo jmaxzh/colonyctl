@@ -34,7 +34,7 @@
       }
     },
     "task": {
-      "description": "The task to join; defaults to the calling session when it can be identified.\nPass it explicitly when it cannot.",
+      "description": "The task to join; defaults to the calling session when it can be identified. A\nresult whose task ends in `:job-<id>` means the session was not identified: pass\nthat task explicitly in later dispatches to keep the jobs together.",
       "anyOf": [
         {
           "$ref": "#/$defs/TaskId"
