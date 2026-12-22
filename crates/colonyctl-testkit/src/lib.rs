@@ -266,8 +266,9 @@ impl TestCluster {
         Ok(Api::new(self.hub()?.api_url(), self.api_token()?))
     }
 
-    /// Stops the hub (cleanly when `graceful`, otherwise by dropping it, which aborts its
-    /// tasks like a crash) and starts it again on the same data directory. The node
+    /// Stops the hub (cleanly when `graceful`, otherwise like a killed process: node
+    /// connections end without `hub_shutting_down` and nothing about them is recorded,
+    /// [`HubHandle::crash`]) and starts it again on the same data directory. The node
     /// keeps running and reconnects through the proxy.
     pub async fn restart_hub(&mut self, graceful: bool) -> TestResult {
         self.stop_hub(graceful).await?;
@@ -281,7 +282,7 @@ impl TestCluster {
             if graceful {
                 hub.shutdown().await?;
             } else {
-                drop(hub);
+                hub.crash();
             }
         }
         self.proxy.drop_connections();

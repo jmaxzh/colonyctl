@@ -64,7 +64,8 @@ async fn hub_restarts_and_a_dropped_connection_lose_and_repeat_nothing() -> Test
         .await?;
     let mut steps = steps_beyond(&cluster, job, 2).await?;
 
-    // The hub crashes and comes back on the same data directory.
+    // The hub crashes (in-process: `HubHandle::crash`) and comes back on the same data
+    // directory.
     cluster.restart_hub(false).await?;
     cluster.node_online().await?;
     steps = steps_beyond(&cluster, job, steps).await?;

@@ -649,6 +649,34 @@ async fn oversized_counters_are_refused_and_dispatch_goes_on() -> TestResult {
     hub.shutdown().await
 }
 
+/// A crashed hub (the tests' stand-in for a killed process) ends node connections
+/// without `hub_shutting_down` and records nothing about them; a graceful shutdown says
+/// goodbye.
+#[tokio::test]
+async fn a_crashed_hub_ends_connections_without_a_goodbye() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let db = hub.data_dir().join("colonyctl.db");
+    let TestHub {
+        hub: handle, dir, ..
+    } = hub;
+    handle.crash();
+    if let Ok(frame) = node.command().await {
+        return Err(format!("the crashed hub sent {frame:?}").into());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let online: Option<i64> = conn.query_row(
+        "SELECT online_since_ms FROM nodes WHERE name = 'win-laptop'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(online.is_some(), "a killed hub records no disconnection");
+    drop(conn);
+    drop(dir);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_restored_hub_notices_from_authenticate_values() -> TestResult {
     let hub = TestHub::start().await?;

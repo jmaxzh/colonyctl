@@ -216,6 +216,8 @@ pub(crate) struct Core {
     /// Board session cookies and their expiry (hub clock).
     pub sessions: Mutex<HashMap<String, i64>>,
     shutdown: watch::Sender<bool>,
+    /// Turns `true` when the hub is ended like a killed process (tests).
+    crashed: watch::Sender<bool>,
     /// Handshakes started in the current second: `(second, count)`.
     pub handshakes: Mutex<(i64, u32)>,
     /// Connections that have not authenticated yet.
@@ -254,6 +256,7 @@ impl Core {
         let (changes, _) = broadcast::channel(1024);
         let (finished, _) = watch::channel(0);
         let (shutdown, _) = watch::channel(false);
+        let (crashed, _) = watch::channel(false);
         Self {
             data_dir: parts.data_dir,
             config: parts.config,
@@ -273,6 +276,7 @@ impl Core {
             logins: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             shutdown,
+            crashed,
             handshakes: Mutex::new((0, 0)),
             unauthenticated: AtomicUsize::new(0),
             blob_locks: Mutex::new(HashMap::new()),
@@ -368,6 +372,17 @@ impl Core {
     /// A new connection id.
     pub(crate) fn next_conn_id(&self) -> u64 {
         self.next_conn.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Ends the hub like a killed process: node connections end at once, without
+    /// `rejected` and without recording anything (tests, `HubHandle::crash`).
+    pub(crate) fn crash(&self) {
+        self.crashed.send_replace(true);
+    }
+
+    /// A receiver that turns `true` when the hub is crashed.
+    pub(crate) fn crashed_rx(&self) -> watch::Receiver<bool> {
+        self.crashed.subscribe()
     }
 
     /// Signals shutdown to every task.

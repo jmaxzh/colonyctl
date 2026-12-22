@@ -176,11 +176,30 @@ impl HubHandle {
     }
 }
 
+impl HubHandle {
+    /// Ends the hub like a killed process, for tests of crash recovery: node
+    /// connections end without `rejected hub_shutting_down` and without the
+    /// disconnection being recorded, background tasks are aborted where they are, and the
+    /// data directory lock is released. (A transaction in progress still completes: it
+    /// runs synchronously.)
+    #[doc(hidden)]
+    pub fn crash(mut self) {
+        self.core.crash();
+        for task in std::mem::take(&mut self.tasks) {
+            task.abort();
+        }
+        self.lock.take();
+    }
+}
+
 /// How long [`HubHandle::shutdown`] waits for each background task.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Drop for HubHandle {
     fn drop(&mut self) {
+        if *self.core.crashed_rx().borrow() {
+            return;
+        }
         self.core.begin_shutdown();
         for task in &self.tasks {
             task.abort();

@@ -132,7 +132,16 @@ async fn ws_handler(
     };
     ws.max_message_size(limits::MAX_FRAME_BYTES)
         .max_frame_size(limits::MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| connection(core, socket, guard))
+        .on_upgrade(move |socket| async move {
+            // A crashed hub (tests) ends the connection where it is: nothing more is sent,
+            // written or recorded, as when the process is killed.
+            let mut crashed = core.crashed_rx();
+            tokio::select! {
+                biased;
+                _ = crashed.wait_for(|crashed| *crashed) => {}
+                () = connection(Arc::clone(&core), socket, guard) => {}
+            }
+        })
 }
 
 /// What the connection task knows after authentication.
