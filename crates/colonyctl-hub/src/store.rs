@@ -1,0 +1,456 @@
+//! Rows and state transitions shared by the API, the scheduler and the node protocol.
+//! Every function here runs inside a transaction and records what changed in
+//! [`Effects`].
+
+use colonyctl_protocol::domain::{
+    AgentDefSnapshot, JobState, Outcome, Requirements, ResolvedAgentDef, Verdict, WorkspaceSpec,
+};
+use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
+use colonyctl_protocol::node::blob::BlobRef;
+use colonyctl_protocol::node::{HubFrame, StartJob, StopJob, StopReason};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::agents::BUNDLE_MEDIA_TYPE;
+use crate::core::{Effects, Fail};
+use crate::util::{enum_str, i64_of, parse_enum, u32_of, u64_of};
+
+/// Attempt phases in which an attempt holds its node (`attempts.phase`).
+pub(crate) const LIVE_PHASES: &str = "('assigned', 'launching', 'running', 'stopping')";
+
+/// The parts of a job the hub's logic needs.
+#[derive(Debug, Clone)]
+pub(crate) struct JobCore {
+    pub id: u64,
+    pub task: String,
+    pub agent: String,
+    pub agent_def: String,
+    pub inline: bool,
+    pub runtime: String,
+    pub prompt: String,
+    pub workspace_json: String,
+    pub requires_json: String,
+    pub timeout_s: Option<u64>,
+    pub state: JobState,
+    pub attempts: u32,
+}
+
+impl JobCore {
+    const COLUMNS: &'static str = "id, task, agent, agent_def, inline_definition, runtime, prompt, \
+        workspace_json, requires_json, timeout_s, state, attempts";
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let state: String = row.get(10)?;
+        Ok(Self {
+            id: u64_of(row.get(0)?),
+            task: row.get(1)?,
+            agent: row.get(2)?,
+            agent_def: row.get(3)?,
+            inline: row.get::<_, i64>(4)? != 0,
+            runtime: row.get(5)?,
+            prompt: row.get(6)?,
+            workspace_json: row.get(7)?,
+            requires_json: row.get(8)?,
+            timeout_s: row.get::<_, Option<i64>>(9)?.map(u64_of),
+            state: parse_enum(&state).unwrap_or(JobState::Queued),
+            attempts: u32_of(row.get(11)?),
+        })
+    }
+
+    /// The merged requirements.
+    pub(crate) fn requires(&self) -> Requirements {
+        serde_json::from_str(&self.requires_json).unwrap_or_default()
+    }
+
+    /// The workspace.
+    pub(crate) fn workspace(&self) -> Option<WorkspaceSpec> {
+        serde_json::from_str(&self.workspace_json).ok()
+    }
+}
+
+/// Loads a job.
+pub(crate) fn job(conn: &Connection, id: u64) -> Result<Option<JobCore>, Fail> {
+    let sql = format!("SELECT {} FROM jobs WHERE id = ?1", JobCore::COLUMNS);
+    Ok(conn
+        .query_row(&sql, [i64_of(id)], JobCore::from_row)
+        .optional()?)
+}
+
+/// Loads the queued jobs in dispatch order.
+pub(crate) fn queued_jobs(conn: &Connection) -> Result<Vec<JobCore>, Fail> {
+    let sql = format!(
+        "SELECT {} FROM jobs WHERE state = 'queued' ORDER BY id",
+        JobCore::COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], JobCore::from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The parts of an attempt the hub's logic needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttemptCore {
+    pub job: u64,
+    pub attempt: u32,
+    pub node: String,
+    pub lease_epoch: u64,
+    pub phase: String,
+    pub accepted: bool,
+    pub stop_requested: bool,
+    pub outcome: Option<String>,
+}
+
+impl AttemptCore {
+    const COLUMNS: &'static str =
+        "job, attempt, node, lease_epoch, phase, accepted_at_ms, stop_requested, outcome";
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            job: u64_of(row.get(0)?),
+            attempt: u32_of(row.get(1)?),
+            node: row.get(2)?,
+            lease_epoch: u64_of(row.get(3)?),
+            phase: row.get(4)?,
+            accepted: row.get::<_, Option<i64>>(5)?.is_some(),
+            stop_requested: row.get::<_, i64>(6)? != 0,
+            outcome: row.get(7)?,
+        })
+    }
+
+    /// Whether the attempt still holds its node.
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "assigned" | "launching" | "running" | "stopping"
+        )
+    }
+}
+
+/// The attempt a node runs under `epoch`.
+pub(crate) fn attempt_by_epoch(
+    conn: &Connection,
+    node: &str,
+    epoch: u64,
+) -> Result<Option<AttemptCore>, Fail> {
+    let sql = format!(
+        "SELECT {} FROM attempts WHERE node = ?1 AND lease_epoch = ?2",
+        AttemptCore::COLUMNS
+    );
+    Ok(conn
+        .query_row(&sql, params![node, i64_of(epoch)], AttemptCore::from_row)
+        .optional()?)
+}
+
+/// An attempt by job and number.
+pub(crate) fn attempt(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+) -> Result<Option<AttemptCore>, Fail> {
+    let sql = format!(
+        "SELECT {} FROM attempts WHERE job = ?1 AND attempt = ?2",
+        AttemptCore::COLUMNS
+    );
+    Ok(conn
+        .query_row(&sql, params![i64_of(job), attempt], AttemptCore::from_row)
+        .optional()?)
+}
+
+/// The live attempts on a node.
+pub(crate) fn live_attempts(conn: &Connection, node: &str) -> Result<Vec<AttemptCore>, Fail> {
+    let sql = format!(
+        "SELECT {} FROM attempts WHERE node = ?1 AND phase IN {LIVE_PHASES} ORDER BY lease_epoch",
+        AttemptCore::COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([node], AttemptCore::from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The live attempts of a job.
+pub(crate) fn live_attempts_of_job(conn: &Connection, job: u64) -> Result<Vec<AttemptCore>, Fail> {
+    let sql = format!(
+        "SELECT {} FROM attempts WHERE job = ?1 AND phase IN {LIVE_PHASES}",
+        AttemptCore::COLUMNS
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([i64_of(job)], AttemptCore::from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Appends to the hub's event log.
+pub(crate) fn log_event(
+    conn: &Connection,
+    entity: &str,
+    id: &str,
+    kind: &str,
+    data: Option<serde_json::Value>,
+    now: i64,
+) -> Result<(), Fail> {
+    conn.execute(
+        "INSERT INTO events (at_ms, entity, entity_id, kind, data_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![now, entity, id, kind, data.map(|d| d.to_string())],
+    )?;
+    Ok(())
+}
+
+/// Records activity on a task (board ordering).
+pub(crate) fn touch_task(conn: &Connection, task: &str, now: i64) -> Result<(), Fail> {
+    conn.execute(
+        "UPDATE tasks SET last_activity_at_ms = ?2 WHERE id = ?1",
+        params![task, now],
+    )?;
+    Ok(())
+}
+
+/// Sets a job's state (not `finished`; see [`finish_job`]).
+pub(crate) fn set_job_state(
+    conn: &Connection,
+    fx: &mut Effects,
+    job: u64,
+    state: JobState,
+    now: i64,
+) -> Result<(), Fail> {
+    let changed = conn.execute(
+        "UPDATE jobs SET state = ?2, quiet_since_ms = CASE WHEN ?2 = 'running' THEN quiet_since_ms ELSE NULL END
+         WHERE id = ?1 AND state <> 'finished' AND state <> ?2",
+        params![i64_of(job), enum_str(&state)],
+    )?;
+    if changed > 0 {
+        log_event(conn, "job", &job.to_string(), &enum_str(&state), None, now)?;
+        if let Some(task) = task_of(conn, job)? {
+            touch_task(conn, &task, now)?;
+        }
+        fx.job(job);
+    }
+    Ok(())
+}
+
+fn task_of(conn: &Connection, job: u64) -> Result<Option<String>, Fail> {
+    Ok(conn
+        .query_row("SELECT task FROM jobs WHERE id = ?1", [i64_of(job)], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+/// How a job ended.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ending {
+    pub verdict: Option<Verdict>,
+    pub verdict_summary: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Finishes a job with the hub's decided outcome, resolves its open stop requests and
+/// wakes waiters. Does nothing if the job already finished.
+pub(crate) fn finish_job(
+    conn: &Connection,
+    fx: &mut Effects,
+    job: u64,
+    outcome: Outcome,
+    ending: &Ending,
+    now: i64,
+) -> Result<bool, Fail> {
+    let changed = conn.execute(
+        "UPDATE jobs SET state = 'finished', outcome = ?2, verdict = ?3, verdict_summary = ?4, error = ?5,
+                finished_at_ms = ?6, quiet_since_ms = NULL
+         WHERE id = ?1 AND state <> 'finished'",
+        params![
+            i64_of(job),
+            enum_str(&outcome),
+            ending.verdict.as_ref().map(enum_str),
+            ending.verdict_summary,
+            ending.error,
+            now
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let effect = if outcome == Outcome::Stopped {
+        "stopped"
+    } else {
+        "no_change"
+    };
+    conn.execute(
+        "UPDATE stop_requests SET resolved_at_ms = ?2, effect = ?3 WHERE job = ?1 AND resolved_at_ms IS NULL",
+        params![i64_of(job), now, effect],
+    )?;
+    log_event(
+        conn,
+        "job",
+        &job.to_string(),
+        "finished",
+        Some(serde_json::json!({ "outcome": outcome })),
+        now,
+    )?;
+    if let Some(task) = task_of(conn, job)? {
+        touch_task(conn, &task, now)?;
+    }
+    fx.job(job);
+    fx.finished = true;
+    fx.kick = true;
+    Ok(true)
+}
+
+/// Releases the unreleased leases of an attempt.
+pub(crate) fn release_leases(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+    reason: &str,
+    now: i64,
+) -> Result<(), Fail> {
+    conn.execute(
+        "UPDATE leases SET released_at_ms = ?3, release_reason = ?4
+         WHERE job = ?1 AND attempt = ?2 AND released_at_ms IS NULL",
+        params![i64_of(job), attempt, now, reason],
+    )?;
+    Ok(())
+}
+
+/// Ends an attempt the hub gave up on: `lost`, or `stopped` when a stop was requested
+/// before the node ever accepted it (protocol §7.2). Finishes the job if this was its
+/// current attempt.
+pub(crate) fn end_attempt_unreported(
+    conn: &Connection,
+    fx: &mut Effects,
+    attempt: &AttemptCore,
+    now: i64,
+) -> Result<(), Fail> {
+    let job = self::job(conn, attempt.job)?;
+    let stop_before_accept = !attempt.accepted
+        && (attempt.phase == "stopping"
+            || job.as_ref().is_some_and(|j| j.state == JobState::Stopping));
+    let (phase, outcome) = if stop_before_accept {
+        ("ended", Outcome::Stopped)
+    } else {
+        ("lost", Outcome::Lost)
+    };
+    conn.execute(
+        "UPDATE attempts SET phase = ?3, outcome = ?4, ended_at_ms = ?5
+         WHERE job = ?1 AND attempt = ?2",
+        params![
+            i64_of(attempt.job),
+            attempt.attempt,
+            phase,
+            enum_str(&outcome),
+            now
+        ],
+    )?;
+    release_leases(
+        conn,
+        attempt.job,
+        attempt.attempt,
+        if stop_before_accept {
+            "stopped"
+        } else {
+            "lost"
+        },
+        now,
+    )?;
+    if let Some(job) = job
+        && job.attempts == attempt.attempt
+        && job.state != JobState::Finished
+    {
+        finish_job(conn, fx, job.id, outcome, &Ending::default(), now)?;
+    }
+    fx.job(attempt.job);
+    fx.nodes.insert(attempt.node.clone());
+    fx.kick = true;
+    Ok(())
+}
+
+/// Builds the `start_job` frame of an attempt from the stored job and snapshot.
+pub(crate) fn start_job_frame(
+    conn: &Connection,
+    job: &JobCore,
+    attempt: u32,
+    lease_epoch: u64,
+) -> Result<HubFrame, Fail> {
+    let definition_json: String = conn.query_row(
+        "SELECT definition_json FROM agent_defs WHERE hash = ?1",
+        [&job.agent_def],
+        |r| r.get(0),
+    )?;
+    let definition: ResolvedAgentDef = serde_json::from_str(&definition_json)?;
+    let hash = job
+        .agent_def
+        .parse()
+        .map_err(|_| Fail::Other("stored definition hash is malformed".to_owned()))?;
+    let bundles = definition
+        .skills
+        .iter()
+        .map(|s| BlobRef {
+            sha256: s.sha256,
+            size: s.size,
+            media_type: Some(BUNDLE_MEDIA_TYPE.to_owned()),
+        })
+        .collect();
+    let workspace = job
+        .workspace()
+        .ok_or_else(|| Fail::Other(format!("job {} has a malformed workspace", job.id)))?;
+    Ok(HubFrame::StartJob(StartJob {
+        job: JobId::new(job.id),
+        task: TaskId::new(job.task.clone()),
+        attempt: AttemptNo::new(attempt),
+        lease_epoch: LeaseEpoch::new(lease_epoch),
+        agent: AgentDefSnapshot {
+            name: AgentName::new(job.agent.clone()),
+            inline: job.inline,
+            hash,
+            definition,
+        },
+        workspace,
+        prompt: job.prompt.clone(),
+        bundles,
+        resources: job.requires().resources,
+        timeout_s: job.timeout_s,
+    }))
+}
+
+/// A `stop_job` frame.
+pub(crate) fn stop_job_frame(
+    job: u64,
+    attempt: u32,
+    lease_epoch: u64,
+    reason: StopReason,
+    grace_s: u32,
+) -> HubFrame {
+    HubFrame::StopJob(StopJob {
+        job: JobId::new(job),
+        attempt: AttemptNo::new(attempt),
+        lease_epoch: LeaseEpoch::new(lease_epoch),
+        reason,
+        grace_s,
+    })
+}
+
+/// Takes the next value of a hub counter (`job` or `lease_epoch`).
+pub(crate) fn next_counter(conn: &Connection, name: &str) -> Result<u64, Fail> {
+    let next: i64 = conn.query_row(
+        "UPDATE hub_counters SET next = next + 1 WHERE name = ?1 RETURNING next - 1",
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(u64_of(next))
+}
+
+/// Raises a hub counter so that its next value is above `seen`.
+pub(crate) fn raise_counter(conn: &Connection, name: &str, seen: u64) -> Result<(), Fail> {
+    conn.execute(
+        "UPDATE hub_counters SET next = max(next, ?2 + 1) WHERE name = ?1",
+        params![name, i64_of(seen)],
+    )?;
+    Ok(())
+}
+
+/// The highest value a hub counter has given out (0 if none).
+pub(crate) fn counter_highest(conn: &Connection, name: &str) -> Result<u64, Fail> {
+    let next: i64 = conn.query_row(
+        "SELECT next FROM hub_counters WHERE name = ?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(u64_of(next - 1))
+}

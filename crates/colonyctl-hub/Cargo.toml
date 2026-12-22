@@ -9,10 +9,27 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-rusqlite.workspace = true
-thiserror.workspace = true
-colonyctl-protocol.workspace = true
+axum = { workspace = true, features = ["ws"] }
+bytes.workspace = true
 colonyctl-platform.workspace = true
+colonyctl-protocol.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+mime_guess.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
+reqwest = { workspace = true, features = ["json", "stream"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite.workspace = true

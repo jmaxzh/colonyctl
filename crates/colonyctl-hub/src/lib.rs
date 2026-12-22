@@ -1,8 +1,9 @@
 //! The colonyctl hub: scheduling, leases, SQLite storage (state, events and inbound
 //! progress committed in one transaction), the HTTP API and board on 127.0.0.1:7600,
-//! the node protocol endpoint on 7601, and SSH tunnel upkeep.
+//! the node protocol endpoint on 7601, and SSH tunnel upkeep (M2).
 //!
-//! Status: M1a in progress. See docs/architecture.md §3, §5–§7 and §12.
+//! See docs/architecture.md §3, §5–§7 and §12, docs/protocol.md, docs/api.md and
+//! docs/data-model.md.
 //!
 //! # Entry points
 //!
@@ -13,10 +14,22 @@
 
 #![warn(missing_docs)]
 
+mod agents;
+mod api;
+mod blobs;
+mod core;
 pub mod db;
 mod error;
 mod hub;
+mod jobs;
+mod keys;
 pub mod layout;
+mod node;
+mod sched;
+mod startup;
+mod store;
+mod util;
+mod views;
 
 pub use error::HubError;
 pub use hub::{Hub, HubHandle, HubOptions, LOCAL_NODE_NAME};
