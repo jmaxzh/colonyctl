@@ -309,17 +309,31 @@ pub(crate) fn release_leases(
     Ok(())
 }
 
+/// Why the hub ends an attempt without a report from its node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unreported {
+    /// The node is connected, its backlog is in, and it does not report the attempt.
+    NodeReportedNothing,
+    /// The node stayed offline beyond `lost_after_s`: whether it accepted the attempt
+    /// meanwhile is unknown.
+    NodeUnreachable,
+}
+
 /// Ends an attempt the hub gave up on: `lost`, or `stopped` when a stop was requested
-/// before the node ever accepted it (protocol §7.2). Finishes the job if this was its
-/// current attempt.
+/// before the node accepted it and the node, connected with its backlog in, reports
+/// nothing of it (protocol §7.2). A node that stays offline may have accepted and run
+/// the attempt meanwhile, so its attempts always end `lost`. Finishes the job if this
+/// was its current attempt.
 pub(crate) fn end_attempt_unreported(
     conn: &Connection,
     fx: &mut Effects,
     attempt: &AttemptCore,
+    why: Unreported,
     now: i64,
 ) -> Result<(), Fail> {
     let job = self::job(conn, attempt.job)?;
-    let stop_before_accept = !attempt.accepted
+    let stop_before_accept = why == Unreported::NodeReportedNothing
+        && !attempt.accepted
         && (attempt.phase == "stopping"
             || job.as_ref().is_some_and(|j| j.state == JobState::Stopping));
     let (phase, outcome) = if stop_before_accept {

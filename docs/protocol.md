@@ -307,8 +307,9 @@ backlog are applied first).
 | assigned (no `job_accepted` yet) | nothing, on the same connection | none: `start_job` is in flight or the node is about to report `preparing` |
 | assigned or running | the attempt | none; the hub adopts the node's phase |
 | running, or launching | nothing, no `job_finished` | the attempt is `lost` (the node would have reported its end) |
-| stopping, and the node never sent `job_accepted` | nothing | the job finishes as `stopped`; its lease is released and the stop request's effect is `stopped`. A `job_accepted` or `job_started` that arrives later is handled by the "finished" row. |
+| stopping, and the node never sent `job_accepted` | nothing (connected, backlog in) | the job finishes as `stopped`; its lease is released and the stop request's effect is `stopped`. A `job_accepted` or `job_started` that arrives later is handled by the "finished" row. |
 | stopping, after `job_accepted`, no `job_finished` | nothing | the attempt is `lost` |
+| any live phase | the node stays offline beyond `lost_after_s` | the attempt is `lost`, also when stopping and never accepted: the node may have accepted it while it was unreachable |
 | stopping | the attempt, `stopRequested: false` | re-send `stop_job` |
 | finished, or the attempt was superseded | the attempt | send `stop_job` with reason `lease_revoked`; the end is recorded but changes no state |
 | nothing | an attempt of a job that exists, is unfinished and has no other live attempt | adopt it: record the attempt (its number and epoch as reported), raise the job's attempt count and the counters above them; the job takes the reported phase. This happens after a restore from a backup in which the job was still queued. |

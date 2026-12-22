@@ -687,7 +687,13 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
                 continue;
             }
             for attempt in store::live_attempts(tx, &node)? {
-                store::end_attempt_unreported(tx, fx, &attempt, now)?;
+                store::end_attempt_unreported(
+                    tx,
+                    fx,
+                    &attempt,
+                    store::Unreported::NodeUnreachable,
+                    now,
+                )?;
             }
         }
         quiet(core, tx, fx, now)?;

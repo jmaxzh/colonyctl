@@ -126,7 +126,7 @@ fn not_reported(
     }
     // Launching, running or stopping: the node would have reported its end, so the
     // attempt is lost; a stop before the node accepted ends as stopped.
-    store::end_attempt_unreported(tx, fx, h, now)
+    store::end_attempt_unreported(tx, fx, h, store::Unreported::NodeReportedNothing, now)
 }
 
 /// The node is further along than the hub's records: adopt its phase.

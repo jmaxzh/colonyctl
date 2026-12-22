@@ -133,7 +133,8 @@ records from the Codex rollout file come with M1b, also for earlier jobs whose r
 `stop` asks the node to interrupt the agent and end its process tree after the grace period; the job goes to
 `stopping`, then `finished` with the outcome the node reports (a job that finishes on its own while the stop is in
 flight keeps its own outcome; the request is recorded in `stop`). A job stopped before its node accepted it finishes
-as `stopped` without running. `cancel` applies to queued jobs only and finishes them as `stopped` without running.
+as `stopped` without running, once the node is connected and confirms it never accepted it; if the node stays offline
+beyond `lost_after_s`, the job finishes as `lost` instead (the node may have accepted and run it meanwhile). `cancel` applies to queued jobs only and finishes them as `stopped` without running.
 Both return `changed: false` when there was nothing to do. `StopRequest.by` names who asks; the CLI and the MCP server
 fill it in like a dispatcher (§6), the board's requests are recorded as `board`.
 

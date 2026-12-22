@@ -198,8 +198,9 @@ See [ADR 0015](adr/0015-execution-semantics.md).
 queued ─► assigned ─► running ─► completed | agent_error | infra_error | quota_exhausted | timeout
    │         │  └ rejected ─► queued (infra_error when no node is left)
    │         │                               └ node offline beyond threshold ─► lost
-   └─────────┴── stop ──► stopping ──► stopped (also when the node never accepted it)
-                                    └► lost (the node had accepted it and never reported an end)
+   └─────────┴── stop ──► stopping ──► stopped (also when the node, connected, reports it never accepted it)
+                                    └► lost (the node had accepted it and never reported an end, or stayed
+                                             offline beyond the threshold, so whether it accepted is unknown)
 ```
 
 - `job_finished` (process tree confirmed gone) releases the lease and wakes waiters; transcript collection continues

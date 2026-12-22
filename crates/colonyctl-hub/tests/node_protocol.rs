@@ -604,6 +604,28 @@ async fn attempts_are_lost_after_the_node_stays_offline() -> TestResult {
     hub.shutdown().await
 }
 
+/// A stop the node never saw, of an attempt it may have accepted while unreachable:
+/// when the node stays offline, the attempt is `lost`, never `stopped` (which promises
+/// the job did not run).
+#[tokio::test]
+async fn an_unacknowledged_stop_on_an_offline_node_ends_lost() -> TestResult {
+    let config = format!("{}\n[hub]\nlost_after_s = 1\n", common::DEFAULT_CONFIG);
+    let hub = TestHub::start_with(&config).await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let _start = start_job(&mut node).await?;
+    // The node received start_job, but its job_accepted never reaches the hub.
+    node.close().await?;
+    let (status, answer) = hub
+        .api
+        .post(&format!("/api/v1/jobs/{job}/stop"), &serde_json::json!({}))
+        .await?;
+    assert_eq!(status, 200, "{answer}");
+    let view = hub.api.job_until(job, |j| j["state"] == "finished").await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn a_restored_hub_notices_from_authenticate_values() -> TestResult {
     let hub = TestHub::start().await?;
