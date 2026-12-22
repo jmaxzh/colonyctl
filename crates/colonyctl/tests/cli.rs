@@ -548,3 +548,39 @@ fn an_oversized_prompt_is_refused_before_sending() {
     assert_eq!(code(&output), 2);
     assert_eq!(stderr_json(&output)["code"], "payload_too_large");
 }
+
+/// Text mode names what the JSON error carries: the requirement no node meets (with a
+/// hint for the workspace) and the agents that exist.
+#[test]
+fn text_errors_carry_their_details() {
+    let (status, body) = error(
+        ErrorDetail::UnsatisfiableRequirements {
+            missing: vec![MissingRequirement {
+                requirement: RequirementKind::Workspace,
+                value: "D:\\elsewhere".into(),
+                nodes_with_it: vec![],
+            }],
+        },
+        "no node can satisfy the job's requirements",
+    );
+    let api = FakeApi::start(move |_| (status, body.clone()));
+    let home = api.home();
+    let output = run(home.path(), &["dispatch", "--agent", "tester", "-p", "x"]);
+    assert_eq!(code(&output), 5);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("workspace `D:\\elsewhere`"), "{stderr}");
+    assert!(stderr.contains("workspace_roots"), "{stderr}");
+
+    let (status, body) = error(
+        ErrorDetail::UnknownAgent {
+            agent: AgentName::new("codr"),
+            known: vec![AgentName::new("coder"), AgentName::new("tester")],
+        },
+        "unknown agent `codr`",
+    );
+    let api = FakeApi::start(move |_| (status, body.clone()));
+    let home = api.home();
+    let output = run(home.path(), &["dispatch", "--agent", "codr", "-p", "x"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(stderr.contains("known agents: coder, tester"), "{stderr}");
+}

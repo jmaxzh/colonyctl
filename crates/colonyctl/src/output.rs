@@ -37,7 +37,63 @@ impl Output {
             }
         } else {
             eprintln!("colonyctl: {failure}");
+            for line in failure_details(failure) {
+                eprintln!("  {line}");
+            }
         }
+    }
+}
+
+/// The details of a failure that the text line leaves out: which requirement no node
+/// meets, which agents exist, which field is wrong.
+pub fn failure_details(failure: &Failure) -> Vec<String> {
+    use colonyctl_protocol::api::{ErrorDetail, RequirementKind};
+    match &failure.error.detail {
+        ErrorDetail::UnsatisfiableRequirements { missing } => {
+            let mut lines: Vec<String> = missing
+                .iter()
+                .map(|m| {
+                    let nodes = if m.nodes_with_it.is_empty() {
+                        "no node has it".to_owned()
+                    } else {
+                        format!(
+                            "nodes with it: {}",
+                            m.nodes_with_it
+                                .iter()
+                                .map(|n| n.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    format!("{} `{}`: {nodes}", wire(&m.requirement), m.value)
+                })
+                .collect();
+            if missing
+                .iter()
+                .any(|m| m.requirement == RequirementKind::Workspace)
+            {
+                lines.push(
+                    "the workspace (by default the current directory) must lie under a node's \
+                     `workspace_roots` in node.toml; pass --workspace to choose another"
+                        .to_owned(),
+                );
+            }
+            lines
+        }
+        ErrorDetail::UnknownAgent { known, .. } => vec![if known.is_empty() {
+            "no agents are defined (colonyctl.toml `[agents.<name>]`)".to_owned()
+        } else {
+            format!(
+                "known agents: {}",
+                known
+                    .iter()
+                    .map(|a| a.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }],
+        ErrorDetail::InvalidRequest { field: Some(field) } => vec![format!("field: {field}")],
+        _ => Vec::new(),
     }
 }
 
