@@ -182,6 +182,21 @@ pub fn error_from_response(status: u16, body: &[u8]) -> Failure {
     Failure::new(detail, format!("HTTP {status}: {text}"))
 }
 
+/// Refuses a prompt the hub would refuse, before it is sent: a request body the hub
+/// stops reading ends as a broken connection, not as `payload_too_large`.
+pub fn check_prompt(prompt: &str) -> Result<(), Failure> {
+    use colonyctl_protocol::node::limits::MAX_PROMPT_BYTES;
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(Failure::new(
+            ErrorDetail::PayloadTooLarge {
+                limit: MAX_PROMPT_BYTES as u64,
+            },
+            format!("the prompt exceeds {MAX_PROMPT_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes a response into an API type.
 pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
     serde_json::from_value(value)

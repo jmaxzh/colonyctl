@@ -172,6 +172,59 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
     hub.shutdown().await
 }
 
+/// The errors axum produces itself come with an `ApiError` body too.
+#[tokio::test]
+async fn oversized_bodies_and_wrong_methods_get_api_errors() -> TestResult {
+    let hub = TestHub::start().await?;
+    let client = &hub.api.client;
+    // A body the hub refuses by its declared length.
+    let addr = hub.hub.api_addr();
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let (mut read, mut write) = stream.into_split();
+    let size = 5 * 1024 * 1024;
+    let token = hub.api.token.clone();
+    let sender = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let head = format!(
+            "POST /api/v1/jobs HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {size}\r\n\r\n"
+        );
+        // Just over the limit, then nothing more: no unread data makes the closing
+        // connection reset before the answer is read.
+        let _ = write.write_all(head.as_bytes()).await;
+        let _ = write.write_all(&vec![b' '; 4 * 1024 * 1024 + 1024]).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        drop(write);
+    });
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = read.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            answer.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&answer).contains("}") {
+                break;
+            }
+        }
+    })
+    .await;
+    sender.abort();
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    assert!(answer.contains("\"payload_too_large\""), "{answer}");
+    let wrong = client
+        .get(hub.api.url("/api/v1/wait"))
+        .bearer_auth(&hub.api.token)
+        .send()
+        .await?;
+    assert_eq!(wrong.status(), 405);
+    let body: serde_json::Value = wrong.json().await?;
+    assert_eq!(body["code"], "invalid_request", "{body}");
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn dispatch_is_idempotent_by_client_request_id() -> TestResult {
     let hub = TestHub::start().await?;

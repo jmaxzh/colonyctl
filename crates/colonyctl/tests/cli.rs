@@ -524,3 +524,27 @@ fn bad_usage_exits_with_2() {
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("colonyctl "));
     let _ = DispatcherKind::Cli;
 }
+
+/// A prompt over the hub's limit fails before it is sent, as `payload_too_large` (exit
+/// 2), not as a broken connection.
+#[test]
+fn an_oversized_prompt_is_refused_before_sending() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    common::write_home(home.path(), common::closed_port());
+    let prompt = home.path().join("big.txt");
+    std::fs::write(&prompt, "x".repeat(600 * 1024)).unwrap_or_else(|e| panic!("{e}"));
+    let prompt = prompt.to_string_lossy().into_owned();
+    let output = run(
+        home.path(),
+        &[
+            "--json",
+            "dispatch",
+            "--agent",
+            "tester",
+            "--prompt-file",
+            &prompt,
+        ],
+    );
+    assert_eq!(code(&output), 2);
+    assert_eq!(stderr_json(&output)["code"], "payload_too_large");
+}

@@ -98,6 +98,7 @@ impl ColonyMcp {
             tools::DISPATCH_JOB => {
                 let params: DispatchJobParams = parse(name, arguments)?;
                 let request = params.into_request(self.env.mcp_dispatcher(meta));
+                crate::client::check_prompt(&request.prompt)?;
                 client
                     .post(&["api", "v1", "jobs"], &request, REQUEST_TIMEOUT)
                     .await

@@ -81,9 +81,41 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         .route(paths::BOARD_LOGIN_LINKS, post(board::login_link))
         .route("/api/{*rest}", axum::routing::any(routes::not_found))
         .fallback(board::asset)
-        .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::map_response(error_bodies))
         .layer(middleware::from_fn_with_state(Arc::clone(&core), guard))
         .with_state(core)
+}
+
+/// The largest request body the API reads.
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Gives the errors axum produces itself (a body over the limit, a method a route does
+/// not have) an `ApiError` body like every other error (api §4).
+async fn error_bodies(response: Response) -> Response {
+    let status = response.status();
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let fail = match status {
+        _ if json => return response,
+        StatusCode::PAYLOAD_TOO_LARGE => ApiFail::new(
+            ErrorDetail::PayloadTooLarge {
+                limit: MAX_BODY_BYTES as u64,
+            },
+            format!("the request body exceeds {MAX_BODY_BYTES} bytes"),
+        ),
+        StatusCode::METHOD_NOT_ALLOWED => ApiFail::new(
+            ErrorDetail::InvalidRequest { field: None },
+            "this route does not take this method",
+        ),
+        _ => return response,
+    };
+    let mut rewritten = fail.into_response();
+    *rewritten.status_mut() = status;
+    rewritten
 }
 
 fn forbidden(message: &str) -> Response {

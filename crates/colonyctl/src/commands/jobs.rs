@@ -153,6 +153,7 @@ pub async fn dispatch(
 ) -> Result<u8, Failure> {
     env.refuse_inside_job()?;
     let request = dispatch_request(env, args)?;
+    crate::client::check_prompt(&request.prompt)?;
     let value = client
         .post(&["api", "v1", "jobs"], &request, REQUEST_TIMEOUT)
         .await?;
