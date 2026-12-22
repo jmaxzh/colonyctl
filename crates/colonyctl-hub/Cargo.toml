@@ -9,5 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rusqlite.workspace = true
+thiserror.workspace = true
 colonyctl-protocol.workspace = true
 colonyctl-platform.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

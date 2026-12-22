@@ -1,0 +1,1017 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HubFrame",
+  "description": "A frame from hub to node.",
+  "oneOf": [
+    {
+      "description": "The hub's nonce and proof.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "challenge"
+        }
+      },
+      "$ref": "#/$defs/Challenge",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "The handshake succeeded.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "welcome"
+        }
+      },
+      "$ref": "#/$defs/Welcome",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "The handshake failed or the connection is being closed; the hub closes the socket\nafter sending it.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "rejected"
+        }
+      },
+      "$ref": "#/$defs/Rejected",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Cumulative acknowledgement of committed events.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "ack"
+        }
+      },
+      "$ref": "#/$defs/Ack",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Start an attempt.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "start_job"
+        }
+      },
+      "$ref": "#/$defs/StartJob",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Stop an attempt.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "stop_job"
+        }
+      },
+      "$ref": "#/$defs/StopJob",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Upload attachments of an attempt.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "collect"
+        }
+      },
+      "$ref": "#/$defs/Collect",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Re-probe resources and runtimes now.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "probe"
+        }
+      },
+      "$ref": "#/$defs/Probe",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Changed settings for this node.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "config"
+        }
+      },
+      "$ref": "#/$defs/NodeSettings",
+      "required": [
+        "type"
+      ]
+    }
+  ],
+  "$defs": {
+    "AccountHmacKey": {
+      "description": "A account HMAC key: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Ack": {
+      "description": "Cumulative acknowledgement: the hub has committed every event of the stream with\n`seq <= uptoSeq`. The node deletes them from its outbox (in chunks). Acks for another\nstream or generation are ignored.",
+      "type": "object",
+      "properties": {
+        "generation": {
+          "description": "The generation of the connection.",
+          "$ref": "#/$defs/Generation"
+        },
+        "streamId": {
+          "description": "The stream.",
+          "$ref": "#/$defs/StreamId"
+        },
+        "uptoSeq": {
+          "description": "Every event up to and including this sequence number is committed.",
+          "$ref": "#/$defs/Seq"
+        }
+      },
+      "required": [
+        "streamId",
+        "generation",
+        "uptoSeq"
+      ]
+    },
+    "AgentDefSnapshot": {
+      "description": "The immutable, content-hashed snapshot of the definition a job runs with. Stored by\nthe hub at dispatch (table `agent_defs`, append-only) and sent to the node in\n`start_job`.",
+      "type": "object",
+      "properties": {
+        "definition": {
+          "description": "The resolved definition.",
+          "$ref": "#/$defs/ResolvedAgentDef"
+        },
+        "hash": {
+          "description": "The definition's content hash ([`AgentDefSnapshot::compute_hash`]). The hub stores\nsnapshots by it (table `agent_defs`); it is the definition key of analysis.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "inline": {
+          "description": "Whether the definition was given inline instead of by name (needs an explicit CLI\nflag on the hub and `accept_inline_definitions` on the node).",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "The definition's name in `colonyctl.toml`.",
+          "$ref": "#/$defs/AgentName"
+        }
+      },
+      "required": [
+        "name",
+        "hash",
+        "definition"
+      ]
+    },
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "type": "string"
+    },
+    "AttemptNo": {
+      "description": "The number of an attempt within its job. The first attempt is 1; a retry is a new\nattempt with the next number.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "AuthProof": {
+      "description": "A authentication proof: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "BlobRef": {
+      "description": "A reference to a blob.",
+      "type": "object",
+      "properties": {
+        "mediaType": {
+          "description": "The media type, if known (for example `application/x-ndjson`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "description": "SHA-256 of the content.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sha256",
+        "size"
+      ]
+    },
+    "BlobToken": {
+      "description": "A blob token: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Challenge": {
+      "description": "The hub's answer to `hello`: its nonce and its proof. The node verifies the proof\nbefore revealing anything about its state.",
+      "type": "object",
+      "properties": {
+        "hubInstance": {
+          "description": "The hub's installation instance.",
+          "$ref": "#/$defs/InstanceId"
+        },
+        "hubNonce": {
+          "description": "A fresh nonce.",
+          "$ref": "#/$defs/Nonce"
+        },
+        "hubProof": {
+          "description": "HMAC over the transcript with role `hub`.",
+          "$ref": "#/$defs/AuthProof"
+        },
+        "protocol": {
+          "description": "The highest protocol version the hub speaks.",
+          "$ref": "#/$defs/ProtocolVersion"
+        }
+      },
+      "required": [
+        "protocol",
+        "hubInstance",
+        "hubNonce",
+        "hubProof"
+      ]
+    },
+    "Collect": {
+      "description": "Upload attachments of an attempt as blobs and report them with `artifact` events.\nIgnored for an attempt with another lease epoch.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "items": {
+          "description": "What to upload.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CollectItem"
+          }
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "items"
+      ]
+    },
+    "CollectItem": {
+      "description": "Something `collect` can ask for.",
+      "oneOf": [
+        {
+          "description": "The raw output archive (`protocol.ndjson`).",
+          "type": "string",
+          "const": "raw_output"
+        },
+        {
+          "description": "The agent's native transcript (M1b). The node only uploads a file inside the\nruntime's session directory that is not a credential file.",
+          "type": "string",
+          "const": "transcript"
+        }
+      ]
+    },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
+      "type": "string"
+    },
+    "Generation": {
+      "description": "The generation of a node's event stream. The node increments it in its outbox every\ntime the node program starts; the hub refuses connections whose generation is lower\nthan the highest it has seen for the stream.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "InstanceId": {
+      "description": "An installation instance of a hub or a node. Created with its data directory; a\nchanged instance makes the other side reconcile before new work is assigned.\n\nThe hub's instance id is stored in its database, so restoring the database from a\nbackup restores the old id too. The hub therefore does not rely on it to notice a\nrestore: it compares what nodes report in `authenticate` (`ackedSeq`,\n`highestLeaseEpoch`, `highestJobId`) with its records and, when a node is ahead,\nreplaces its instance id with a new one (see `docs/protocol.md`, reconciliation).",
+      "type": "string",
+      "format": "uuid"
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "LeaseEpoch": {
+      "description": "The hub's lease epoch for an assignment, taken from one hub-wide persistent counter:\nevery assignment of any job gets a new, higher epoch. Nodes reject `start_job` with\nan epoch older than one they know for that job.\n\nOn a node, an epoch identifies one attempt (launch record, job directory, raw\narchive). When a node reports a higher epoch than the hub has assigned\n(`authenticate.highestLeaseEpoch`), the hub has lost state and raises its counter\nabove it, so after a restore new assignments never reuse an epoch the node knows.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    },
+    "NodeSettings": {
+      "description": "Settings the hub changes while connected.",
+      "type": "object",
+      "properties": {
+        "acceptsNewWork": {
+          "description": "Whether the hub assigns new work to this node now.",
+          "type": "boolean"
+        },
+        "heartbeatIntervalS": {
+          "description": "How often the node sends heartbeats, in seconds.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "pausedReason": {
+          "description": "Why new work is paused, when it is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PauseReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "acceptsNewWork",
+        "heartbeatIntervalS"
+      ]
+    },
+    "Nonce": {
+      "description": "A nonce: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "PauseReason": {
+      "description": "Why new work is paused. Receivers treat values they do not know as paused.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "incompatible_version",
+            "reconciling",
+            "draining",
+            "disabled"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
+      ]
+    },
+    "Permissions": {
+      "description": "How much an agent may do on the node. Levels are ordered: `read-only` <\n`workspace-write` < `full-access`. A node refuses a job whose level exceeds the node's\n`max_permissions`.\n\nRuntimes map the level to their own settings (Codex `sandbox` and `approvalPolicy`,\nClaude Code `--permission-mode` and `--allowedTools`, ACP permission answers).\nUnattended approval requests beyond the level are denied and recorded as a step.",
+      "oneOf": [
+        {
+          "description": "Read files; no writes, no network beyond the model API.",
+          "type": "string",
+          "const": "read-only"
+        },
+        {
+          "description": "Write inside the job's working directory.",
+          "type": "string",
+          "const": "workspace-write"
+        },
+        {
+          "description": "No sandbox. Only for nodes whose owner explicitly allows it.",
+          "type": "string",
+          "const": "full-access"
+        }
+      ]
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "Probe": {
+      "description": "Re-probe resources and runtimes now. Answered with a `probe_result` frame.",
+      "type": "object",
+      "properties": {
+        "probeId": {
+          "description": "Echoed in the answer.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "resources": {
+          "description": "The resources to probe; empty means all.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        },
+        "runtimes": {
+          "description": "Whether to detect runtimes again.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "probeId",
+        "resources",
+        "runtimes"
+      ]
+    },
+    "ProtocolVersion": {
+      "description": "A protocol version. Minor versions add optional fields, frame types, event kinds and\nenum values; a new major version may change commands and events incompatibly but keeps\nthe stable core (see the module documentation).",
+      "type": "object",
+      "properties": {
+        "major": {
+          "description": "Incompatible changes.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "minor": {
+          "description": "Compatible additions.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "RejectCode": {
+      "description": "Why the hub rejected or closed a connection. Receivers treat codes they do not know as unknown and follow `retryAfterS`.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "auth_failed",
+            "unsupported_version",
+            "stale_generation",
+            "stale_stream",
+            "superseded",
+            "node_disabled",
+            "handshake_timeout",
+            "protocol_error",
+            "hub_shutting_down"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
+      ]
+    },
+    "Rejected": {
+      "description": "The handshake failed or the connection is closed by the hub.\n\nA `rejected` that arrives before the node verified `challenge.hubProof` is not\nauthenticated: the node ignores its code and `retryAfterS` and only reconnects after a\nbackoff of at least [`super::limits::MIN_RECONNECT_DELAY_S`]. Only a `rejected` sent\nafter the hub's proof was verified (instead of `welcome`, or later on the connection)\nmay change what the node does.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "Why.",
+          "$ref": "#/$defs/RejectCode"
+        },
+        "message": {
+          "description": "A human-readable explanation.",
+          "type": "string"
+        },
+        "retryAfterS": {
+          "description": "When the node should try again, in seconds (at least\n[`super::limits::MIN_RECONNECT_DELAY_S`]); `None` means do not retry\nautomatically. Before the hub's proof is verified, `None` is treated like any\nother value: reconnect after a backoff.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "ResolvedAgentDef": {
+      "description": "The content of an agent definition with every reference resolved: instructions as\ntext, skills with content hashes, MCP servers in full. Secrets stay `${node:NAME}`\nreferences. Unknown fields are ignored when reading it, so later minor versions can\nadd fields; new fields are optional and left out (or `null`) when unused, which keeps\nthe hash of existing definitions unchanged.",
+      "type": "object",
+      "properties": {
+        "effort": {
+          "description": "Reasoning effort; `None` uses the runtime's default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "instructions": {
+          "description": "The full instructions text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mcp": {
+          "description": "MCP servers by name.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SnapshotMcpServer"
+          }
+        },
+        "model": {
+          "description": "The model; `None` uses the runtime's default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permissions": {
+          "description": "What the agent may do.",
+          "$ref": "#/$defs/Permissions"
+        },
+        "requires": {
+          "description": "What the definition itself requires from a node. Dispatch overrides are not merged\nin here (they would give the same definition different hashes); the merged\nrequirements of a job are in the hub's `jobs.requires_json` and its resources in\n`start_job.resources`.",
+          "$ref": "#/$defs/SnapshotRequirements"
+        },
+        "runtime": {
+          "description": "The runtime that drives the agent.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "skills": {
+          "description": "Skill bundles.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SkillRef"
+          }
+        },
+        "verdict": {
+          "description": "Whether a structured verdict is requested.",
+          "$ref": "#/$defs/VerdictMode"
+        }
+      },
+      "required": [
+        "runtime",
+        "skills",
+        "mcp",
+        "permissions",
+        "requires",
+        "verdict"
+      ]
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "RuntimeId": {
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "type": "string",
+      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "Seq": {
+      "description": "The sequence number of an event in a node's event stream. Assigned by the node when\nthe event is committed to its outbox; strictly increasing within a stream, starting\nat 1, never reused.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "SkillRef": {
+      "description": "A skill bundle as carried in a snapshot: its name and the content hash of the bundle\narchive, which the node downloads from the hub's blob endpoint.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The skill's name.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of the bundle archive.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "Size of the bundle archive in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "sha256",
+        "size"
+      ]
+    },
+    "SnapshotMcpServer": {
+      "description": "An MCP server as carried in a snapshot (`start_job`). The same fields as\n[`McpServerDef`], but unknown fields are ignored (`docs/protocol.md` §1), so a later\nminor version can add MCP options without older nodes failing to read `start_job`.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Arguments for `command`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "description": "The program to start (stdio transport).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Environment variables for `command`; values may contain `${node:NAME}`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "HTTP headers for `url`; values may contain `${node:NAME}`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "description": "The server URL (streamable HTTP transport).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SnapshotRequirements": {
+      "description": "The requirements of a definition as carried in a snapshot (`start_job`). Like\n[`Requirements`], but unknown keys are ignored (`docs/protocol.md` §1): a later minor\nversion may add requirement kinds without making older nodes fail to read `start_job`.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "Labels.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "platform": {
+          "description": "The operating system family.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Platform"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "description": "Exclusive resources.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        }
+      }
+    },
+    "StartJob": {
+      "description": "Start an attempt. The node prepares it (phase `preparing`: re-probes the listed\nresources, fetches the bundles, prepares the working directory, computes the launch\nplan and resolves secrets) and answers with `job_rejected`, or commits `launching`\ntogether with `job_accepted`.\n\nBefore parsing, the node verifies the snapshot's hash on the JSON as received\n([`crate::domain::AgentDefSnapshot::verify_received`]). A repeated `start_job` for the\nsame job, attempt and lease epoch changes nothing: while the attempt is being prepared\nor runs, the node ignores it; once it has ended, the node sends the attempt's\n`job_finished` again (with a new sequence number) so a hub that lost it learns the\nend. An attempt is never started twice. The encoded frame is at most\n[`super::limits::MAX_FRAME_BYTES`]; the hub refuses a dispatch that would exceed it.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "The definition snapshot.",
+          "$ref": "#/$defs/AgentDefSnapshot"
+        },
+        "attempt": {
+          "description": "The attempt to start.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "bundles": {
+          "description": "Blobs the node must have before starting (skill bundles), fetched from the blob\nendpoint.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlobRef"
+          }
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of this assignment.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "prompt": {
+          "description": "The prompt, passed to the agent on stdin (at most\n[`super::limits::MAX_PROMPT_BYTES`]).",
+          "type": "string"
+        },
+        "resources": {
+          "description": "Resources the attempt holds while it runs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        },
+        "task": {
+          "description": "The job's task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "timeoutS": {
+          "description": "The job's timeout in seconds, counted by the node from process start. The hub\nenforces it too.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "workspace": {
+          "description": "How to prepare the working directory.",
+          "$ref": "#/$defs/WorkspaceSpec"
+        }
+      },
+      "required": [
+        "job",
+        "task",
+        "attempt",
+        "leaseEpoch",
+        "agent",
+        "workspace",
+        "prompt",
+        "bundles",
+        "resources"
+      ]
+    },
+    "StopJob": {
+      "description": "Stop an attempt: interrupt the agent, then end its process tree after the grace\nperiod. The node answers with `job_finished`. An attempt that is still being prepared\nis cancelled and finishes as `stopped` with `exit.end = not_started` (never with\n`job_rejected`). A `stop_job` for an attempt the node does not know at all, or for an\nolder lease epoch, is ignored.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "graceS": {
+          "description": "How long to wait after the interrupt before ending the process tree, in seconds.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the assignment.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "reason": {
+          "description": "Why.",
+          "$ref": "#/$defs/StopReason"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "reason",
+        "graceS"
+      ]
+    },
+    "StopReason": {
+      "description": "Why a stop was requested.",
+      "oneOf": [
+        {
+          "description": "A person or an orchestrator asked.",
+          "type": "string",
+          "const": "requested"
+        },
+        {
+          "description": "The job's timeout expired.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "The hub no longer wants this attempt (for example after a lease was revoked).",
+          "type": "string",
+          "const": "lease_revoked"
+        }
+      ]
+    },
+    "StreamId": {
+      "description": "A node's event stream. Created together with the node's outbox; replaced when the\noutbox is recreated or found to have been restored from a copy.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "VerdictMode": {
+      "description": "Whether the agent must report a verdict.",
+      "oneOf": [
+        {
+          "description": "No verdict is requested; the job only has an outcome.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "The agent must report its verdict in a fixed format ([`super::VerdictReport`]):\nCodex `outputSchema`, Claude Code `--json-schema`, the last message for ACP agents.\nA missing or malformed report leaves the verdict empty; it does not fail the job.",
+          "type": "string",
+          "const": "structured"
+        }
+      ]
+    },
+    "Welcome": {
+      "description": "The handshake succeeded.",
+      "type": "object",
+      "properties": {
+        "acceptsNewWork": {
+          "description": "Whether the hub will assign new work to this node now.",
+          "type": "boolean"
+        },
+        "accountHmacKey": {
+          "description": "The installation's key for account HMACs, when the negotiated version uses it\n(M1b): the node turns agent account ids into `HMAC-SHA256(key, id)` before they\nleave it. `None` when the hub does not send it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountHmacKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "blobToken": {
+          "description": "A bearer token for the blob endpoint, bound to this node and valid while this\nconnection is open.",
+          "$ref": "#/$defs/BlobToken"
+        },
+        "heartbeatIntervalS": {
+          "description": "How often the node sends heartbeats, in seconds.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "hubTime": {
+          "description": "The hub's clock when sending this frame.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "lastAckedSeq": {
+          "description": "The highest sequence number of this stream the hub has committed with no gaps\nbelow it, or `None` if the hub has none: at least `authenticate.ackedSeq` (events\nthe node deleted are never waited for). The node resends every event after it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Seq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "node": {
+          "description": "The node's name, derived from its token.",
+          "$ref": "#/$defs/NodeName"
+        },
+        "pausedReason": {
+          "description": "Why new work is paused, when it is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PauseReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol": {
+          "description": "The negotiated version, or `None` when the major versions differ (only the stable\ncore may then be used: the node uploads its backlog and receives no work).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProtocolVersion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "node",
+        "acceptsNewWork",
+        "heartbeatIntervalS",
+        "hubTime",
+        "blobToken"
+      ]
+    },
+    "WorkspaceSpec": {
+      "description": "How the job's working directory is prepared on the node.",
+      "oneOf": [
+        {
+          "description": "Run in an existing directory on the node. Jobs sharing a directory are not\nisolated from each other.\n\nThe node resolves the path (symbolic links, junctions, case) and refuses it with\n`policy_denied` unless it lies under one of the node's `workspace_roots` and does\nnot overlap the node's data directory, colonyctl's configuration or a runtime's\nconfiguration and credentials (`~/.codex`, `~/.claude`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "directory"
+            },
+            "path": {
+              "description": "Absolute path on the node.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "Create a git worktree under the node's `worktree_root` (not implemented in M1a).\n`repo` must be allowed like a directory workspace; `ref` and `branch` must pass\n`git check-ref-format`, and git is called with `--end-of-options`.",
+          "type": "object",
+          "properties": {
+            "branch": {
+              "description": "A new branch to create for the worktree; `None` checks out detached.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "git_worktree"
+            },
+            "ref": {
+              "description": "The commit, branch or tag to check out.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository: a path on the node or a remote URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "repo",
+            "ref"
+          ]
+        }
+      ]
+    }
+  }
+}

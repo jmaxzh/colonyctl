@@ -1,0 +1,523 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StepList",
+  "description": "A page of steps.",
+  "type": "object",
+  "properties": {
+    "nextAfterSeq": {
+      "description": "Pass as `afterSeq` to get the next page; `None` when there are no more steps yet.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "steps": {
+      "description": "The steps, in order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StepView"
+      }
+    }
+  },
+  "required": [
+    "steps"
+  ],
+  "$defs": {
+    "AttemptNo": {
+      "description": "The number of an attempt within its job. The first attempt is 1; a retry is a new\nattempt with the next number.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "FileChangeKind": {
+      "description": "What happened to a file.",
+      "oneOf": [
+        {
+          "description": "Created.",
+          "type": "string",
+          "const": "added"
+        },
+        {
+          "description": "Modified.",
+          "type": "string",
+          "const": "modified"
+        },
+        {
+          "description": "Deleted.",
+          "type": "string",
+          "const": "deleted"
+        },
+        {
+          "description": "Moved or renamed.",
+          "type": "string",
+          "const": "renamed"
+        }
+      ]
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "PlanEntry": {
+      "description": "One entry of an agent's plan.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "description": "What the entry is about.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Its status.",
+          "$ref": "#/$defs/PlanEntryStatus"
+        }
+      },
+      "required": [
+        "content",
+        "status"
+      ]
+    },
+    "PlanEntryStatus": {
+      "description": "The status of a plan entry (ACP `PlanEntryStatus`).",
+      "oneOf": [
+        {
+          "description": "Not started.",
+          "type": "string",
+          "const": "pending"
+        },
+        {
+          "description": "Being worked on.",
+          "type": "string",
+          "const": "in_progress"
+        },
+        {
+          "description": "Done.",
+          "type": "string",
+          "const": "completed"
+        }
+      ]
+    },
+    "StepPayload": {
+      "description": "What a step records.",
+      "oneOf": [
+        {
+          "description": "The agent's reasoning, as far as the vendor exposes it (ACP `agent_thought_chunk`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "thinking"
+            },
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
+        },
+        {
+          "description": "A message from the agent (ACP `agent_message_chunk`), in Markdown.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "message"
+            },
+            "markdown": {
+              "description": "The Markdown text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "markdown"
+          ]
+        },
+        {
+          "description": "The agent invoked a tool (ACP `tool_call`).",
+          "type": "object",
+          "properties": {
+            "callId": {
+              "description": "Identifies the call; `tool_result` steps refer to it.",
+              "type": "string"
+            },
+            "input": {
+              "description": "The tool's input as reported by the runtime."
+            },
+            "kind": {
+              "type": "string",
+              "const": "tool_call"
+            },
+            "mcpServer": {
+              "description": "For MCP tools: the server name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "The call's status when the step was recorded.",
+              "$ref": "#/$defs/ToolStatus"
+            },
+            "title": {
+              "description": "A short human-readable title, for example the command line.",
+              "type": "string"
+            },
+            "toolKind": {
+              "description": "The kind of tool.",
+              "$ref": "#/$defs/ToolKind"
+            }
+          },
+          "required": [
+            "kind",
+            "callId",
+            "toolKind",
+            "title",
+            "input",
+            "status"
+          ]
+        },
+        {
+          "description": "A tool call ended or produced output (ACP `tool_call_update`).",
+          "type": "object",
+          "properties": {
+            "callId": {
+              "description": "The call this result belongs to.",
+              "type": "string"
+            },
+            "durationMs": {
+              "description": "How long the call took, in milliseconds.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "exitCode": {
+              "description": "The exit code, for commands.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            },
+            "kind": {
+              "type": "string",
+              "const": "tool_result"
+            },
+            "output": {
+              "description": "Output text (for commands: combined stdout and stderr).",
+              "type": "string"
+            },
+            "status": {
+              "description": "The call's status.",
+              "$ref": "#/$defs/ToolStatus"
+            }
+          },
+          "required": [
+            "kind",
+            "callId",
+            "status",
+            "output"
+          ]
+        },
+        {
+          "description": "The agent changed a file. Paths are cut to [`crate::node::limits::MAX_PATH_BYTES`].",
+          "type": "object",
+          "properties": {
+            "additions": {
+              "description": "Lines added, if known.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "change": {
+              "description": "What happened to the file.",
+              "$ref": "#/$defs/FileChangeKind"
+            },
+            "deletions": {
+              "description": "Lines deleted, if known.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "file_change"
+            },
+            "path": {
+              "description": "The file's path, relative to the working directory when possible.",
+              "type": "string"
+            },
+            "previousPath": {
+              "description": "The previous path, for renames.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "change"
+          ]
+        },
+        {
+          "description": "The agent's plan (ACP `plan`); each plan step replaces the previous one. At most\n[`crate::node::limits::MAX_PLAN_ENTRIES`] entries of at most\n[`crate::node::limits::MAX_PLAN_ENTRY_BYTES`] each leave the node.",
+          "type": "object",
+          "properties": {
+            "entries": {
+              "description": "The plan's entries in order.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PlanEntry"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "plan"
+            }
+          },
+          "required": [
+            "kind",
+            "entries"
+          ]
+        },
+        {
+          "description": "Token usage of a turn, for display. Billing-grade usage is recorded separately,\none record per API request.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "usage"
+            },
+            "model": {
+              "description": "The model, if known.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tokens": {
+              "description": "The tokens.",
+              "$ref": "#/$defs/TokenCounts"
+            }
+          },
+          "required": [
+            "kind",
+            "tokens"
+          ]
+        },
+        {
+          "description": "An error reported by the agent, its CLI or the parser.",
+          "type": "object",
+          "properties": {
+            "code": {
+              "description": "A machine-readable code, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "error"
+            },
+            "message": {
+              "description": "The message.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ]
+        },
+        {
+          "description": "A lifecycle point of the session (see [`lifecycle`] for well-known values).",
+          "type": "object",
+          "properties": {
+            "event": {
+              "description": "What happened.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "lifecycle"
+            },
+            "text": {
+              "description": "Details, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "event"
+          ]
+        }
+      ]
+    },
+    "StepView": {
+      "description": "A step as the API shows it.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "nodeTime": {
+          "description": "When the node received the output (node clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "seq": {
+          "description": "Position within the attempt.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "truncated": {
+          "description": "Whether text was cut.",
+          "type": "boolean"
+        },
+        "untrusted": {
+          "description": "The step's content, produced by the agent. Untrusted.",
+          "$ref": "#/$defs/StepPayload"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "seq",
+        "nodeTime",
+        "truncated",
+        "untrusted"
+      ]
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "TokenCounts": {
+      "description": "Normalised token classes. This is where vendors' different definitions of \"input\" are\nreconciled: for Codex, whose `input_tokens` include cached tokens,\n`inputUncached = input_tokens - cached_input_tokens`.",
+      "type": "object",
+      "properties": {
+        "cacheRead": {
+          "description": "Input tokens read from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "description": "Input tokens written to the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inputUncached": {
+          "description": "Input tokens not served from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "description": "Output tokens, including reasoning tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reasoning": {
+          "description": "Reasoning tokens (part of `output`), when the vendor reports them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "inputUncached",
+        "cacheRead",
+        "cacheWrite",
+        "output"
+      ]
+    },
+    "ToolKind": {
+      "description": "The kind of tool a tool call used.",
+      "oneOf": [
+        {
+          "description": "A shell command.",
+          "type": "string",
+          "const": "command"
+        },
+        {
+          "description": "A file edit (patch, write, delete).",
+          "type": "string",
+          "const": "file_edit"
+        },
+        {
+          "description": "An MCP tool.",
+          "type": "string",
+          "const": "mcp"
+        },
+        {
+          "description": "Web search or fetch.",
+          "type": "string",
+          "const": "web"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "ToolStatus": {
+      "description": "The status of a tool call (ACP `ToolCallStatus`).",
+      "oneOf": [
+        {
+          "description": "Not started yet (for example waiting for approval).",
+          "type": "string",
+          "const": "pending"
+        },
+        {
+          "description": "Running.",
+          "type": "string",
+          "const": "in_progress"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "completed"
+        },
+        {
+          "description": "Failed or was denied.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    }
+  }
+}

@@ -17,9 +17,10 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0010](0010-toml-configuration.md) | TOML configuration with JSON Schema | Accepted |
 | [0011](0011-mit-license-and-releases.md) | MIT license; publish only real releases | Accepted |
 | [0012](0012-write-runtimes-directly.md) | Write the runtimes directly; vibe-kanban and Orca as references | Amended by 0018 |
-| [0013](0013-sqlite-outbox-and-reconciliation.md) | SQLite outbox for node events; state reconciliation for hub commands | Accepted |
-| [0014](0014-security-boundary.md) | Security boundary: separate ports, API tokens, mutual auth, node policy | Accepted |
-| [0015](0015-execution-semantics.md) | Execution semantics: at most once per attempt; the node owns execution facts | Accepted |
+| [0013](0013-sqlite-outbox-and-reconciliation.md) | SQLite outbox for node events; state reconciliation for hub commands | Amended by 0019 |
+| [0014](0014-security-boundary.md) | Security boundary: separate ports, API tokens, mutual auth, node policy | Amended by 0019 |
+| [0015](0015-execution-semantics.md) | Execution semantics: at most once per attempt; the node owns execution facts | Amended by 0019 |
 | [0016](0016-data-model.md) | Data model for analysis: request-grain usage, raw archive, experiments | Accepted |
 | [0017](0017-adapter-points.md) | Adapter points: the node protocol and ACP | Accepted |
 | [0018](0018-claude-code-without-real-cli.md) | Cover the Claude Code runtime without running the `claude` CLI | Accepted |
+| [0019](0019-m1a-interface-review.md) | Interface review before M1a: restores, idempotent starts, bounded events, same-user trust | Accepted |

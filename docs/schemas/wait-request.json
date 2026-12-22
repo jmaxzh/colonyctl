@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WaitRequest",
+  "description": "`POST /api/v1/wait`: wait until jobs finish.\n\nTo keep waiting after a response, pass its `pending` ids as `jobs`. `task` is for the\nfirst call only: it means the task's jobs that are unfinished when the request\narrives, so a job that finishes between two calls would not be in the next call's set.\nAn empty set returns at once with nothing finished or pending.",
+  "type": "object",
+  "properties": {
+    "jobs": {
+      "description": "The jobs to wait for. Exactly one of `jobs` (non-empty) and `task` is given.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/JobId"
+      }
+    },
+    "mode": {
+      "description": "Return when any or when all of them have finished.",
+      "$ref": "#/$defs/WaitMode",
+      "default": "any"
+    },
+    "task": {
+      "description": "Wait for the jobs of this task that are unfinished when the request arrives. Use it\nfor the first call only; continue with `jobs` set to the response's `pending`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "timeoutS": {
+      "description": "How long to wait at most, in seconds (1 to 280).",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 280,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "timeoutS"
+  ],
+  "$defs": {
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "WaitMode": {
+      "description": "When a wait returns.",
+      "oneOf": [
+        {
+          "description": "As soon as at least one of the jobs has finished (immediately if one already has).",
+          "type": "string",
+          "const": "any"
+        },
+        {
+          "description": "When all of them have finished.",
+          "type": "string",
+          "const": "all"
+        }
+      ]
+    }
+  }
+}

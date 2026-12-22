@@ -1,0 +1,399 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HubConfig",
+  "description": "`colonyctl.toml`: the hub's configuration.\n\n```toml\n[hub]\napi_port = 7600\n\n[agents.android-tester]\nruntime = \"codex\"\nmcp = [\"mobile\"]\nrequires = { resources = [\"phone\"] }\n\n[mcp.mobile]\ncommand = \"npx\"\nargs = [\"-y\", \"some-mobile-mcp\"]\n\n[nodes.win-laptop]\npriority = 20\n```",
+  "type": "object",
+  "properties": {
+    "agents": {
+      "description": "Agent definitions by name.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/AgentDef"
+      },
+      "default": {}
+    },
+    "hub": {
+      "description": "Hub settings.",
+      "$ref": "#/$defs/HubSettings",
+      "default": {
+        "api_port": 7600,
+        "data_dir": null,
+        "default_timeout_s": null,
+        "lost_after_s": 900,
+        "max_unfinished_jobs": 100,
+        "max_unfinished_jobs_per_task": 20,
+        "node_port": 7601,
+        "quiet_after_s": 600,
+        "stop_grace_s": 30
+      }
+    },
+    "mcp": {
+      "description": "MCP server definitions by name.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/McpServerDef"
+      },
+      "default": {}
+    },
+    "nodes": {
+      "description": "Per-node settings kept on the hub, by node name.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/NodeEntry"
+      },
+      "default": {}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "AgentDef": {
+      "description": "An agent definition as written in `colonyctl.toml` (`[agents.<name>]`, architecture §4).",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "A one-line description shown to orchestrators by `list_agents`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "effort": {
+          "description": "Reasoning effort; `None` uses the runtime's default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "instructions": {
+          "description": "Path of a Markdown file with the agent's instructions, relative to the directory\nof `colonyctl.toml`. The hub reads it at dispatch time into the snapshot.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "mcp": {
+          "description": "Names of MCP servers (`[mcp.<name>]`) to start for each job.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "model": {
+          "description": "The model; `None` uses the runtime's default.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "permissions": {
+          "description": "What the agent may do.",
+          "$ref": "#/$defs/Permissions",
+          "default": "read-only"
+        },
+        "requires": {
+          "description": "What the job needs from a node.",
+          "$ref": "#/$defs/Requirements",
+          "default": {
+            "labels": [],
+            "platform": null,
+            "resources": []
+          }
+        },
+        "runtime": {
+          "description": "The runtime that drives the agent.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "skills": {
+          "description": "Names of skill bundles to load.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "verdict": {
+          "description": "Whether a structured verdict is requested.",
+          "$ref": "#/$defs/VerdictMode",
+          "default": "none"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "runtime"
+      ]
+    },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
+      "type": "string"
+    },
+    "HubSettings": {
+      "description": "`[hub]`.",
+      "type": "object",
+      "properties": {
+        "api_port": {
+          "description": "The API, board and MCP backend port, on 127.0.0.1 only.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 7600,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "data_dir": {
+          "description": "The data directory; defaults to `COLONYCTL_HOME` or the platform's data directory.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "default_timeout_s": {
+          "description": "The timeout of jobs dispatched without one, in seconds; `None` means no timeout.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "lost_after_s": {
+          "description": "How long a node may stay offline before its attempts are `lost`, in seconds. Once\na job was ended as `lost` this way and its waiters were woken, its outcome stays;\na `job_finished` that arrives later is recorded on the attempt only.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 900,
+          "minimum": 0
+        },
+        "max_unfinished_jobs": {
+          "description": "The most unfinished jobs the hub accepts in total, whoever dispatched them\n(`job_limit`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 100,
+          "minimum": 0
+        },
+        "max_unfinished_jobs_per_task": {
+          "description": "The most unfinished jobs one task may have (`task_job_limit`). Tasks are named by\nthe caller, so this limit alone does not bound a dispatcher that invents task names;\n`max_unfinished_jobs` does.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 20,
+          "minimum": 0
+        },
+        "node_port": {
+          "description": "The node protocol port.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 7601,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "quiet_after_s": {
+          "description": "A running job without activity for this long is shown as quiet, in seconds.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 600,
+          "minimum": 0
+        },
+        "stop_grace_s": {
+          "description": "How long nodes wait after an interrupt before ending the process tree, in seconds.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "McpServerDef": {
+      "description": "An MCP server definition (`[mcp.<name>]` in `colonyctl.toml`; unknown keys are\nrefused). Exactly one of `command` (a stdio server started on the node) or `url` (a\nstreamable HTTP server) is set. Snapshots carry it as [`SnapshotMcpServer`].\n\n`env` and `headers` values may contain `${node:NAME}` secret references, which only the\nnode resolves. Secret values reach MCP servers through environment variables only: for\na URL server the runtime passes the header value through an environment variable of\nthe agent CLI (Codex `bearer_token_env_var` / `env_http_headers`), never on a command\nline or in a file.\n\nAn MCP server is started by the agent CLI outside the agent's command sandbox, so the\nnode's `max_permissions` does not apply to it; the node's MCP command allow-list does.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Arguments for `command`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "description": "The program to start (stdio transport). Must be on the node's MCP command\nallow-list.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Environment variables for `command`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "headers": {
+          "description": "HTTP headers for `url`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "description": "The server URL (streamable HTTP transport).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeEntry": {
+      "description": "`[nodes.<name>]`: what the hub keeps about a node. Node tokens are not configured here;\nthey live in the hub's database as derived keys.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "A description for people.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "labels": {
+          "description": "Labels added to the node's own.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "priority": {
+          "description": "Scheduling priority; higher runs first. The hub's own machine should be lowest.",
+          "type": "integer",
+          "format": "int32",
+          "default": 0
+        },
+        "ssh": {
+          "description": "The SSH destination the hub keeps a reverse tunnel to (M2), for example\n`user@mac-mini`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Permissions": {
+      "description": "How much an agent may do on the node. Levels are ordered: `read-only` <\n`workspace-write` < `full-access`. A node refuses a job whose level exceeds the node's\n`max_permissions`.\n\nRuntimes map the level to their own settings (Codex `sandbox` and `approvalPolicy`,\nClaude Code `--permission-mode` and `--allowedTools`, ACP permission answers).\nUnattended approval requests beyond the level are denied and recorded as a step.",
+      "oneOf": [
+        {
+          "description": "Read files; no writes, no network beyond the model API.",
+          "type": "string",
+          "const": "read-only"
+        },
+        {
+          "description": "Write inside the job's working directory.",
+          "type": "string",
+          "const": "workspace-write"
+        },
+        {
+          "description": "No sandbox. Only for nodes whose owner explicitly allows it.",
+          "type": "string",
+          "const": "full-access"
+        }
+      ]
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "Requirements": {
+      "description": "What a job needs from a node. Used in agent definitions (`requires = { ... }`), as\nadditive overrides in a dispatch and in API views.\n\nUnknown keys are refused, so a misspelt requirement is an error rather than a job that\nruns without its phone. Definition snapshots sent to nodes use\n[`SnapshotRequirements`], which ignores unknown keys. Keys keep their TOML spelling on\nevery wire.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "Labels the node must carry (all of them).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "platform": {
+          "description": "The operating system family the node must run.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Platform"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "description": "Exclusive resources the job holds while it runs (for example `phone`, `screen`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "RuntimeId": {
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "type": "string",
+      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "VerdictMode": {
+      "description": "Whether the agent must report a verdict.",
+      "oneOf": [
+        {
+          "description": "No verdict is requested; the job only has an outcome.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "The agent must report its verdict in a fixed format ([`super::VerdictReport`]):\nCodex `outputSchema`, Claude Code `--json-schema`, the last message for ACP agents.\nA missing or malformed report leaves the verdict empty; it does not fail the job.",
+          "type": "string",
+          "const": "structured"
+        }
+      ]
+    }
+  }
+}

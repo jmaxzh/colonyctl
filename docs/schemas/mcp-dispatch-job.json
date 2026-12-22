@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DispatchJobParams",
+  "description": "Parameters of `dispatch_job`. Only named agents; unsatisfiable requirements fail\nimmediately.",
+  "type": "object",
+  "properties": {
+    "agent": {
+      "description": "The agent name (see `list_agents`).",
+      "$ref": "#/$defs/AgentName"
+    },
+    "client_request_id": {
+      "description": "An idempotency key, best a UUID; retrying with the same key and the same\nparameters returns the same job, also from a later turn.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientRequestId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "prompt": {
+      "description": "The prompt.",
+      "type": "string"
+    },
+    "requires": {
+      "description": "Extra requirements, for example `{\"resources\": [\"phone\"]}`.",
+      "$ref": "#/$defs/Requirements",
+      "default": {
+        "labels": [],
+        "platform": null,
+        "resources": []
+      }
+    },
+    "task": {
+      "description": "The task to join; defaults to the calling session when it can be identified.\nPass it explicitly when it cannot.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "task_title": {
+      "description": "A title for the task if this call creates it.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "timeout_s": {
+      "description": "Timeout in seconds.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "title": {
+      "description": "A short title for the board.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "workspace": {
+      "description": "The working directory on the node: `{\"kind\": \"directory\", \"path\": \"...\"}`. It must\nlie under one of the node's allowed workspace roots.",
+      "$ref": "#/$defs/WorkspaceSpec"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "agent",
+    "prompt",
+    "workspace"
+  ],
+  "$defs": {
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "type": "string"
+    },
+    "ClientRequestId": {
+      "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "Requirements": {
+      "description": "What a job needs from a node. Used in agent definitions (`requires = { ... }`), as\nadditive overrides in a dispatch and in API views.\n\nUnknown keys are refused, so a misspelt requirement is an error rather than a job that\nruns without its phone. Definition snapshots sent to nodes use\n[`SnapshotRequirements`], which ignores unknown keys. Keys keep their TOML spelling on\nevery wire.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "Labels the node must carry (all of them).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "platform": {
+          "description": "The operating system family the node must run.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Platform"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "description": "Exclusive resources the job holds while it runs (for example `phone`, `screen`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "WorkspaceSpec": {
+      "description": "How the job's working directory is prepared on the node.",
+      "oneOf": [
+        {
+          "description": "Run in an existing directory on the node. Jobs sharing a directory are not\nisolated from each other.\n\nThe node resolves the path (symbolic links, junctions, case) and refuses it with\n`policy_denied` unless it lies under one of the node's `workspace_roots` and does\nnot overlap the node's data directory, colonyctl's configuration or a runtime's\nconfiguration and credentials (`~/.codex`, `~/.claude`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "directory"
+            },
+            "path": {
+              "description": "Absolute path on the node.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "Create a git worktree under the node's `worktree_root` (not implemented in M1a).\n`repo` must be allowed like a directory workspace; `ref` and `branch` must pass\n`git check-ref-format`, and git is called with `--end-of-options`.",
+          "type": "object",
+          "properties": {
+            "branch": {
+              "description": "A new branch to create for the worktree; `None` checks out detached.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "git_worktree"
+            },
+            "ref": {
+              "description": "The commit, branch or tag to check out.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository: a path on the node or a remote URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "repo",
+            "ref"
+          ]
+        }
+      ]
+    }
+  }
+}

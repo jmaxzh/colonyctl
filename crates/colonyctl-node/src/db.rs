@@ -1,0 +1,251 @@
+//! The node's SQLite database: identity, outbox, launch records and job directories.
+//!
+//! The version is `PRAGMA user_version`; migrations are numbered SQL files in
+//! `migrations/`, each applied in its own transaction together with the version bump.
+//!
+//! The database runs in WAL mode with `synchronous = FULL`. Spike S2 measured batch
+//! commits of 1.6-34 ms (p99) on the default data directory with this setting and lost
+//! no acknowledged event in 100 hard kills; `NORMAL` would lose committed events on
+//! power loss, after the node may already have reported them as durable.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+/// The database file's name in the node's data directory.
+pub const DB_FILE_NAME: &str = "node.db";
+
+/// The migrations in order; migration `i` (0-based) brings the schema to version `i + 1`.
+pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+
+/// The schema version this build writes and reads.
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+/// How long a connection waits for a lock held by another connection.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Errors when opening or migrating the database.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DbError {
+    /// SQLite reported an error.
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// The database was written by a newer colonyctl.
+    #[error("the database has schema version {found}, newer than {supported}; upgrade colonyctl")]
+    TooNew {
+        /// The database's version.
+        found: u32,
+        /// The newest version this build knows.
+        supported: u32,
+    },
+    /// WAL mode could not be enabled.
+    #[error("cannot enable WAL mode (journal mode is `{0}`)")]
+    NoWal(String),
+}
+
+/// Opens (creating if needed) the database at `path`, configures it and applies pending
+/// migrations.
+pub fn open(path: &Path) -> Result<Connection, DbError> {
+    let mut conn = Connection::open(path)?;
+    configure(&conn)?;
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(DbError::NoWal(mode));
+    }
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+/// Opens a migrated in-memory database (for tests).
+pub fn open_in_memory() -> Result<Connection, DbError> {
+    let mut conn = Connection::open_in_memory()?;
+    configure(&conn)?;
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+/// Per-connection settings: foreign keys on, `synchronous = FULL`, a busy timeout.
+pub fn configure(conn: &Connection) -> Result<(), DbError> {
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(())
+}
+
+/// The database's schema version (`PRAGMA user_version`).
+pub fn schema_version(conn: &Connection) -> Result<u32, DbError> {
+    Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+/// Applies every migration newer than the database's version, each in its own
+/// transaction. Returns the resulting version.
+pub fn migrate(conn: &mut Connection) -> Result<u32, DbError> {
+    let current = schema_version(conn)?;
+    if current > SCHEMA_VERSION {
+        return Err(DbError::TooNew {
+            found: current,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", index as u32 + 1)?;
+        tx.commit()?;
+    }
+    schema_version(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::*;
+
+    fn db() -> Connection {
+        open_in_memory().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn applies_every_table_and_is_idempotent() {
+        let mut conn = db();
+        assert_eq!(schema_version(&conn).ok(), Some(SCHEMA_VERSION));
+        for table in ["node_identity", "outbox", "launches", "job_dirs"] {
+            let strict: Option<i64> = conn
+                .query_row(
+                    "SELECT strict FROM pragma_table_list WHERE name = ?1",
+                    [table],
+                    |row| row.get(0),
+                )
+                .ok();
+            assert_eq!(strict, Some(1), "table {table} missing or not STRICT");
+        }
+        assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn refuses_a_newer_schema() {
+        let mut conn = db();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(migrate(&mut conn), Err(DbError::TooNew { .. })));
+    }
+
+    #[test]
+    fn file_database_uses_wal_and_full_sync() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let conn = open(&dir.path().join(DB_FILE_NAME)).unwrap_or_else(|e| panic!("{e}"));
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap_or(-1);
+        assert_eq!(mode, "wal");
+        assert_eq!(sync, 2);
+    }
+
+    #[test]
+    fn identity_is_a_single_row() {
+        let conn = db();
+        let insert =
+            "INSERT INTO node_identity (id, instance_id, stream_id, generation, created_at_ms,
+                                                 started_at_ms)
+                      VALUES (?1, 'i', 's', 1, 1, 1)";
+        assert!(conn.execute(insert, [1]).is_ok());
+        assert!(conn.execute(insert, [2]).is_err());
+    }
+
+    #[test]
+    fn outbox_order_and_lifecycle_never_dropped() {
+        let conn = db();
+        let insert =
+            "INSERT INTO outbox (stream_id, seq, generation, priority, kind, node_time_ms, boot_id,
+                                          event_json, bytes, dropped)
+                      VALUES ('s', ?1, 1, ?2, 'k', 1, 'b', '{}', 2, ?3)";
+        for (seq, priority) in [(1, 2), (2, 1), (3, 0), (4, 2), (5, 0)] {
+            assert!(conn.execute(insert, params![seq, priority, 0]).is_ok());
+        }
+        assert!(
+            conn.execute(insert, params![1, 2, 0]).is_err(),
+            "seq reused"
+        );
+        assert!(
+            conn.execute(insert, params![6, 0, 1]).is_err(),
+            "lifecycle dropped"
+        );
+        let mut stmt = conn
+            .prepare("SELECT seq FROM outbox WHERE stream_id = 's' ORDER BY priority, seq")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let order: Vec<i64> = stmt
+            .query_map([], |row| row.get(0))
+            .and_then(Iterator::collect)
+            .unwrap_or_default();
+        assert_eq!(order, vec![3, 5, 2, 1, 4]);
+    }
+
+    #[test]
+    fn launch_records_are_at_most_once() {
+        let conn = db();
+        let launch =
+            "INSERT INTO launches (job, attempt, lease_epoch, task, runtime, state, boot_id, marker,
+                                            accepted_at_ms)
+                      VALUES (7, 1, ?1, 'cli:1', 'codex', 'launching', 'b', 'i-3', 1)";
+        assert!(conn.execute(launch, [3]).is_ok());
+        assert!(
+            conn.execute(launch, [3]).is_err(),
+            "same attempt launched twice"
+        );
+        // A hub restored from a backup may give out job 7, attempt 1 again, but never epoch 3.
+        assert!(conn.execute(launch, [9]).is_ok());
+        // An attempt stopped before it was accepted is recorded as ended, without acceptance.
+        assert!(
+            conn.execute(
+                "INSERT INTO launches (job, attempt, lease_epoch, task, runtime, state, boot_id, marker,
+                                       ended_at_ms, outcome, process_end)
+                 VALUES (8, 1, 10, 'cli:1', 'codex', 'ended', 'b', 'i-10', 2, 'stopped', 'not_started')",
+                []
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO launches (job, attempt, lease_epoch, task, runtime, state, boot_id, marker)
+                 VALUES (8, 2, 11, 'cli:1', 'codex', 'launching', 'b', 'i-11')",
+                []
+            )
+            .is_err(),
+            "a launching attempt was accepted"
+        );
+        // A pid always comes with its start time.
+        assert!(
+            conn.execute("UPDATE launches SET pid = 42 WHERE lease_epoch = 3", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE launches SET pid = 42, process_start_time = 133, state = 'running' WHERE lease_epoch = 3",
+                []
+            )
+            .is_ok()
+        );
+        // An ended attempt has an end time and an outcome.
+        assert!(
+            conn.execute(
+                "UPDATE launches SET state = 'lost' WHERE lease_epoch = 3",
+                []
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE launches SET state = 'lost', outcome = 'lost', ended_at_ms = 9 WHERE lease_epoch = 3",
+                []
+            )
+            .is_ok()
+        );
+    }
+}

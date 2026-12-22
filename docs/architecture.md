@@ -1,7 +1,8 @@
 # Architecture
 
 > Status: v3, revised after a multi-angle review (reliability, security, architecture, data, product, delivery) on
-> 2026-12-22. Decisions and their reasons live in [adr/](adr/). When this document changes, the change comes with an ADR.
+> 2026-12-22, and amended after the review of the M1a interfaces ([ADR 0019](adr/0019-m1a-interface-review.md)).
+> Decisions and their reasons live in [adr/](adr/). When this document changes, the change comes with an ADR.
 
 ## 1. Goals and non-goals
 
@@ -125,6 +126,9 @@ How a definition is applied per job (items marked *spike* are verified before im
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
+- **Rejections are handled by reason** (protocol §7.3): temporary ones (busy, capacity, draining, disk) wait for a change
+  on that node; lasting ones (missing resource or runtime, policy, workspace, invalid request) keep that node away from
+  the job, and a job no node is left for ends as `infra_error`, so one machine never rejects the same job in a loop.
 - Nodes report agent quota in heartbeats; nodes close to their quota are ranked last.
 
 ## 6. Node protocol
@@ -134,20 +138,28 @@ specified in `docs/protocol.md` with JSON Schemas and a conformance test suite; 
 cc-connect or Orca) speak this protocol.
 
 - **Connection and authentication.** Nodes dial the hub over WebSocket on 7601. Hub and node authenticate each other
-  with HMAC challenges over the node token. Node identity comes from the token, never from a self-reported name; events
-  must refer to jobs assigned to that node. The hub stores token hashes only. `node install` reads the token from a file
-  or stdin, never from the command line. Both sides send instance IDs; a changed instance (new data directory, hub
-  restored from backup) triggers reconciliation before new work is assigned.
+  with HMAC challenges over the node token; neither side changes state before both are authenticated. Node identity
+  comes from the token, never from a self-reported name; events must refer to attempts assigned to that node (job,
+  attempt and lease epoch). The hub stores derived keys only, in a user-only file outside its database. `node install`
+  reads the token from a file or stdin, never from the command line. Both sides send instance IDs; a changed instance
+  (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely
+  on its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest
+  job id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new
+  instance id and reconciles. Lease epochs come from one hub-wide counter, so an epoch identifies an attempt on a node
+  even when a restored hub hands out a job id again.
 - **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
   events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.
   Each event carries `(stream_id, generation, seq)`. The hub inserts with `UNIQUE(node, stream_id, seq)` and sends a
   cumulative ack after commit. Lifecycle events have priority over telemetry and large output; backlog limits drop
-  telemetry first, then large output bodies (keeping summaries), never lifecycle events. Heartbeats, probes and node
-  info are not queued — only the latest is sent.
-- **Hub → node: state reconciliation, not command replay.** Nodes report running attempts in the handshake and in every
-  heartbeat; the hub compares with its desired state and re-sends what is missing. Commands carry the attempt number and
-  lease epoch; nodes reject stale ones, so a node that reconnects after hours never starts a job that has since timed out
-  or been reassigned.
+  telemetry first, then large output bodies (keeping summaries), never lifecycle events. Every event has a size limit
+  (free text in lifecycle events is cut), and an event the hub cannot read or apply is stored unapplied and
+  acknowledged: no single event stops the stream. Heartbeats, probes and node info are not queued — only the latest is
+  sent.
+- **Hub → node: state reconciliation, not command replay.** Nodes report their attempts, from the moment they receive
+  `start_job`, in the handshake and in every heartbeat; on a new connection the hub compares with its desired state
+  and re-sends what is missing. A repeated `start_job` changes nothing on the node. Commands carry the attempt number
+  and lease epoch; nodes reject stale ones, so a node that reconnects after hours never starts a job that has since
+  timed out or been reassigned.
 - **Large payloads** (skill bundles, raw output, transcripts) go through a separate resumable HTTP endpoint,
   content-addressed; the message stream carries references only. Frames, attachments, jobs and nodes have byte limits.
 - **Versions.** Incompatible nodes may still upload their backlog but receive no new work. Unknown event kinds are
@@ -161,20 +173,32 @@ cc-connect or Orca) speak this protocol.
 
 See [ADR 0015](adr/0015-execution-semantics.md).
 
-- **At most once per attempt.** Before spawning, the node commits `launching(job, attempt, lease_epoch)`; after spawning
-  it records the process id and creation time. After a node crash, an attempt with `launching` but no end is
-  indeterminate: the node confirms the process tree is gone and reports `lost`. Nothing is retried automatically; the
-  orchestrator decides.
+- **At most once per attempt.** The node prepares an attempt (bundles, working directory, launch plan, secrets) before
+  it accepts it; only then does it commit `launching(job, attempt, lease_epoch)` together with `job_accepted`, and
+  after spawning it records the process id and creation time. After a node crash, an attempt with `launching` but no
+  end is indeterminate: the node confirms the process tree is gone and reports `lost`. Nothing is retried
+  automatically; the orchestrator decides.
+- **One program per data directory.** The hub and the node program each hold an operating system file lock on their
+  data directory, so a second node program cannot share the outbox and mistake the first one's agents for crash
+  leftovers; the hub keeps one connection per node.
 - **Process trees die with the node.** On Windows, every agent runs in a Job Object with kill-on-close (`process-wrap`);
-  on macOS and Linux the node records the process group and, after a restart, kills it after checking the creation time.
+  on macOS and Linux the node records the process group and, after a restart, kills it after checking the boot and the
+  creation time. Every agent process carries an attempt marker in its environment: on Unix it finds the processes of
+  an attempt whose pid was not recorded yet, and a process group whose leader is gone is only killed when its members
+  carry the marker. Descendants that leave the process group (`setsid`) are not tracked (cgroups are considered for
+  M2). A tree the node cannot end by its deadline is reported with `treeGone: false`; its resources stay busy.
 - **Who is authoritative.** The hub owns intent and history (assignment, stop requests, leases). The node owns execution
-  facts (running or not, resource occupancy, how it ended). On disagreement, execution facts win.
+  facts (running or not, resource occupancy, how it ended). On disagreement, execution facts win, until the hub has
+  decided a job's end: a job ended as `lost` (node offline beyond the threshold) keeps that outcome once waiters were
+  woken, and a later report from the node is recorded on the attempt.
 - **States.**
 
 ```text
 queued ─► assigned ─► running ─► completed | agent_error | infra_error | quota_exhausted | timeout
-   │         │  └ rejected ─► queued         └ node offline beyond threshold ─► lost
-   └─────────┴── stop ──► stopping ──► stopped (or lost if the node never returns)
+   │         │  └ rejected ─► queued (infra_error when no node is left)
+   │         │                               └ node offline beyond threshold ─► lost
+   └─────────┴── stop ──► stopping ──► stopped (also when the node never accepted it)
+                                    └► lost (the node had accepted it and never reported an end)
 ```
 
 - `job_finished` (process tree confirmed gone) releases the lease and wakes waiters; transcript collection continues
@@ -197,7 +221,8 @@ pub trait Runtime: Send + Sync {
     async fn quota(&self) -> Option<QuotaSnapshot>;
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan>;
     async fn start(&self, plan: LaunchPlan, io: SessionIo) -> Result<Box<dyn AgentSession>>;
-    async fn resume(&self, session: &SessionRef, io: SessionIo) -> Result<Box<dyn AgentSession>>;
+    async fn resume(&self, plan: LaunchPlan, previous: &SessionRef, io: SessionIo)
+        -> Result<Box<dyn AgentSession>>;                         // a new attempt continuing a session (M3)
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>;
 }
 
@@ -308,17 +333,20 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 | Threat | Mitigation |
 |---|---|
-| Processes on a node (including prompt-injected agents) calling the API | API on loopback 7600 only, never tunnelled; token required (file readable only by the user) |
+| Processes on a remote node (including prompt-injected agents) calling the API | API on loopback 7600 only, never tunnelled; token required (file readable only by the user) |
+| Agents on the hub's machine calling the API | not prevented: they run as the user who can read the API token (`COLONYCTL_JOB_ID` only prevents accidental recursion). Documented; recommended: no `full-access` agents on the hub's machine, or the hub under a separate system user |
+| Agents reading their node's token | not prevented: an agent can impersonate its own node (forge events for its node's attempts, report false resources). The hub only accepts events for attempts assigned to that node; documented |
 | Cross-site requests, DNS rebinding | Host allow-list and Origin checks; the board exchanges a one-time link printed by `up` for a `SameSite=Strict` cookie |
 | Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
-| Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; per-task job limits |
+| Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
 | Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn |
-| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, MCP command allow-list, whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated |
+| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP command allow-list, whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` allows any code (MCP servers run outside the agent's sandbox); M1b adds argument prefixes and allow-lists for MCP URLs and secret names |
+| Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'` |
-| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only; replaced before data leaves the node |
+| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files) |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
 | Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |
-| Disk exhaustion | byte limits per frame, attachment, job and node; disk watermarks |
+| Disk exhaustion | byte limits per frame, event, attachment, job and node (blob uploads name their attempt and are counted per job and node); backlog limit and disk watermark on the node |
 
 ## 11. Cross-platform
 
@@ -333,8 +361,10 @@ foreground with a built-in local node; `up --install` registers autostart. `COLO
 
 ## 12. Interfaces
 
-- **CLI**: `up [--install]`, `down`, `node install|run|drain|forget`, `dispatch`, `wait`, `stop`, `status`, `logs`,
-  `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`.
+- **CLI**: `up [--install]`, `down`, `node install|run|drain|forget`, `dispatch`, `wait`, `stop`, `cancel`, `status`,
+  `logs`, `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`. Every command has
+  `--json` output (the API's types) and fixed exit codes (`docs/api.md` §8, which maps commands to MCP tools and
+  routes).
 - **MCP** (`rmcp`, stdio): `list_agents`, `list_nodes`, `list_jobs`, `get_job`, `get_job_steps`, `dispatch_job` (named
   agents only; `task`, `client_request_id`; unsatisfiable requirements fail immediately), `wait_jobs` (ids or task, any
   or all, `timeout_s` ≤ 280 because Codex's default MCP tool timeout is 300 s; returns finished, pending and a retry
@@ -370,7 +400,8 @@ colonyctl            CLI, MCP server, wiring
   ignore it. CI runs it on all three platforms. No spike or test runs the real `claude` CLI.
 - Node-protocol conformance suite, reused by any future bridge.
 - Delivery and execution tests: kill the hub, drop the network, kill the node, swap the data directory, restore the hub
-  from backup — events agree, no attempt runs twice, no lease leaks.
+  from backup, restart the hub while lifecycle events overtook output, start a second node program — events agree, no
+  attempt runs twice, no lease leaks.
 - End-to-end tests on Windows, macOS and Linux with fake agents replaying recordings; board screenshot tests.
 - Real-agent smoke tests with Codex on real Windows (Pro and Home), macOS and Linux before each release.
 
@@ -400,3 +431,6 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 | A spike fails | each spike has a documented fallback |
 | Slow disks | spike S2 first; batched commits; backlog limits and disk watermarks |
 | Vendor login terms | only the user's own unmodified CLIs; credentials are never handled; documented in the README |
+| Agents run as the same user as the hub and the node | documented (§10); separate system user recommended for the hub; checking the peer process of API connections is not built, since a `full-access` agent can start processes outside its tree |
+| Claude Code's Bash tool sees the MCP servers' secret variables | documented; Codex excludes them from its tools' environment; a node-side launcher for MCP servers is a later option |
+| Unix descendants that leave the process group | not tracked; cgroups on Linux considered for M2 |

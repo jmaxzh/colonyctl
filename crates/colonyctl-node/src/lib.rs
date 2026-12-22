@@ -3,3 +3,7 @@
 //! agent's raw output, and (from M1b) receives OpenTelemetry and collects transcripts.
 //!
 //! Status: M1a in progress. See docs/architecture.md §6 and §7.
+
+#![warn(missing_docs)]
+
+pub mod db;

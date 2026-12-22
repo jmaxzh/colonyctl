@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GetJobStepsParams",
+  "description": "Parameters of `get_job_steps`. Text fields of the returned steps are cut to\n[`MAX_STEP_TEXT_BYTES`]. The job's final message is also in `get_job`\n(`untrusted.finalMessage`).",
+  "type": "object",
+  "properties": {
+    "after_seq": {
+      "description": "Only steps after this sequence number.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "attempt": {
+      "description": "The attempt; defaults to the latest.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AttemptNo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "job": {
+      "description": "The job id.",
+      "$ref": "#/$defs/JobId"
+    },
+    "kinds": {
+      "description": "Only steps of these kinds, for example `[\"message\", \"error\"]`.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/StepKind"
+      }
+    },
+    "limit": {
+      "description": "At most this many (default 20).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    },
+    "tail": {
+      "description": "Only the last this many steps (for example `tail: 5` for how the job ended).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "job"
+  ],
+  "$defs": {
+    "AttemptNo": {
+      "description": "The number of an attempt within its job. The first attempt is 1; a retry is a new\nattempt with the next number.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "StepKind": {
+      "description": "The kind of a step (the `kind` tag of [`StepPayload`]), for filtering.",
+      "oneOf": [
+        {
+          "description": "[`StepPayload::Thinking`].",
+          "type": "string",
+          "const": "thinking"
+        },
+        {
+          "description": "[`StepPayload::Message`].",
+          "type": "string",
+          "const": "message"
+        },
+        {
+          "description": "[`StepPayload::ToolCall`].",
+          "type": "string",
+          "const": "tool_call"
+        },
+        {
+          "description": "[`StepPayload::ToolResult`].",
+          "type": "string",
+          "const": "tool_result"
+        },
+        {
+          "description": "[`StepPayload::FileChange`].",
+          "type": "string",
+          "const": "file_change"
+        },
+        {
+          "description": "[`StepPayload::Plan`].",
+          "type": "string",
+          "const": "plan"
+        },
+        {
+          "description": "[`StepPayload::Usage`].",
+          "type": "string",
+          "const": "usage"
+        },
+        {
+          "description": "[`StepPayload::Error`].",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "[`StepPayload::Lifecycle`].",
+          "type": "string",
+          "const": "lifecycle"
+        }
+      ]
+    }
+  }
+}

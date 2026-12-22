@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlobUploadQuery",
+  "description": "Query parameters of a chunk upload.",
+  "type": "object",
+  "properties": {
+    "attempt": {
+      "description": "The attempt.",
+      "$ref": "#/$defs/AttemptNo"
+    },
+    "job": {
+      "description": "The job the blob belongs to.",
+      "$ref": "#/$defs/JobId"
+    },
+    "kind": {
+      "description": "What the blob will be reported as, if known.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ArtifactKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "leaseEpoch": {
+      "description": "The attempt's lease epoch; it must be assigned to the uploading node.",
+      "$ref": "#/$defs/LeaseEpoch"
+    },
+    "offset": {
+      "description": "Where the chunk starts; must equal the hub's `received`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "size": {
+      "description": "The blob's total size; must be the same for every chunk.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "job",
+    "attempt",
+    "leaseEpoch",
+    "offset",
+    "size"
+  ],
+  "$defs": {
+    "ArtifactKind": {
+      "description": "What an artifact is.",
+      "oneOf": [
+        {
+          "description": "The raw output archive (`protocol.ndjson`).",
+          "type": "string",
+          "const": "raw_output"
+        },
+        {
+          "description": "The agent's native transcript.",
+          "type": "string",
+          "const": "transcript"
+        },
+        {
+          "description": "OpenTelemetry data.",
+          "type": "string",
+          "const": "otel"
+        },
+        {
+          "description": "A file the agent produced.",
+          "type": "string",
+          "const": "file"
+        }
+      ]
+    },
+    "AttemptNo": {
+      "description": "The number of an attempt within its job. The first attempt is 1; a retry is a new\nattempt with the next number.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "LeaseEpoch": {
+      "description": "The hub's lease epoch for an assignment, taken from one hub-wide persistent counter:\nevery assignment of any job gets a new, higher epoch. Nodes reject `start_job` with\nan epoch older than one they know for that job.\n\nOn a node, an epoch identifies one attempt (launch record, job directory, raw\narchive). When a node reports a higher epoch than the hub has assigned\n(`authenticate.highestLeaseEpoch`), the hub has lost state and raises its counter\nabove it, so after a restore new assignments never reuse an epoch the node knows.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  }
+}

@@ -1,0 +1,226 @@
+//! Parameters of the MCP tools served by `colonyctl mcp` (stdio, architecture §12).
+//!
+//! Tool parameters use `snake_case` names, as written in the architecture document,
+//! because they are read by language models rather than by the board. Results are the
+//! API's JSON types. A failed call returns a tool result with `isError: true` whose text
+//! is an [`super::ApiError`] (`docs/api.md` §7). The MCP server never accepts inline
+//! agent definitions and refuses to dispatch when [`super::JOB_ENV_VAR`] is set
+//! (`dispatch_inside_job`).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, StopRequest};
+use super::wait::{WaitMode, WaitRequest};
+use crate::domain::{Dispatcher, JobState, Requirements, WorkspaceSpec};
+use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, TaskId};
+use crate::steps::StepKind;
+
+/// The number of steps `get_job_steps` returns when `limit` is not given.
+pub const DEFAULT_STEPS_LIMIT: u32 = 20;
+
+/// The longest text per field of a step returned by `get_job_steps`; longer text is cut
+/// and the step marked `truncated`. Keeps tool results small enough for a model's
+/// context.
+pub const MAX_STEP_TEXT_BYTES: usize = 4 * 1024;
+
+/// Tool names.
+pub mod tools {
+    /// List agent definitions. No parameters; returns `AgentView[]`.
+    pub const LIST_AGENTS: &str = "list_agents";
+    /// List nodes. No parameters; returns `NodeView[]`.
+    pub const LIST_NODES: &str = "list_nodes";
+    /// List jobs ([`super::ListJobsParams`]); returns `JobList`.
+    pub const LIST_JOBS: &str = "list_jobs";
+    /// Get one job ([`super::JobParams`]); returns `JobView`.
+    pub const GET_JOB: &str = "get_job";
+    /// Get a job's steps ([`super::GetJobStepsParams`]); returns `StepList`.
+    pub const GET_JOB_STEPS: &str = "get_job_steps";
+    /// Dispatch a named agent ([`super::DispatchJobParams`]); returns `DispatchResponse`.
+    pub const DISPATCH_JOB: &str = "dispatch_job";
+    /// Wait for jobs ([`super::WaitJobsParams`]); returns `WaitResponse`.
+    pub const WAIT_JOBS: &str = "wait_jobs";
+    /// Stop a job ([`super::StopJobParams`]); returns `JobActionResponse`.
+    pub const STOP_JOB: &str = "stop_job";
+    /// Cancel a queued job ([`super::StopJobParams`]); returns `JobActionResponse`.
+    pub const CANCEL_JOB: &str = "cancel_job";
+}
+
+/// Parameters of `list_jobs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListJobsParams {
+    /// Only jobs of this task.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    /// Only jobs in this state.
+    #[serde(default)]
+    pub state: Option<JobState>,
+    /// At most this many (default 50).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Only jobs with a smaller id (paging).
+    #[serde(default)]
+    pub before: Option<JobId>,
+}
+
+impl From<ListJobsParams> for ListJobsQuery {
+    fn from(p: ListJobsParams) -> Self {
+        Self {
+            task: p.task,
+            state: p.state,
+            limit: p.limit,
+            before: p.before,
+        }
+    }
+}
+
+/// Parameters of `get_job`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobParams {
+    /// The job id (the number without `#`).
+    pub job: JobId,
+}
+
+/// Parameters of `get_job_steps`. Text fields of the returned steps are cut to
+/// [`MAX_STEP_TEXT_BYTES`]. The job's final message is also in `get_job`
+/// (`untrusted.finalMessage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetJobStepsParams {
+    /// The job id.
+    pub job: JobId,
+    /// The attempt; defaults to the latest.
+    #[serde(default)]
+    pub attempt: Option<AttemptNo>,
+    /// Only steps after this sequence number.
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+    /// Only the last this many steps (for example `tail: 5` for how the job ended).
+    #[serde(default)]
+    pub tail: Option<u32>,
+    /// Only steps of these kinds, for example `["message", "error"]`.
+    #[serde(default)]
+    pub kinds: Vec<StepKind>,
+    /// At most this many (default 20).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+impl From<&GetJobStepsParams> for StepsQuery {
+    fn from(p: &GetJobStepsParams) -> Self {
+        Self {
+            attempt: p.attempt,
+            after_seq: p.after_seq,
+            tail: p.tail,
+            kinds: (!p.kinds.is_empty()).then(|| StepKindList(p.kinds.clone())),
+            limit: Some(p.limit.unwrap_or(DEFAULT_STEPS_LIMIT)),
+        }
+    }
+}
+
+/// Parameters of `dispatch_job`. Only named agents; unsatisfiable requirements fail
+/// immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchJobParams {
+    /// The agent name (see `list_agents`).
+    pub agent: AgentName,
+    /// The prompt.
+    pub prompt: String,
+    /// A short title for the board.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The task to join; defaults to the calling session when it can be identified.
+    /// Pass it explicitly when it cannot.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    /// A title for the task if this call creates it.
+    #[serde(default)]
+    pub task_title: Option<String>,
+    /// An idempotency key, best a UUID; retrying with the same key and the same
+    /// parameters returns the same job, also from a later turn.
+    #[serde(default)]
+    pub client_request_id: Option<ClientRequestId>,
+    /// The working directory on the node: `{"kind": "directory", "path": "..."}`. It must
+    /// lie under one of the node's allowed workspace roots.
+    pub workspace: WorkspaceSpec,
+    /// Extra requirements, for example `{"resources": ["phone"]}`.
+    #[serde(default)]
+    pub requires: Requirements,
+    /// Timeout in seconds.
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+}
+
+impl DispatchJobParams {
+    /// The API request, with the dispatcher identified by the MCP server.
+    pub fn into_request(self, dispatcher: Dispatcher) -> DispatchRequest {
+        DispatchRequest {
+            agent: self.agent,
+            prompt: self.prompt,
+            title: self.title,
+            task: self.task,
+            task_title: self.task_title,
+            dispatcher,
+            client_request_id: self.client_request_id,
+            workspace: self.workspace,
+            requires: self.requires,
+            timeout_s: self.timeout_s,
+        }
+    }
+}
+
+/// Parameters of `wait_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitJobsParams {
+    /// The jobs to wait for; or give `task`. To keep waiting, pass the previous result's
+    /// `pending` here.
+    #[serde(default)]
+    pub jobs: Vec<JobId>,
+    /// Wait for the jobs of this task that are unfinished now. First call only: jobs that
+    /// finish between calls would be missed by a second call with `task`.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    /// `any` (default) or `all`.
+    #[serde(default)]
+    pub mode: WaitMode,
+    /// At most 280 seconds; call again with `jobs` = the result's `pending` while jobs are
+    /// pending.
+    #[schemars(range(min = 1, max = 280))]
+    pub timeout_s: u32,
+}
+
+impl From<WaitJobsParams> for WaitRequest {
+    fn from(p: WaitJobsParams) -> Self {
+        Self {
+            jobs: p.jobs,
+            task: p.task,
+            mode: p.mode,
+            timeout_s: p.timeout_s,
+        }
+    }
+}
+
+/// Parameters of `stop_job` and `cancel_job`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StopJobParams {
+    /// The job id.
+    pub job: JobId,
+    /// Why, for the record.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl StopJobParams {
+    /// The API request, with the caller identified by the MCP server like a dispatcher.
+    pub fn into_request(self, by: Dispatcher) -> StopRequest {
+        StopRequest {
+            reason: self.reason,
+            by: Some(by),
+        }
+    }
+}

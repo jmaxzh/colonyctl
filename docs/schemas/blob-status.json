@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlobStatus",
+  "description": "How much of a blob the hub holds.",
+  "type": "object",
+  "properties": {
+    "received": {
+      "description": "Bytes received so far; the next upload must start at this offset.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "sha256": {
+      "description": "The blob.",
+      "$ref": "#/$defs/Sha256Digest"
+    },
+    "size": {
+      "description": "The declared total size, once an upload has started.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "state": {
+      "description": "Missing, partial or complete.",
+      "$ref": "#/$defs/BlobState"
+    }
+  },
+  "required": [
+    "sha256",
+    "state",
+    "received"
+  ],
+  "$defs": {
+    "BlobState": {
+      "description": "Upload state of a blob.",
+      "oneOf": [
+        {
+          "description": "Nothing received.",
+          "type": "string",
+          "const": "missing"
+        },
+        {
+          "description": "Some bytes received.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "All bytes received and the digest verified.",
+          "type": "string",
+          "const": "complete"
+        }
+      ]
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

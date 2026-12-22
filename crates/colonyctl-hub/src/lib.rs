@@ -3,3 +3,7 @@
 //! the node protocol endpoint on 7601, and SSH tunnel upkeep.
 //!
 //! Status: M1a in progress. See docs/architecture.md §3, §5–§7 and §12.
+
+#![warn(missing_docs)]
+
+pub mod db;

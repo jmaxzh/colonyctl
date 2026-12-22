@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BlobError",
+  "description": "An error from the blob endpoint.",
+  "type": "object",
+  "properties": {
+    "code": {
+      "description": "What went wrong.",
+      "$ref": "#/$defs/BlobErrorCode"
+    },
+    "message": {
+      "description": "A human-readable explanation.",
+      "type": "string"
+    },
+    "status": {
+      "description": "The current state, when it helps the client resume.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BlobStatus"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "code",
+    "message"
+  ],
+  "$defs": {
+    "BlobErrorCode": {
+      "description": "Error codes of the blob endpoint. Clients treat codes they do not know as unknown and rely on the HTTP status.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "unauthorized",
+            "offset_mismatch",
+            "size_mismatch",
+            "too_large",
+            "digest_mismatch",
+            "not_found"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
+      ]
+    },
+    "BlobState": {
+      "description": "Upload state of a blob.",
+      "oneOf": [
+        {
+          "description": "Nothing received.",
+          "type": "string",
+          "const": "missing"
+        },
+        {
+          "description": "Some bytes received.",
+          "type": "string",
+          "const": "partial"
+        },
+        {
+          "description": "All bytes received and the digest verified.",
+          "type": "string",
+          "const": "complete"
+        }
+      ]
+    },
+    "BlobStatus": {
+      "description": "How much of a blob the hub holds.",
+      "type": "object",
+      "properties": {
+        "received": {
+          "description": "Bytes received so far; the next upload must start at this offset.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sha256": {
+          "description": "The blob.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "The declared total size, once an upload has started.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "state": {
+          "description": "Missing, partial or complete.",
+          "$ref": "#/$defs/BlobState"
+        }
+      },
+      "required": [
+        "sha256",
+        "state",
+        "received"
+      ]
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

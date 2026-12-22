@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NodeConfig",
+  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n```",
+  "type": "object",
+  "properties": {
+    "node": {
+      "description": "Node settings.",
+      "$ref": "#/$defs/NodeSection",
+      "default": {
+        "data_dir": null,
+        "hub_url": "ws://127.0.0.1:7601/v1/node",
+        "labels": [],
+        "max_outbox_bytes": 268435456,
+        "max_parallel": 1,
+        "min_free_disk_bytes": 1073741824,
+        "token_file": null,
+        "worktree_root": null
+      }
+    },
+    "policy": {
+      "description": "What the owner allows.",
+      "$ref": "#/$defs/NodePolicy",
+      "default": {
+        "accept_inline_definitions": false,
+        "allowed_runtimes": [],
+        "max_permissions": "read-only",
+        "mcp_commands": [],
+        "workspace_roots": []
+      }
+    },
+    "resources": {
+      "description": "Exclusive resources by name.",
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]{0,63}$": {
+          "$ref": "#/$defs/ResourceDef"
+        }
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "NodePolicy": {
+      "description": "`[policy]`. Everything defaults to the most restrictive value: no runtimes, read-only,\nno directory workspaces, no MCP commands, no inline definitions. `colonyctl init`\nwrites a starting file.\n\nThe node checks every `start_job` against this policy using the definition's content\nonly. A hub that holds the node's key can send any definition, so the policy is what\nbounds such a hub; `accept_inline_definitions` only matters for an honest hub, which\nmarks inline definitions as such.",
+      "type": "object",
+      "properties": {
+        "accept_inline_definitions": {
+          "description": "Whether inline (unnamed) agent definitions are accepted. Only effective with an\nhonest hub (see above).",
+          "type": "boolean",
+          "default": false
+        },
+        "allowed_runtimes": {
+          "description": "Runtimes jobs may use.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RuntimeId"
+          }
+        },
+        "max_permissions": {
+          "description": "The highest permission level a job may have. It bounds the agent's own sandbox;\nMCP servers started for the job run outside it (see `mcp_commands`).",
+          "$ref": "#/$defs/Permissions",
+          "default": "read-only"
+        },
+        "mcp_commands": {
+          "description": "MCP server commands jobs may start, compared with the definition's `command` as\nwritten. MCP servers run outside the agent's sandbox: allowing a launcher such as\n`npx`, `uvx`, `node`, `python` or a shell allows any code it can start, whatever\n`max_permissions` says. Prefer absolute paths of specific servers. (M1b, together\nwith per-job MCP servers, adds entries with an argument prefix and allow-lists for\nMCP server URLs and secret names, all empty by default.)",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "workspace_roots": {
+          "description": "Directories under which directory workspaces are allowed. Empty (the default)\nallows none; `worktree_root` is always allowed for git worktrees. The node resolves\nthe requested path (symbolic links, junctions, case on Windows and macOS) and\nrefuses it with `policy_denied` unless it lies under one of these roots and does\nnot overlap the node's data directory, colonyctl's configuration or a runtime's\nconfiguration and credential directories (`~/.codex`, `~/.claude`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "NodeSection": {
+      "description": "`[node]`.",
+      "type": "object",
+      "properties": {
+        "data_dir": {
+          "description": "The data directory; defaults to `COLONYCTL_HOME` or the platform's data directory.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "hub_url": {
+          "description": "The hub's node protocol endpoint, usually through an SSH reverse tunnel.",
+          "type": "string",
+          "default": "ws://127.0.0.1:7601/v1/node"
+        },
+        "labels": {
+          "description": "Labels for scheduling.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "max_outbox_bytes": {
+          "description": "The most bytes of unacknowledged events the outbox keeps. Above it, telemetry\nevents are replaced by `dropped` markers and then output text is cut; lifecycle\nevents are never dropped.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 268435456,
+          "minimum": 0
+        },
+        "max_parallel": {
+          "description": "How many attempts run at once.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1,
+          "minimum": 0
+        },
+        "min_free_disk_bytes": {
+          "description": "The free space the data directory's disk must keep. Below it, the node rejects new\nattempts with `disk_full` and reduces its backlog as above.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 1073741824,
+          "minimum": 0
+        },
+        "token_file": {
+          "description": "The file holding the node token (readable only by the user); defaults to\n`node-token` in the data directory.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "worktree_root": {
+          "description": "Where git worktrees for jobs are created; defaults to `worktrees` in the data\ndirectory.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "Permissions": {
+      "description": "How much an agent may do on the node. Levels are ordered: `read-only` <\n`workspace-write` < `full-access`. A node refuses a job whose level exceeds the node's\n`max_permissions`.\n\nRuntimes map the level to their own settings (Codex `sandbox` and `approvalPolicy`,\nClaude Code `--permission-mode` and `--allowedTools`, ACP permission answers).\nUnattended approval requests beyond the level are denied and recorded as a step.",
+      "oneOf": [
+        {
+          "description": "Read files; no writes, no network beyond the model API.",
+          "type": "string",
+          "const": "read-only"
+        },
+        {
+          "description": "Write inside the job's working directory.",
+          "type": "string",
+          "const": "workspace-write"
+        },
+        {
+          "description": "No sandbox. Only for nodes whose owner explicitly allows it.",
+          "type": "string",
+          "const": "full-access"
+        }
+      ]
+    },
+    "ResourceDef": {
+      "description": "`[resources.<name>]`: an exclusive resource.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "A description for people.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pre_use": {
+          "description": "A command run before a job takes the resource; a non-zero exit rejects the job\nwith `resource_busy`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "probe": {
+          "description": "A command (program and arguments, no shell) that checks the resource: exit code 0\nmeans present and free, 1 present but in use outside colonyctl, anything else\nmissing. Its first output line is shown as detail. Without a probe the resource is\nalways considered present.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "probe_timeout_s": {
+          "description": "How long `probe` and `pre_use` may run, in seconds.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 10,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeId": {
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "type": "string",
+      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    }
+  }
+}

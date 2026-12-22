@@ -1,0 +1,2839 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NodeFrame",
+  "description": "A frame from node to hub.",
+  "oneOf": [
+    {
+      "description": "First frame of a connection.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "hello"
+        }
+      },
+      "$ref": "#/$defs/Hello",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "The node's proof, sent after it verified the hub's proof.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "authenticate"
+        }
+      },
+      "$ref": "#/$defs/Authenticate",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Periodic state. Latest-only, never queued.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "heartbeat"
+        }
+      },
+      "$ref": "#/$defs/Heartbeat",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Changed node information. Latest-only, never queued.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "node_info"
+        }
+      },
+      "$ref": "#/$defs/NodeInfo",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Events from the outbox.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "event_batch"
+        }
+      },
+      "$ref": "#/$defs/EventBatch",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "The answer to a `probe` command. Latest-only, never queued.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "probe_result"
+        }
+      },
+      "$ref": "#/$defs/ProbeResult",
+      "required": [
+        "type"
+      ]
+    }
+  ],
+  "$defs": {
+    "ArtifactEvent": {
+      "description": "A blob uploaded for an attempt.",
+      "type": "object",
+      "properties": {
+        "artifactKind": {
+          "description": "What it is.",
+          "$ref": "#/$defs/ArtifactKind"
+        },
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "mediaType": {
+          "description": "The media type, if known (for example `application/x-ndjson`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "A name for people, for example `protocol.ndjson`. Never used as a file name:\nwhoever stores the artifact names the file after its SHA-256.",
+          "$ref": "#/$defs/ArtifactName"
+        },
+        "sha256": {
+          "description": "SHA-256 of the content.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "artifactKind",
+        "name",
+        "sha256",
+        "size"
+      ]
+    },
+    "ArtifactKind": {
+      "description": "What an artifact is.",
+      "oneOf": [
+        {
+          "description": "The raw output archive (`protocol.ndjson`).",
+          "type": "string",
+          "const": "raw_output"
+        },
+        {
+          "description": "The agent's native transcript.",
+          "type": "string",
+          "const": "transcript"
+        },
+        {
+          "description": "OpenTelemetry data.",
+          "type": "string",
+          "const": "otel"
+        },
+        {
+          "description": "A file the agent produced.",
+          "type": "string",
+          "const": "file"
+        }
+      ]
+    },
+    "ArtifactName": {
+      "description": "The display name of an artifact: one path component without `/`, `\\`, `:` or NUL, not `.` or `..`.",
+      "type": "string",
+      "maxLength": 255,
+      "minLength": 1,
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      },
+      "pattern": "^[^/\\\\:\\u0000]+$"
+    },
+    "AttemptNo": {
+      "description": "The number of an attempt within its job. The first attempt is 1; a retry is a new\nattempt with the next number.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "AttemptPhase": {
+      "description": "Where an attempt is on the node, in this order: `preparing` → `launching` → `running`\n(→ `stopping`) → `ended`.",
+      "oneOf": [
+        {
+          "description": "`start_job` was received and the node prepares the attempt: re-probing resources,\nfetching bundles, preparing the working directory, computing the launch plan and\nresolving secrets. Nothing runs yet. The attempt can still be rejected\n(`job_rejected`) or, on `stop_job`, ended without starting (`job_finished` with\noutcome `stopped` and `exit.end = not_started`). Not persisted: after a node crash\nit is forgotten, and the hub sends `start_job` again on the next connection.",
+          "type": "string",
+          "const": "preparing"
+        },
+        {
+          "description": "`launching(job, attempt, lease_epoch)` and `job_accepted` are committed in one\ntransaction; the process may or may not exist. After this point only `job_started`\nand `job_finished` follow, never `job_rejected`. After a node crash an attempt in\nthis phase is reported `lost` once its process tree is confirmed gone.",
+          "type": "string",
+          "const": "launching"
+        },
+        {
+          "description": "The agent process runs.",
+          "type": "string",
+          "const": "running"
+        },
+        {
+          "description": "A stop is in progress.",
+          "type": "string",
+          "const": "stopping"
+        },
+        {
+          "description": "The process tree is gone; `job_finished` is in the outbox but not yet\nacknowledged.",
+          "type": "string",
+          "const": "ended"
+        }
+      ]
+    },
+    "AuthProof": {
+      "description": "A authentication proof: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Authenticate": {
+      "description": "The node's proof, together with the state the hub reconciles against.\n\n`ackedSeq`, `highestLeaseEpoch` and `highestJobId` let the hub notice that it lost\nstate (for example after a restore from a backup): if any of them is higher than the\nhub's own record, the hub records the lost range of events as a gap, raises its\ncounters above the reported values, replaces its instance id and reconciles before it\nassigns new work (`docs/protocol.md` §7.1).",
+      "type": "object",
+      "properties": {
+        "ackedSeq": {
+          "description": "The node's cumulative acknowledgement position in this stream: every event with a\nlower or equal `seq` was acknowledged by a hub and deleted from the outbox (one\nless than the outbox's smallest remaining `seq`). `None` when nothing was\nacknowledged yet.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Seq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "highestJobId": {
+          "description": "The highest job id the node has seen in any `start_job`, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "highestLeaseEpoch": {
+          "description": "The highest lease epoch the node has seen in any `start_job`, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "highestSeq": {
+          "description": "The highest sequence number the node has assigned in this stream, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Seq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "info": {
+          "description": "What the node offers.",
+          "$ref": "#/$defs/NodeInfo"
+        },
+        "nodeProof": {
+          "description": "HMAC over the transcript with role `node`.",
+          "$ref": "#/$defs/AuthProof"
+        },
+        "running": {
+          "description": "Attempts the node is executing or has not finished reporting.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunningAttempt"
+          }
+        }
+      },
+      "required": [
+        "nodeProof",
+        "info",
+        "running"
+      ]
+    },
+    "BootId": {
+      "description": "The operating system's boot identifier on a node. Changes on every reboot; process\nidentities are only comparable within one boot.",
+      "type": "string"
+    },
+    "CumulativeUsage": {
+      "description": "Cumulative totals reported by a runtime (for example Codex protocol totals). Kept for\nreconciliation only: they must equal the sum of the per-request records.",
+      "type": "object",
+      "properties": {
+        "cacheRead": {
+          "description": "Input tokens read from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "description": "Input tokens written to the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inputUncached": {
+          "description": "Input tokens not served from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "description": "Output tokens, including reasoning tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rawUsageJson": {
+          "description": "The vendor's totals object exactly as received."
+        },
+        "reasoning": {
+          "description": "Reasoning tokens (part of `output`), when the vendor reports them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sessionId": {
+          "description": "The agent session the totals belong to.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "inputUncached",
+        "cacheRead",
+        "cacheWrite",
+        "output",
+        "rawUsageJson"
+      ]
+    },
+    "DroppedEvent": {
+      "description": "What was dropped. Keeps the sequence number, so the stream has no gaps.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt it belonged to, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptNo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "job": {
+          "description": "The job it belonged to, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of that attempt, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "originalBytes": {
+          "description": "Its size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "originalKind": {
+          "description": "The dropped event's `kind`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "originalKind",
+        "originalBytes"
+      ]
+    },
+    "EventBatch": {
+      "description": "Events from the outbox. Within a batch, events may be in any sequence order (lifecycle\nevents are sent before older telemetry and output). A batch holds at most\n[`super::limits::MAX_EVENTS_PER_BATCH`] events and its encoded frame at most\n[`super::limits::MAX_FRAME_BYTES`].",
+      "type": "object",
+      "properties": {
+        "events": {
+          "description": "At most [`super::limits::MAX_EVENTS_PER_BATCH`] events.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EventEnvelope"
+          }
+        },
+        "generation": {
+          "description": "The generation, as announced in `hello`.",
+          "$ref": "#/$defs/Generation"
+        },
+        "streamId": {
+          "description": "The stream, as announced in `hello`.",
+          "$ref": "#/$defs/StreamId"
+        }
+      },
+      "required": [
+        "streamId",
+        "generation",
+        "events"
+      ]
+    },
+    "EventEnvelope": {
+      "description": "One event with its stream position.",
+      "type": "object",
+      "properties": {
+        "bootId": {
+          "description": "The node's boot when the event happened.",
+          "$ref": "#/$defs/BootId"
+        },
+        "event": {
+          "description": "The event.",
+          "$ref": "#/$defs/NodeEvent"
+        },
+        "movedFrom": {
+          "description": "Where the event was first committed, when the node moved it from an earlier stream\nto this one (after `stale_stream` or `stale_generation`). The hub ignores a moved\nevent it already has under its original position.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StreamPosition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nodeTime": {
+          "description": "When the event happened (node clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "seq": {
+          "description": "The event's sequence number in the stream.",
+          "$ref": "#/$defs/Seq"
+        }
+      },
+      "required": [
+        "seq",
+        "nodeTime",
+        "bootId",
+        "event"
+      ]
+    },
+    "ExitInfo": {
+      "description": "How an agent process ended.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "The exit code, if the process exited.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "end": {
+          "description": "Who ended it.",
+          "$ref": "#/$defs/ProcessEnd"
+        },
+        "signal": {
+          "description": "The signal name on Unix, if it was killed by one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "end"
+      ]
+    },
+    "FileChangeKind": {
+      "description": "What happened to a file.",
+      "oneOf": [
+        {
+          "description": "Created.",
+          "type": "string",
+          "const": "added"
+        },
+        {
+          "description": "Modified.",
+          "type": "string",
+          "const": "modified"
+        },
+        {
+          "description": "Deleted.",
+          "type": "string",
+          "const": "deleted"
+        },
+        {
+          "description": "Moved or renamed.",
+          "type": "string",
+          "const": "renamed"
+        }
+      ]
+    },
+    "Generation": {
+      "description": "The generation of a node's event stream. The node increments it in its outbox every\ntime the node program starts; the hub refuses connections whose generation is lower\nthan the highest it has seen for the stream.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "Heartbeat": {
+      "description": "The node's periodic state report. Latest-only: never written to the outbox, never\nresent; a heartbeat that cannot be sent is replaced by the next one.",
+      "type": "object",
+      "properties": {
+        "bootId": {
+          "description": "The node's current boot.",
+          "$ref": "#/$defs/BootId"
+        },
+        "draining": {
+          "description": "Whether the node is draining (finishing its attempts, taking no new ones).",
+          "type": "boolean"
+        },
+        "freeDiskBytes": {
+          "description": "Free bytes on the disk holding the node's data directory.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "nodeTime": {
+          "description": "The node's clock when sending. The hub estimates clock skew from it.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "outbox": {
+          "description": "The outbox backlog.",
+          "$ref": "#/$defs/OutboxStats"
+        },
+        "rateLimits": {
+          "description": "Agent account quotas seen on the node.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RateLimitSnapshot"
+          }
+        },
+        "resources": {
+          "description": "The state of every declared resource.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceStatus"
+          }
+        },
+        "running": {
+          "description": "Attempts the node is executing or has not finished reporting. The hub compares\nthem with its desired state (reconciliation).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunningAttempt"
+          }
+        }
+      },
+      "required": [
+        "nodeTime",
+        "bootId",
+        "running",
+        "resources",
+        "rateLimits",
+        "outbox",
+        "draining"
+      ]
+    },
+    "Hello": {
+      "description": "The node's first frame. It is not authenticated yet: the hub changes no state because\nof it (it only looks up the token id), and everything in it may be seen by whoever\nholds the other end of the socket.",
+      "type": "object",
+      "properties": {
+        "bootId": {
+          "description": "The node's current boot.",
+          "$ref": "#/$defs/BootId"
+        },
+        "generation": {
+          "description": "The stream's generation for this run of the node program.",
+          "$ref": "#/$defs/Generation"
+        },
+        "nodeInstance": {
+          "description": "The node's installation instance.",
+          "$ref": "#/$defs/InstanceId"
+        },
+        "nodeNonce": {
+          "description": "A fresh nonce.",
+          "$ref": "#/$defs/Nonce"
+        },
+        "protocol": {
+          "description": "The highest protocol version the node speaks.",
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "software": {
+          "description": "The node program.",
+          "$ref": "#/$defs/Software"
+        },
+        "streamId": {
+          "description": "The node's event stream.",
+          "$ref": "#/$defs/StreamId"
+        },
+        "tokenId": {
+          "description": "The public id of the node's token. The hub derives the node's identity from it.",
+          "$ref": "#/$defs/TokenId"
+        }
+      },
+      "required": [
+        "protocol",
+        "tokenId",
+        "nodeNonce",
+        "nodeInstance",
+        "bootId",
+        "streamId",
+        "generation",
+        "software"
+      ]
+    },
+    "InstanceId": {
+      "description": "An installation instance of a hub or a node. Created with its data directory; a\nchanged instance makes the other side reconcile before new work is assigned.\n\nThe hub's instance id is stored in its database, so restoring the database from a\nbackup restores the old id too. The hub therefore does not rely on it to notice a\nrestore: it compares what nodes report in `authenticate` (`ackedSeq`,\n`highestLeaseEpoch`, `highestJobId`) with its records and, when a node is ahead,\nreplaces its instance id with a new one (see `docs/protocol.md`, reconciliation).",
+      "type": "string",
+      "format": "uuid"
+    },
+    "JobAccepted": {
+      "description": "The node took the attempt: `launching` was committed in the same transaction as this\nevent, after preparation succeeded. From here on only `job_started` and\n`job_finished` follow.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch from `start_job`.",
+          "$ref": "#/$defs/LeaseEpoch"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch"
+      ]
+    },
+    "JobFinished": {
+      "description": "The attempt ended. Sent once the process tree is confirmed gone, or, if the node could\nnot end it before its deadline, with `treeGone: false`. Releases the lease and wakes\nwaiters. Events about the attempt that arrive later are stored but change no state.\n\nAlso sent for an attempt that was stopped while it was being prepared (outcome\n`stopped`, `exit.end = not_started`) and for one that failed after `job_accepted` but\nbefore its process started (outcome `infra_error`, `exit.end = not_started`).",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "durationMs": {
+          "description": "Duration from process start to end on the node clock, in milliseconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "error": {
+          "description": "An error message for `agent_error` and `infra_error`, at most\n[`super::limits::MAX_EVENT_TEXT_BYTES`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit": {
+          "description": "How the process ended, if it was started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExitInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "outcome": {
+          "description": "How the node saw the attempt end. The hub decides the job's outcome from it, its\nown deadlines and stop requests; when a stop and a finish race, this report wins\nand the stop request is recorded separately.",
+          "$ref": "#/$defs/Outcome"
+        },
+        "stopRequested": {
+          "description": "Whether a stop had been requested before the end.",
+          "type": "boolean"
+        },
+        "treeGone": {
+          "description": "Whether the process tree is confirmed gone. `false` when the node gave up ending it\nbefore its deadline (for example a process stuck in the kernel, or a group member\nit may not signal). The hub records the outcome as usual and raises a warning; the\nnode keeps reporting the attempt's resources as `busy` until the remaining\nprocesses have exited. On Unix, descendants that left the process group (`setsid`)\nare not tracked at all.",
+          "type": "boolean"
+        },
+        "truncated": {
+          "description": "Whether the verdict summary or `error` was cut.",
+          "type": "boolean",
+          "default": false
+        },
+        "verdict": {
+          "description": "The agent's structured verdict, if requested and reported. Its summary is at most\n[`super::limits::MAX_EVENT_TEXT_BYTES`].",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerdictReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "outcome",
+        "stopRequested",
+        "treeGone"
+      ]
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "JobRejected": {
+      "description": "The node refused the attempt while preparing it, before `job_accepted`. Nothing was\nstarted and nothing will be.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "detail": {
+          "description": "Details for people, at most [`super::limits::MAX_EVENT_TEXT_BYTES`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch from `start_job`.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "reason": {
+          "description": "Why.",
+          "$ref": "#/$defs/RejectReason"
+        },
+        "truncated": {
+          "description": "Whether `detail` was cut.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "reason"
+      ]
+    },
+    "JobStarted": {
+      "description": "The agent process started.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "model": {
+          "description": "The model the session runs with, as the runtime reported it, if known.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "process": {
+          "description": "The agent's root process.",
+          "$ref": "#/$defs/ProcessIdentity"
+        },
+        "runtimeVersion": {
+          "description": "The runtime CLI's version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The agent session, if already known (Claude Code: chosen up front; Codex: from\n`thread/start`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transcriptPath": {
+          "description": "The agent's native transcript on the node (Codex: the rollout file from\n`thread/start`), if known. Recorded so that the transcript can be collected later\n(`collect`), even for attempts that ran before transcripts were uploaded.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "workingDirectory": {
+          "description": "The prepared working directory on the node (at most\n[`super::limits::MAX_PATH_BYTES`]).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "process",
+        "workingDirectory"
+      ]
+    },
+    "KnownEvent": {
+      "description": "Events this version knows, tagged by `kind`.",
+      "oneOf": [
+        {
+          "description": "The node took the attempt and committed `launching`.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "job_accepted"
+            }
+          },
+          "$ref": "#/$defs/JobAccepted",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The node refused the attempt before accepting it; what the hub does depends on\nthe reason ([`RejectReason::handling`]).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "job_rejected"
+            }
+          },
+          "$ref": "#/$defs/JobRejected",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The agent process started.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "job_started"
+            }
+          },
+          "$ref": "#/$defs/JobStarted",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A step of the attempt.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "step"
+            }
+          },
+          "$ref": "#/$defs/StepEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Usage of one API request.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "usage"
+            }
+          },
+          "$ref": "#/$defs/UsageEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Cumulative usage totals, for reconciliation.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "usage_totals"
+            }
+          },
+          "$ref": "#/$defs/UsageTotalsEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A quota snapshot.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rate_limit"
+            }
+          },
+          "$ref": "#/$defs/RateLimitEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "OpenTelemetry data (opaque until M1b).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "otel"
+            }
+          },
+          "$ref": "#/$defs/OtelEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A blob was uploaded for an attempt.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "artifact"
+            }
+          },
+          "$ref": "#/$defs/ArtifactEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The attempt ended and its process tree is confirmed gone.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "job_finished"
+            }
+          },
+          "$ref": "#/$defs/JobFinished",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A warning or note from the node.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "notice"
+            }
+          },
+          "$ref": "#/$defs/NoticeEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Marker left where the node dropped an event under backlog pressure.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "dropped"
+            }
+          },
+          "$ref": "#/$defs/DroppedEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A turn of the agent session ended.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "turn_ended"
+            }
+          },
+          "$ref": "#/$defs/TurnEndedEvent",
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "LeaseEpoch": {
+      "description": "The hub's lease epoch for an assignment, taken from one hub-wide persistent counter:\nevery assignment of any job gets a new, higher epoch. Nodes reject `start_job` with\nan epoch older than one they know for that job.\n\nOn a node, an epoch identifies one attempt (launch record, job directory, raw\narchive). When a node reports a higher epoch than the hub has assigned\n(`authenticate.highestLeaseEpoch`), the hub has lost state and raises its counter\nabove it, so after a restore new assignments never reuse an epoch the node knows.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "NodeEvent": {
+      "description": "A node event. Receivers keep events of unknown kinds as raw JSON.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KnownEvent"
+        },
+        {
+          "description": "An event of a kind this version does not define.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "not": {
+                "enum": [
+                  "job_accepted",
+                  "job_rejected",
+                  "job_started",
+                  "step",
+                  "usage",
+                  "usage_totals",
+                  "rate_limit",
+                  "otel",
+                  "artifact",
+                  "job_finished",
+                  "notice",
+                  "dropped",
+                  "turn_ended"
+                ]
+              }
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "NodeInfo": {
+      "description": "What a node offers and allows. Sent in `authenticate` and whenever it changes.",
+      "type": "object",
+      "properties": {
+        "acceptsInlineDefinitions": {
+          "description": "Whether inline (unnamed) agent definitions are accepted.",
+          "type": "boolean"
+        },
+        "allowedRuntimes": {
+          "description": "Runtimes the node's owner allows.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuntimeId"
+          }
+        },
+        "interactiveSession": {
+          "description": "Whether the node runs in an interactive desktop session (on Windows: session id\nother than 0), if that can be told.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "labels": {
+          "description": "Labels for scheduling.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "maxParallel": {
+          "description": "How many attempts the node runs at once.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "maxPermissions": {
+          "description": "The highest permission level the node's owner allows.",
+          "$ref": "#/$defs/Permissions"
+        },
+        "mcpCommands": {
+          "description": "MCP server commands the node allows (`[policy] mcp_commands`), so the hub can\nrefuse a dispatch no node can run (`unsatisfiable_requirements`, `mcp_command`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "os": {
+          "description": "The operating system.",
+          "$ref": "#/$defs/OsInfo"
+        },
+        "resources": {
+          "description": "Declared resources.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceInfo"
+          }
+        },
+        "runtimes": {
+          "description": "Detected runtimes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuntimeInfo"
+          }
+        },
+        "software": {
+          "description": "The node program.",
+          "$ref": "#/$defs/Software"
+        },
+        "workspaceRoots": {
+          "description": "Directories under which directory workspaces are allowed (`[policy]\nworkspace_roots`, resolved), so the hub can refuse a dispatch no node can run\n(`unsatisfiable_requirements`, `workspace`). The node checks again on `start_job`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "software",
+        "os",
+        "runtimes",
+        "resources",
+        "labels",
+        "maxParallel",
+        "allowedRuntimes",
+        "maxPermissions",
+        "acceptsInlineDefinitions",
+        "mcpCommands",
+        "workspaceRoots"
+      ]
+    },
+    "Nonce": {
+      "description": "A nonce: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "NoticeEvent": {
+      "description": "A warning or note from the node (for example an unknown CLI version).",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt concerned, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptNo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "code": {
+          "description": "A machine-readable code, for example `unknown_cli_version`.",
+          "type": "string"
+        },
+        "job": {
+          "description": "The job concerned, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of that attempt, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "level": {
+          "description": "How serious.",
+          "$ref": "#/$defs/NoticeLevel"
+        },
+        "message": {
+          "description": "A message for people, at most [`super::limits::MAX_EVENT_TEXT_BYTES`].",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "Whether `message` was cut.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "level",
+        "code",
+        "message"
+      ]
+    },
+    "NoticeLevel": {
+      "description": "How serious a notice is.",
+      "oneOf": [
+        {
+          "description": "For information.",
+          "type": "string",
+          "const": "info"
+        },
+        {
+          "description": "Something may be wrong.",
+          "type": "string",
+          "const": "warning"
+        },
+        {
+          "description": "Something is wrong.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "OsInfo": {
+      "description": "The operating system of a node.",
+      "type": "object",
+      "properties": {
+        "arch": {
+          "description": "The CPU architecture, for example `x86_64` or `aarch64`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "A display name, for example `Windows 11` or `macOS 15`.",
+          "type": "string"
+        },
+        "platform": {
+          "description": "The family, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Platform"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "description": "The version string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "arch"
+      ]
+    },
+    "OtelEvent": {
+      "description": "OpenTelemetry data from an agent. A placeholder until M1b defines the content. The\nnode filters attributes against its allow-list before the event leaves it (account\nids, e-mail addresses and the like never do); the hub stores what it receives. An\nevent larger than [`super::limits::MAX_EVENT_BYTES`] becomes `dropped`; large data\ngoes through the blob endpoint as an `otel` artifact.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt, if attributed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptNo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "description": "The data."
+        },
+        "job": {
+          "description": "The job, if attributed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt, if attributed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "signal": {
+          "description": "`logs`, `metrics` or `traces`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "signal",
+        "body"
+      ]
+    },
+    "OutboxStats": {
+      "description": "The outbox backlog.",
+      "type": "object",
+      "properties": {
+        "droppedEvents": {
+          "description": "Events replaced by `dropped` markers since the node started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "oldestPending": {
+          "description": "Node time of the oldest unacknowledged event.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pendingBytes": {
+          "description": "Their size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pendingEvents": {
+          "description": "Events not yet acknowledged.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pendingEvents",
+        "pendingBytes",
+        "droppedEvents"
+      ]
+    },
+    "Outcome": {
+      "description": "How a job ended, decided by the hub (architecture §2, ADR 0015).\n\nThe node reports how the attempt ended in `job_finished`; the hub decides the job's\noutcome from that report, its own deadlines and stop requests. A failed test is\n`completed` with verdict `failed`; a crashed agent is `agent_error` with no verdict.",
+      "oneOf": [
+        {
+          "description": "The agent finished its turn normally.",
+          "type": "string",
+          "const": "completed"
+        },
+        {
+          "description": "The agent or its CLI failed (crash, error result, refused request).",
+          "type": "string",
+          "const": "agent_error"
+        },
+        {
+          "description": "colonyctl or the machine failed (spawn error, workspace error, lost resource).",
+          "type": "string",
+          "const": "infra_error"
+        },
+        {
+          "description": "The agent's account ran out of quota.",
+          "type": "string",
+          "const": "quota_exhausted"
+        },
+        {
+          "description": "The job exceeded its timeout and was ended.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "The job was stopped or cancelled on request.",
+          "type": "string",
+          "const": "stopped"
+        },
+        {
+          "description": "The attempt's end is unknown: the node crashed or stayed offline beyond the\nthreshold. Nothing is retried automatically.",
+          "type": "string",
+          "const": "lost"
+        }
+      ]
+    },
+    "Permissions": {
+      "description": "How much an agent may do on the node. Levels are ordered: `read-only` <\n`workspace-write` < `full-access`. A node refuses a job whose level exceeds the node's\n`max_permissions`.\n\nRuntimes map the level to their own settings (Codex `sandbox` and `approvalPolicy`,\nClaude Code `--permission-mode` and `--allowedTools`, ACP permission answers).\nUnattended approval requests beyond the level are denied and recorded as a step.",
+      "oneOf": [
+        {
+          "description": "Read files; no writes, no network beyond the model API.",
+          "type": "string",
+          "const": "read-only"
+        },
+        {
+          "description": "Write inside the job's working directory.",
+          "type": "string",
+          "const": "workspace-write"
+        },
+        {
+          "description": "No sandbox. Only for nodes whose owner explicitly allows it.",
+          "type": "string",
+          "const": "full-access"
+        }
+      ]
+    },
+    "PlanEntry": {
+      "description": "One entry of an agent's plan.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "description": "What the entry is about.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Its status.",
+          "$ref": "#/$defs/PlanEntryStatus"
+        }
+      },
+      "required": [
+        "content",
+        "status"
+      ]
+    },
+    "PlanEntryStatus": {
+      "description": "The status of a plan entry (ACP `PlanEntryStatus`).",
+      "oneOf": [
+        {
+          "description": "Not started.",
+          "type": "string",
+          "const": "pending"
+        },
+        {
+          "description": "Being worked on.",
+          "type": "string",
+          "const": "in_progress"
+        },
+        {
+          "description": "Done.",
+          "type": "string",
+          "const": "completed"
+        }
+      ]
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "ProbeResult": {
+      "description": "The answer to a `probe` command.",
+      "type": "object",
+      "properties": {
+        "probeId": {
+          "description": "The `probeId` of the command.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "resources": {
+          "description": "The probed resources.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceStatus"
+          }
+        },
+        "runtimes": {
+          "description": "The detected runtimes, if requested.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuntimeInfo"
+          }
+        }
+      },
+      "required": [
+        "probeId",
+        "resources",
+        "runtimes"
+      ]
+    },
+    "ProcessEnd": {
+      "description": "Who ended an agent process.",
+      "oneOf": [
+        {
+          "description": "It exited by itself.",
+          "type": "string",
+          "const": "exited"
+        },
+        {
+          "description": "It exited after an interrupt.",
+          "type": "string",
+          "const": "interrupted"
+        },
+        {
+          "description": "The node ended its process tree (after the grace period, on timeout or on node\nrestart).",
+          "type": "string",
+          "const": "killed"
+        },
+        {
+          "description": "It never started: spawning failed, the attempt failed after `job_accepted` but\nbefore spawning, or it was stopped while being prepared.",
+          "type": "string",
+          "const": "not_started"
+        },
+        {
+          "description": "Unknown (the attempt is `lost`).",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "ProcessIdentity": {
+      "description": "Identifies a process across pid reuse: the pid plus the process start time. Only\ncomparable within one boot.",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "description": "The process id.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "startTime": {
+          "description": "The platform's process start time, compared for equality only: Windows\n`FILETIME` (100 ns since 1601), Linux start time in clock ticks since boot, macOS\nmicroseconds since the Unix epoch.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pid",
+        "startTime"
+      ]
+    },
+    "ProtocolVersion": {
+      "description": "A protocol version. Minor versions add optional fields, frame types, event kinds and\nenum values; a new major version may change commands and events incompatibly but keeps\nthe stable core (see the module documentation).",
+      "type": "object",
+      "properties": {
+        "major": {
+          "description": "Incompatible changes.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "minor": {
+          "description": "Compatible additions.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ]
+    },
+    "RateLimitEvent": {
+      "description": "A quota snapshot, recorded for history (heartbeats carry only the latest).",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttemptNo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "job": {
+          "description": "The job during which it was observed, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "snapshot": {
+          "description": "The snapshot.",
+          "$ref": "#/$defs/RateLimitSnapshot"
+        }
+      },
+      "required": [
+        "snapshot"
+      ]
+    },
+    "RateLimitSnapshot": {
+      "description": "A snapshot of one quota window of an agent account, as seen on a node.",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "description": "Units allowed in the window, if reported as a count.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "limitId": {
+          "description": "The vendor's identifier of the limit (for example `primary`, `secondary`).",
+          "type": "string"
+        },
+        "observedAt": {
+          "description": "When the node observed this snapshot (node clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "plan": {
+          "description": "The account's plan, if reported.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resetsAt": {
+          "description": "When the window resets.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runtime": {
+          "description": "The runtime whose account this is.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "used": {
+          "description": "Units used in the window, if reported as a count.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedPercent": {
+          "description": "Percentage of the window used (0-100), if reported as a percentage.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "windowMinutes": {
+          "description": "The window length in minutes (300 for a five-hour window), if reported.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runtime",
+        "limitId",
+        "observedAt"
+      ]
+    },
+    "RawSpan": {
+      "description": "A byte range in the attempt's raw archive (`protocol.ndjson`).",
+      "type": "object",
+      "properties": {
+        "length": {
+          "description": "Number of bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "offset": {
+          "description": "Byte offset of the first byte.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "offset",
+        "length"
+      ]
+    },
+    "RejectReason": {
+      "description": "Why a node refused an attempt. Receivers treat reasons they do not know as lasting for that node.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "resource_busy",
+            "resource_missing",
+            "runtime_unavailable",
+            "runtime_not_logged_in",
+            "policy_denied",
+            "unsupported_option",
+            "stale_epoch",
+            "capacity",
+            "draining",
+            "workspace_unavailable",
+            "disk_full",
+            "invalid_request"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
+      ]
+    },
+    "ResourceInfo": {
+      "description": "An exclusive resource declared on a node.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "A description from `node.toml`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Its name.",
+          "$ref": "#/$defs/ResourceName"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "ResourceState": {
+      "description": "The state of an exclusive resource.",
+      "oneOf": [
+        {
+          "description": "Present and free.",
+          "type": "string",
+          "const": "free"
+        },
+        {
+          "description": "Held by a colonyctl job.",
+          "type": "string",
+          "const": "held"
+        },
+        {
+          "description": "In use outside colonyctl (for example by the machine's owner).",
+          "type": "string",
+          "const": "busy"
+        },
+        {
+          "description": "Not present (for example the phone is unplugged).",
+          "type": "string",
+          "const": "missing"
+        },
+        {
+          "description": "Not probed yet, or the probe failed.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "ResourceStatus": {
+      "description": "The state of an exclusive resource. The node is authoritative.",
+      "type": "object",
+      "properties": {
+        "checkedAt": {
+          "description": "When it was last probed (node clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "detail": {
+          "description": "Probe output or an explanation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "heldBy": {
+          "description": "The job holding it, when `held`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "The resource.",
+          "$ref": "#/$defs/ResourceName"
+        },
+        "state": {
+          "description": "Its state.",
+          "$ref": "#/$defs/ResourceState"
+        }
+      },
+      "required": [
+        "name",
+        "state",
+        "checkedAt"
+      ]
+    },
+    "RunningAttempt": {
+      "description": "An attempt as the node sees it. The node owns these facts; on disagreement they win\nover the hub's records. The hub compares an attempt only with what it assigned to\nthis node, matching `job`, `attempt` and `leaseEpoch`.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch the attempt was started with.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "phase": {
+          "description": "Where the attempt is.",
+          "$ref": "#/$defs/AttemptPhase"
+        },
+        "process": {
+          "description": "The agent's root process, once spawned.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "description": "The agent session, once known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stopRequested": {
+          "description": "Whether a stop was requested.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "phase",
+        "stopRequested"
+      ]
+    },
+    "RuntimeId": {
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "type": "string",
+      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "RuntimeInfo": {
+      "description": "A runtime as detected on a node.",
+      "type": "object",
+      "properties": {
+        "billingMode": {
+          "description": "Subscription or API billing, if that can be told.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installed": {
+          "description": "Whether its CLI was found.",
+          "type": "boolean"
+        },
+        "loggedIn": {
+          "description": "Whether the CLI is logged in, if that can be told.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "runtime": {
+          "description": "The runtime.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "version": {
+          "description": "The CLI version, if found.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "description": "Problems found (unknown version, duplicate installations, API key in the\nenvironment).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "runtime",
+        "installed",
+        "warnings"
+      ]
+    },
+    "Seq": {
+      "description": "The sequence number of an event in a node's event stream. Assigned by the node when\nthe event is committed to its outbox; strictly increasing within a stream, starting\nat 1, never reused.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "SessionId": {
+      "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
+      "type": "string"
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Software": {
+      "description": "The name and version of a program speaking the protocol.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "For example `colonyctl`.",
+          "type": "string"
+        },
+        "version": {
+          "description": "For example `0.1.0`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ]
+    },
+    "Step": {
+      "description": "One record inside an attempt.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt the step belongs to.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "nodeTime": {
+          "description": "When the node received the underlying output (node clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "parserVersion": {
+          "description": "The parser that produced the step, for example `codex-app-server/1`.",
+          "type": "string"
+        },
+        "payload": {
+          "description": "What happened.",
+          "$ref": "#/$defs/StepPayload"
+        },
+        "seq": {
+          "description": "Position within the attempt, starting at 1, without gaps.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source": {
+          "description": "Where the step came from in the raw archive; `None` for steps the node creates\nitself (for example lifecycle steps).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSpan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "description": "Whether text in the payload was cut ([`MAX_STEP_TEXT_BYTES`], or the plan and path\nlimits in [`crate::node::limits`]).",
+          "type": "boolean",
+          "default": false
+        },
+        "turnId": {
+          "description": "The turn the step belongs to, if the runtime reports turn ids (for example Codex\n`turn_id`). The hub links the step to its `turns` row.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "attempt",
+        "seq",
+        "nodeTime",
+        "parserVersion",
+        "payload"
+      ]
+    },
+    "StepEvent": {
+      "description": "A step of an attempt.",
+      "type": "object",
+      "properties": {
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "step": {
+          "description": "The step (carries the attempt).",
+          "$ref": "#/$defs/Step"
+        }
+      },
+      "required": [
+        "job",
+        "leaseEpoch",
+        "step"
+      ]
+    },
+    "StepPayload": {
+      "description": "What a step records.",
+      "oneOf": [
+        {
+          "description": "The agent's reasoning, as far as the vendor exposes it (ACP `agent_thought_chunk`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "thinking"
+            },
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ]
+        },
+        {
+          "description": "A message from the agent (ACP `agent_message_chunk`), in Markdown.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "message"
+            },
+            "markdown": {
+              "description": "The Markdown text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "markdown"
+          ]
+        },
+        {
+          "description": "The agent invoked a tool (ACP `tool_call`).",
+          "type": "object",
+          "properties": {
+            "callId": {
+              "description": "Identifies the call; `tool_result` steps refer to it.",
+              "type": "string"
+            },
+            "input": {
+              "description": "The tool's input as reported by the runtime."
+            },
+            "kind": {
+              "type": "string",
+              "const": "tool_call"
+            },
+            "mcpServer": {
+              "description": "For MCP tools: the server name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "description": "The call's status when the step was recorded.",
+              "$ref": "#/$defs/ToolStatus"
+            },
+            "title": {
+              "description": "A short human-readable title, for example the command line.",
+              "type": "string"
+            },
+            "toolKind": {
+              "description": "The kind of tool.",
+              "$ref": "#/$defs/ToolKind"
+            }
+          },
+          "required": [
+            "kind",
+            "callId",
+            "toolKind",
+            "title",
+            "input",
+            "status"
+          ]
+        },
+        {
+          "description": "A tool call ended or produced output (ACP `tool_call_update`).",
+          "type": "object",
+          "properties": {
+            "callId": {
+              "description": "The call this result belongs to.",
+              "type": "string"
+            },
+            "durationMs": {
+              "description": "How long the call took, in milliseconds.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "exitCode": {
+              "description": "The exit code, for commands.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            },
+            "kind": {
+              "type": "string",
+              "const": "tool_result"
+            },
+            "output": {
+              "description": "Output text (for commands: combined stdout and stderr).",
+              "type": "string"
+            },
+            "status": {
+              "description": "The call's status.",
+              "$ref": "#/$defs/ToolStatus"
+            }
+          },
+          "required": [
+            "kind",
+            "callId",
+            "status",
+            "output"
+          ]
+        },
+        {
+          "description": "The agent changed a file. Paths are cut to [`crate::node::limits::MAX_PATH_BYTES`].",
+          "type": "object",
+          "properties": {
+            "additions": {
+              "description": "Lines added, if known.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "change": {
+              "description": "What happened to the file.",
+              "$ref": "#/$defs/FileChangeKind"
+            },
+            "deletions": {
+              "description": "Lines deleted, if known.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "file_change"
+            },
+            "path": {
+              "description": "The file's path, relative to the working directory when possible.",
+              "type": "string"
+            },
+            "previousPath": {
+              "description": "The previous path, for renames.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "change"
+          ]
+        },
+        {
+          "description": "The agent's plan (ACP `plan`); each plan step replaces the previous one. At most\n[`crate::node::limits::MAX_PLAN_ENTRIES`] entries of at most\n[`crate::node::limits::MAX_PLAN_ENTRY_BYTES`] each leave the node.",
+          "type": "object",
+          "properties": {
+            "entries": {
+              "description": "The plan's entries in order.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PlanEntry"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "plan"
+            }
+          },
+          "required": [
+            "kind",
+            "entries"
+          ]
+        },
+        {
+          "description": "Token usage of a turn, for display. Billing-grade usage is recorded separately,\none record per API request.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "usage"
+            },
+            "model": {
+              "description": "The model, if known.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tokens": {
+              "description": "The tokens.",
+              "$ref": "#/$defs/TokenCounts"
+            }
+          },
+          "required": [
+            "kind",
+            "tokens"
+          ]
+        },
+        {
+          "description": "An error reported by the agent, its CLI or the parser.",
+          "type": "object",
+          "properties": {
+            "code": {
+              "description": "A machine-readable code, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "error"
+            },
+            "message": {
+              "description": "The message.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ]
+        },
+        {
+          "description": "A lifecycle point of the session (see [`lifecycle`] for well-known values).",
+          "type": "object",
+          "properties": {
+            "event": {
+              "description": "What happened.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "lifecycle"
+            },
+            "text": {
+              "description": "Details, if any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "event"
+          ]
+        }
+      ]
+    },
+    "StreamId": {
+      "description": "A node's event stream. Created together with the node's outbox; replaced when the\noutbox is recreated or found to have been restored from a copy.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "StreamPosition": {
+      "description": "A position in a node's event stream.",
+      "type": "object",
+      "properties": {
+        "seq": {
+          "description": "The sequence number in it.",
+          "$ref": "#/$defs/Seq"
+        },
+        "streamId": {
+          "description": "The stream.",
+          "$ref": "#/$defs/StreamId"
+        }
+      },
+      "required": [
+        "streamId",
+        "seq"
+      ]
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "TokenCounts": {
+      "description": "Normalised token classes. This is where vendors' different definitions of \"input\" are\nreconciled: for Codex, whose `input_tokens` include cached tokens,\n`inputUncached = input_tokens - cached_input_tokens`.",
+      "type": "object",
+      "properties": {
+        "cacheRead": {
+          "description": "Input tokens read from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "description": "Input tokens written to the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inputUncached": {
+          "description": "Input tokens not served from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "description": "Output tokens, including reasoning tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reasoning": {
+          "description": "Reasoning tokens (part of `output`), when the vendor reports them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "inputUncached",
+        "cacheRead",
+        "cacheWrite",
+        "output"
+      ]
+    },
+    "TokenId": {
+      "description": "The public part of a node token: 16 lowercase hexadecimal characters. The hub maps it\nto the node's name; it is not secret.",
+      "type": "string"
+    },
+    "ToolKind": {
+      "description": "The kind of tool a tool call used.",
+      "oneOf": [
+        {
+          "description": "A shell command.",
+          "type": "string",
+          "const": "command"
+        },
+        {
+          "description": "A file edit (patch, write, delete).",
+          "type": "string",
+          "const": "file_edit"
+        },
+        {
+          "description": "An MCP tool.",
+          "type": "string",
+          "const": "mcp"
+        },
+        {
+          "description": "Web search or fetch.",
+          "type": "string",
+          "const": "web"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "ToolStatus": {
+      "description": "The status of a tool call (ACP `ToolCallStatus`).",
+      "oneOf": [
+        {
+          "description": "Not started yet (for example waiting for approval).",
+          "type": "string",
+          "const": "pending"
+        },
+        {
+          "description": "Running.",
+          "type": "string",
+          "const": "in_progress"
+        },
+        {
+          "description": "Finished successfully.",
+          "type": "string",
+          "const": "completed"
+        },
+        {
+          "description": "Failed or was denied.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
+    "TurnEndedEvent": {
+      "description": "A turn of the agent session ended.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "error": {
+          "description": "The agent's error message for failed turns, at most\n[`super::limits::MAX_EVENT_TEXT_BYTES`]. Untrusted text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "status": {
+          "description": "How it ended.",
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "truncated": {
+          "description": "Whether `error` was cut.",
+          "type": "boolean",
+          "default": false
+        },
+        "turnId": {
+          "description": "The vendor's turn id, if any (steps of the turn carry the same `turnId`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "status"
+      ]
+    },
+    "TurnId": {
+      "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",
+      "type": "string"
+    },
+    "TurnStatus": {
+      "description": "How a turn ended.",
+      "oneOf": [
+        {
+          "description": "The agent finished the turn.",
+          "type": "string",
+          "const": "completed"
+        },
+        {
+          "description": "The turn was interrupted.",
+          "type": "string",
+          "const": "interrupted"
+        },
+        {
+          "description": "The turn failed.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "The account ran out of quota.",
+          "type": "string",
+          "const": "quota_exhausted"
+        }
+      ]
+    },
+    "UsageEvent": {
+      "description": "Usage of one API request.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "record": {
+          "description": "The record (`rawUsageJson` at most [`super::limits::MAX_RAW_USAGE_BYTES`]).",
+          "$ref": "#/$defs/UsageRecord"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "record"
+      ]
+    },
+    "UsageRecord": {
+      "description": "Token usage of one API request made by an agent.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "When the request was made (node clock), if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cacheRead": {
+          "description": "Input tokens read from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "description": "Input tokens written to the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inputUncached": {
+          "description": "Input tokens not served from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "modelRequested": {
+          "description": "The model the agent asked for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelServed": {
+          "description": "The model that served the request, if the vendor reports it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": {
+          "description": "Output tokens, including reasoning tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rawUsageJson": {
+          "description": "The vendor's usage object exactly as received."
+        },
+        "reasoning": {
+          "description": "Reasoning tokens (part of `output`), when the vendor reports them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "requestId": {
+          "description": "The vendor's request or response id; with `source` the deduplication key.",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "The agent session.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "description": "Where the record came from.",
+          "$ref": "#/$defs/UsageSource"
+        },
+        "turnId": {
+          "description": "The turn, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "requestId",
+        "inputUncached",
+        "cacheRead",
+        "cacheWrite",
+        "output",
+        "rawUsageJson"
+      ]
+    },
+    "UsageSource": {
+      "description": "Where a usage record came from. Part of the deduplication key.",
+      "oneOf": [
+        {
+          "description": "A `token_usage_record` in the Codex rollout file (authoritative for Codex; the id is\nthe `response_id`).",
+          "type": "string",
+          "const": "codex_rollout"
+        },
+        {
+          "description": "A Claude Code stream-json message (the id is the API `request_id`).",
+          "type": "string",
+          "const": "claude_stream"
+        },
+        {
+          "description": "A Claude Code transcript entry (the id is `requestId`).",
+          "type": "string",
+          "const": "claude_transcript"
+        },
+        {
+          "description": "The agent's OpenTelemetry (cross-checking and latency only).",
+          "type": "string",
+          "const": "otel"
+        },
+        {
+          "description": "An ACP agent's own report.",
+          "type": "string",
+          "const": "acp"
+        }
+      ]
+    },
+    "UsageTotalsEvent": {
+      "description": "Cumulative usage totals reported by the runtime.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "totals": {
+          "description": "The totals.",
+          "$ref": "#/$defs/CumulativeUsage"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "totals"
+      ]
+    },
+    "Verdict": {
+      "description": "The agent's own judgement of the thing under test, reported in a structured way.",
+      "oneOf": [
+        {
+          "description": "What was tested works.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "What was tested does not work.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "The agent could not test it (missing access, broken environment, unclear task).",
+          "type": "string",
+          "const": "blocked"
+        }
+      ]
+    },
+    "VerdictReport": {
+      "description": "The structured report an agent returns when its definition sets\n`verdict = \"structured\"`. This is also the shape of the JSON the agent is asked to\nproduce.",
+      "type": "object",
+      "properties": {
+        "summary": {
+          "description": "A short explanation written by the agent. Untrusted text. The node cuts it to\n[`crate::node::limits::MAX_EVENT_TEXT_BYTES`] before it leaves the node.",
+          "type": "string",
+          "default": ""
+        },
+        "verdict": {
+          "description": "The verdict.",
+          "$ref": "#/$defs/Verdict"
+        }
+      },
+      "required": [
+        "verdict"
+      ]
+    }
+  }
+}

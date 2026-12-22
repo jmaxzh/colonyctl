@@ -1,6 +1,6 @@
 # 0014. Security boundary: separate ports, API tokens, mutual authentication, node policy
 
-- Status: Accepted
+- Status: Accepted, amended by [0019](0019-m1a-interface-review.md)
 - Date: 2026-12-22
 
 ## Context

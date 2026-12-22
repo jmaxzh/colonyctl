@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TaskList",
+  "description": "A page of tasks.",
+  "type": "object",
+  "properties": {
+    "nextBefore": {
+      "description": "An opaque cursor: pass it as `before` to get the next page; `None` on the last\npage.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tasks": {
+      "description": "The tasks, most recent activity first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TaskView"
+      }
+    }
+  },
+  "required": [
+    "tasks"
+  ],
+  "$defs": {
+    "Dispatcher": {
+      "description": "Who dispatched a job. See `docs/api.md` for how the CLI and the MCP server determine\nit.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of dispatching program.",
+          "$ref": "#/$defs/DispatcherKind"
+        },
+        "sessionId": {
+          "description": "The dispatching agent session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turnId": {
+          "description": "The turn inside that session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "DispatcherKind": {
+      "description": "The kind of program that dispatched a job.",
+      "oneOf": [
+        {
+          "description": "A Claude Code session (through the CLI or the MCP server).",
+          "type": "string",
+          "const": "claude-code"
+        },
+        {
+          "description": "A Codex session (through the MCP server).",
+          "type": "string",
+          "const": "codex"
+        },
+        {
+          "description": "The `colonyctl` CLI used outside a known agent session (for example by a person).",
+          "type": "string",
+          "const": "cli"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "SessionId": {
+      "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
+      "type": "string"
+    },
+    "TaskCounts": {
+      "description": "Job counts of a task, over all of its jobs.",
+      "type": "object",
+      "properties": {
+        "active": {
+          "description": "Assigned, running or stopping jobs.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "byOutcome": {
+          "description": "Finished jobs by outcome (outcomes without jobs are left out).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "byVerdict": {
+          "description": "Finished jobs by verdict (jobs without a verdict are left out).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          }
+        },
+        "finished": {
+          "description": "Finished jobs.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "queued": {
+          "description": "Queued jobs.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "quiet": {
+          "description": "Running jobs that are quiet.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "total": {
+          "description": "All jobs.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "total",
+        "queued",
+        "active",
+        "quiet",
+        "finished",
+        "byOutcome",
+        "byVerdict"
+      ]
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "TaskView": {
+      "description": "A task.",
+      "type": "object",
+      "properties": {
+        "counts": {
+          "description": "Job counts over all of the task's jobs, also those the board does not list.",
+          "$ref": "#/$defs/TaskCounts"
+        },
+        "createdAt": {
+          "description": "When it was created (hub clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "dispatcher": {
+          "description": "Who created it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Dispatcher"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "The task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "lastActivityAt": {
+          "description": "The latest change of any of its jobs (hub clock; unlike `JobView.lastActivityAt`,\nwhich is node time). Orders tasks on the board.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "description": "A title (from the dispatch that created the task), if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "createdAt",
+        "counts"
+      ]
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "TurnId": {
+      "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",
+      "type": "string"
+    }
+  }
+}

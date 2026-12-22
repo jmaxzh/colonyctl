@@ -1,6 +1,61 @@
-//! Runtimes that drive coding agents: Codex through `codex app-server`, Claude Code
-//! through the user's own `claude` CLI in stream-json mode (M1b), and ACP agents (M3).
-//! Every runtime archives the agent's raw output byte for byte and parses it leniently
-//! into steps.
+//! Runtimes that drive coding agents: Codex through `codex app-server` (M1a), Claude
+//! Code through the user's own `claude` CLI in stream-json mode (M1b), and ACP agents
+//! (M3). See `docs/architecture.md` §8 and ADRs 0012 and 0018.
 //!
-//! Status: M1a in progress. See docs/architecture.md §8 and ADRs 0012 and 0018.
+//! This crate defines the interface every runtime implements ([`Runtime`],
+//! [`AgentSession`]) and the types around it:
+//!
+//! - [`JobSpec`] and [`JobDir`]: what an attempt is and where its files live.
+//! - [`LaunchPlan`]: how to start the agent, computed before anything runs.
+//! - [`SessionIo`]: where a session reports ([`EventSink`] of [`SessionEvent`]s), its
+//!   [`RawArchive`] (`protocol.ndjson`), its [`ApprovalPolicy`] and the [`Redactor`].
+//! - [`RuntimeInfo`], [`QuotaSnapshot`]: what [`Runtime::detect`] and
+//!   [`Runtime::quota`] report.
+//! - [`AgentRequest`] and [`Decision`]: approvals and questions, answered from the
+//!   definition, never by waiting for a human.
+//! - [`RuntimeRegistry`]: the runtimes a node offers, keyed by [`RuntimeId`].
+//!
+//! Every runtime does two things with the agent's output: it archives every line byte
+//! for byte with the node's receive time, and it parses lines leniently into steps that
+//! point back into the archive. A parse failure is recorded and never fails the job.
+//!
+//! # How the Codex runtime maps onto the interface
+//!
+//! | Step | Codex `app-server` |
+//! |---|---|
+//! | `detect` | find the Codex the user runs (on Windows inside the Codex app package), `--version`, login and plan from `account/read` |
+//! | `quota` | `account/rateLimits/read` in a short-lived app-server |
+//! | `prepare` | `program` = that Codex; `args` = `-c` overrides plus `app-server`: per-job `mcp_servers.<name>.*` with `default_tools_approval_mode="approve"` and `env_vars` forwarding the server's variables and `COLONYCTL_JOB_ID` (values only in the environment; URL servers get their headers through `bearer_token_env_var` / `env_http_headers`), `shell_environment_policy.exclude` with [`LaunchPlan::mcp_env_names`] so the agent's commands do not see them, every other configured MCP server `enabled=false` (bare TOML keys), apps and plugins off, telemetry exporters; `env` = [`JobSpec::base_env`] (`COLONYCTL_JOB_ID`, the attempt marker), `OTEL_RESOURCE_ATTRIBUTES`; `mcp_env` = the MCP servers' variables, secrets still as references; `session` = `thread/start` parameters (model, `cwd`, `approvalPolicy`, `sandbox`, `developerInstructions`), `turn/start` parameters (effort, `outputSchema` when a verdict is requested), skill paths under [`JobDir::skills_dir`], the expected MCP server names |
+//! | `start` | spawn a process tree, send `Spawned`, `initialize`, `skills/extraRoots/set`, `thread/start` (thread id = session id, `path` = rollout transcript), `mcpServerStatus/list` and refuse extra servers |
+//! | `send` | `turn/start` with a text item and, on the first turn, `skill` items |
+//! | server requests | approvals mapped to [`AgentRequest`]; [`Decision`] mapped to `accept`/`decline`; questions declined |
+//! | `interrupt` | `turn/interrupt`; the turn ends with `turn/completed` status `interrupted` |
+//! | `dispose` | close stdin and wait (the last telemetry batch is only sent on a graceful exit), then end the tree |
+//! | `resume` | a new attempt (M3): `thread/resume` of the earlier attempt's thread with the new attempt's plan; never after a node restart |
+//! | `collect` | the rollout file as a transcript |
+
+#![warn(missing_docs)]
+#![forbid(unsafe_code)]
+
+pub mod approval;
+pub mod archive;
+mod error;
+pub mod info;
+pub mod io;
+pub mod job;
+pub mod plan;
+pub mod redact;
+pub mod registry;
+mod runtime;
+
+pub use approval::{AgentRequest, ApprovalPolicy, Decision};
+pub use archive::{Direction, RawArchive, RawHeader};
+pub use colonyctl_protocol::domain::RuntimeId;
+pub use error::RuntimeError;
+pub use info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
+pub use io::{EventSink, SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd, TurnStatus};
+pub use job::{JobDir, JobSpec, TelemetryEndpoint};
+pub use plan::{EnvValue, LaunchPlan, PlannedFile, SecretSource};
+pub use redact::Redactor;
+pub use registry::RuntimeRegistry;
+pub use runtime::{AgentSession, Artifact, Runtime, SessionRef};
