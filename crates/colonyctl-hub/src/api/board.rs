@@ -17,7 +17,13 @@ use crate::core::Core;
 use crate::util::{ct_eq, now_ms, random_hex32};
 
 /// The board's Content Security Policy (architecture §10).
-pub(crate) const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'";
+/// `frame-ancestors 'none'` keeps other pages, including pages of other servers on
+/// `127.0.0.1`, from framing the board with its cookie.
+pub(crate) const CSP: &str =
+    "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+
+/// How long a board session lasts, in milliseconds; then a new login link is needed.
+pub(crate) const SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// How long a login code stays valid, in milliseconds.
 pub(crate) const LOGIN_CODE_TTL_MS: i64 = 10 * 60 * 1000;
@@ -77,7 +83,8 @@ pub(crate) async fn login(
     }
     let session = random_hex32();
     if let Ok(mut sessions) = core.sessions.lock() {
-        sessions.insert(session.clone());
+        sessions.retain(|_, expires| *expires > now);
+        sessions.insert(session.clone(), now + SESSION_TTL_MS);
     }
     let cookie = format!("{BOARD_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/");
     let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
@@ -161,5 +168,8 @@ pub(crate) async fn asset(uri: Uri) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     response
 }

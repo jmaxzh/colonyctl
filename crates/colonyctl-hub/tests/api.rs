@@ -166,8 +166,9 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
     assert_eq!(page.status(), 200);
     assert_eq!(
         page.headers()["content-security-policy"],
-        "default-src 'self'; img-src 'self' data:; connect-src 'self'"
+        "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
     );
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
     hub.shutdown().await
 }
 

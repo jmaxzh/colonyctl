@@ -28,7 +28,7 @@
 | Client | Credential |
 |---|---|
 | CLI, MCP server, scripts | `Authorization: Bearer <token>`. `colonyctl up` creates the token (32 bytes from a CSPRNG, 64 hex characters, compared in constant time) in `<data dir>/api-token`, readable only by the user (on Windows: an ACL for the user alone); the data directory itself is user-only too. Clients read it from there. |
-| Board | the `colonyctl_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link |
+| Board | the `colonyctl_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link; the session expires 24 hours after login |
 
 - **Board login.** `colonyctl up` prints `http://127.0.0.1:7600/board/login?code=<one-time code>`; `colonyctl board`
   (`POST /api/v1/board/login-links`, API token only) prints a new one at any time. The code is random,
@@ -41,7 +41,8 @@
 - **Origin check** (against cross-site requests): if a request carries `Origin`, it must be `http://127.0.0.1:<port>`
   or `http://localhost:<port>`. Requests authenticated by the cookie that change state must carry a matching `Origin`.
 - `GET /api/v1/health` needs no credential.
-- The board is served with `Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self'`;
+- The board is served with `Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self';
+  frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no other page can frame it;
   it renders Markdown with `react-markdown` and images as links.
 
 **What the token protects, and what it does not.** The token keeps out other users of the machine, other machines and
@@ -49,7 +50,9 @@ web pages. It does not keep out processes of the same user: every agent that run
 node of `colonyctl up` runs agents as the logged-in user) can read `api-token` and call every route, also when it is
 sandboxed for writing only. Likewise, browsers send the `colonyctl_board` cookie to every port on `127.0.0.1` and
 `localhost` (cookies are not separated by port), so a server a job starts on the machine receives it; such a process
-could read the token anyway, so the cookie adds no new exposure. To keep agents away from the API, do not give agents
+could read the token anyway, so for processes of the same user the cookie adds no new exposure. A server of **another
+system user** on `127.0.0.1` receives the cookie too, when your browser opens one of its pages: on shared machines it
+can then read jobs and stop them until the session expires (24 hours after login). To keep agents away from the API, do not give agents
 on the hub's machine `full-access`, or run the hub as a separate system user (architecture §10, §16).
 
 On a machine shared with other system users there is one more gap: clients do not check that what listens on

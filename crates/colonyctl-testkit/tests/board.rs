@@ -16,7 +16,8 @@ use reqwest::header::{
 };
 use serde_json::json;
 
-const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'";
+const CSP: &str =
+    "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
 
 fn dist() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist")

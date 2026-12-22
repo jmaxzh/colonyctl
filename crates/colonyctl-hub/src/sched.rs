@@ -703,6 +703,9 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     if let Ok(mut logins) = core.logins.lock() {
         logins.retain(|_, expires| *expires > now);
     }
+    if let Ok(mut sessions) = core.sessions.lock() {
+        sessions.retain(|_, expires| *expires > now);
+    }
     Ok(())
 }
 

@@ -160,10 +160,15 @@ async fn guard(State(core): State<Arc<Core>>, mut request: Request, next: Next) 
             }
             Caller::Token
         } else if let Some(cookie) = board_cookie(request.headers()) {
+            let now = crate::util::now_ms();
             let known = core
                 .sessions
                 .lock()
-                .map(|s| s.iter().any(|v| ct_eq(v.as_bytes(), cookie.as_bytes())))
+                .map(|s| {
+                    s.iter().any(|(v, expires)| {
+                        *expires > now && ct_eq(v.as_bytes(), cookie.as_bytes())
+                    })
+                })
                 .unwrap_or(false);
             if !known {
                 return unauthorized("the board session is not valid; open a new login link");

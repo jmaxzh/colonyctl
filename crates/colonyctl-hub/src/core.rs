@@ -210,8 +210,8 @@ pub(crate) struct Core {
     pub kick: Notify,
     /// One-time board login codes and their expiry (hub clock).
     pub logins: Mutex<HashMap<String, i64>>,
-    /// Board session cookies.
-    pub sessions: Mutex<HashSet<String>>,
+    /// Board session cookies and their expiry (hub clock).
+    pub sessions: Mutex<HashMap<String, i64>>,
     shutdown: watch::Sender<bool>,
     /// Handshakes started in the current second: `(second, count)`.
     pub handshakes: Mutex<(i64, u32)>,
@@ -267,7 +267,7 @@ impl Core {
             finished,
             kick: Notify::new(),
             logins: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(HashMap::new()),
             shutdown,
             handshakes: Mutex::new((0, 0)),
             unauthenticated: AtomicUsize::new(0),
