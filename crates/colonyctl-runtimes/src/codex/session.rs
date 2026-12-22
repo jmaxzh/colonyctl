@@ -20,7 +20,7 @@ use colonyctl_protocol::node::{ExitInfo, NoticeLevel, ProcessEnd};
 use colonyctl_protocol::steps::{StepPayload, lifecycle};
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 
 use super::args::SessionPlan;
@@ -574,7 +574,7 @@ struct Pump {
 }
 
 impl Pump {
-    async fn run(mut self, mut incoming: UnboundedReceiver<Incoming>) {
+    async fn run(mut self, mut incoming: Receiver<Incoming>) {
         let mut poll = tokio::time::interval(ROOT_POLL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut output_deadline: Option<tokio::time::Instant> = None;
@@ -836,7 +836,10 @@ pub(crate) async fn app_server_call(
             "Codex was started without pipes".to_owned(),
         ));
     };
-    let (client, _incoming) = RpcClient::start(stdout, stdin, None);
+    // Nothing reads what this Codex sends besides answers: closing the channel lets the
+    // reader drop it instead of waiting for room.
+    let (client, incoming) = RpcClient::start(stdout, stdin, None);
+    drop(incoming);
     let result = async {
         initialize(&client, PROBE_TIMEOUT).await?;
         client.request(method, params, PROBE_TIMEOUT).await

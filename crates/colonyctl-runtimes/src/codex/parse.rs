@@ -29,6 +29,29 @@ use crate::io::{Notice, SessionEvent, TurnEnd, TurnStatus, VerdictOutcome};
 /// The parser version recorded on every step.
 pub(crate) const PARSER_VERSION: &str = "codex-app-server/1";
 
+/// The notifications [`Parser::notification`] reads; the rest (output deltas and the
+/// like) are kept in the raw archive only and never queued for it.
+const READ_NOTIFICATIONS: &[&str] = &[
+    "turn/started",
+    "turn/completed",
+    "item/started",
+    "item/completed",
+    "turn/plan/updated",
+    "thread/tokenUsage/updated",
+    "account/rateLimits/updated",
+    "error",
+    "warning",
+    "configWarning",
+    "deprecationNotice",
+    "guardianWarning",
+    "windows/worldWritableWarning",
+];
+
+/// Whether [`Parser::notification`] reads notifications of `method`.
+pub(crate) fn is_read(method: &str) -> bool {
+    READ_NOTIFICATIONS.contains(&method)
+}
+
 /// What one message turned into.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Parsed {

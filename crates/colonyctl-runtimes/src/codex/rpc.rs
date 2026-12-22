@@ -35,6 +35,11 @@ pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 /// forever, least of all a stop.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many messages from the agent may wait for the session's pump. When it is full,
+/// the reader stops reading, which holds the agent back through its output pipe instead
+/// of buffering without limit while the node is stuck (a slow disk, a full outbox).
+const INCOMING_CAPACITY: usize = 1024;
+
 /// How many stderr lines are kept for error messages.
 const STDERR_TAIL_LINES: usize = 20;
 
@@ -124,7 +129,7 @@ impl RpcClient {
         reader: R,
         writer: W,
         archive: Option<RawArchive>,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Incoming>)
+    ) -> (Arc<Self>, mpsc::Receiver<Incoming>)
     where
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
@@ -137,7 +142,7 @@ impl RpcClient {
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             reader: Mutex::new(None),
         });
-        let (incoming, receiver) = mpsc::unbounded_channel();
+        let (incoming, receiver) = mpsc::channel(INCOMING_CAPACITY);
         let pending = Arc::clone(&client.pending);
         let task = tokio::spawn(read_loop(
             BufReader::new(reader),
@@ -383,7 +388,7 @@ async fn read_loop<R: AsyncBufRead + Unpin>(
     mut reader: R,
     archive: Option<RawArchive>,
     pending: Arc<Mutex<Pending>>,
-    incoming: mpsc::UnboundedSender<Incoming>,
+    incoming: mpsc::Sender<Incoming>,
 ) {
     while let Ok(Some(line)) = read_line(&mut reader).await {
         let at = Timestamp::now();
@@ -397,19 +402,23 @@ async fn read_loop<R: AsyncBufRead + Unpin>(
         let message = match serde_json::from_slice::<Value>(trimmed) {
             Ok(Value::Object(message)) => message,
             Ok(_) => {
-                let _ = incoming.send(Incoming::Unparsable {
-                    error: "not a JSON object".to_owned(),
-                    span,
-                    at,
-                });
+                let _ = incoming
+                    .send(Incoming::Unparsable {
+                        error: "not a JSON object".to_owned(),
+                        span,
+                        at,
+                    })
+                    .await;
                 continue;
             }
             Err(e) => {
-                let _ = incoming.send(Incoming::Unparsable {
-                    error: e.to_string(),
-                    span,
-                    at,
-                });
+                let _ = incoming
+                    .send(Incoming::Unparsable {
+                        error: e.to_string(),
+                        span,
+                        at,
+                    })
+                    .await;
                 continue;
             }
         };
@@ -421,21 +430,27 @@ async fn read_loop<R: AsyncBufRead + Unpin>(
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         match (method, id) {
             (Some(method), Some(id)) => {
-                let _ = incoming.send(Incoming::Request {
-                    id,
-                    method,
-                    params,
-                    span,
-                    at,
-                });
+                let _ = incoming
+                    .send(Incoming::Request {
+                        id,
+                        method,
+                        params,
+                        span,
+                        at,
+                    })
+                    .await;
             }
+            // Notifications nothing reads (output deltas) stay in the archive only.
+            (Some(method), None) if !super::parse::is_read(&method) => {}
             (Some(method), None) => {
-                let _ = incoming.send(Incoming::Notification {
-                    method,
-                    params,
-                    span,
-                    at,
-                });
+                let _ = incoming
+                    .send(Incoming::Notification {
+                        method,
+                        params,
+                        span,
+                        at,
+                    })
+                    .await;
             }
             (None, Some(id)) => {
                 let result = match message.get("error") {
@@ -454,20 +469,24 @@ async fn read_loop<R: AsyncBufRead + Unpin>(
                         let _ = waiter.send(result);
                     }
                     None => {
-                        let _ = incoming.send(Incoming::Unparsable {
-                            error: format!("a response to an unknown request id {id}"),
-                            span,
-                            at,
-                        });
+                        let _ = incoming
+                            .send(Incoming::Unparsable {
+                                error: format!("a response to an unknown request id {id}"),
+                                span,
+                                at,
+                            })
+                            .await;
                     }
                 }
             }
             (None, None) => {
-                let _ = incoming.send(Incoming::Unparsable {
-                    error: "neither a request, a response nor a notification".to_owned(),
-                    span,
-                    at,
-                });
+                let _ = incoming
+                    .send(Incoming::Unparsable {
+                        error: "neither a request, a response nor a notification".to_owned(),
+                        span,
+                        at,
+                    })
+                    .await;
             }
         }
     }
@@ -526,9 +545,7 @@ mod tests {
         }
     }
 
-    fn pair(
-        archive: Option<RawArchive>,
-    ) -> (Arc<RpcClient>, mpsc::UnboundedReceiver<Incoming>, Server) {
+    fn pair(archive: Option<RawArchive>) -> (Arc<RpcClient>, mpsc::Receiver<Incoming>, Server) {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let (client_read, client_write) = tokio::io::split(client_side);
         let (server_read, server_write) = tokio::io::split(server_side);
@@ -608,6 +625,49 @@ mod tests {
             client.notify("a/next", None).await,
             Err(RuntimeError::SessionEnded)
         ));
+    }
+
+    /// Notifications nothing reads (output deltas) are archived but never queued, and a
+    /// full queue holds the reader back instead of growing.
+    #[tokio::test]
+    async fn unread_notifications_are_only_archived_and_the_queue_is_bounded() {
+        let (_client, mut incoming, mut server) = pair(None);
+        for _ in 0..(INCOMING_CAPACITY + 100) {
+            server
+                .send(
+                    r#"{"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{}}"#,
+                )
+                .await;
+        }
+        server
+            .send(r#"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"t"}}"#)
+            .await;
+        let first = tokio::time::timeout(SECOND, incoming.recv()).await;
+        assert!(
+            matches!(&first, Ok(Some(Incoming::Notification { method, .. })) if method == "turn/started"),
+            "{first:?}"
+        );
+        // Kept notifications beyond the capacity wait in the agent's pipe.
+        for _ in 0..(INCOMING_CAPACITY + 10) {
+            server
+                .send(r#"{"jsonrpc":"2.0","method":"warning","params":{"message":"w"}}"#)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(incoming.len() <= INCOMING_CAPACITY);
+        let mut received = 0;
+        while tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            received += 1;
+            if received == INCOMING_CAPACITY + 10 {
+                break;
+            }
+        }
+        assert_eq!(received, INCOMING_CAPACITY + 10);
     }
 
     #[tokio::test]
