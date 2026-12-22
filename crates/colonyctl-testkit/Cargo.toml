@@ -1,0 +1,24 @@
+[package]
+name = "colonyctl-testkit"
+description = "Test support for colonyctl: an in-process hub and node, the fake-codex test double and the end-to-end tests. Never published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Test-only: may depend on every crate of the workspace, nothing depends on it
+# (docs/architecture.md §13).
+publish = false
+
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake-codex.rs"
+
+[dependencies]
+colonyctl-hub.workspace = true
+colonyctl-node.workspace = true
+colonyctl-platform.workspace = true
+colonyctl-protocol.workspace = true
+colonyctl-runtimes.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

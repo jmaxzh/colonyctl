@@ -13,6 +13,7 @@ publish = false
 
 # Dependencies may only point downwards (docs/architecture.md §13):
 # colonyctl -> hub, node -> runtimes -> protocol, platform.
+# colonyctl-testkit is test-only (publish = false), may depend on all of them and is not listed here.
 [workspace.dependencies]
 colonyctl-protocol = { path = "crates/colonyctl-protocol" }
 colonyctl-platform = { path = "crates/colonyctl-platform" }
