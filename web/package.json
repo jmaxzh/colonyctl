@@ -5,16 +5,21 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:hub": "vite --mode hub",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && vite build",
+    "build:mock": "tsc -p tsconfig.json && vite build --mode mock --outDir dist-mock",
     "preview": "vite preview",
+    "test": "vitest run",
     "shots": "node scripts/screenshots.mjs"
   },
   "dependencies": {
     "@douyinfe/semi-icons": "^2.105.2",
     "@douyinfe/semi-ui-19": "^2.105.2",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
@@ -23,7 +28,8 @@
     "@vitejs/plugin-react": "^6.3.1",
     "playwright-core": "^1.66.1",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
   },
   "engines": {
     "node": ">=22"
