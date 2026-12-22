@@ -481,7 +481,12 @@ impl FakeNode {
         loop {
             match recv_frame(&mut self.ws, WAIT).await? {
                 Some(HubFrame::Ack(ack)) => return Ok(ack.upto_seq.get()),
-                Some(HubFrame::Config(_) | HubFrame::StartJob(_) | HubFrame::StopJob(_)) => {}
+                Some(
+                    HubFrame::Config(_)
+                    | HubFrame::StartJob(_)
+                    | HubFrame::StopJob(_)
+                    | HubFrame::Collect(_),
+                ) => {}
                 other => return Err(format!("expected ack, got {other:?}").into()),
             }
         }

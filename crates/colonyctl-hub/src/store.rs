@@ -7,7 +7,7 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::blob::BlobRef;
-use colonyctl_protocol::node::{HubFrame, StartJob, StopJob, StopReason};
+use colonyctl_protocol::node::{Collect, CollectItem, HubFrame, StartJob, StopJob, StopReason};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
@@ -424,6 +424,51 @@ pub(crate) fn stop_job_frame(
         reason,
         grace_s,
     })
+}
+
+/// `collect` of an attempt's raw output archive (protocol §8.2). The hub asks for it
+/// when it applies the `job_finished` of an attempt whose process started, and again on
+/// every new connection of the node until the `raw_output` artifact has arrived
+/// ([`uncollected_attempts`]).
+pub(crate) fn collect_frame(job: u64, attempt: u32, lease_epoch: u64) -> HubFrame {
+    HubFrame::Collect(Collect {
+        job: JobId::new(job),
+        attempt: AttemptNo::new(attempt),
+        lease_epoch: LeaseEpoch::new(lease_epoch),
+        items: vec![CollectItem::RawOutput],
+    })
+}
+
+/// How long after its end the hub keeps asking a node for an attempt's raw output.
+pub(crate) const COLLECT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The attempts of `node` that the node reported ended after their process started,
+/// within [`COLLECT_WINDOW_MS`] before `now`, and whose raw output has not arrived:
+/// `(job, attempt, lease_epoch)`, at most 100, oldest first.
+pub(crate) fn uncollected_attempts(
+    conn: &Connection,
+    node: &str,
+    now: i64,
+) -> Result<Vec<(u64, u32, u64)>, Fail> {
+    let mut stmt = conn.prepare(
+        "SELECT a.job, a.attempt, a.lease_epoch FROM attempts a
+          WHERE a.node = ?1 AND a.node_outcome IS NOT NULL
+            AND coalesce(a.process_end, 'unknown') <> 'not_started'
+            AND coalesce(a.ended_at_ms, a.assigned_at_ms) >= ?2
+            AND NOT EXISTS (SELECT 1 FROM artifacts f
+                             WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = 'raw_output')
+          ORDER BY a.lease_epoch LIMIT 100",
+    )?;
+    let rows = stmt
+        .query_map(params![node, now - COLLECT_WINDOW_MS], |r| {
+            Ok((
+                u64_of(r.get::<_, i64>(0)?),
+                u32_of(r.get::<_, i64>(1)?),
+                u64_of(r.get::<_, i64>(2)?),
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Takes the next value of a hub counter (`job` or `lease_epoch`).

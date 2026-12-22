@@ -366,7 +366,7 @@ backlog are applied first).
 | `ack` | §6.2 | |
 | `start_job` | `job`, `task`, `attempt`, `leaseEpoch`, `agent` (the immutable definition snapshot with its hash, §1.1; secrets stay `${node:NAME}`), `workspace` (`directory` or `git_worktree`), `prompt` (≤ 512 KiB, passed on stdin), `bundles` (blob refs to fetch first), `resources`, `timeoutS`. The encoded frame is at most 1 MiB; the hub refuses a dispatch that would exceed it. | `job_accepted` or `job_rejected`, then `job_started`, steps, `job_finished` |
 | `stop_job` | `job`, `attempt`, `leaseEpoch`, `reason` (`requested`, `timeout`, `lease_revoked`), `graceS` | `job_finished` |
-| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`) | uploads, then `artifact` events |
+| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`). The hub sends `collect {raw_output}` when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days without a `raw_output` artifact. The node ignores a `collect` for an attempt whose collection is in progress. Transcripts are collected from M1b. | uploads, then `artifact` events |
 | `probe` | `probeId`, `resources` (empty = all), `runtimes` | `probe_result` |
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 

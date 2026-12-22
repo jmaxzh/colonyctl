@@ -12,7 +12,7 @@
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -108,6 +108,10 @@ pub(crate) struct Executor {
     ctx: Arc<Context>,
     attempts: Mutex<BTreeMap<u64, Attempt>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Lease epochs whose `collect` is being carried out; a repeated `collect` for one of
+    /// them (the hub asks again on every new connection until the artifact arrives) is
+    /// ignored rather than uploading the same file twice at once.
+    collecting: Mutex<HashSet<u64>>,
 }
 
 /// What preparing an attempt produced.
@@ -226,6 +230,7 @@ impl Executor {
             ctx,
             attempts: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(Vec::new()),
+            collecting: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1318,6 +1323,23 @@ impl Executor {
     }
 
     async fn collect_now(&self, command: Collect) {
+        let epoch = command.lease_epoch.get();
+        if !self
+            .collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(epoch)
+        {
+            return;
+        }
+        self.collect_items(command).await;
+        self.collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&epoch);
+    }
+
+    async fn collect_items(&self, command: Collect) {
         let ids = AttemptIds {
             job: command.job,
             attempt: command.attempt,

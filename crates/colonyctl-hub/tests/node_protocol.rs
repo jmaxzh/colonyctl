@@ -396,6 +396,49 @@ async fn rejections_are_handled_by_reason() -> TestResult {
     hub.shutdown().await
 }
 
+/// The hub asks for the raw output archive of every attempt whose process ran, when it
+/// applies the `job_finished`, and again on the next connection until it arrived.
+#[tokio::test]
+async fn the_raw_output_is_collected_after_the_end() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    hub.api.dispatch_ok("tester", "x").await?;
+    let start = start_job(&mut node).await?;
+    node.events(vec![
+        accepted(&start),
+        started(&start),
+        finished(&start, Outcome::Completed, ProcessEnd::Exited),
+    ])
+    .await?;
+    let collect = loop {
+        match node.frame().await? {
+            Some(HubFrame::Collect(collect)) => break collect,
+            Some(HubFrame::Ack(_) | HubFrame::Config(_)) => {}
+            other => return Err(format!("expected collect, got {other:?}").into()),
+        }
+    };
+    assert_eq!(collect.job, start.job);
+    assert_eq!(collect.attempt, start.attempt);
+    assert_eq!(collect.lease_epoch, start.lease_epoch);
+    assert_eq!(
+        collect.items,
+        vec![colonyctl_protocol::node::CollectItem::RawOutput]
+    );
+    // No artifact arrived: a new connection asks again.
+    let mut spec = node.spec.clone();
+    spec.highest_seq = Some(node.next_seq - 1);
+    spec.acked_seq = Some(node.next_seq - 1);
+    node.close().await?;
+    let mut again = FakeNode::connect(&hub.hub.node_url(), spec)
+        .await?
+        .map_err(|r| format!("{r:?}"))?;
+    let HubFrame::Collect(repeated) = again.command().await? else {
+        return Err("expected collect again".into());
+    };
+    assert_eq!(repeated, collect);
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn a_lasting_rejection_moves_the_job_to_another_node() -> TestResult {
     let hub = TestHub::start().await?;

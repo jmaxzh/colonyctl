@@ -5,8 +5,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use colonyctl_testkit::{
-    FAKE_CODEX_VERSION, TEST_AGENT, TestCluster, TestResult, eventually, fake_codex,
-    hub_config, node_config, process_alive,
+    FAKE_CODEX_VERSION, JUDGE_AGENT, TEST_AGENT, TestCluster, TestResult, eventually, fake_codex,
+    hub_config, node_config, process_alive, write_fake_codex_scenario,
 };
 use serde_json::json;
 
@@ -37,6 +37,82 @@ async fn hub_and_node_start_and_stop() -> TestResult {
     assert!(!cluster.api_token()?.is_empty());
     let login = cluster.hub()?.board_login_url()?;
     assert!(login.starts_with(&format!("{}/board/login?code=", cluster.hub()?.api_url())));
+    cluster.shutdown().await
+}
+
+/// A job dispatched through the HTTP API runs to the end on the node with fake-codex:
+/// steps of every kind, the final message, token use, a structured verdict, and the raw
+/// archive uploaded as a blob.
+#[tokio::test]
+async fn a_job_runs_to_completion_with_steps_usage_verdict_and_raw_archive() -> TestResult {
+    let cluster = TestCluster::start(&fake_codex!()).await?;
+    write_fake_codex_scenario(&cluster.codex_home(), "success")?;
+    cluster.node_online().await?;
+    let api = cluster.api()?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+
+    let job = api
+        .dispatch(
+            JUDGE_AGENT,
+            "Run the tests.",
+            &repo,
+            json!({"title": "full job"}),
+        )
+        .await?;
+    let view = api.finished(job).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+    assert_eq!(view["verdict"], "passed", "{view}");
+    assert_eq!(view["untrusted"]["verdictSummary"], "all good", "{view}");
+    assert_eq!(view["node"], "local");
+    assert_eq!(view["attempts"], 1);
+    let final_message = view["untrusted"]["finalMessage"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(final_message.contains("all good"), "{view}");
+    // Cumulative totals of the last report (fake-codex reports 2000 in, 500 cached, 80 out).
+    let tokens = &view["tokens"];
+    assert!(tokens.is_object(), "{view}");
+    assert_eq!(tokens["output"], 80, "{view}");
+
+    let steps = api.steps(job).await?;
+    let kinds: Vec<&str> = steps
+        .iter()
+        .filter_map(|s| s["untrusted"]["kind"].as_str())
+        .collect();
+    for kind in [
+        "thinking",
+        "tool_call",
+        "tool_result",
+        "file_change",
+        "message",
+    ] {
+        assert!(kinds.contains(&kind), "no {kind} step in {kinds:?}");
+    }
+    let seqs: Vec<u64> = steps.iter().filter_map(|s| s["seq"].as_u64()).collect();
+    let expected: Vec<u64> = (1..=seqs.len() as u64).collect();
+    assert_eq!(seqs, expected, "steps are numbered from 1 without gaps");
+
+    // The raw archive arrives as a `raw_output` artifact whose blob the hub holds.
+    let (sha256, size) = eventually(Duration::from_secs(30), || async {
+        let db = cluster.hub_db().ok()?;
+        db.query_row(
+            "SELECT a.sha256, b.size FROM artifacts a JOIN blobs b ON b.sha256 = a.sha256
+              WHERE a.job = ?1 AND a.kind = 'raw_output'",
+            [job as i64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .ok()
+    })
+    .await
+    .map_err(|e| format!("no raw_output artifact: {e}"))?;
+    let archive = std::fs::read_to_string(cluster.data_dir().join("blobs").join(&sha256))?;
+    assert_eq!(archive.len() as i64, size);
+    let header: serde_json::Value =
+        serde_json::from_str(archive.lines().next().unwrap_or_default())?;
+    assert_eq!(header["format"], "colonyctl-raw/1", "{header}");
+    assert!(archive.contains("turn/completed"));
+
     cluster.shutdown().await
 }
 

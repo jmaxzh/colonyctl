@@ -6,7 +6,7 @@
 use colonyctl_protocol::domain::{JobState, Outcome};
 use colonyctl_protocol::ids::StreamId;
 use colonyctl_protocol::node::{
-    EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo, StopReason,
+    EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo, ProcessEnd, StopReason,
 };
 use colonyctl_protocol::usage::UsageSource;
 use colonyctl_protocol::{Sha256Digest, canonical_json};
@@ -682,6 +682,14 @@ fn apply(
             else {
                 return Ok(false);
             };
+            // The process ran: ask for its raw output archive (protocol §8.2).
+            let started = e
+                .exit
+                .as_ref()
+                .is_none_or(|exit| exit.end != ProcessEnd::NotStarted);
+            if started {
+                fx.send(node, store::collect_frame(a.job, a.attempt, a.lease_epoch));
+            }
             if !a.is_live() {
                 // The hub already decided this attempt's end (for example `lost`): record
                 // the node's report on the attempt only.

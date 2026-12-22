@@ -1,7 +1,8 @@
 //! Reconciliation of the attempts a node reports with the hub's records (protocol
 //! §7.2). Runs once the backlog of a new connection is applied (with the attempts from
 //! `authenticate`), and on every heartbeat after that. Commands are re-sent only on a new
-//! connection: within one connection the WebSocket delivers every command.
+//! connection: within one connection the WebSocket delivers every command. A new
+//! connection also re-sends `collect` for raw output archives that have not arrived.
 
 use std::collections::{HashMap, HashSet};
 
@@ -79,6 +80,14 @@ pub(crate) fn reconcile(
                     ),
                 );
                 revoked.push(epoch);
+            }
+        }
+        if new_connection {
+            // Commands are not queued: ask again for raw output archives that have not
+            // arrived (the hub may have stopped before it sent `collect`, or the node
+            // before it uploaded).
+            for (job, attempt, epoch) in store::uncollected_attempts(tx, node, now)? {
+                fx.send(node, store::collect_frame(job, attempt, epoch));
             }
         }
         Ok(revoked)
