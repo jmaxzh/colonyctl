@@ -60,6 +60,9 @@ pub(crate) struct Parser {
     last_message: Option<String>,
     final_answer: Option<String>,
     total: Option<TokenCounts>,
+    /// The latest cumulative totals of each thread (the session's and its sub-agents'),
+    /// with the vendor's totals object.
+    threads: HashMap<String, (TokenCounts, Value)>,
     turn_base: TokenCounts,
 }
 
@@ -81,6 +84,7 @@ impl Parser {
             last_message: None,
             final_answer: None,
             total: None,
+            threads: HashMap::new(),
             turn_base: TokenCounts::default(),
         }
     }
@@ -91,14 +95,30 @@ impl Parser {
     }
 
     /// Parses one notification.
+    ///
+    /// Codex may run sub-agents in the same app-server, each in its own thread. Only the
+    /// session's own thread (the job's) has turns that start and end the job, steps and
+    /// the verdict; of other threads only the token use counts, everything else stays in
+    /// the raw archive.
     pub(crate) fn notification(&mut self, method: &str, params: &Value) -> Vec<Parsed> {
+        if let Some(thread) = params.get("threadId").and_then(Value::as_str)
+            && thread != self.session_id.as_str()
+        {
+            return match method {
+                "thread/tokenUsage/updated" => self
+                    .token_usage(thread, params)
+                    .unwrap_or_else(|e| vec![parse_error(method, &e)]),
+                _ => Vec::new(),
+            };
+        }
+        let main = self.session_id.as_str().to_owned();
         let result = match method {
             "turn/started" => self.turn_started(params),
             "turn/completed" => self.turn_completed(params),
             "item/started" => self.item(params, false),
             "item/completed" => self.item(params, true),
             "turn/plan/updated" => plan(params),
-            "thread/tokenUsage/updated" => self.token_usage(params),
+            "thread/tokenUsage/updated" => self.token_usage(&main, params),
             "account/rateLimits/updated" => rate_limits_event(params),
             "error" => error(params),
             "warning"
@@ -388,20 +408,37 @@ impl Parser {
         Ok(out)
     }
 
-    fn token_usage(&mut self, params: &Value) -> Result<Vec<Parsed>, String> {
+    /// The totals of `thread`; reported as the sum over all threads of the session.
+    fn token_usage(&mut self, thread: &str, params: &Value) -> Result<Vec<Parsed>, String> {
         let p: TokenUsageNotification = parse(params)?;
         let raw = params
             .get("tokenUsage")
             .and_then(|usage| usage.get("total"))
             .cloned()
             .unwrap_or(Value::Null);
-        let tokens = p.token_usage.total.counts();
+        self.threads
+            .insert(thread.to_owned(), (p.token_usage.total.counts(), raw));
+        let tokens = self
+            .threads
+            .values()
+            .fold(TokenCounts::default(), |sum, (counts, _)| sum + *counts);
         self.total = Some(tokens);
+        let raw_usage_json = match self.threads.get(self.session_id.as_str()) {
+            Some((_, raw)) if self.threads.len() == 1 => raw.clone(),
+            _ => {
+                let by_thread: serde_json::Map<String, Value> = self
+                    .threads
+                    .iter()
+                    .map(|(id, (_, raw))| (id.clone(), raw.clone()))
+                    .collect();
+                json!({ "byThread": by_thread })
+            }
+        };
         Ok(vec![Parsed::Event(SessionEvent::UsageTotals(
             CumulativeUsage {
                 session_id: Some(self.session_id.clone()),
                 tokens,
-                raw_usage_json: raw,
+                raw_usage_json,
             },
         ))])
     }
@@ -1379,6 +1416,60 @@ mod tests {
         assert!(
             rate_limit_windows(&json!({"primary": {"usedPercent": "x"}}), Timestamp::now())
                 .is_err()
+        );
+    }
+
+    /// A sub-agent's turn in its own thread neither ends the job's turn nor sets the
+    /// verdict; its token use is added to the session's.
+    #[test]
+    fn sub_agent_threads_do_not_end_the_turn() {
+        let mut parser = parser(true);
+        let out = replay(
+            &mut parser,
+            r#"{"method":"turn/started","params":{"threadId":"thr_1","turn":{"id":"turn_1","items":[],"status":"inProgress"}}}
+               {"method":"turn/started","params":{"threadId":"thr_sub","turn":{"id":"turn_s","items":[],"status":"inProgress"}}}
+               {"method":"item/completed","params":{"threadId":"thr_sub","turnId":"turn_s","item":{"type":"agentMessage","id":"m_s","text":"{\"verdict\":\"failed\"}","phase":"final_answer"}}}
+               {"method":"thread/tokenUsage/updated","params":{"threadId":"thr_1","turnId":"turn_1","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0,"totalTokens":110}}}}
+               {"method":"thread/tokenUsage/updated","params":{"threadId":"thr_sub","turnId":"turn_s","tokenUsage":{"total":{"inputTokens":50,"cachedInputTokens":0,"outputTokens":5,"reasoningOutputTokens":0,"totalTokens":55}}}}
+               {"method":"turn/completed","params":{"threadId":"thr_sub","turn":{"id":"turn_s","items":[],"status":"completed"}}}"#,
+        );
+        assert!(!out.iter().any(|p| matches!(p, Parsed::TurnCompleted(_))));
+        assert!(
+            !out.iter()
+                .any(|p| matches!(p, Parsed::TurnStarted(id) if id == "turn_s"))
+        );
+        assert!(
+            !out.iter()
+                .any(|p| matches!(p, Parsed::Event(SessionEvent::TurnEnded(_))))
+        );
+        assert!(
+            !out.iter()
+                .any(|p| matches!(p, Parsed::Event(SessionEvent::Verdict(_))))
+        );
+        assert!(
+            !out.iter().any(
+                |p| matches!(p, Parsed::Step { turn_id: Some(t), .. } if t.as_str() == "turn_s")
+            )
+        );
+        let totals: Vec<&CumulativeUsage> = out
+            .iter()
+            .filter_map(|p| match p {
+                Parsed::Event(SessionEvent::UsageTotals(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(totals.len(), 2);
+        assert_eq!(totals[1].tokens.output, 15);
+        assert_eq!(totals[1].session_id, Some(SessionId::new("thr_1")));
+        assert!(totals[1].raw_usage_json["byThread"]["thr_sub"].is_object());
+
+        let out = replay(
+            &mut parser,
+            r#"{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","items":[],"status":"completed"}}}"#,
+        );
+        assert!(
+            out.iter()
+                .any(|p| matches!(p, Parsed::TurnCompleted(id) if id == "turn_1"))
         );
     }
 }
