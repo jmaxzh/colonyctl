@@ -99,8 +99,9 @@ colonyctl up
 ```
 
 It prints a one-time board link, `http://127.0.0.1:7600/board/login?code=...`, valid for 10 minutes; open it in a
-browser. If the link expired or was used, `colonyctl board` prints a new one while `up` keeps running. Ctrl+C stops the hub and the node; jobs still running then end with the node and are reported `lost` when
-it starts again, never rerun.
+browser. If the link expired or was used, `colonyctl board` prints a new one while `up` keeps running. Ctrl+C stops
+the hub and the node; jobs still running then end with the node and are reported `lost` when it starts again, never
+rerun.
 
 **5. Dispatch a first job and wait for it.** In another terminal:
 

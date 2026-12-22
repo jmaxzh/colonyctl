@@ -1,5 +1,5 @@
-import { useState, type ComponentProps, type ReactNode } from 'react';
-import { Button, Collapsible, Tag, Timeline, Typography } from '@douyinfe/semi-ui-19';
+import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { Button, Collapsible, Tag, Timeline } from '@douyinfe/semi-ui-19';
 import {
   IconAlertCircle,
   IconBulb,
@@ -130,20 +130,47 @@ function ToolBody({ item, isLast }: { item: Extract<LogItem, { kind: 'tool' }>; 
   );
 }
 
+/**
+ * A thinking step, cut to two lines with a "more" toggle. The cut is plain CSS (line
+ * clamp) and the overflow check reads layout only: Semi's JS ellipsis copies styles
+ * with `setAttribute('style', ...)`, which the board's CSP blocks, so it measured the
+ * text unstyled and cut it in the wrong place.
+ */
+function ThinkingText({ text }: { text: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (element === null || expanded) return undefined;
+    const measure = () => setOverflows(element.scrollHeight > element.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [text, expanded]);
+  return (
+    <div className={styles.thinking}>
+      <div ref={ref} className={expanded ? undefined : styles.clamped}>
+        {text}
+      </div>
+      {(overflows || expanded) && (
+        <button type="button" className={styles.toggle} onClick={() => setExpanded((value) => !value)}>
+          {expanded ? 'less' : 'more'}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function StepBody({ step }: { step: StepView }): ReactNode {
   const payload = step.untrusted;
   switch (payload.kind) {
     case 'lifecycle':
       return <span className={styles.muted}>{payload.text ?? payload.event}</span>;
     case 'thinking':
-      return (
-        <Typography.Paragraph
-          className={styles.thinking}
-          ellipsis={{ rows: 2, expandable: true, collapsible: true, expandText: 'more', collapseText: 'less' }}
-        >
-          {payload.text}
-        </Typography.Paragraph>
-      );
+      return <ThinkingText text={payload.text} />;
     case 'message':
       return (
         <div className={styles.message}>
