@@ -186,7 +186,9 @@ See [ADR 0015](adr/0015-execution-semantics.md).
   on macOS and Linux the node records the process group and, after a restart, kills it after checking the boot and the
   creation time. Every agent process carries an attempt marker in its environment: on Unix it finds the processes of
   an attempt whose pid was not recorded yet, and a process group whose leader is gone is only killed when its members
-  carry the marker. Descendants that leave the process group (`setsid`) are not tracked (cgroups are considered for
+  carry the marker. Codex runs every command in a process group or session of its own (`setpgid`, `setsid`), so on
+  Unix the node also ends and watches a tree by its marker, which colonyctl forces into the commands' environment
+  (`shell_environment_policy.set`); a process that drops its environment is not tracked (cgroups are considered for
   M2). A tree the node cannot end by its deadline is reported with `treeGone: false`; its resources stay busy.
 - **Who is authoritative.** The hub owns intent and history (assignment, stop requests, leases). The node owns execution
   facts (running or not, resource occupancy, how it ended). On disagreement, execution facts win, until the hub has

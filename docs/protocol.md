@@ -346,8 +346,9 @@ backlog are applied first).
 - **Ending a process tree.** `job_finished` is sent once the process tree is confirmed gone. If the node cannot end it
   by its deadline (a process stuck in the kernel, a group member it may not signal), it still sends `job_finished`,
   with `treeGone: false`; the hub records the outcome as usual and raises a warning, and the node keeps reporting the
-  attempt's resources as `busy` until the remaining processes are gone. On Unix, descendants that left the process
-  group (`setsid`) are not tracked; cgroups on Linux are considered for M2.
+  attempt's resources as `busy` until the remaining processes are gone. On Unix, Codex's commands always run in a
+  process group or session of their own; they are found by the attempt marker in their environment, and only a
+  process that drops it is not tracked; cgroups on Linux are considered for M2.
 
 ## 8. Frames
 

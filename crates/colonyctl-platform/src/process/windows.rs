@@ -166,14 +166,6 @@ pub(super) fn recorded_tree_alive(root: ProcessIdentity) -> Result<bool, Platfor
     Ok(root_alive || tree_of(root)?.len() > 1)
 }
 
-/// Job Objects are waited on as a whole by `process-wrap`; nothing to poll.
-pub(super) fn group_alive(_pid: u32) -> bool {
-    false
-}
-
-/// Dropping the child closes the Job Object, which kills the tree.
-pub(super) fn kill_group(_pid: u32) {}
-
 pub(super) fn is_already_gone(_error: &io::Error) -> bool {
     false
 }

@@ -120,6 +120,35 @@ pub(super) fn marked_alive(marker: &AttemptMarker) -> Result<bool, PlatformError
         .any(|(pid, _)| has_env_entry(pid, &entry) == Some(true)))
 }
 
+/// Kills group `pgid` if it has members and every one of them carries `marker`: a group
+/// id can be reused once the group is empty.
+pub(super) fn kill_group_if_marked(pgid: u32, marker: &AttemptMarker) {
+    if !can_read_environments() {
+        return;
+    }
+    let Ok(members) = group_members(pgid) else {
+        return;
+    };
+    let entry = marker.entry();
+    if !members.is_empty()
+        && members
+            .iter()
+            .all(|&pid| has_env_entry(pid, &entry) == Some(true))
+    {
+        kill_group(pgid);
+    }
+}
+
+/// Whether group `pgid` has a member carrying `marker`.
+pub(super) fn group_has_marked(pgid: u32, marker: &AttemptMarker) -> bool {
+    let entry = marker.entry();
+    group_members(pgid).is_ok_and(|members| {
+        members
+            .iter()
+            .any(|&pid| has_env_entry(pid, &entry) == Some(true))
+    })
+}
+
 /// The live members of process group `pgid`.
 fn group_members(pgid: u32) -> Result<Vec<u32>, PlatformError> {
     Ok(all_processes()?

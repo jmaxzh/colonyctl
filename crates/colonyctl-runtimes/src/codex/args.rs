@@ -351,6 +351,20 @@ pub(crate) fn build_plan(
         );
     }
     args.extend(isolation_args());
+    // Codex's commands get the job id and the attempt marker whatever the user's
+    // `shell_environment_policy` keeps (`inherit = "core"`, `include_only`): the node
+    // finds a command's processes by the marker (on Unix they leave Codex's process
+    // group), and the job id guards against dispatching from inside a job. Dotted keys
+    // add to the user's own `set` table.
+    for (name, value) in job.base_env() {
+        if let EnvValue::Literal(value) = value {
+            push(
+                &mut args,
+                &format!("shell_environment_policy.set.{name}"),
+                toml_str(&value),
+            );
+        }
+    }
     args.push(APP_SERVER.to_owned());
 
     let mut skills = Vec::new();
@@ -632,6 +646,15 @@ mod tests {
         plan.args.iter().map(String::as_str).collect()
     }
 
+    /// The job id and the attempt marker, forced into the environment of Codex's
+    /// commands.
+    const JOB_MARKERS: [&str; 4] = [
+        "-c",
+        r#"shell_environment_policy.set.COLONYCTL_JOB_ID="12""#,
+        "-c",
+        r#"shell_environment_policy.set.COLONYCTL_ATTEMPT="node-1-57""#,
+    ];
+
     const ISOLATION: [&str; 22] = [
         "-c",
         "features.apps=false",
@@ -689,6 +712,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let mut expected: Vec<&str> = ISOLATION.to_vec();
+        expected.extend(JOB_MARKERS);
         expected.push("app-server");
         assert_eq!(args_of(&plan), expected);
         assert!(plan.mcp_env.is_empty());
@@ -768,6 +792,7 @@ mod tests {
             "mcp_servers.node_repl.enabled=false",
         ];
         expected.extend(ISOLATION);
+        expected.extend(JOB_MARKERS);
         expected.push("app-server");
         assert_eq!(args_of(&plan), expected);
 

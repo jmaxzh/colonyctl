@@ -18,6 +18,9 @@ use tokio::process::Command;
 
 const ROLE_ENV: &str = "COLONYCTL_PROCESS_TREE_TEST_ROLE";
 const MARKER_OWNER_ENV: &str = "COLONYCTL_PROCESS_TREE_TEST_OWNER";
+/// Set for a child whose grandchild leaves its process group (Unix), as commands Codex
+/// runs do.
+const ESCAPE_ENV: &str = "COLONYCTL_PROCESS_TREE_TEST_ESCAPE";
 const BOOT: &str = "test-boot";
 
 /// The marker of the trees this test run starts; unique per run.
@@ -80,12 +83,19 @@ fn run_child() -> ExitCode {
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::FAILURE;
     };
-    let grandchild = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    command
         .env(ROLE_ENV, "grandchild")
+        .env_remove(ESCAPE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    if std::env::var_os(ESCAPE_ENV).is_some() {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let grandchild = command.spawn();
     let Ok(grandchild) = grandchild else {
         return ExitCode::FAILURE;
     };
@@ -115,7 +125,7 @@ fn run_tests() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tests: [(&str, TestFn); 8] = [
+    let tests: [(&str, TestFn); 9] = [
         ("kill_tree_ends_child_and_grandchild", || {
             Box::pin(kill_tree_ends_child_and_grandchild())
         }),
@@ -138,6 +148,9 @@ fn run_tests() -> ExitCode {
             Box::pin(unrecorded_root_is_found_by_its_marker())
         }),
         ("another_boot_is_gone", || Box::pin(another_boot_is_gone())),
+        ("a_grandchild_outside_the_group_is_ended", || {
+            Box::pin(a_grandchild_outside_the_group_is_ended())
+        }),
     ];
     let mut failed = 0;
     let mut ran = 0;
@@ -169,8 +182,18 @@ fn run_tests() -> ExitCode {
 /// Starts the child (which starts the grandchild) with `marker` in its environment and
 /// returns the tree and the grandchild's identity.
 async fn spawn_tree(marker: &AttemptMarker) -> Result<(ProcessTree, ProcessIdentity), String> {
+    spawn_tree_with(marker, false).await
+}
+
+async fn spawn_tree_with(
+    marker: &AttemptMarker,
+    escape: bool,
+) -> Result<(ProcessTree, ProcessIdentity), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
+    if escape {
+        command.env(ESCAPE_ENV, "1");
+    }
     command
         .env(ROLE_ENV, "child")
         .stdin(Stdio::null())
@@ -217,6 +240,18 @@ async fn assert_gone(processes: &[ProcessIdentity]) -> TestResult {
 
 async fn kill_tree_ends_child_and_grandchild() -> TestResult {
     let (mut tree, grandchild) = spawn_tree(&marker(2)).await?;
+    let child = tree.identity();
+    tree.kill_tree(GONE_WITHIN)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_gone(&[child, grandchild]).await
+}
+
+/// A grandchild in a process group of its own (Unix) is found by the marker.
+async fn a_grandchild_outside_the_group_is_ended() -> TestResult {
+    let marker = marker(10);
+    let (tree, grandchild) = spawn_tree_with(&marker, true).await?;
+    let mut tree = tree.with_marker(marker);
     let child = tree.identity();
     tree.kill_tree(GONE_WITHIN)
         .await

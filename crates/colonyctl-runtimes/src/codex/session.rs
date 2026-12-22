@@ -119,6 +119,13 @@ struct Established {
 pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSession, RuntimeError> {
     let settings = SessionPlan::from_plan(&plan)?;
     let mut tree = ProcessTree::spawn(plan.command()?)?;
+    if let Some(crate::plan::EnvValue::Literal(marker)) =
+        plan.env.get(colonyctl_platform::ATTEMPT_MARKER_ENV_VAR)
+    {
+        tree = tree.with_marker(colonyctl_platform::AttemptMarker::from_value(
+            marker.clone(),
+        ));
+    }
     let identity = tree.identity();
     let (stdin, stdout, stderr) = match (tree.take_stdin(), tree.take_stdout(), tree.take_stderr())
     {

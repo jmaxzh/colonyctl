@@ -13,8 +13,12 @@
 //!   before it recorded the pid, and it confirms that the members of a process group are
 //!   really the attempt's before the group is killed.
 //!
-//! On Unix, a descendant that leaves the process group (`setsid`) is not tracked; cgroups
-//! on Linux are considered for M2.
+//! On Unix, descendants often leave the process group (Codex runs every command with
+//! `setpgid` or `setsid`): a tree with a marker ([`ProcessTree::with_marker`]) is also
+//! ended and watched by its marker. Once the root is reaped, its group id may belong to
+//! another group, so the group is then only signalled when its members carry the marker.
+//! A process that drops its environment is not tracked; cgroups on Linux are considered
+//! for M2.
 
 use std::process::ExitStatus;
 use std::time::Duration;
@@ -89,6 +93,11 @@ impl AttemptMarker {
         Self(format!("{owner}-{attempt}"))
     }
 
+    /// A marker from its value (as set in [`ATTEMPT_MARKER_ENV_VAR`]).
+    pub fn from_value(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
     /// The value of [`ATTEMPT_MARKER_ENV_VAR`].
     pub fn value(&self) -> &str {
         &self.0
@@ -158,14 +167,26 @@ pub async fn kill_recorded_tree(
         return Ok(RecordedTree::Gone);
     }
     let outcome = match recorded.root {
-        Some(root) => imp::kill_recorded(root, &recorded.marker)?,
+        Some(root) => {
+            // Unix: commands the agent ran may have left its process group (Codex starts
+            // each in a group or session of its own); they carry the marker.
+            let group = imp::kill_recorded(root, &recorded.marker)?;
+            let marked = imp::kill_marked(&recorded.marker)?;
+            match (group, marked) {
+                (RecordedTree::Unverified, _) => RecordedTree::Unverified,
+                (RecordedTree::Killed, _) | (_, RecordedTree::Killed) => RecordedTree::Killed,
+                (group, _) => group,
+            }
+        }
         None => imp::kill_marked(&recorded.marker)?,
     };
     if outcome == RecordedTree::Killed {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let alive = match recorded.root {
-                Some(root) => imp::recorded_tree_alive(root)?,
+                Some(root) => {
+                    imp::recorded_tree_alive(root)? || imp::marked_alive(&recorded.marker)?
+                }
                 None => imp::marked_alive(&recorded.marker)?,
             };
             if !alive {
@@ -177,10 +198,8 @@ pub async fn kill_recorded_tree(
                     waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 });
             }
-            if recorded.root.is_none() {
-                // Processes started while the first signals were sent get another one.
-                imp::kill_marked(&recorded.marker)?;
-            }
+            // Processes started while the first signals were sent get another one.
+            imp::kill_marked(&recorded.marker)?;
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
@@ -199,7 +218,7 @@ pub fn recorded_tree_alive(
         return Ok(false);
     }
     match recorded.root {
-        Some(root) => imp::recorded_tree_alive(root),
+        Some(root) => Ok(imp::recorded_tree_alive(root)? || imp::marked_alive(&recorded.marker)?),
         None => imp::marked_alive(&recorded.marker),
     }
 }
@@ -216,6 +235,9 @@ pub struct ProcessTree {
     identity: ProcessIdentity,
     /// The root's exit status once it was observed (the root is reaped then).
     root_status: Option<ExitStatus>,
+    /// The attempt's marker, if the tree carries one (Unix: finds the tree's processes
+    /// outside the root's process group).
+    marker: Option<AttemptMarker>,
     tree_gone: bool,
 }
 
@@ -254,8 +276,18 @@ impl ProcessTree {
             child,
             identity: ProcessIdentity { pid, start_time },
             root_status: None,
+            marker: None,
             tree_gone: false,
         })
+    }
+
+    /// Names the marker the tree's processes carry (set on the command before
+    /// [`ProcessTree::spawn`]). On Unix the tree is then also ended, and watched, by the
+    /// marker: commands an agent runs often leave its process group (`setpgid`,
+    /// `setsid`).
+    pub fn with_marker(mut self, marker: AttemptMarker) -> Self {
+        self.marker = Some(marker);
+        self
     }
 
     /// The root process's id.
@@ -293,7 +325,12 @@ impl ProcessTree {
             .await
             .map_err(|e| PlatformError::os("wait", e))?;
         self.root_status = Some(status);
-        if cfg!(windows) || !imp::group_alive(self.identity.pid) {
+        #[cfg(windows)]
+        {
+            self.tree_gone = true;
+        }
+        #[cfg(unix)]
+        if !self.unix_tree_alive() {
             self.tree_gone = true;
         }
         Ok(status)
@@ -352,19 +389,61 @@ impl ProcessTree {
         }
         #[cfg(unix)]
         {
-            Ok(imp::group_alive(self.identity.pid))
+            Ok(self.unix_tree_alive())
         }
     }
 
     /// Sends the kill to every process in the tree without waiting (Windows: terminates
-    /// the Job Object; Unix: `SIGKILL` to the process group).
+    /// the Job Object; Unix: `SIGKILL` to the process group while it is known to be the
+    /// tree's, and to every process carrying the marker).
     pub fn start_kill(&mut self) -> Result<(), PlatformError> {
-        match self.child.start_kill() {
-            Ok(()) => Ok(()),
-            // The tree is already gone.
-            Err(e) if imp::is_already_gone(&e) => Ok(()),
-            Err(e) => Err(PlatformError::os("kill", e)),
+        #[cfg(windows)]
+        {
+            match self.child.start_kill() {
+                Ok(()) => Ok(()),
+                // The tree is already gone.
+                Err(e) if imp::is_already_gone(&e) => Ok(()),
+                Err(e) => Err(PlatformError::os("kill", e)),
+            }
         }
+        #[cfg(unix)]
+        {
+            self.unix_kill();
+            Ok(())
+        }
+    }
+
+    /// Unix: kills the root's process group, but once the root is reaped only when its
+    /// members carry the marker (its id may belong to another group by then), then every
+    /// process carrying the marker.
+    #[cfg(unix)]
+    fn unix_kill(&self) {
+        let pgid = self.identity.pid;
+        match (&self.root_status, &self.marker) {
+            // Not reaped: the root's pid, and so the group id, cannot be reused.
+            (None, _) => imp::kill_group(pgid),
+            (Some(_), Some(marker)) => imp::kill_group_if_marked(pgid, marker),
+            (Some(_), None) => {}
+        }
+        if let Some(marker) = &self.marker {
+            let _ = imp::kill_marked(marker);
+        }
+    }
+
+    /// Unix: whether processes of the tree may still run: the root's group (once the root
+    /// is reaped, only members carrying the marker count) or processes carrying the marker.
+    #[cfg(unix)]
+    fn unix_tree_alive(&self) -> bool {
+        let pgid = self.identity.pid;
+        let group = match (&self.root_status, &self.marker) {
+            (Some(_), Some(marker)) => imp::group_has_marked(pgid, marker),
+            _ => imp::group_alive(pgid),
+        };
+        group
+            || self
+                .marker
+                .as_ref()
+                .is_some_and(|marker| imp::marked_alive(marker).unwrap_or(false))
     }
 
     /// Kills every process in the tree and waits up to `timeout` until all of them are
@@ -375,7 +454,7 @@ impl ProcessTree {
     pub async fn kill_tree(&mut self, timeout: Duration) -> Result<ExitStatus, PlatformError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let pid = self.identity.pid;
-        let still_running = |waited: Duration| PlatformError::TreeStillRunning {
+        let still_running = move |waited: Duration| PlatformError::TreeStillRunning {
             pid,
             waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         };
@@ -384,12 +463,13 @@ impl ProcessTree {
             Ok(status) => status?,
             Err(_) => return Err(still_running(timeout)),
         };
-        while imp::group_alive(pid) {
+        #[cfg(unix)]
+        while self.unix_tree_alive() {
             if tokio::time::Instant::now() >= deadline {
                 return Err(still_running(timeout));
             }
-            // Members that were started while the first signal was sent get another one.
-            imp::kill_group(pid);
+            // Processes that were started while the first signals were sent get another.
+            self.unix_kill();
             tokio::time::sleep(POLL_INTERVAL).await;
         }
         self.tree_gone = true;
@@ -400,9 +480,10 @@ impl ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         // Windows: dropping the child closes the Job Object, which kills the tree.
-        // Unix: kill the group unless it is known to be gone.
+        // Unix: kill what is left unless the tree is known to be gone.
+        #[cfg(unix)]
         if !self.tree_gone {
-            imp::kill_group(self.identity.pid);
+            self.unix_kill();
         }
     }
 }
