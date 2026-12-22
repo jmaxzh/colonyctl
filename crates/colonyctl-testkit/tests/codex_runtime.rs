@@ -1,0 +1,609 @@
+//! The Codex runtime driven like the node drives it (prepare, write the plan, resolve
+//! secrets, start, send, consume events, dispose), against `fake-codex` processes. No
+//! real Codex, no network, no login.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use colonyctl_platform::AttemptMarker;
+use colonyctl_protocol::domain::{
+    AgentDefSnapshot, Effort, Permissions, ResolvedAgentDef, RuntimeId, SnapshotMcpServer,
+    SnapshotRequirements, VerdictMode,
+};
+use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
+use colonyctl_protocol::node::{ArtifactKind, ProcessEnd};
+use colonyctl_protocol::steps::{FileChangeKind, StepPayload, ToolKind, ToolStatus, lifecycle};
+use colonyctl_runtimes::archive::read_archive;
+use colonyctl_runtimes::io::VerdictOutcome;
+use colonyctl_runtimes::{
+    AgentSession, ApprovalPolicy, BillingMode, CodexOptions, CodexRuntime, EventSink, JobDir,
+    JobSpec, LaunchPlan, LoginState, RawArchive, RawHeader, Redactor, Runtime, RuntimeError,
+    SessionEvent, TurnEnd, TurnStatus,
+};
+use colonyctl_testkit::{
+    FAKE_CODEX_LOG_FILE_NAME, FAKE_CODEX_VERSION, TestResult, eventually, fake_codex,
+    write_fake_codex_scenario,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::mpsc::Receiver;
+
+const SECRET: &str = "tok-secret-4711";
+const WAIT: Duration = Duration::from_secs(30);
+
+/// One attempt in a temporary directory: `codex/` (`CODEX_HOME`), `work/`, `data/`.
+struct Attempt {
+    dir: TempDir,
+    runtime: CodexRuntime,
+    spec: JobSpec,
+    job_dir: JobDir,
+}
+
+fn definition() -> ResolvedAgentDef {
+    ResolvedAgentDef {
+        runtime: RuntimeId::Codex,
+        model: Some("gpt-test".into()),
+        effort: Some(Effort::new("low")),
+        instructions: Some("Test the thing.".into()),
+        skills: vec![],
+        mcp: BTreeMap::from([(
+            "mobile".to_owned(),
+            SnapshotMcpServer {
+                command: Some("mobile-mcp".into()),
+                env: BTreeMap::from([("MOBILE_TOKEN".into(), "${node:MOBILE_TOKEN}".into())]),
+                ..SnapshotMcpServer::default()
+            },
+        )]),
+        permissions: Permissions::WorkspaceWrite,
+        requires: SnapshotRequirements::default(),
+        verdict: VerdictMode::Structured,
+    }
+}
+
+impl Attempt {
+    fn new(scenario: &str, definition: ResolvedAgentDef) -> TestResult<Self> {
+        let dir = tempfile::Builder::new().prefix("cx").tempdir()?;
+        let codex = dir.path().join("codex");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&codex)?;
+        std::fs::create_dir_all(&work)?;
+        write_fake_codex_scenario(&codex, scenario)?;
+        // A server from the user's own configuration: the runtime must switch it off.
+        std::fs::write(
+            codex.join("config.toml"),
+            "[mcp_servers.node_repl]\ncommand = \"node\"\n",
+        )?;
+        let runtime = CodexRuntime::new(
+            CodexOptions::new()
+                .with_executable(fake_codex!())
+                .with_codex_home(&codex),
+        );
+        let lease_epoch = LeaseEpoch::new(3);
+        let spec = JobSpec {
+            job: JobId::new(7),
+            task: TaskId::new("cli:1"),
+            attempt: AttemptNo::FIRST,
+            lease_epoch,
+            agent: AgentDefSnapshot::new(AgentName::new("tester"), false, definition)?,
+            prompt: "Check the build.".into(),
+            working_dir: work,
+            telemetry: None,
+            timeout: None,
+            marker: AttemptMarker::new("test-node", lease_epoch.get()),
+        };
+        let job_dir = JobDir::for_attempt(
+            &dir.path().join("data"),
+            spec.job,
+            spec.attempt,
+            spec.lease_epoch,
+        );
+        job_dir.create()?;
+        Ok(Self {
+            dir,
+            runtime,
+            spec,
+            job_dir,
+        })
+    }
+
+    fn codex_home(&self) -> PathBuf {
+        self.dir.path().join("codex")
+    }
+
+    /// Prepares and starts the attempt as the node does.
+    async fn start(
+        &self,
+    ) -> Result<(Box<dyn AgentSession>, Receiver<SessionEvent>, LaunchPlan), RuntimeError> {
+        let plan = self.runtime.prepare(&self.spec, &self.job_dir).await?;
+        self.job_dir.write_plan(&plan)?;
+        let redactor = Redactor::default();
+        let secrets = |name: &str| (name == "MOBILE_TOKEN").then(|| SECRET.to_owned());
+        let resolved = plan.resolve_secrets(&secrets, &redactor)?;
+        let archive = RawArchive::create(
+            &self.job_dir.raw_archive(),
+            &RawHeader::new(
+                self.spec.job,
+                self.spec.attempt,
+                self.spec.lease_epoch,
+                RuntimeId::Codex,
+            ),
+            redactor.clone(),
+        )?;
+        let (events, receiver) = EventSink::channel(1024);
+        let io = colonyctl_runtimes::SessionIo {
+            events,
+            archive,
+            approvals: ApprovalPolicy::for_job(&self.spec),
+            redactor,
+        };
+        let session = self.runtime.start(resolved, io).await?;
+        Ok((session, receiver, plan))
+    }
+
+    /// What fake-codex logged: its start entry, then every message it received.
+    fn log(&self) -> TestResult<(Value, Vec<Value>)> {
+        let text = std::fs::read_to_string(self.codex_home().join(FAKE_CODEX_LOG_FILE_NAME))?;
+        let mut lines = text
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let start = lines.next().ok_or("empty log")?;
+        Ok((start, lines.map(|l| l["recv"].clone()).collect()))
+    }
+}
+
+/// Receives events until `stop` matches one (included), at most [`WAIT`].
+async fn events_until(
+    receiver: &mut Receiver<SessionEvent>,
+    stop: impl Fn(&SessionEvent) -> bool,
+) -> TestResult<Vec<SessionEvent>> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, receiver.recv())
+            .await
+            .map_err(|_| format!("no matching event within {WAIT:?}; saw {seen:#?}"))?
+            .ok_or("the event channel closed")?;
+        let done = stop(&event);
+        seen.push(event);
+        if done {
+            return Ok(seen);
+        }
+    }
+}
+
+fn turn_ended(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::TurnEnded(_))
+}
+
+fn steps(events: &[SessionEvent]) -> Vec<&StepPayload> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::Step(step) => Some(&step.payload),
+            _ => None,
+        })
+        .collect()
+}
+
+fn lifecycle_texts<'a>(events: &'a [SessionEvent], name: &str) -> Vec<&'a str> {
+    steps(events)
+        .into_iter()
+        .filter_map(|p| match p {
+            StepPayload::Lifecycle { event, text } if event == name => {
+                Some(text.as_deref().unwrap_or(""))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn methods(received: &[Value]) -> Vec<&str> {
+    received
+        .iter()
+        .filter_map(|m| m["method"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn detect_and_quota_use_short_lived_app_servers() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let info = attempt.runtime.detect().await;
+    assert!(info.installed, "{info:?}");
+    assert_eq!(info.version.as_deref(), Some(FAKE_CODEX_VERSION));
+    assert_eq!(info.login, LoginState::LoggedIn);
+    assert_eq!(info.billing, BillingMode::Subscription);
+    assert_eq!(info.executable, Some(fake_codex!()));
+    assert!(info.warnings.is_empty(), "{:?}", info.warnings);
+    // The account's e-mail address goes nowhere.
+    assert!(!format!("{info:?}").contains("example.test"));
+
+    let quota = attempt.runtime.quota().await.ok_or("no quota")?;
+    assert_eq!(quota.plan.as_deref(), Some("pro"));
+    assert_eq!(quota.windows.len(), 2);
+    assert_eq!(quota.highest_used_percent(), Some(42.0));
+    assert!(!quota.is_exhausted());
+
+    let (_, received) = attempt.log()?;
+    let methods = methods(&received);
+    assert!(methods.contains(&"account/read"));
+    assert!(methods.contains(&"account/rateLimits/read"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successful_turn_end_to_end() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let (mut session, mut events, plan) = attempt.start().await?;
+    assert_eq!(session.session_id().as_str(), "thr_fake");
+    session.send(&attempt.spec.prompt).await?;
+    let seen = events_until(&mut events, turn_ended).await?;
+
+    assert!(matches!(seen[0], SessionEvent::Spawned { .. }));
+    let SessionEvent::SessionStarted {
+        session_id,
+        runtime_version,
+        transcript,
+    } = &seen[1]
+    else {
+        panic!("expected SessionStarted, got {:?}", seen[1]);
+    };
+    assert_eq!(session_id.as_str(), "thr_fake");
+    assert_eq!(runtime_version.as_deref(), Some(FAKE_CODEX_VERSION));
+    assert!(transcript.as_ref().is_some_and(|t| t.is_file()));
+
+    let payloads = steps(&seen);
+    assert!(payloads.iter().any(
+        |p| matches!(p, StepPayload::Thinking { text } if text == "Thinking about the task.")
+    ));
+    assert!(payloads.iter().any(|p| matches!(
+        p,
+        StepPayload::ToolCall { tool_kind: ToolKind::Command, title, .. } if title == "echo hello"
+    )));
+    assert!(payloads.iter().any(|p| matches!(
+        p,
+        StepPayload::ToolResult { status: ToolStatus::Completed, exit_code: Some(0), output, .. } if output == "hello\n"
+    )));
+    assert!(payloads.iter().any(|p| matches!(
+        p,
+        StepPayload::FileChange { path, change: FileChangeKind::Added, .. } if path == "hello.txt"
+    )));
+    assert!(payloads.iter().any(|p| matches!(
+        p,
+        StepPayload::Error { code: Some(code), .. } if code == "unparsable_line"
+    )));
+    assert!(payloads.iter().any(|p| matches!(
+        p,
+        StepPayload::Usage { tokens, .. } if tokens.input_uncached == 1500 && tokens.cache_read == 500 && tokens.output == 80
+    )));
+    let totals = seen
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::UsageTotals(_)))
+        .count();
+    assert_eq!(totals, 2);
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        SessionEvent::Verdict(VerdictOutcome::Reported(report)) if report.summary == "all good"
+    )));
+    assert!(matches!(
+        seen.last(),
+        Some(SessionEvent::TurnEnded(TurnEnd {
+            status: TurnStatus::Completed,
+            ..
+        }))
+    ));
+
+    // Every step from Codex points at its line in the raw archive.
+    let archive = read_archive(&attempt.job_dir.raw_archive())?;
+    for event in &seen {
+        if let SessionEvent::Step(step) = event
+            && let Some(span) = step.source
+        {
+            assert!(archive.iter().any(|entry| entry.span == span), "{step:?}");
+        }
+    }
+
+    // What colonyctl sent: the S1 command line, the environment, the requests.
+    let (start, received) = attempt.log()?;
+    let argv: Vec<&str> = start["argv"]
+        .as_array()
+        .ok_or("no argv")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        argv,
+        plan.args.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert!(argv.contains(&r#"mcp_servers.mobile.default_tools_approval_mode="approve""#));
+    assert!(argv.contains(&"mcp_servers.node_repl.enabled=false"));
+    assert!(argv.contains(&r#"shell_environment_policy.exclude=["MOBILE_TOKEN"]"#));
+    assert!(!argv.iter().any(|a| a.contains(SECRET)));
+    assert_eq!(start["env"]["COLONYCTL_JOB_ID"], "7");
+    assert_eq!(start["env"]["COLONYCTL_ATTEMPT"], "test-node-3");
+    assert_eq!(start["env"]["MOBILE_TOKEN"], SECRET);
+    assert_eq!(
+        start["env"]["CODEX_HOME"],
+        json!(attempt.codex_home().to_string_lossy())
+    );
+    assert_eq!(
+        methods(&received),
+        [
+            "initialize",
+            "initialized",
+            "skills/extraRoots/set",
+            "thread/start",
+            "mcpServerStatus/list",
+            "turn/start"
+        ]
+    );
+    let thread_start = &received[3]["params"];
+    assert_eq!(thread_start["approvalPolicy"], "never");
+    assert_eq!(thread_start["sandbox"], "workspace-write");
+    assert_eq!(thread_start["model"], "gpt-test");
+    assert_eq!(thread_start["developerInstructions"], "Test the thing.");
+    let turn_start = &received[5]["params"];
+    assert_eq!(turn_start["threadId"], "thr_fake");
+    assert_eq!(turn_start["effort"], "low");
+    assert_eq!(turn_start["input"][0]["text"], "Check the build.");
+    assert_eq!(turn_start["outputSchema"]["type"], "object");
+
+    let session_ref = session.session_ref();
+    let artifacts = attempt.runtime.collect(&session_ref).await?;
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].kind, ArtifactKind::Transcript);
+
+    let started = Instant::now();
+    let exit = session.dispose(Duration::from_secs(10)).await?;
+    assert_eq!(exit.exit.end, ProcessEnd::Exited);
+    assert_eq!(exit.exit.code, Some(0));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_command() -> TestResult {
+    let attempt = Attempt::new("failing-command", definition())?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Run the tests.").await?;
+    let seen = events_until(&mut events, turn_ended).await?;
+    assert!(steps(&seen).iter().any(|p| matches!(
+        p,
+        StepPayload::ToolResult {
+            status: ToolStatus::Failed,
+            exit_code: Some(2),
+            ..
+        }
+    )));
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        SessionEvent::Verdict(VerdictOutcome::Reported(report))
+            if report.verdict == colonyctl_protocol::domain::Verdict::Failed
+    )));
+    session.dispose(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn approvals_are_answered_from_the_definition_without_waiting() -> TestResult {
+    let mut definition = definition();
+    definition.verdict = VerdictMode::Off;
+    let attempt = Attempt::new("approval", definition)?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Do it.").await?;
+    let seen = events_until(&mut events, turn_ended).await?;
+
+    // workspace-write: the command outside the sandbox and the new writable root are
+    // declined, the file inside the working directory is accepted, the question gets no
+    // answer and the unknown request an error.
+    let (_, received) = attempt.log()?;
+    let answer = |id: &str| {
+        received
+            .iter()
+            .find(|m| m["id"] == id && m.get("method").is_none())
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(answer("srv-0")["result"], json!({ "decision": "decline" }));
+    assert_eq!(answer("srv-1")["result"], json!({ "decision": "accept" }));
+    assert_eq!(answer("srv-2")["result"], json!({ "decision": "decline" }));
+    assert_eq!(answer("srv-3")["result"], json!({ "answers": {} }));
+    assert_eq!(answer("srv-4")["error"]["code"], -32601);
+
+    assert_eq!(lifecycle_texts(&seen, lifecycle::APPROVAL_GRANTED).len(), 1);
+    let denied = lifecycle_texts(&seen, lifecycle::APPROVAL_DENIED);
+    assert_eq!(denied.len(), 4);
+    assert!(denied[0].contains("curl https://example.test"));
+    assert!(seen.iter().any(|e| matches!(
+        e,
+        SessionEvent::TurnEnded(TurnEnd {
+            status: TurnStatus::Completed,
+            ..
+        })
+    )));
+    session.dispose(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_ends_a_running_turn() -> TestResult {
+    let attempt = Attempt::new("until-interrupted", definition())?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Wait forever.").await?;
+    events_until(&mut events, |e| {
+        matches!(e, SessionEvent::Step(step) if matches!(step.payload, StepPayload::ToolCall { .. }))
+    })
+    .await?;
+    session.interrupt().await?;
+    let seen = events_until(&mut events, turn_ended).await?;
+    assert!(!lifecycle_texts(&seen, lifecycle::INTERRUPT_SENT).is_empty());
+    assert!(matches!(
+        seen.last(),
+        Some(SessionEvent::TurnEnded(TurnEnd {
+            status: TurnStatus::Interrupted,
+            ..
+        }))
+    ));
+    let (_, received) = attempt.log()?;
+    let interrupt = received
+        .iter()
+        .find(|m| m["method"] == "turn/interrupt")
+        .ok_or("no turn/interrupt")?;
+    assert_eq!(
+        interrupt["params"],
+        json!({ "threadId": "thr_fake", "turnId": "turn_1" })
+    );
+    // Nothing left to interrupt.
+    session.interrupt().await?;
+
+    let exit = session.dispose(Duration::from_secs(10)).await?;
+    assert_eq!(exit.exit.end, ProcessEnd::Interrupted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_extra_active_mcp_server_refuses_the_job() -> TestResult {
+    let attempt = Attempt::new("extra-mcp", definition())?;
+    match attempt.start().await {
+        Err(RuntimeError::IsolationFailed { active }) => assert_eq!(active, ["github"]),
+        Err(e) => return Err(format!("expected IsolationFailed, got {e}").into()),
+        Ok(_) => return Err("the job was not refused".into()),
+    }
+    let (_, received) = attempt.log()?;
+    assert!(!methods(&received).contains(&"turn/start"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_crash_mid_turn_is_reported_as_an_exit() -> TestResult {
+    let attempt = Attempt::new("crash", definition())?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Build it.").await?;
+    let seen = events_until(&mut events, |e| matches!(e, SessionEvent::Exited { .. })).await?;
+    let Some(SessionEvent::Exited { exit }) = seen.last() else {
+        panic!("no exit");
+    };
+    assert_eq!(exit.code, Some(3));
+    assert_eq!(exit.end, ProcessEnd::Exited);
+    let exited = lifecycle_texts(&seen, lifecycle::PROCESS_EXITED);
+    assert!(exited[0].contains("during a turn"), "{exited:?}");
+    assert!(exited[0].contains("crashing"), "{exited:?}");
+    assert!(!seen.iter().any(turn_ended));
+    // The session can still be disposed, and a new turn fails at once.
+    assert!(matches!(
+        session.send("again").await,
+        Err(RuntimeError::SessionEnded)
+    ));
+    let started = Instant::now();
+    session.dispose(Duration::from_secs(10)).await?;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_configuration_error_fails_the_start_at_once() -> TestResult {
+    let attempt = Attempt::new("config-error", definition())?;
+    let started = Instant::now();
+    match attempt.start().await {
+        Err(RuntimeError::Agent(message)) => {
+            assert!(message.contains("Error loading config.toml"), "{message}");
+        }
+        Err(e) => return Err(format!("expected an agent error, got {e}").into()),
+        Ok(_) => return Err("the start did not fail".into()),
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispose_ends_the_whole_tree_within_its_grace_period() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let attempt = Attempt::new("ignore-stdin", definition)?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Go.").await?;
+    events_until(&mut events, turn_ended).await?;
+
+    let pid_file = attempt.codex_home().join("grandchild.pid");
+    let pid: u32 = eventually(WAIT, || {
+        let pid_file = pid_file.clone();
+        async move {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+        }
+    })
+    .await?;
+    assert!(colonyctl_platform::process_identity(pid)?.is_some());
+
+    let grace = Duration::from_millis(500);
+    let started = Instant::now();
+    let exit = session.dispose(grace).await?;
+    assert_eq!(exit.exit.end, ProcessEnd::Killed);
+    assert!(started.elapsed() >= grace);
+    assert!(started.elapsed() < grace + Duration::from_secs(10));
+    // dispose returns once the tree is gone, grandchild included.
+    assert!(colonyctl_platform::process_identity(pid)?.is_none());
+
+    let rest = drain(&mut events).await;
+    assert_eq!(
+        lifecycle_texts(&rest, lifecycle::PROCESS_TREE_KILLED).len(),
+        1
+    );
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Exited { .. }))
+    );
+    Ok(())
+}
+
+async fn drain(receiver: &mut Receiver<SessionEvent>) -> Vec<SessionEvent> {
+    let mut rest = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        rest.push(event);
+    }
+    rest
+}
+
+#[tokio::test]
+async fn prepare_refuses_what_cannot_run() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let missing = CodexRuntime::new(
+        CodexOptions::new().with_executable(attempt.dir.path().join("no-codex.exe")),
+    );
+    let error = missing
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await
+        .err()
+        .ok_or("prepare succeeded without Codex")?;
+    assert!(matches!(error, RuntimeError::NotInstalled { .. }));
+    assert!(error.reject_reason().is_some());
+
+    let mut with_skill = definition();
+    with_skill.skills = vec![colonyctl_protocol::domain::SkillRef {
+        name: "kit".into(),
+        sha256: colonyctl_protocol::Sha256Digest::of(b"kit"),
+        size: 3,
+    }];
+    let attempt = Attempt::new("success", with_skill)?;
+    assert!(matches!(
+        attempt
+            .runtime
+            .prepare(&attempt.spec, &attempt.job_dir)
+            .await,
+        Err(RuntimeError::InvalidPlan(_))
+    ));
+    let skill_dir = attempt.job_dir.skill_dir("kit").ok_or("bad skill name")?;
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(skill_dir.join("SKILL.md"), "# Kit\n")?;
+    let plan = attempt
+        .runtime
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await?;
+    assert_eq!(plan.program, fake_codex!());
+    assert!(Path::new(&plan.cwd).is_dir());
+    Ok(())
+}

@@ -22,11 +22,13 @@
 //! # fake-codex
 //!
 //! `fake-codex` (`src/bin/fake-codex.rs`) stands in for the `codex` executable. It answers
-//! `--version` and will speak the `app-server` JSON-RPC protocol on stdio as far as the
-//! Codex runtime uses it. It reads what to do from [`FAKE_CODEX_SCENARIO_FILE_NAME`] in
-//! its `CODEX_HOME`, so tests running in parallel in one process never share a scenario
-//! through environment variables. Its path is only known to this crate's integration
-//! tests: use [`fake_codex!`].
+//! `--version` and speaks the `app-server` JSON-RPC protocol on stdio as far as the Codex
+//! runtime uses it. It reads what to do from [`FAKE_CODEX_SCENARIO_FILE_NAME`] in its
+//! `CODEX_HOME` ([`write_fake_codex_scenario`]), so tests running in parallel in one
+//! process never share a scenario through environment variables, and logs what it
+//! receives to [`FAKE_CODEX_LOG_FILE_NAME`] there. The scenarios are listed in
+//! `docs/development.md` §5.1. Its path is only known to this crate's integration tests:
+//! use [`fake_codex!`].
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -66,6 +68,19 @@ pub const FAKE_CODEX_VERSION: &str = "0.179.0";
 
 /// The file in `CODEX_HOME` from which `fake-codex` reads its scenario.
 pub const FAKE_CODEX_SCENARIO_FILE_NAME: &str = "fake-codex.json";
+
+/// The file in `CODEX_HOME` where `fake-codex` logs its command line, colonyctl's
+/// environment variables and every message it receives (one JSON object per line).
+pub const FAKE_CODEX_LOG_FILE_NAME: &str = "fake-codex.log";
+
+/// Makes `fake-codex` run `scenario` (for example `success` or `until-interrupted`, see
+/// `docs/development.md` §5.1) when it is started with `codex_home` as `CODEX_HOME`.
+pub fn write_fake_codex_scenario(codex_home: &Path, scenario: &str) -> TestResult {
+    std::fs::create_dir_all(codex_home)?;
+    let text = serde_json::json!({ "scenario": scenario }).to_string();
+    std::fs::write(codex_home.join(FAKE_CODEX_SCENARIO_FILE_NAME), text)?;
+    Ok(())
+}
 
 /// The agent [`hub_config`] defines.
 pub const TEST_AGENT: &str = "tester";
