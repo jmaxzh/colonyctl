@@ -26,7 +26,7 @@ crates use `name.workspace = true`.
 | `colonyctl-runtimes` | The `Runtime` and `AgentSession` traits and their types (launch plans, job directories, raw archive, approvals, redaction), the runtime registry, and the runtimes themselves: `codex` (M1a), Claude Code (M1b), ACP (M3). |
 | `colonyctl-protocol` | Shared types: node protocol frames and events, HTTP API and MCP types, configuration files, domain types. Generates `docs/schemas/` and `web/src/generated/`. Depends on nothing in the workspace. |
 | `colonyctl-platform` | Platform differences: the data directory, user-only files, the data directory lock, interactive session checks, process trees. Depends on nothing in the workspace. |
-| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` test double, the end-to-end tests. May depend on every crate; nothing depends on it. |
+| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` test double, the `test-node` binary (the node program in a process of its own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
 
 Conventions: `thiserror` in libraries, `anyhow` only in the binary and tests; no `unwrap()` or `expect()` in library
 code outside tests; doc comments on every public item; libraries log with `tracing`, only the binary installs a
@@ -79,7 +79,8 @@ node.shutdown().await?;
 4. `provision_node(LOCAL_NODE_NAME)` and write the token to `node/node-token`, or to `[node] token_file` when set
    (`write_private_file`), where `node run` reads it. This happens on every start; the previous token is revoked.
 5. `Node::start` with `node/`, `hub.node_url()`, the token, the node configuration and `default_registry`.
-6. Print `board_login_url()`; on Ctrl-C shut down the node, then the hub.
+6. Print `board_login_url()`; on Ctrl+C (also Ctrl+Break on Windows and SIGTERM on Unix, so scripts and service
+   managers can stop it) shut down the node, then the hub.
 
 `colonyctl node run` does steps 1, 2 and 5 only, with the token from `[node] token_file` (default `node/node-token`)
 and `[node] hub_url`.
@@ -146,6 +147,7 @@ MOBILE_TOKEN = "..."
 | Runtime interface, driven like the node drives it | `crates/colonyctl-runtimes/tests/` |
 | Process trees (own harness) | `crates/colonyctl-platform/tests/` |
 | End-to-end: hub, node and runtime together | `crates/colonyctl-testkit/tests/` |
+| End-to-end through the binary: `colonyctl up`, the CLI, `colonyctl mcp` | `crates/colonyctl/tests/e2e_*.rs` |
 
 Rules: bind to `127.0.0.1:0`, never to fixed ports; no network access, no installed agent CLI, no login; temporary
 directories with short names; wait for conditions (`eventually`), never for fixed times.
@@ -164,14 +166,36 @@ as the runtime uses it. It reads its scenario from `fake-codex.json` in its `COD
 (`colonyctl_testkit::write_fake_codex_scenario`); every cluster has its own, so tests running in parallel never share
 a scenario through environment variables (`FAKE_CODEX_SCENARIO` overrides the file for manual runs). Scenarios:
 `success` (thinking, a command, a file change, usage, a JSON final message), `failing-command`, `approval` (server
-requests the runtime must answer), `until-interrupted`, `crash` (exits mid-turn), `extra-mcp` (an MCP server that is
-not the job's is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind),
-`config-error` (exits at once). Like Codex it refuses quoted `-c` keys and reports as active the MCP servers of its
-`-c` overrides and of `CODEX_HOME/config.toml` that are not switched off. It logs its command line, colonyctl's
-environment variables and every message it receives to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so
-tests can check what colonyctl sent. Cargo exposes the binary's path only to the test kit's own integration tests,
-through the `fake_codex!()` macro. `tests/codex_runtime.rs` drives the Codex runtime against it without a hub or
-node.
+requests the runtime must answer), `until-interrupted`, `until-released` (a thinking step every 100 ms until the file
+`release` appears in `CODEX_HOME`, then it ends like `success`), `long-message` (a 10,000-character message), `crash`
+(exits mid-turn), `extra-mcp` (an MCP server that is not the job's is active), `ignore-stdin` (keeps running when its
+input closes and leaves a grandchild behind), `config-error` (exits at once). `"grandchild": true` in
+`fake-codex.json` leaves a grandchild behind in any scenario (its pid in `grandchild.pid`). Like Codex it refuses
+quoted `-c` keys and reports as active the MCP servers of its `-c` overrides and of `CODEX_HOME/config.toml` that are
+not switched off. It logs its command line, its pid, colonyctl's environment variables and every message it receives
+to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so tests can check what colonyctl sent and how often an
+agent started. Cargo exposes the binary's path only to the test kit's own integration tests, through the
+`fake_codex!()` macro; the `colonyctl` crate's tests find it next to the `colonyctl` binary
+(`colonyctl_testkit::workspace_binary`), so build it first with `cargo test --workspace` or
+`cargo build -p colonyctl-testkit --bins`. `tests/codex_runtime.rs` drives the Codex runtime against it without a hub
+or node.
+
+### 5.2 End-to-end tests
+
+The M1a acceptance criteria are tested end to end, with `fake-codex` in place of Codex:
+
+| Test | What it shows |
+|---|---|
+| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills is refused until M1b |
+| `colonyctl-testkit/tests/durability.rs` | two hub restarts (one crash, one clean) and a dropped connection during a job lose and duplicate no event (sequence numbers and counts compared between `node.db` and `colonyctl.db`) and start the agent once; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
+| `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |
+| `colonyctl/tests/e2e_mcp.rs` | `colonyctl mcp` against a real hub: `dispatch_job` with Codex turn metadata groups the job under the thread, `wait_jobs` returns it, `get_job_steps` cuts text to 4 KiB, dispatch inside a job is refused |
+| `colonyctl/tests/e2e_cli.rs` | the quickstart through the binary: `init`, the `node.toml` edits, `up` as a child process, `dispatch`, `wait`, `status --json`, `stop`, and a graceful shutdown (Ctrl+Break on Windows, SIGINT elsewhere) |
+
+`TestCluster` puts a TCP proxy between the node and the hub's node port, standing in for the SSH tunnel: tests
+restart the hub on the same data directory (`restart_hub`) and drop the connection (`drop_node_connection`) while the
+node keeps running. `TestCluster::start_hub_only` with `spawn_node` runs the node as `test-node` in a process of its
+own, which a test can kill hard.
 
 ## 6. Checks
 

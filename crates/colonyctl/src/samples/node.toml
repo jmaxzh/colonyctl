@@ -23,3 +23,9 @@ workspace_roots = [{workspace_roots}]
 # [resources.phone]
 # description = "Android test phone"
 # probe = ["adb", "get-state"]       # exit 0: present and free
+
+# Where the node finds Codex. Unset, it runs the newest installation it finds (on Windows
+# inside the Codex app package, otherwise on PATH); set it when `colonyctl doctor` finds
+# none or the wrong one.
+# [runtimes.codex]
+# executable = "C:/tools/codex/codex.exe"

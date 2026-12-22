@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **状态：pre-alpha，设计阶段。** 目前还不能用。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
+> **状态：预发布（M1a）。** 只支持一台机器、只支持 Codex，目前只用替身程序验证过，还没有用真的 Codex 验证（见下方[快速上手](#快速上手m1a预发布)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
 
 ![看板设计稿（虚构数据）](docs/assets/board-design-mock.png)
 
@@ -37,6 +37,78 @@
 - 不是 IDE 或聊天界面，不替代 Codex、Claude Code 自己的界面。
 - 不是托管服务。所有东西都跑在你自己的机器上，数据也留在那里；colonyctl 不为自己收集任何遥测。
 - 不经手登录。colonyctl 启动的是你自己装好、登录好的 agent 命令行，从不接触你的登录凭据。
+
+## 快速上手（M1a，预发布）
+
+> **M1a 是预发布版本。** 它在一台机器上运行 Codex 任务。端到端测试驱动的是真实的调度端、节点程序和 Codex 运行时，但 Codex 本身换成了 `fake-codex`：一个讲 Codex `app-server` 协议的替身程序。还没有用真实安装的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
+
+需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
+
+**1. 从源码构建并安装。** 看板在构建时嵌入二进制，所以先构建看板：
+
+```powershell
+git clone https://github.com/jmaxzh/colonyctl
+cd colonyctl
+cd web; pnpm install --frozen-lockfile; pnpm build; cd ..
+cargo install --path crates/colonyctl --locked
+```
+
+`cargo install` 把 `colonyctl` 装到 `~/.cargo/bin`，rustup 已把它加进 `PATH`。macOS 和 Linux 命令相同。
+
+**2. 写入初始配置。** 指定允许任务工作的目录：
+
+```powershell
+colonyctl init --workspace-root C:\src
+```
+
+它在 colonyctl 的数据目录里写入 `colonyctl.toml`（调度端配置，带一个名为 `coder` 的 agent）和 `node\node.toml`（这台机器允许做什么）。数据目录在 Windows 上是 `%LOCALAPPDATA%\colonyctl`，macOS 上是 `~/Library/Application Support/colonyctl`，Linux 上是 `~/.local/share/colonyctl`；设置 `COLONYCTL_HOME` 可以换成别的目录。
+
+**3. 检查 `node.toml`。** 打开数据目录里的 `node\node.toml`：
+
+- `workspace_roots` 列出任务可以运行的目录（绝对路径；为空则哪里都不允许），需要的话在这里添加。
+- 运行 `colonyctl doctor`。如果它找不到 Codex（Windows 上 Codex 应用把 `codex.exe` 放在应用包里，colonyctl 会去那里找；npm 等其他方式装的必须在 `PATH` 上），就指定可执行文件：
+
+  ```toml
+  [runtimes.codex]
+  executable = 'C:\path\to\codex.exe'
+  ```
+
+**4. 启动调度端和本机节点。** Windows 上要在桌面会话里运行（不要通过 SSH）：Codex 的沙箱在桌面会话之外不能工作。
+
+```powershell
+colonyctl up
+```
+
+它会打印一个一次性的看板链接 `http://127.0.0.1:7600/board/login?code=...`，10 分钟内有效，用浏览器打开即可。按 Ctrl+C 停止调度端和节点；这时还在跑的任务随节点一起结束，节点下次启动时报告为"丢失"，不会被重跑。
+
+**5. 派发第一个任务并等它完成。** 在另一个终端里：
+
+```powershell
+colonyctl dispatch --agent coder --workspace C:\src\my-repo --prompt "List the TODO comments in this repository."
+colonyctl wait 1
+colonyctl status 1
+colonyctl logs 1 --tail 20
+```
+
+`dispatch` 打印任务编号（第一个任务是 `#1`）；`wait` 在任务结束后返回；加 `--json` 时各命令打印 API 的 JSON。`colonyctl stop 1` 可以停止任务。
+
+**6. 让编排 agent 来派任务。** `colonyctl mcp` 向本机调度端提供 MCP 工具（`dispatch_job`、`wait_jobs`、`get_job`、`get_job_steps`、`stop_job` 等，见 [docs/api.md §7](docs/api.md#7-mcp-tools)）。
+
+- Claude Code：
+
+  ```powershell
+  claude mcp add --scope user colonyctl -- colonyctl mcp
+  ```
+
+- Codex：在 `~/.codex/config.toml`（Windows 上是 `%USERPROFILE%\.codex\config.toml`）里加上：
+
+  ```toml
+  [mcp_servers.colonyctl]
+  command = "colonyctl"
+  args = ["mcp"]
+  ```
+
+Codex 会话派出的任务在看板上按它的对话线程归组。在 colonyctl 运行的任务里，命令行和 MCP 服务会拒绝再派任务，免得 agent 误派。
 
 ## 路线图
 

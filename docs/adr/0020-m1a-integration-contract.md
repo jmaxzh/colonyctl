@@ -1,6 +1,7 @@
 # 0020. M1a integration contract: entry points, data directory layout, secrets file, testkit
 
-- Status: Accepted
+- Status: Accepted, amended by [ADR 0021](0021-m1a-integration-findings.md) (the `colonyctl` crate's tests use the
+  test kit as a dev-dependency)
 - Date: 2026-12-22
 
 ## Context
