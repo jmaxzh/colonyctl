@@ -145,15 +145,21 @@ async fn a_stopped_job_leaves_no_process_behind() -> TestResult {
         .await?;
     assert_eq!(status, 200, "{answer}");
     let stopped_at = std::time::Instant::now();
-    let view = api.finished(job).await?;
-    assert_eq!(view["outcome"], "stopped", "{view}");
-    assert_eq!(view["stop"]["reason"], "test", "{view}");
+    // Counted from the stop, before waiting for the job to finish.
     eventually(
         Duration::from_secs(10).saturating_sub(stopped_at.elapsed()),
         || async { (!process_alive(agent) && !process_alive(grandchild)).then_some(()) },
     )
     .await
-    .map_err(|e| format!("fake-codex {agent} or its grandchild {grandchild} still runs: {e}"))?;
+    .map_err(|e| {
+        format!(
+            "fake-codex {agent} or its grandchild {grandchild} still runs {:?} after the stop: {e}",
+            stopped_at.elapsed()
+        )
+    })?;
+    let view = api.finished(job).await?;
+    assert_eq!(view["outcome"], "stopped", "{view}");
+    assert_eq!(view["stop"]["reason"], "test", "{view}");
 
     cluster.shutdown().await
 }

@@ -99,6 +99,8 @@ pub(crate) struct RpcClient {
     next_id: AtomicI64,
     archive: Option<RawArchive>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// The task reading the agent's output.
+    reader: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for RpcClient {
@@ -128,15 +130,17 @@ impl RpcClient {
             next_id: AtomicI64::new(1),
             archive: archive.clone(),
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            reader: Mutex::new(None),
         });
         let (incoming, receiver) = mpsc::unbounded_channel();
         let pending = Arc::clone(&client.pending);
-        tokio::spawn(read_loop(
+        let task = tokio::spawn(read_loop(
             BufReader::new(reader),
             archive,
             pending,
             incoming,
         ));
+        *client.reader.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         (client, receiver)
     }
 
@@ -259,6 +263,21 @@ impl RpcClient {
         if let Some(mut writer) = writer {
             let _ = writer.shutdown().await;
         }
+    }
+
+    /// Stops reading the agent's output although it has not ended: the agent exited, but
+    /// processes it started still hold its output open. Pending requests fail with
+    /// [`RuntimeError::SessionEnded`] and the [`Incoming`] channel closes.
+    pub(crate) fn close_output(&self) {
+        let task = self
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+        }
+        fail_pending(&self.pending);
     }
 
     fn forget(&self, id: i64) {
@@ -414,6 +433,11 @@ async fn read_loop<R: AsyncBufRead + Unpin>(
             }
         }
     }
+    fail_pending(&pending);
+}
+
+/// Marks the output as ended and fails every pending request.
+fn fail_pending(pending: &Mutex<Pending>) {
     let waiting = {
         let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.closed = true;

@@ -502,6 +502,92 @@ async fn a_crash_mid_turn_is_reported_as_an_exit() -> TestResult {
     Ok(())
 }
 
+/// The grandchild's pid, once it wrote it.
+async fn grandchild_pid(attempt: &Attempt) -> TestResult<u32> {
+    let pid_file = attempt.codex_home().join("grandchild.pid");
+    eventually(WAIT, || {
+        let pid_file = pid_file.clone();
+        async move {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+        }
+    })
+    .await
+}
+
+/// Waits briefly until `pid` is gone: Windows reports a Job Object empty a moment
+/// before its terminated processes are signaled.
+async fn gone(pid: u32) -> TestResult {
+    eventually(Duration::from_secs(2), || async {
+        matches!(colonyctl_platform::process_identity(pid), Ok(None)).then_some(())
+    })
+    .await
+    .map_err(|e| format!("process {pid} still runs: {e}").into())
+}
+
+/// Leaves a grandchild in `attempt`'s scenario; it holds fake-codex's output open.
+fn with_grandchild(attempt: &Attempt, scenario: &str) -> TestResult {
+    std::fs::write(
+        attempt.codex_home().join("fake-codex.json"),
+        json!({"scenario": scenario, "grandchild": true}).to_string(),
+    )?;
+    Ok(())
+}
+
+/// A crash is reported with its exit code although a process Codex started still holds
+/// its output open (on Windows every child inherits it).
+#[tokio::test]
+async fn a_crash_is_reported_while_a_grandchild_holds_the_output() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let attempt = Attempt::new("crash", definition)?;
+    with_grandchild(&attempt, "crash")?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    let pid = grandchild_pid(&attempt).await?;
+    let started = Instant::now();
+    session.send("Build it.").await?;
+    let seen = events_until(&mut events, |e| matches!(e, SessionEvent::Exited { .. })).await?;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let Some(SessionEvent::Exited { exit }) = seen.last() else {
+        panic!("no exit");
+    };
+    assert_eq!(exit.code, Some(3));
+    assert!(colonyctl_platform::process_identity(pid)?.is_some());
+    session.dispose(Duration::from_secs(10)).await?;
+    gone(pid).await?;
+    Ok(())
+}
+
+/// When Codex exits once its input closes, dispose ends what it left running at once
+/// instead of waiting out the grace period, and reports a normal exit.
+#[tokio::test]
+async fn dispose_ends_a_left_behind_grandchild_once_codex_exits() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let attempt = Attempt::new("success", definition)?;
+    with_grandchild(&attempt, "success")?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Go.").await?;
+    events_until(&mut events, turn_ended).await?;
+    let pid = grandchild_pid(&attempt).await?;
+
+    let started = Instant::now();
+    let exit = session.dispose(Duration::from_secs(10)).await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(exit.exit.end, ProcessEnd::Exited);
+    gone(pid).await?;
+    let rest = drain(&mut events).await;
+    let killed = lifecycle_texts(&rest, lifecycle::PROCESS_TREE_KILLED);
+    assert_eq!(killed.len(), 1, "{killed:?}");
+    assert!(killed[0].contains("left running"), "{killed:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_configuration_error_fails_the_start_at_once() -> TestResult {
     let attempt = Attempt::new("config-error", definition())?;

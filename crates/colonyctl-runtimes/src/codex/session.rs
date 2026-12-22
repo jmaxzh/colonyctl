@@ -3,8 +3,9 @@
 //!
 //! A background task (the pump) reads what Codex sends: notifications become steps and
 //! events ([`super::parse`]), server requests are answered at once from the
-//! [`crate::ApprovalPolicy`], and when Codex's output ends without the node disposing
-//! the session, it reports [`SessionEvent::Exited`].
+//! [`crate::ApprovalPolicy`], and when Codex exits without the node disposing the
+//! session, it reports [`SessionEvent::Exited`]. Codex's exit is watched on the root
+//! process itself: processes Codex started may outlive it and keep its output open.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,11 @@ const EXIT_STATUS_WAIT: Duration = Duration::from_secs(2);
 const PUMP_DRAIN: Duration = Duration::from_secs(2);
 /// How often a process is polled while waiting for it.
 const POLL: Duration = Duration::from_millis(25);
+/// How often the pump checks whether Codex itself has exited.
+const ROOT_POLL: Duration = Duration::from_millis(200);
+/// How long Codex's output may stay open after Codex itself exited: processes it started
+/// inherit its output (on Windows every child inherits the handles) and may keep it open.
+const OUTPUT_AFTER_EXIT: Duration = Duration::from_secs(2);
 /// The most pages of `mcpServerStatus/list` read.
 const MAX_STATUS_PAGES: usize = 50;
 
@@ -404,9 +410,11 @@ impl AgentSession for CodexSession {
                 end: ProcessEnd::Exited,
             },
             Some(mut tree) => {
+                // Watches Codex itself: the rest of the tree (commands it started) may
+                // outlive it and is ended right after it exits.
                 let deadline = tokio::time::Instant::now() + grace;
                 let graceful = loop {
-                    if let Some(status) = tree.try_wait()? {
+                    if let Some(status) = tree.root_try_wait()? {
                         break Some(status);
                     }
                     if tokio::time::Instant::now() >= deadline {
@@ -416,7 +424,12 @@ impl AgentSession for CodexSession {
                 };
                 match graceful {
                     Some(status) => {
-                        // Ends what the root left behind (Unix: the rest of its group).
+                        if tree.descendants_alive().unwrap_or(true) {
+                            self.tree_killed_step(
+                                "Codex exited; the processes it left running were ended".to_owned(),
+                            )
+                            .await;
+                        }
                         tree.kill_tree(KILL_TIMEOUT).await?;
                         let end = if interrupted {
                             ProcessEnd::Interrupted
@@ -426,23 +439,11 @@ impl AgentSession for CodexSession {
                         exit_info(status, end)
                     }
                     None => {
-                        let _ = self
-                            .io
-                            .events
-                            .emit(SessionEvent::Step(StepDraft {
-                                node_time: Timestamp::now(),
-                                source: None,
-                                parser_version: PARSER_VERSION.to_owned(),
-                                turn_id: None,
-                                payload: StepPayload::Lifecycle {
-                                    event: lifecycle::PROCESS_TREE_KILLED.to_owned(),
-                                    text: Some(format!(
-                                        "Codex did not exit within {} ms of its input closing",
-                                        grace.as_millis()
-                                    )),
-                                },
-                            }))
-                            .await;
+                        self.tree_killed_step(format!(
+                            "Codex did not exit within {} ms of its input closing",
+                            grace.as_millis()
+                        ))
+                        .await;
                         let status = tree.kill_tree(KILL_TIMEOUT).await?;
                         exit_info(status, ProcessEnd::Killed)
                     }
@@ -459,6 +460,26 @@ impl AgentSession for CodexSession {
     }
 }
 
+impl CodexSession {
+    /// Records that the node ended Codex's process tree, and why.
+    async fn tree_killed_step(&self, text: String) {
+        let _ = self
+            .io
+            .events
+            .emit(SessionEvent::Step(StepDraft {
+                node_time: Timestamp::now(),
+                source: None,
+                parser_version: PARSER_VERSION.to_owned(),
+                turn_id: None,
+                payload: StepPayload::Lifecycle {
+                    event: lifecycle::PROCESS_TREE_KILLED.to_owned(),
+                    text: Some(text),
+                },
+            }))
+            .await;
+    }
+}
+
 /// Reads what Codex sends while the session runs.
 struct Pump {
     client: Arc<RpcClient>,
@@ -470,13 +491,47 @@ struct Pump {
 
 impl Pump {
     async fn run(mut self, mut incoming: UnboundedReceiver<Incoming>) {
-        while let Some(message) = incoming.recv().await {
-            if let Err(RuntimeError::NodeGone) = self.handle(message).await {
-                return;
+        let mut poll = tokio::time::interval(ROOT_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut output_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            tokio::select! {
+                message = incoming.recv() => match message {
+                    Some(message) => {
+                        if let Err(RuntimeError::NodeGone) = self.handle(message).await {
+                            return;
+                        }
+                    }
+                    None => break,
+                },
+                _ = poll.tick(), if output_deadline.is_none() => {
+                    if self.root_exited().await {
+                        output_deadline =
+                            Some(tokio::time::Instant::now() + OUTPUT_AFTER_EXIT);
+                    }
+                }
+                () = sleep_until_some(output_deadline), if output_deadline.is_some() => {
+                    // Codex is gone, but processes it started keep its output open.
+                    self.client.close_output();
+                    while let Ok(message) = incoming.try_recv() {
+                        if let Err(RuntimeError::NodeGone) = self.handle(message).await {
+                            return;
+                        }
+                    }
+                    break;
+                }
             }
         }
         if !lock(&self.state).disposing {
             let _ = self.report_exit().await;
+        }
+    }
+
+    /// Whether Codex itself has exited (`false` once the node disposes the session).
+    async fn root_exited(&self) -> bool {
+        match self.tree.lock().await.as_mut() {
+            Some(tree) => matches!(tree.root_try_wait(), Ok(Some(_))),
+            None => false,
         }
     }
 
@@ -620,7 +675,7 @@ impl Pump {
         let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
         let status = loop {
             let polled = match self.tree.lock().await.as_mut() {
-                Some(tree) => tree.try_wait().ok().flatten(),
+                Some(tree) => tree.root_try_wait().ok().flatten(),
                 None => break None,
             };
             if polled.is_some() || tokio::time::Instant::now() >= deadline {
@@ -663,6 +718,14 @@ impl Pump {
     }
 }
 
+/// Sleeps until `deadline`, or forever without one.
+async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Starts a short-lived `codex app-server` (no job, no archive), initializes it, makes
 /// one request and ends it. Used by `detect` (`account/read`) and `quota`
 /// (`account/rateLimits/read`). Nothing of the answer is logged.
@@ -698,7 +761,7 @@ pub(crate) async fn app_server_call(
     client.close_stdin().await;
     let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
     while tokio::time::Instant::now() < deadline {
-        if matches!(tree.try_wait(), Ok(Some(_)) | Err(_)) {
+        if matches!(tree.root_try_wait(), Ok(Some(_)) | Err(_)) {
             break;
         }
         tokio::time::sleep(POLL).await;

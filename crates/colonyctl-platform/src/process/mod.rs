@@ -197,6 +197,8 @@ pub async fn kill_recorded_tree(
 pub struct ProcessTree {
     child: Box<dyn ChildWrapper>,
     identity: ProcessIdentity,
+    /// The root's exit status once it was observed (the root is reaped then).
+    root_status: Option<ExitStatus>,
     tree_gone: bool,
 }
 
@@ -234,6 +236,7 @@ impl ProcessTree {
         Ok(Self {
             child,
             identity: ProcessIdentity { pid, start_time },
+            root_status: None,
             tree_gone: false,
         })
     }
@@ -272,17 +275,68 @@ impl ProcessTree {
             .wait()
             .await
             .map_err(|e| PlatformError::os("wait", e))?;
+        self.root_status = Some(status);
         if cfg!(windows) || !imp::group_alive(self.identity.pid) {
             self.tree_gone = true;
         }
         Ok(status)
     }
 
-    /// The root's exit status, if it has exited (on Windows: once the whole tree has).
+    /// The root's exit status, if it has exited (on Windows: once the whole tree has;
+    /// on Unix as soon as the root has, see [`ProcessTree::root_try_wait`]).
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, PlatformError> {
-        self.child
+        #[cfg(windows)]
+        {
+            let status = self
+                .child
+                .try_wait()
+                .map_err(|e| PlatformError::os("wait", e))?;
+            if let Some(status) = status {
+                self.root_status = Some(status);
+                self.tree_gone = true;
+            }
+            Ok(status)
+        }
+        #[cfg(unix)]
+        {
+            self.root_try_wait()
+        }
+    }
+
+    /// The root's exit status, if the root itself has exited, whether or not other
+    /// processes of the tree still run (they may hold the root's output pipes open).
+    ///
+    /// The root is reaped through the process handle of the started command itself, so
+    /// the runtime knows it is gone and never signals its pid again.
+    pub fn root_try_wait(&mut self) -> Result<Option<ExitStatus>, PlatformError> {
+        if let Some(status) = self.root_status {
+            return Ok(Some(status));
+        }
+        // The wrappers (Job Object, process group) wrap the started command directly.
+        let status = self
+            .child
+            .inner_mut()
             .try_wait()
-            .map_err(|e| PlatformError::os("wait", e))
+            .map_err(|e| PlatformError::os("wait", e))?;
+        self.root_status = status;
+        Ok(status)
+    }
+
+    /// Whether processes of the tree other than the root may still run, after the root
+    /// exited (Windows: the Job Object is not empty; Unix: the root's process group still
+    /// has members).
+    pub fn descendants_alive(&mut self) -> Result<bool, PlatformError> {
+        if self.tree_gone {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        {
+            Ok(self.try_wait()?.is_none())
+        }
+        #[cfg(unix)]
+        {
+            Ok(imp::group_alive(self.identity.pid))
+        }
     }
 
     /// Sends the kill to every process in the tree without waiting (Windows: terminates
