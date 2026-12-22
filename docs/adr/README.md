@@ -24,3 +24,4 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0017](0017-adapter-points.md) | Adapter points: the node protocol and ACP | Accepted |
 | [0018](0018-claude-code-without-real-cli.md) | Cover the Claude Code runtime without running the `claude` CLI | Accepted |
 | [0019](0019-m1a-interface-review.md) | Interface review before M1a: restores, idempotent starts, bounded events, same-user trust | Accepted |
+| [0020](0020-m1a-integration-contract.md) | M1a integration contract: entry points, data directory layout, secrets file, testkit | Accepted |

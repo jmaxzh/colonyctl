@@ -1,7 +1,8 @@
 # Architecture
 
 > Status: v3, revised after a multi-angle review (reliability, security, architecture, data, product, delivery) on
-> 2026-12-22, and amended after the review of the M1a interfaces ([ADR 0019](adr/0019-m1a-interface-review.md)).
+> 2026-12-22, and amended after the review of the M1a interfaces ([ADR 0019](adr/0019-m1a-interface-review.md)) and
+> by the M1a integration contract ([ADR 0020](adr/0020-m1a-integration-contract.md)).
 > Decisions and their reasons live in [adr/](adr/). When this document changes, the change comes with an ADR.
 
 ## 1. Goals and non-goals
@@ -386,7 +387,14 @@ colonyctl            CLI, MCP server, wiring
 │  └─ colonyctl-runtimes   codex / claude-code / acp
 ├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
 └─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
+
+colonyctl-testkit    test-only (publish = false): in-process hub and node, the fake-codex test double,
+                     end-to-end tests; may depend on every crate, nothing depends on it
 ```
+
+Entry points, the data directory layout and the test setup: [development.md](development.md) and
+[ADR 0020](adr/0020-m1a-integration-contract.md).
+
 ## 14. Testing
 
 - Unit tests (`cargo nextest`).

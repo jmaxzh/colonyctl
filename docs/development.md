@@ -1,0 +1,209 @@
+# Development
+
+How the code is organised, how the pieces are started and wired, where they keep their files, and how to test and
+run them. The design is in [architecture.md](architecture.md); the wiring described here is decided in
+[ADR 0020](adr/0020-m1a-integration-contract.md).
+
+## 1. Setup
+
+- Rust stable (`rust-toolchain.toml`; minimum version in the root `Cargo.toml`), edition 2024.
+- For the board: Node.js 22 or later and pnpm 10.
+- Windows: long paths are often not enabled, so paths must stay below 260 characters. Keep directory and file names
+  short, in code (job directories are `jobs/<job>-<attempt>-<epoch>`) and in tests.
+- No agent CLI and no account is needed to build and test. Tests never run the real `codex` or `claude` CLI
+  ([ADR 0018](adr/0018-claude-code-without-real-cli.md)); `fake-codex` stands in for Codex (§5).
+
+## 2. Crates
+
+Dependencies only point downwards (architecture §13). Shared dependency versions live in the root `Cargo.toml`;
+crates use `name.workspace = true`.
+
+| Crate | What lives there |
+|---|---|
+| `colonyctl` | The binary: CLI commands, the MCP server (`colonyctl mcp`, stdio), and the wiring that starts the hub and the node (`up`, `node run`). Depends on all crates below. |
+| `colonyctl-hub` | Scheduler, leases, the SQLite database and its migrations (`migrations/`, a public contract), the HTTP API, the board's static files and server-sent events, the node protocol endpoint and the blob endpoint, SSH tunnels (M2). Entry point `Hub::start`. |
+| `colonyctl-node` | The node program: hub connection and handshake, the SQLite outbox, attempt execution at most once, crash recovery, resource probes, the secrets file. Entry point `Node::start`. |
+| `colonyctl-runtimes` | The `Runtime` and `AgentSession` traits and their types (launch plans, job directories, raw archive, approvals, redaction), the runtime registry, and the runtimes themselves: `codex` (M1a), Claude Code (M1b), ACP (M3). |
+| `colonyctl-protocol` | Shared types: node protocol frames and events, HTTP API and MCP types, configuration files, domain types. Generates `docs/schemas/` and `web/src/generated/`. Depends on nothing in the workspace. |
+| `colonyctl-platform` | Platform differences: the data directory, user-only files, the data directory lock, interactive session checks, process trees. Depends on nothing in the workspace. |
+| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` test double, the end-to-end tests. May depend on every crate; nothing depends on it. |
+
+Conventions: `thiserror` in libraries, `anyhow` only in the binary and tests; no `unwrap()` or `expect()` in library
+code outside tests; doc comments on every public item; libraries log with `tracing`, only the binary installs a
+subscriber. Changes to `colonyctl-protocol`, `colonyctl-platform` and the runtime traits are additive.
+
+## 3. Entry points
+
+The binary and the end-to-end tests start the hub and the node through these functions and nothing else. Both run
+their work in background tasks on the caller's Tokio runtime.
+
+```rust
+// colonyctl-hub
+let mut options = HubOptions::new(data_dir, hub_config);   // 127.0.0.1 and the configured ports
+options.api_addr = "127.0.0.1:0".parse()?;                  // tests: any free port
+let hub: HubHandle = Hub::start(options).await?;
+hub.api_addr(); hub.node_addr();                            // the bound addresses
+hub.api_url(); hub.node_url();                              // http://127.0.0.1:<p>, ws://127.0.0.1:<p>/v1/node
+let link: String = hub.board_login_url()?;                  // a fresh one-time board login link
+let token: NodeToken = hub.provision_node(&NodeName::new("win-laptop")).await?; // create or rotate
+hub.shutdown().await?;
+
+// colonyctl-runtimes
+let registry = default_registry(&node_config);              // the runtimes the node's policy allows
+let codex = CodexRuntime::new(CodexOptions::new().with_executable(path).with_codex_home(dir));
+
+// colonyctl-node
+let node: NodeHandle = Node::start(NodeOptions::new(node_dir, hub.node_url(), token, node_config, registry)).await?;
+node.shutdown().await?;
+```
+
+- The options decide; the configuration keys that say the same (`[hub] data_dir`, `api_port`, `node_port`;
+  `[node] data_dir`, `hub_url`, `token_file`) are read by the binary only, which turns them into options.
+- `Hub::start` returns once the hub serves requests. `Node::start` returns once the node's local state is ready and
+  does not wait for the hub; tests wait for the node to appear online (`GET /api/v1/nodes`, with
+  `colonyctl_testkit::eventually`).
+- `provision_node` returns the token and keeps only its id and derived key; whoever calls it hands the token to the
+  node (protocol §3). The node named `local` (`colonyctl_hub::LOCAL_NODE_NAME`) is recorded as the hub's own machine.
+- The option structs are `#[non_exhaustive]`: build them with `new` and set fields afterwards, so a field added later
+  does not break callers.
+- Until a piece is implemented, its functions return a `NotImplemented` error.
+
+### `colonyctl up`
+
+1. Find the data directory: `COLONYCTL_HOME`, else the platform default (`colonyctl_platform::data_dir`).
+2. Read `colonyctl.toml` from it and `node/node.toml` below it; a missing file means the defaults (the default node
+   policy allows no runtime, so `up` suggests `colonyctl init`, which writes starting files).
+3. `Hub::start(HubOptions::new(data_dir, hub_config))`.
+4. `provision_node(LOCAL_NODE_NAME)` and write the token to `node/node-token` (`write_private_file`). This happens on
+   every start; the previous token is revoked.
+5. `Node::start` with `node/`, `hub.node_url()`, the token, the node configuration and `default_registry`.
+6. Print `board_login_url()`; on Ctrl-C shut down the node, then the hub.
+
+`colonyctl node run` does steps 1, 2 and 5 only, with the token from `[node] token_file` (default `node/node-token`)
+and `[node] hub_url`.
+
+## 4. Data directory
+
+colonyctl's data directory is `COLONYCTL_HOME`, or `%LOCALAPPDATA%\colonyctl` on Windows,
+`~/Library/Application Support/colonyctl` on macOS, `$XDG_DATA_HOME/colonyctl` (or `~/.local/share/colonyctl`) on
+Linux. It is created readable only by the user. The hub uses it directly; a node always uses its `node`
+subdirectory, on the hub's machine and elsewhere.
+
+```text
+<data dir>/                  the hub (colonyctl_hub::layout)
+├─ colonyctl.toml            hub configuration; agent instruction paths are relative to this directory
+├─ colonyctl.db              the database (WAL: also -wal and -shm), a public contract (data-model.md)
+├─ hub.lock                  only one hub per directory
+├─ api-token                 user-only; kept across restarts
+├─ secrets/
+│  ├─ node-keys              user-only: derived node keys K (protocol §3)
+│  └─ account-hmac-key       user-only (data-model.md §1)
+├─ blobs/                    content-addressed blobs and partial uploads (inner layout: the hub's)
+└─ node/                     the node (colonyctl_node::layout)
+   ├─ node.toml              node configuration: policy, resources, limits
+   ├─ node.db                identity, outbox, launch records (data-model.md §6)
+   ├─ node.lock              only one node program per directory
+   ├─ node-token             user-only; written by `up` (local node) or `node install`
+   ├─ secrets.toml           user-only: values of ${node:NAME} secrets (§4.1)
+   ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (colonyctl_runtimes::JobDir)
+   └─ worktrees/             git worktrees for jobs (after M1a)
+```
+
+A machine that only runs a node has the same `node/` directory and nothing else. Because `up` and `node run` use
+the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.
+
+### 4.1 Secrets in M1a
+
+MCP server definitions refer to secrets as `${node:NAME}`; the hub stores and forwards the references, and only the
+node resolves them, while preparing an attempt. Until the OS credential store arrives in M2, the node reads the
+values from `node/secrets.toml` (`colonyctl_node::secrets::FileSecrets`):
+
+```toml
+MOBILE_TOKEN = "..."
+```
+
+- A flat table: names are letters, digits and `_`, not starting with a digit; values are strings.
+- The owner writes the file; colonyctl never does. It must be readable only by the user (the node's data directory
+  already is).
+- It is read again for every attempt, so changes apply without a restart. A missing file means no secrets; a
+  reference the file does not hold rejects the attempt with `invalid_request`.
+- Values reach MCP servers through environment variables only and are masked in everything that leaves the node
+  (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+
+## 5. Tests
+
+| Kind | Where |
+|---|---|
+| Unit tests | next to the code (`#[cfg(test)]`) |
+| Protocol round trips, test vectors, configuration, generated schemas | `crates/colonyctl-protocol/tests/` |
+| Runtime interface, driven like the node drives it | `crates/colonyctl-runtimes/tests/` |
+| Process trees (own harness) | `crates/colonyctl-platform/tests/` |
+| End-to-end: hub, node and runtime together | `crates/colonyctl-testkit/tests/` |
+
+Rules: bind to `127.0.0.1:0`, never to fixed ports; no network access, no installed agent CLI, no login; temporary
+directories with short names; wait for conditions (`eventually`), never for fixed times.
+
+### 5.1 The test kit and `fake-codex`
+
+`colonyctl_testkit::TestCluster::start(&fake_codex!())` starts a hub and its `local` node the way `colonyctl up`
+does, in a temporary directory with `home/` (the data directory, with `home/node/`), `codex/` (`CODEX_HOME`) and
+`work/` (the node's only workspace root). The hub defines one agent, `tester` (Codex, `workspace-write`). The
+cluster gives the hub and node handles, the API token, and the paths; `shutdown` stops both and removes the
+directory.
+
+`fake-codex` is a binary of the test kit that stands in for the `codex` executable: the node's Codex runtime runs it
+through `CodexOptions::with_executable`. It answers `--version` and will speak the `app-server` JSON-RPC protocol as
+far as the runtime uses it. It reads its scenario from `fake-codex.json` in its `CODEX_HOME`; every cluster has its
+own, so tests running in parallel never share a scenario through environment variables. Cargo exposes the binary's
+path only to the test kit's own integration tests, through the `fake_codex!()` macro.
+
+## 6. Checks
+
+What CI runs on Windows, macOS and Linux:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+After changing types in `colonyctl-protocol`, regenerate the JSON Schemas and the board's TypeScript types and
+commit them:
+
+```sh
+COLONYCTL_UPDATE_GENERATED=1 cargo test -p colonyctl-protocol --test generated
+```
+
+The board (CI's web job):
+
+```sh
+cd web
+pnpm install --frozen-lockfile
+pnpm build          # type checks and builds web/dist
+```
+
+## 7. Running locally
+
+Use a separate data directory for development so your real one stays untouched; `/.colonyctl/` in the repository is
+ignored by git:
+
+```sh
+COLONYCTL_HOME=$PWD/.colonyctl cargo run -p colonyctl -- up       # PowerShell: $env:COLONYCTL_HOME = "$PWD/.colonyctl"
+```
+
+`up` prints a one-time board login link; open it in a browser. The hub serves the board from `web/dist`, embedded at
+build time, so run `pnpm build` in `web/` first; a Rust build without `web/dist` (CI's Rust job) still works and
+serves a page saying that the board was not built.
+
+To work on the board itself:
+
+```sh
+cd web
+pnpm dev            # the board with fixture data, no hub needed
+```
+
+Against a running hub, the dev server proxies `/api` and `/board` to it (address in `COLONYCTL_API`, default
+`http://127.0.0.1:7600`) and rewrites `Host` and `Origin` to the hub's, which the hub's request checks require
+(api.md §2). Open the login link with the dev server's origin instead of the hub's (same path and code).
+
+Design-review screenshots of the board: see `web/scripts/screenshots.mjs`.

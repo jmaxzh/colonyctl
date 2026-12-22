@@ -92,8 +92,9 @@ Checked on 2026-12-22 against each project's documentation.
 
 ## Contributing and security
 
-Design discussion happens in issues; significant decisions are recorded as [ADRs](docs/adr/). Please report security
-issues privately as described in [SECURITY.md](SECURITY.md).
+Design discussion happens in issues; significant decisions are recorded as [ADRs](docs/adr/). How the code is
+organised, built and tested: [docs/development.md](docs/development.md). Please report security issues privately as
+described in [SECURITY.md](SECURITY.md).
 
 ## Acknowledgements
 
