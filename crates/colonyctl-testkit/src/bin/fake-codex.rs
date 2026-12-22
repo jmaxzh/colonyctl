@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use colonyctl_testkit::{
@@ -35,6 +35,10 @@ const SCENARIO_ENV_VAR: &str = "FAKE_CODEX_SCENARIO";
 const LOG_ENV_VAR: &str = "FAKE_CODEX_LOG";
 /// The file in `CODEX_HOME` where the `ignore-stdin` scenario's grandchild writes its pid.
 const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
+/// The file in `CODEX_HOME` that ends the `until-released` scenario's turn.
+const RELEASE_FILE: &str = "release";
+/// The length of the `long-message` scenario's final message.
+const LONG_MESSAGE_CHARS: usize = 10_000;
 /// The thread id fake-codex reports.
 const THREAD_ID: &str = "thr_fake";
 
@@ -58,6 +62,12 @@ enum Scenario {
     IgnoreStdin,
     /// Exits at once with a configuration error.
     ConfigError,
+    /// A turn that runs a command and reports its output every 100 ms until the file
+    /// [`RELEASE_FILE`] appears in `CODEX_HOME` (or `turn/interrupt` arrives), then ends
+    /// like `success`.
+    UntilReleased,
+    /// A turn whose final message is 10,000 characters long.
+    LongMessage,
 }
 
 impl Scenario {
@@ -71,6 +81,8 @@ impl Scenario {
             "extra-mcp" => Self::ExtraMcp,
             "ignore-stdin" => Self::IgnoreStdin,
             "config-error" => Self::ConfigError,
+            "until-released" => Self::UntilReleased,
+            "long-message" => Self::LongMessage,
             _ => return None,
         })
     }
@@ -143,7 +155,8 @@ fn app_server(args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    if scenario == Scenario::IgnoreStdin {
+    // `"grandchild": true` in fake-codex.json leaves a grandchild in any scenario.
+    if scenario == Scenario::IgnoreStdin || settings["grandchild"] == Value::Bool(true) {
         fake.spawn_grandchild();
     }
     fake.serve()
@@ -193,6 +206,16 @@ fn spawn_reader() -> Receiver<Option<String>> {
         let _ = sender.send(None);
     });
     receiver
+}
+
+/// What [`Fake::next_within`] found.
+enum Next {
+    /// A message.
+    Message(Value),
+    /// Nothing within the timeout.
+    Idle,
+    /// stdin closed.
+    Closed,
 }
 
 struct Fake {
@@ -249,7 +272,9 @@ impl Fake {
             })
             .collect();
         let cwd = std::env::current_dir().ok();
-        self.append_log(&json!({ "argv": args, "env": env, "cwd": cwd }));
+        self.append_log(
+            &json!({ "argv": args, "env": env, "cwd": cwd, "pid": std::process::id() }),
+        );
     }
 
     fn spawn_grandchild(&self) {
@@ -587,9 +612,79 @@ impl Fake {
                 eprintln!("fake-codex: crashing in the middle of a turn");
                 return Some(ExitCode::from(3));
             }
+            Scenario::UntilReleased => {
+                let command = json!({ "type": "commandExecution", "id": "call_1", "command": "make test", "commandActions": [], "cwd": cwd, "status": "inProgress" });
+                self.notify("item/started", item("item/started", command));
+                let release = self.home.join(RELEASE_FILE);
+                let mut tick = 0_u32;
+                let interrupted = loop {
+                    if release.exists() {
+                        break false;
+                    }
+                    match self.next_within(Duration::from_millis(100)) {
+                        Next::Closed => return Some(self.input_closed()),
+                        Next::Message(message) if message["method"] == "turn/interrupt" => {
+                            self.respond(&message["id"], json!({}));
+                            break true;
+                        }
+                        Next::Message(message) => {
+                            if let Some(code) = self.handle(&message) {
+                                return Some(code);
+                            }
+                        }
+                        Next::Idle => {
+                            tick += 1;
+                            let id = format!("rs_{tick}");
+                            self.notify(
+                                "item/completed",
+                                item("item/completed", json!({ "type": "reasoning", "id": id, "summary": [format!("Still testing ({tick}).")], "content": [] })),
+                            );
+                        }
+                    }
+                };
+                let status = if interrupted { "declined" } else { "completed" };
+                self.notify(
+                    "item/completed",
+                    item("item/completed", json!({ "type": "commandExecution", "id": "call_1", "command": "make test", "commandActions": [], "cwd": cwd, "status": status, "aggregatedOutput": "ok\n", "exitCode": 0, "durationMs": 15 })),
+                );
+                if interrupted {
+                    self.complete(&turn, "interrupted", None);
+                } else {
+                    self.usage(&turn, 3000, 1000, 90, 30);
+                    final_message(self, "passed", &format!("released after {tick} ticks"));
+                    self.complete(&turn, "completed", None);
+                }
+            }
+            Scenario::LongMessage => {
+                let text = "x".repeat(LONG_MESSAGE_CHARS);
+                self.notify(
+                    "item/completed",
+                    item("item/completed", json!({ "type": "agentMessage", "id": "msg_0", "text": text, "phase": "commentary" })),
+                );
+                final_message(self, "passed", "long message sent");
+                self.complete(&turn, "completed", None);
+            }
             Scenario::ConfigError => {}
         }
         None
+    }
+
+    /// The next message from colonyctl if one arrives within `timeout`, logged.
+    fn next_within(&mut self, timeout: Duration) -> Next {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = match self.input.recv_timeout(left) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => return Next::Closed,
+                Err(RecvTimeoutError::Timeout) => return Next::Idle,
+            };
+            let message = serde_json::from_str::<Value>(&line).unwrap_or(Value::String(line));
+            self.append_log(&json!({ "recv": message }));
+            if !message.is_string() {
+                return Next::Message(message);
+            }
+        }
     }
 
     /// Waits for colonyctl's answer to a server request, handling other messages.

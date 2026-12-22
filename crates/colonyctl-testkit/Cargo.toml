@@ -14,13 +14,20 @@ publish = false
 name = "fake-codex"
 path = "src/bin/fake-codex.rs"
 
+[[bin]]
+name = "test-node"
+path = "src/bin/test-node.rs"
+
 [dependencies]
 colonyctl-hub.workspace = true
 colonyctl-node.workspace = true
 colonyctl-platform.workspace = true
 colonyctl-protocol.workspace = true
 colonyctl-runtimes.workspace = true
+# Plain HTTP to 127.0.0.1 only, as in the binary.
+reqwest = { workspace = true, features = ["json"] }
+rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 toml.workspace = true

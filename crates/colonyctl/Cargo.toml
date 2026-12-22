@@ -33,6 +33,9 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# Test-only: the end-to-end tests of the binary run against a real hub and node.
+colonyctl-testkit = { path = "../colonyctl-testkit" }
 rmcp = { workspace = true, default-features = false, features = ["server", "client", "transport-io", "transport-child-process"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+
