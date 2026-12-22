@@ -4,13 +4,21 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use colonyctl_platform::DataDirLock;
+use colonyctl_protocol::api::routes::BOARD_LOGIN;
 
 use colonyctl_protocol::config::HubConfig;
 use colonyctl_protocol::ids::NodeName;
 use colonyctl_protocol::node::NODE_WS_PATH;
 use colonyctl_protocol::node::auth::NodeToken;
 
+use tokio::task::JoinHandle;
+
 use crate::HubError;
+use crate::core::Core;
 
 /// The name under which `colonyctl up` provisions its built-in local node. The hub
 /// records the node with this name as the hub's own machine (`nodes.local = 1`), which
@@ -66,26 +74,39 @@ impl Hub {
     ///
     /// 1. creates the data directory (user-only) and takes its lock (`hub.lock`); fails
     ///    with [`colonyctl_platform::PlatformError::Locked`] if another hub holds it;
-    /// 2. opens `colonyctl.db` and applies migrations; creates the API token
+    /// 2. checks the configuration and builds every agent's snapshot (instructions files
+    ///    and skill directories must exist);
+    /// 3. opens `colonyctl.db` and applies migrations; creates the API token
     ///    (`api-token`) and the key files under `secrets/` if they are missing (existing
     ///    ones are kept, so clients keep working across restarts);
-    /// 3. binds both listeners and starts serving the API, the board, the node protocol
+    /// 4. binds both listeners and starts serving the API, the board, the node protocol
     ///    and the scheduler in background tasks on the current Tokio runtime.
     ///
     /// Nothing is printed; the caller shows [`HubHandle::board_login_url`] if it wants to.
     pub async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
-        let _ = options;
-        Err(HubError::NotImplemented("Hub::start"))
+        crate::startup::start(options).await
     }
 }
 
 /// A running hub. Dropping it without [`HubHandle::shutdown`] stops the background tasks
 /// abruptly (like a crash, which the hub is built to survive); call `shutdown` to stop
 /// cleanly. The handle is `Send + Sync`.
-#[derive(Debug)]
 pub struct HubHandle {
-    api_addr: SocketAddr,
-    node_addr: SocketAddr,
+    pub(crate) core: Arc<Core>,
+    pub(crate) api_addr: SocketAddr,
+    pub(crate) node_addr: SocketAddr,
+    pub(crate) tasks: Vec<JoinHandle<()>>,
+    pub(crate) lock: Option<DataDirLock>,
+}
+
+impl std::fmt::Debug for HubHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubHandle")
+            .field("api_addr", &self.api_addr)
+            .field("node_addr", &self.node_addr)
+            .field("data_dir", &self.core.data_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HubHandle {
@@ -117,7 +138,11 @@ impl HubHandle {
     /// valid for 10 minutes. Every call creates a new code; earlier codes stay valid until
     /// used or expired.
     pub fn board_login_url(&self) -> Result<String, HubError> {
-        Err(HubError::NotImplemented("HubHandle::board_login_url"))
+        if self.core.shutting_down() {
+            return Err(HubError::ShutDown);
+        }
+        let code = crate::api::new_login_code(&self.core);
+        Ok(format!("{}{BOARD_LOGIN}?code={code}", self.api_url()))
     }
 
     /// Creates the node `name` if it is unknown, and gives it a new token, revoking its
@@ -128,16 +153,38 @@ impl HubHandle {
     /// `<data dir>/node/node-token`). The node named [`LOCAL_NODE_NAME`] is recorded as
     /// the hub's own machine.
     pub async fn provision_node(&self, name: &NodeName) -> Result<NodeToken, HubError> {
-        let _ = name;
-        Err(HubError::NotImplemented("HubHandle::provision_node"))
+        if self.core.shutting_down() {
+            return Err(HubError::ShutDown);
+        }
+        crate::startup::provision(&self.core, name)
     }
 
     /// Stops the hub: stops accepting connections, sends `rejected hub_shutting_down` to
     /// connected nodes, finishes the transactions in flight, closes the database and
     /// releases the lock. Jobs keep their state; running attempts continue on their nodes
     /// and are reconciled when the hub starts again (protocol §7).
-    pub async fn shutdown(self) -> Result<(), HubError> {
-        Err(HubError::NotImplemented("HubHandle::shutdown"))
+    pub async fn shutdown(mut self) -> Result<(), HubError> {
+        self.core.begin_shutdown();
+        for task in std::mem::take(&mut self.tasks) {
+            match tokio::time::timeout(SHUTDOWN_TIMEOUT, task).await {
+                Ok(_) => {}
+                Err(_) => tracing::warn!("a hub task did not stop in time"),
+            }
+        }
+        self.lock.take();
+        Ok(())
+    }
+}
+
+/// How long [`HubHandle::shutdown`] waits for each background task.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Drop for HubHandle {
+    fn drop(&mut self) {
+        self.core.begin_shutdown();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -153,11 +200,5 @@ mod tests {
         let options = HubOptions::new("data", HubConfig::default());
         assert_eq!(options.api_addr.to_string(), "127.0.0.1:7600");
         assert_eq!(options.node_addr.to_string(), "127.0.0.1:7601");
-        let handle = HubHandle {
-            api_addr: options.api_addr,
-            node_addr: options.node_addr,
-        };
-        assert_eq!(handle.api_url(), "http://127.0.0.1:7600");
-        assert_eq!(handle.node_url(), "ws://127.0.0.1:7601/v1/node");
     }
 }

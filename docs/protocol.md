@@ -458,7 +458,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Handshake step | 10 s |
 | Unauthenticated connections / handshakes per second | 16 / 10 |
 | Reconnect delay after `rejected` | at least 5 s |
-| Per job and per node | blob bytes configured on the hub; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
+| Per job and per node | blob bytes limited by the hub (M1a: 16 GiB per job, 64 GiB per node, not configurable yet); on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
 | Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, colonyctl's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check |
 
 ## 11. Conformance

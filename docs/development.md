@@ -101,6 +101,7 @@ subdirectory, on the hub's machine and elsewhere.
 │  ├─ node-keys              user-only: derived node keys K (protocol §3)
 │  └─ account-hmac-key       user-only (data-model.md §1)
 ├─ blobs/                    content-addressed blobs and partial uploads (inner layout: the hub's)
+├─ skills/<name>/            skill directories named by agents' `skills`; packed into bundles (below)
 └─ node/                     the node (colonyctl_node::layout)
    ├─ node.toml              node configuration: policy, resources, limits
    ├─ node.db                identity, outbox, launch records (data-model.md §6)
@@ -110,6 +111,10 @@ subdirectory, on the hub's machine and elsewhere.
    ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (colonyctl_runtimes::JobDir)
    └─ worktrees/             git worktrees for jobs (after M1a)
 ```
+
+A skill bundle is the skill directory packed as a deterministic POSIX `ustar` archive (regular files only,
+sorted paths, mode 0644, time 0, media type `application/x-tar`), so the same content always has the same digest;
+the hub stores it as a blob and `start_job.bundles` refers to it.
 
 A machine that only runs a node has the same `node/` directory and nothing else. Because `up` and `node run` use
 the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.

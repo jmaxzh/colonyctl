@@ -1,0 +1,397 @@
+//! Route handlers of `docs/api.md` §3.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use colonyctl_protocol::api::{
+    DispatchRequest, ErrorDetail, JobList, ListJobsQuery, ListTasksQuery, StepList, StepsQuery,
+    StopRequest, TaskList, WaitMode, WaitRequest, WaitRequestError, WaitResponse,
+};
+use colonyctl_protocol::domain::JobState;
+use colonyctl_protocol::ids::JobId;
+use serde::de::DeserializeOwned;
+
+use super::{ApiFail, Caller};
+use crate::core::{Core, Fail, wait_shutdown};
+use crate::util::{enum_str, i64_of};
+use crate::{jobs, views};
+
+type ApiResult<T> = Result<T, ApiFail>;
+
+/// The default and largest page of jobs and tasks.
+const DEFAULT_PAGE: u32 = 50;
+const MAX_PAGE: u32 = 500;
+/// The default and largest page of steps.
+const DEFAULT_STEPS: u32 = 200;
+const MAX_STEPS: u32 = 1000;
+
+/// Parses a JSON body, naming the offending field when serde does.
+fn parse_body<T: DeserializeOwned>(body: &Bytes) -> ApiResult<T> {
+    serde_json::from_slice(body).map_err(|e| {
+        let message = e.to_string();
+        let field = ["unknown field `", "missing field `"]
+            .iter()
+            .find_map(|prefix| message.split(prefix).nth(1))
+            .and_then(|rest| rest.split('`').next())
+            .map(str::to_owned);
+        ApiFail::new(
+            ErrorDetail::InvalidRequest { field },
+            format!("invalid request body: {message}"),
+        )
+    })
+}
+
+fn parse_query<T: DeserializeOwned>(uri: &Uri) -> ApiResult<T> {
+    Query::<T>::try_from_uri(uri)
+        .map(|Query(q)| q)
+        .map_err(|e| {
+            ApiFail::new(
+                ErrorDetail::InvalidRequest { field: None },
+                format!("invalid query: {e}"),
+            )
+        })
+}
+
+fn page(limit: Option<u32>, default: u32, max: u32) -> ApiResult<u32> {
+    match limit {
+        None => Ok(default),
+        Some(0) => Err(ApiFail::new(
+            ErrorDetail::InvalidRequest {
+                field: Some("limit".into()),
+            },
+            "limit must be at least 1",
+        )),
+        Some(n) if n > max => Err(ApiFail::new(
+            ErrorDetail::InvalidRequest {
+                field: Some("limit".into()),
+            },
+            format!("limit must be at most {max}"),
+        )),
+        Some(n) => Ok(n),
+    }
+}
+
+fn job_id(text: &str) -> ApiResult<u64> {
+    text.parse::<JobId>().map(JobId::get).map_err(|_| {
+        ApiFail::new(
+            ErrorDetail::InvalidRequest {
+                field: Some("job".into()),
+            },
+            format!("`{text}` is not a job id"),
+        )
+    })
+}
+
+/// Any other `/api/` path.
+pub(crate) async fn not_found(uri: Uri) -> ApiFail {
+    ApiFail::new(
+        ErrorDetail::NotFound {
+            entity: "route".into(),
+            id: uri.path().to_owned(),
+        },
+        "no such route",
+    )
+}
+
+/// `GET /api/v1/health`.
+pub(crate) async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// `GET /api/v1/agents`.
+pub(crate) async fn agents(State(core): State<Arc<Core>>) -> Response {
+    Json(views::agents(&core)).into_response()
+}
+
+/// `GET /api/v1/nodes`.
+pub(crate) async fn nodes(State(core): State<Arc<Core>>) -> ApiResult<Response> {
+    let nodes = core.read(|conn| views::nodes(&core, conn))?;
+    Ok(Json(nodes).into_response())
+}
+
+/// `GET /api/v1/jobs`.
+pub(crate) async fn list_jobs(State(core): State<Arc<Core>>, uri: Uri) -> ApiResult<Response> {
+    let query: ListJobsQuery = parse_query(&uri)?;
+    let limit = page(query.limit, DEFAULT_PAGE, MAX_PAGE)?;
+    let task = query.task.map(|t| t.into_inner());
+    let state = query.state.map(|s| enum_str(&s));
+    let before = query.before.map_or(i64::MAX, |b| i64_of(b.get()));
+    let fetch = i64::from(limit) + 1;
+    let mut jobs = core.read(|conn| {
+        views::jobs_where(
+            &core,
+            conn,
+            "WHERE (?1 IS NULL OR j.task = ?1) AND (?2 IS NULL OR j.state = ?2) AND j.id < ?3
+             ORDER BY j.id DESC LIMIT ?4",
+            &[&task, &state, &before, &fetch],
+        )
+    })?;
+    let more = jobs.len() > limit as usize;
+    jobs.truncate(limit as usize);
+    let next_before = if more {
+        jobs.last().map(|j| j.id)
+    } else {
+        None
+    };
+    Ok(Json(JobList { jobs, next_before }).into_response())
+}
+
+/// `POST /api/v1/jobs`.
+pub(crate) async fn dispatch(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if caller.map(|Extension(c)| c) != Some(Caller::Token) {
+        return Err(ApiFail::new(
+            ErrorDetail::Forbidden,
+            "only the API token may dispatch",
+        ));
+    }
+    let request: DispatchRequest = parse_body(&body)?;
+    let dispatched = jobs::dispatch(&core, request)?;
+    let status = if dispatched.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(dispatched.response)).into_response())
+}
+
+/// `GET /api/v1/jobs/{job}`.
+pub(crate) async fn job(
+    State(core): State<Arc<Core>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let id = job_id(&id)?;
+    let view = core
+        .read(|conn| views::job(&core, conn, id))?
+        .ok_or_else(|| Fail::not_found("job", id))?;
+    Ok(Json(view).into_response())
+}
+
+/// `GET /api/v1/jobs/{job}/steps`.
+pub(crate) async fn steps(
+    State(core): State<Arc<Core>>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> ApiResult<Response> {
+    let id = job_id(&id)?;
+    let query: StepsQuery = parse_query(&uri)?;
+    let limit = page(query.limit, DEFAULT_STEPS, MAX_STEPS)?;
+    let kinds: Vec<String> = query
+        .kinds
+        .map(|k| k.0.iter().map(|kind| kind.as_str().to_owned()).collect())
+        .unwrap_or_default();
+    let list = core.read(|conn| {
+        let job = crate::store::job(conn, id)?.ok_or_else(|| Fail::not_found("job", id))?;
+        let attempt = query.attempt.map_or(job.attempts, |a| a.get());
+        if attempt == 0 {
+            return Ok(StepList {
+                steps: Vec::new(),
+                next_after_seq: None,
+            });
+        }
+        let (steps, more) = views::step_rows(
+            conn,
+            id,
+            attempt,
+            query.after_seq,
+            query.tail,
+            &kinds,
+            limit,
+        )?;
+        let next_after_seq = if more {
+            steps.last().map(|s| s.seq)
+        } else {
+            None
+        };
+        Ok(StepList {
+            steps,
+            next_after_seq,
+        })
+    })?;
+    Ok(Json(list).into_response())
+}
+
+fn stop_body(body: &Bytes) -> ApiResult<StopRequest> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        Ok(StopRequest::default())
+    } else {
+        parse_body(body)
+    }
+}
+
+/// `POST /api/v1/jobs/{job}/stop`.
+pub(crate) async fn stop(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let id = job_id(&id)?;
+    let request = stop_body(&body)?;
+    let board = caller.map(|Extension(c)| c) == Some(Caller::Board);
+    Ok(Json(jobs::stop(&core, id, &request, board)?).into_response())
+}
+
+/// `POST /api/v1/jobs/{job}/cancel`.
+pub(crate) async fn cancel(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let id = job_id(&id)?;
+    let request = stop_body(&body)?;
+    let board = caller.map(|Extension(c)| c) == Some(Caller::Board);
+    Ok(Json(jobs::cancel(&core, id, &request, board)?).into_response())
+}
+
+/// `GET /api/v1/tasks`.
+pub(crate) async fn list_tasks(State(core): State<Arc<Core>>, uri: Uri) -> ApiResult<Response> {
+    let query: ListTasksQuery = parse_query(&uri)?;
+    let limit = page(query.limit, DEFAULT_PAGE, MAX_PAGE)?;
+    let before = match &query.before {
+        None => None,
+        Some(cursor) => {
+            let parsed = cursor
+                .split_once(':')
+                .and_then(|(ms, id)| ms.parse::<i64>().ok().map(|ms| (ms, id.to_owned())));
+            Some(parsed.ok_or_else(|| {
+                ApiFail::new(
+                    ErrorDetail::InvalidRequest {
+                        field: Some("before".into()),
+                    },
+                    "`before` is not a cursor from a previous page",
+                )
+            })?)
+        }
+    };
+    let session = query.session.map(|s| s.into_inner());
+    let (tasks, next_before) =
+        core.read(|conn| views::tasks_page(conn, session.as_deref(), before, limit))?;
+    Ok(Json(TaskList { tasks, next_before }).into_response())
+}
+
+/// `GET /api/v1/tasks/{task}`.
+pub(crate) async fn task(
+    State(core): State<Arc<Core>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let view = core
+        .read(|conn| views::task(conn, &id))?
+        .ok_or_else(|| Fail::not_found("task", &id))?;
+    Ok(Json(view).into_response())
+}
+
+/// `GET /api/v1/board`.
+pub(crate) async fn board(State(core): State<Arc<Core>>) -> ApiResult<Response> {
+    let snapshot = core.read(|conn| views::board(&core, conn))?;
+    Ok(Json(snapshot).into_response())
+}
+
+/// `POST /api/v1/wait`: long-poll until any or all of the jobs finished, at most 280 s.
+pub(crate) async fn wait(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if caller.map(|Extension(c)| c) != Some(Caller::Token) {
+        return Err(ApiFail::new(
+            ErrorDetail::Forbidden,
+            "only the API token may wait",
+        ));
+    }
+    let request: WaitRequest = parse_body(&body)?;
+    request.validate().map_err(|e| {
+        let field = match e {
+            WaitRequestError::Target => "jobs",
+            WaitRequestError::Timeout => "timeoutS",
+        };
+        ApiFail::new(
+            ErrorDetail::InvalidRequest {
+                field: Some(field.into()),
+            },
+            e.to_string(),
+        )
+    })?;
+    let ids: Vec<u64> = core.read(|conn| {
+        if let Some(task) = &request.task {
+            if crate::views::task(conn, task.as_str())?.is_none() {
+                return Err(Fail::not_found("task", task));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT id FROM jobs WHERE task = ?1 AND state <> 'finished' ORDER BY id",
+            )?;
+            let ids = stmt
+                .query_map([task.as_str()], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids.into_iter().map(crate::util::u64_of).collect())
+        } else {
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for id in &request.jobs {
+                if crate::store::job(conn, id.get())?.is_none() {
+                    return Err(Fail::not_found("job", id.get()));
+                }
+                if seen.insert(id.get()) {
+                    ids.push(id.get());
+                }
+            }
+            Ok(ids)
+        }
+    })?;
+    if ids.is_empty() {
+        return Ok(Json(WaitResponse {
+            finished: Vec::new(),
+            pending: Vec::new(),
+            timed_out: false,
+            retry_after_s: None,
+        })
+        .into_response());
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(request.timeout_s));
+    let mut finished_rx = core.finished_rx();
+    let shutdown = core.shutdown_rx();
+    loop {
+        finished_rx.borrow_and_update();
+        let (finished, pending) = core.read(|conn| {
+            let mut finished = Vec::new();
+            let mut pending = Vec::new();
+            for id in &ids {
+                match crate::views::job(&core, conn, *id)? {
+                    Some(view) if view.state == JobState::Finished => finished.push(view),
+                    _ => pending.push(JobId::new(*id)),
+                }
+            }
+            Ok((finished, pending))
+        })?;
+        let done = match request.mode {
+            WaitMode::Any => !finished.is_empty(),
+            WaitMode::All => pending.is_empty(),
+        };
+        let timed_out = tokio::time::Instant::now() >= deadline;
+        if done || timed_out || core.shutting_down() {
+            let retry_after_s = (!pending.is_empty()).then_some(1);
+            return Ok(Json(WaitResponse {
+                finished,
+                pending,
+                timed_out: timed_out && !done,
+                retry_after_s,
+            })
+            .into_response());
+        }
+        tokio::select! {
+            _ = finished_rx.changed() => {}
+            () = tokio::time::sleep_until(deadline) => {}
+            () = wait_shutdown(shutdown.clone()) => {}
+        }
+    }
+}

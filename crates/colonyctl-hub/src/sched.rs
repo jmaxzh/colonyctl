@@ -1,0 +1,1036 @@
+//! Scheduling (architecture §5): requirement matching, the assignment pass that turns
+//! queued jobs into attempts with leases, and the periodic checks (nodes offline beyond
+//! `lost_after_s`, quiet jobs, timeouts).
+//!
+//! Requirement matching is pure ([`failed_requirements`], [`unsatisfiable`],
+//! [`availability`]) so it can be tested without a database.
+
+use std::collections::{HashMap, HashSet};
+
+use colonyctl_protocol::api::{MissingRequirement, RequirementKind, WaitReason, WaitingFor};
+use colonyctl_protocol::domain::{
+    JobState, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, WorkspaceSpec,
+};
+use colonyctl_protocol::ids::{JobId, Label, NodeName, ResourceName};
+use colonyctl_protocol::node::{NodeInfo, RejectHandling, RejectReason, ResourceState, StopReason};
+use rusqlite::{Connection, params};
+
+use crate::LOCAL_NODE_NAME;
+use crate::core::{Core, Effects, Fail};
+use crate::store::{self, JobCore};
+use crate::util::{enum_str, i64_of, now_ms, parse_enum, u64_of};
+
+/// Priority of the hub's own machine when `[nodes.local]` does not set one: below every
+/// other node (architecture §5).
+pub(crate) const LOCAL_DEFAULT_PRIORITY: i32 = -100;
+
+/// Slack the hub adds to a job's timeout before it stops the job itself (the node
+/// enforces the timeout from process start; the hub only backs it up).
+const TIMEOUT_SLACK_MS: i64 = 30_000;
+
+/// What a node offers, from its latest `node_info` and the hub's configuration.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeCaps {
+    /// The node.
+    pub name: String,
+    /// Its latest `node_info`; `None` if it never connected.
+    pub info: Option<NodeInfo>,
+    /// Its labels plus those from `[nodes.<name>]`.
+    pub labels: Vec<Label>,
+    /// Its scheduling priority.
+    pub priority: i32,
+}
+
+/// What a job needs from a node.
+#[derive(Debug, Clone)]
+pub(crate) struct Needs {
+    /// The runtime.
+    pub runtime: RuntimeId,
+    /// The permission level.
+    pub permissions: Permissions,
+    /// The merged requirements.
+    pub requires: Requirements,
+    /// Commands of the definition's stdio MCP servers.
+    pub mcp_commands: Vec<String>,
+    /// The directory of a directory workspace.
+    pub directory: Option<String>,
+}
+
+impl Needs {
+    /// The needs of a definition with merged requirements and a workspace.
+    pub(crate) fn new(
+        def: &ResolvedAgentDef,
+        requires: Requirements,
+        workspace: &WorkspaceSpec,
+    ) -> Self {
+        let mut mcp_commands: Vec<String> = def
+            .mcp
+            .values()
+            .filter_map(|server| server.command.clone())
+            .collect();
+        mcp_commands.sort();
+        mcp_commands.dedup();
+        Self {
+            runtime: def.runtime.clone(),
+            permissions: def.permissions,
+            requires,
+            mcp_commands,
+            directory: match workspace {
+                WorkspaceSpec::Directory { path } => Some(path.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Every requirement as `(kind, value)`.
+    fn all(&self) -> Vec<(RequirementKind, String)> {
+        let mut all = vec![(RequirementKind::Runtime, self.runtime.to_string())];
+        for resource in &self.requires.resources {
+            all.push((RequirementKind::Resource, resource.to_string()));
+        }
+        if let Some(platform) = self.requires.platform {
+            all.push((RequirementKind::Platform, enum_str(&platform)));
+        }
+        for label in &self.requires.labels {
+            all.push((RequirementKind::Label, label.to_string()));
+        }
+        all.push((RequirementKind::Permissions, enum_str(&self.permissions)));
+        for command in &self.mcp_commands {
+            all.push((RequirementKind::McpCommand, command.clone()));
+        }
+        if let Some(directory) = &self.directory {
+            all.push((RequirementKind::Workspace, directory.clone()));
+        }
+        all
+    }
+}
+
+/// Whether `node` satisfies one requirement. A node that never reported its
+/// information may satisfy anything.
+fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs) -> bool {
+    let Some(info) = &node.info else {
+        return true;
+    };
+    match kind {
+        RequirementKind::Runtime => {
+            info.allowed_runtimes.contains(&needs.runtime)
+                && info
+                    .runtimes
+                    .iter()
+                    .any(|r| r.runtime == needs.runtime && r.installed)
+        }
+        RequirementKind::Resource => info.resources.iter().any(|r| r.name.as_str() == value),
+        RequirementKind::Platform => info.os.platform.is_some_and(|p| enum_str(&p) == value),
+        RequirementKind::Label => node.labels.iter().any(|l| l.as_str() == value),
+        RequirementKind::Permissions => needs.permissions.within(info.max_permissions),
+        RequirementKind::McpCommand => info.mcp_commands.iter().any(|c| c == value),
+        RequirementKind::Workspace => {
+            let insensitive = matches!(info.os.platform, Some(Platform::Windows | Platform::Macos));
+            info.workspace_roots
+                .iter()
+                .any(|root| path_within(value, root, insensitive))
+        }
+        _ => true,
+    }
+}
+
+/// The requirements `node` does not satisfy.
+pub(crate) fn failed_requirements(
+    node: &NodeCaps,
+    needs: &Needs,
+) -> Vec<(RequirementKind, String)> {
+    needs
+        .all()
+        .into_iter()
+        .filter(|(kind, value)| !satisfies(node, *kind, value, needs))
+        .collect()
+}
+
+/// `None` when some known node can satisfy every requirement; otherwise the
+/// requirements that some node fails, each with the nodes that do satisfy it. With no
+/// known node at all, every requirement is missing.
+pub(crate) fn unsatisfiable(nodes: &[NodeCaps], needs: &Needs) -> Option<Vec<MissingRequirement>> {
+    if nodes
+        .iter()
+        .any(|n| failed_requirements(n, needs).is_empty())
+    {
+        return None;
+    }
+    let missing = needs
+        .all()
+        .into_iter()
+        .filter(|(kind, value)| {
+            nodes.iter().any(|n| !satisfies(n, *kind, value, needs)) || nodes.is_empty()
+        })
+        .map(|(kind, value)| MissingRequirement {
+            requirement: kind,
+            nodes_with_it: nodes
+                .iter()
+                .filter(|n| satisfies(n, kind, &value, needs))
+                .map(|n| NodeName::new(n.name.clone()))
+                .collect(),
+            value,
+        })
+        .collect();
+    Some(missing)
+}
+
+/// Whether `path` lies at or below `root`, compared lexically (`/` and `\` alike, no
+/// trailing separators; case-insensitively on Windows and macOS). The node checks again
+/// on the resolved path.
+pub(crate) fn path_within(path: &str, root: &str, case_insensitive: bool) -> bool {
+    let norm = |p: &str| {
+        let mut p = p.replace('\\', "/");
+        while p.len() > 1 && p.ends_with('/') {
+            p.pop();
+        }
+        if case_insensitive {
+            p.to_lowercase()
+        } else {
+            p
+        }
+    };
+    let (path, root) = (norm(path), norm(root));
+    if root.is_empty() {
+        return false;
+    }
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with('/') || root.ends_with('/'))
+}
+
+/// The dynamic state of a node in one scheduling pass.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NodeState {
+    /// Connected, authenticated, compatible and reconciled.
+    pub ready: bool,
+    /// Connected at all.
+    pub online: bool,
+    /// Taking new work (enabled, not draining).
+    pub accepts: bool,
+    /// Live attempts on it.
+    pub running: u32,
+    /// Resources with an unreleased lease, and the job holding each.
+    pub leased: HashMap<String, u64>,
+    /// Resource states from its latest heartbeat.
+    pub resources: HashMap<String, (ResourceState, Option<u64>)>,
+    /// When its latest heartbeat or probe result arrived.
+    pub last_heartbeat_ms: i64,
+    /// When its `node_info` last changed.
+    pub info_changed_ms: i64,
+}
+
+/// A rejection of a job by a node.
+#[derive(Debug, Clone)]
+pub(crate) struct PastRejection {
+    /// The node.
+    pub node: String,
+    /// Why.
+    pub reason: RejectReason,
+    /// When (hub clock).
+    pub at_ms: i64,
+}
+
+/// Whether a past rejection still keeps the node away from the job (protocol §7.3).
+pub(crate) fn excluded_by(rejection: &PastRejection, state: &NodeState) -> bool {
+    match rejection.reason.handling() {
+        RejectHandling::ExcludeNode => state.info_changed_ms <= rejection.at_ms,
+        _ => state.last_heartbeat_ms <= rejection.at_ms,
+    }
+}
+
+/// Whether a lasting rejection keeps the node away from the job.
+pub(crate) fn lastingly_excluded(rejection: &PastRejection, state: &NodeState) -> bool {
+    rejection.reason.handling() == RejectHandling::ExcludeNode
+        && state.info_changed_ms <= rejection.at_ms
+}
+
+/// Why a statically capable node cannot take a job now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Block {
+    /// Offline or not reconciled yet.
+    Offline,
+    /// Not taking new work.
+    Paused,
+    /// At `max_parallel`.
+    Capacity,
+    /// A resource is leased or busy.
+    Resource(String, Option<u64>),
+    /// It rejected the job and has not reported a change since.
+    Rejected,
+}
+
+/// Whether a statically capable node can take a job now.
+pub(crate) fn availability(
+    caps: &NodeCaps,
+    state: &NodeState,
+    needs: &Needs,
+    rejections: &[PastRejection],
+) -> Result<(), Block> {
+    if !state.ready {
+        return Err(Block::Offline);
+    }
+    if !state.accepts {
+        return Err(Block::Paused);
+    }
+    if rejections
+        .iter()
+        .any(|r| r.node == caps.name && excluded_by(r, state))
+    {
+        return Err(Block::Rejected);
+    }
+    if let Some(info) = &caps.info
+        && info
+            .runtimes
+            .iter()
+            .any(|r| r.runtime == needs.runtime && r.logged_in == Some(false))
+    {
+        return Err(Block::Paused);
+    }
+    let max_parallel = caps.info.as_ref().map_or(1, |i| i.max_parallel.max(1));
+    if state.running >= max_parallel {
+        return Err(Block::Capacity);
+    }
+    for resource in &needs.requires.resources {
+        if let Some(job) = state.leased.get(resource.as_str()) {
+            return Err(Block::Resource(resource.to_string(), Some(*job)));
+        }
+        if let Some((resource_state, held_by)) = state.resources.get(resource.as_str())
+            && matches!(
+                resource_state,
+                ResourceState::Busy | ResourceState::Missing | ResourceState::Held
+            )
+        {
+            return Err(Block::Resource(resource.to_string(), *held_by));
+        }
+    }
+    Ok(())
+}
+
+/// Orders candidate nodes: higher priority first, then fewer running jobs, then name.
+pub(crate) fn rank(candidates: &mut [(&NodeCaps, &NodeState)]) {
+    candidates.sort_by(|(a, sa), (b, sb)| {
+        b.priority
+            .cmp(&a.priority)
+            .then(sa.running.cmp(&sb.running))
+            .then(a.name.cmp(&b.name))
+    });
+}
+
+/// Loads every known, enabled node's capabilities.
+pub(crate) fn load_caps(core: &Core, conn: &Connection) -> Result<Vec<NodeCaps>, Fail> {
+    let mut stmt =
+        conn.prepare("SELECT name, local, info_json FROM nodes WHERE enabled = 1 ORDER BY name")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? != 0,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut caps = Vec::new();
+    for row in rows {
+        let (name, local, info_json) = row?;
+        let info: Option<NodeInfo> = info_json.and_then(|j| serde_json::from_str(&j).ok());
+        caps.push(node_caps(core, name, local, info));
+    }
+    Ok(caps)
+}
+
+/// A node's capabilities from its information and the hub's configuration.
+pub(crate) fn node_caps(
+    core: &Core,
+    name: String,
+    local: bool,
+    info: Option<NodeInfo>,
+) -> NodeCaps {
+    let entry = core.config.nodes.get(&NodeName::new(name.clone()));
+    let mut labels: Vec<Label> = info.as_ref().map(|i| i.labels.clone()).unwrap_or_default();
+    if let Some(entry) = entry {
+        labels.extend(entry.labels.iter().cloned());
+    }
+    labels.sort();
+    labels.dedup();
+    let priority = match entry {
+        Some(entry) => entry.priority,
+        None if local || name == LOCAL_NODE_NAME => LOCAL_DEFAULT_PRIORITY,
+        None => 0,
+    };
+    NodeCaps {
+        name,
+        info,
+        labels,
+        priority,
+    }
+}
+
+/// The needs of a stored job.
+pub(crate) fn job_needs(conn: &Connection, job: &JobCore) -> Result<Option<Needs>, Fail> {
+    let definition_json: String = conn.query_row(
+        "SELECT definition_json FROM agent_defs WHERE hash = ?1",
+        [&job.agent_def],
+        |r| r.get(0),
+    )?;
+    let Ok(def) = serde_json::from_str::<ResolvedAgentDef>(&definition_json) else {
+        return Ok(None);
+    };
+    let Some(workspace) = job.workspace() else {
+        return Ok(None);
+    };
+    Ok(Some(Needs::new(&def, job.requires(), &workspace)))
+}
+
+/// The rejections of a job.
+pub(crate) fn rejections(conn: &Connection, job: u64) -> Result<Vec<PastRejection>, Fail> {
+    let mut stmt = conn.prepare(
+        "SELECT node, reject_reason, coalesce(ended_at_ms, assigned_at_ms) FROM attempts
+         WHERE job = ?1 AND phase = 'rejected'",
+    )?;
+    let rows = stmt.query_map([i64_of(job)], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (node, reason, at_ms) = row?;
+        out.push(PastRejection {
+            node,
+            reason: parse_enum(&reason).unwrap_or(RejectReason::Unknown),
+            at_ms,
+        });
+    }
+    Ok(out)
+}
+
+/// The dynamic state of every node.
+pub(crate) fn node_states(
+    core: &Core,
+    conn: &Connection,
+) -> Result<HashMap<String, NodeState>, Fail> {
+    let mut states: HashMap<String, NodeState> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT n.name, n.enabled,
+                (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
+                (SELECT max(taken_at_ms) FROM node_snapshots s WHERE s.node = n.name)
+         FROM nodes n",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)? != 0,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (name, enabled, running, info_changed) = row?;
+        states.insert(
+            name,
+            NodeState {
+                accepts: enabled,
+                running: u32::try_from(running).unwrap_or(u32::MAX),
+                info_changed_ms: info_changed.unwrap_or(0),
+                ..NodeState::default()
+            },
+        );
+    }
+    let mut stmt =
+        conn.prepare("SELECT node, resource, job FROM leases WHERE released_at_ms IS NULL")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (node, resource, job) = row?;
+        if let Some(state) = states.get_mut(&node) {
+            state.leased.insert(resource, u64_of(job));
+        }
+    }
+    let live = core.live();
+    for (name, state) in &mut states {
+        if let Some(node) = live.get(name) {
+            state.online = node.online();
+            state.ready = node.conn.as_ref().is_some_and(|c| c.ready && c.compatible);
+            state.accepts = state.accepts && !node.draining;
+            state.last_heartbeat_ms = node.last_heartbeat_ms;
+            state.resources = node
+                .resources
+                .iter()
+                .map(|r| (r.name.to_string(), (r.state, r.held_by.map(JobId::get))))
+                .collect();
+        }
+    }
+    Ok(states)
+}
+
+/// One assignment pass: offers every queued job, in dispatch order, to the best node that
+/// can take it now.
+pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
+    let now = now_ms();
+    let waiting = core.write(|tx, fx| {
+        let caps = load_caps(core, tx)?;
+        let mut states = node_states(core, tx)?;
+        let mut waiting = HashMap::new();
+        for job in store::queued_jobs(tx)? {
+            let Some(needs) = job_needs(tx, &job)? else {
+                continue;
+            };
+            let rejections = rejections(tx, job.id)?;
+            let capable: Vec<&NodeCaps> = caps
+                .iter()
+                .filter(|c| c.info.is_some() && failed_requirements(c, &needs).is_empty())
+                .collect();
+            let mut candidates = Vec::new();
+            let mut blocks = Vec::new();
+            for caps in &capable {
+                let Some(state) = states.get(&caps.name) else {
+                    continue;
+                };
+                match availability(caps, state, &needs, &rejections) {
+                    Ok(()) => candidates.push((*caps, state)),
+                    Err(block) => blocks.push((caps.name.clone(), block)),
+                }
+            }
+            rank(&mut candidates);
+            let Some(chosen) = candidates.first().map(|(c, _)| c.name.clone()) else {
+                waiting.insert(job.id, waiting_for(&blocks));
+                continue;
+            };
+            assign_to(tx, fx, &job, &chosen, now)?;
+            if let Some(state) = states.get_mut(&chosen) {
+                state.running += 1;
+                for resource in &needs.requires.resources {
+                    state.leased.insert(resource.to_string(), job.id);
+                }
+            }
+        }
+        Ok(waiting)
+    })?;
+    if let Ok(mut map) = core.waiting.lock() {
+        *map = waiting;
+    }
+    Ok(())
+}
+
+fn waiting_for(blocks: &[(String, Block)]) -> WaitingFor {
+    let pick = |reason: WaitReason,
+                node: Option<&String>,
+                resource: Option<&String>,
+                held_by: Option<u64>| WaitingFor {
+        reason,
+        resource: resource.map(|r| ResourceName::new(r.clone())),
+        node: node.map(|n| NodeName::new(n.clone())),
+        held_by: held_by.map(JobId::new),
+    };
+    if let Some((node, Block::Resource(resource, held_by))) = blocks
+        .iter()
+        .find(|(_, b)| matches!(b, Block::Resource(..)))
+    {
+        return pick(WaitReason::Resource, Some(node), Some(resource), *held_by);
+    }
+    if let Some((node, _)) = blocks.iter().find(|(_, b)| *b == Block::Capacity) {
+        return pick(WaitReason::Capacity, Some(node), None, None);
+    }
+    if let Some((node, _)) = blocks.iter().find(|(_, b)| *b == Block::Rejected) {
+        return pick(WaitReason::Rejected, Some(node), None, None);
+    }
+    let node = blocks.first().map(|(n, _)| n);
+    pick(WaitReason::NodeOffline, node, None, None)
+}
+
+/// Creates the next attempt of `job` on `node` with a new lease epoch and its leases,
+/// and queues `start_job`.
+pub(crate) fn assign_to(
+    tx: &Connection,
+    fx: &mut Effects,
+    job: &JobCore,
+    node: &str,
+    now: i64,
+) -> Result<(), Fail> {
+    let epoch = store::next_counter(tx, "lease_epoch")?;
+    let attempt = job.attempts + 1;
+    tx.execute(
+        "INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'assigned', ?5)",
+        params![i64_of(job.id), attempt, node, i64_of(epoch), now],
+    )?;
+    for resource in &job.requires().resources {
+        tx.execute(
+            "INSERT INTO leases (node, resource, job, attempt, lease_epoch, acquired_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                node,
+                resource.as_str(),
+                i64_of(job.id),
+                attempt,
+                i64_of(epoch),
+                now
+            ],
+        )?;
+    }
+    tx.execute(
+        "UPDATE jobs SET attempts = ?2 WHERE id = ?1",
+        params![i64_of(job.id), attempt],
+    )?;
+    store::set_job_state(tx, fx, job.id, JobState::Assigned, now)?;
+    store::log_event(
+        tx,
+        "attempt",
+        &format!("{}/{attempt}", job.id),
+        "assigned",
+        Some(serde_json::json!({ "node": node, "leaseEpoch": epoch })),
+        now,
+    )?;
+    let frame = store::start_job_frame(tx, job, attempt, epoch)?;
+    fx.send(node, frame);
+    fx.nodes.insert(node.to_owned());
+    Ok(())
+}
+
+/// Whether any node remains that could run the job, after lasting rejections.
+pub(crate) fn any_eligible_node(core: &Core, tx: &Connection, job: &JobCore) -> Result<bool, Fail> {
+    let Some(needs) = job_needs(tx, job)? else {
+        return Ok(false);
+    };
+    let caps = load_caps(core, tx)?;
+    let states = node_states(core, tx)?;
+    let rejections = rejections(tx, job.id)?;
+    Ok(caps.iter().any(|c| {
+        failed_requirements(c, &needs).is_empty()
+            && !rejections.iter().any(|r| {
+                r.node == c.name
+                    && states
+                        .get(&c.name)
+                        .is_some_and(|s| lastingly_excluded(r, s))
+            })
+    }))
+}
+
+/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`,
+/// running jobs become quiet, and jobs past their timeout are stopped.
+pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
+    let now = now_ms();
+    let lost_after_ms = i64_of(core.config.hub.lost_after_s.saturating_mul(1000));
+    let offline: Vec<String> = {
+        let live = core.live();
+        let mut names: Vec<String> = live
+            .iter()
+            .filter(|(_, n)| {
+                !n.online() && now - n.offline_since_ms.max(core.started_ms) >= lost_after_ms
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+    let known_live: HashSet<String> = core.live().keys().cloned().collect();
+    core.write(|tx, fx| {
+        // Nodes that never connected since the hub started count from the hub's start.
+        let mut stmt = tx.prepare("SELECT DISTINCT node FROM attempts WHERE phase IN ('assigned', 'launching', 'running', 'stopping')")?;
+        let busy: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        for node in busy {
+            let gone = offline.contains(&node)
+                || (!known_live.contains(&node) && now - core.started_ms >= lost_after_ms);
+            if !gone {
+                continue;
+            }
+            for attempt in store::live_attempts(tx, &node)? {
+                store::end_attempt_unreported(tx, fx, &attempt, now)?;
+            }
+        }
+        quiet(core, tx, fx, now)?;
+        timeouts(core, tx, fx, now)?;
+        Ok(())
+    })?;
+    if let Ok(mut logins) = core.logins.lock() {
+        logins.retain(|_, expires| *expires > now);
+    }
+    Ok(())
+}
+
+fn quiet(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
+    let quiet_ms = i64_of(core.config.hub.quiet_after_s.saturating_mul(1000));
+    let mut stmt = tx.prepare(
+        "SELECT j.id, j.quiet_since_ms, a.node, a.accepted_at_ms,
+                (SELECT max(received_at_ms) FROM steps s WHERE s.job = j.id AND s.attempt = a.attempt)
+         FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
+         WHERE j.state = 'running'",
+    )?;
+    type QuietRow = (i64, Option<i64>, String, Option<i64>, Option<i64>);
+    let rows: Vec<QuietRow> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    let online_since: HashMap<String, i64> = core
+        .live()
+        .iter()
+        .filter_map(|(name, n)| n.conn.as_ref().map(|c| (name.clone(), c.online_since_ms)))
+        .collect();
+    for (job, quiet_since, node, accepted, last_step) in rows {
+        let desired = online_since.get(&node).and_then(|since| {
+            let activity = last_step
+                .unwrap_or(0)
+                .max(accepted.unwrap_or(0))
+                .max(*since);
+            (now - activity >= quiet_ms).then_some(activity + quiet_ms)
+        });
+        if desired.is_some() != quiet_since.is_some() {
+            tx.execute(
+                "UPDATE jobs SET quiet_since_ms = ?2 WHERE id = ?1",
+                params![job, desired],
+            )?;
+            fx.job(u64_of(job));
+        }
+    }
+    Ok(())
+}
+
+fn timeouts(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
+    let mut stmt = tx.prepare(
+        "SELECT j.id, j.timeout_s, a.attempt, a.node, a.lease_epoch, a.accepted_at_ms
+         FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
+         WHERE j.state = 'running' AND j.timeout_s IS NOT NULL AND a.accepted_at_ms IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM stop_requests s WHERE s.job = j.id AND s.resolved_at_ms IS NULL)",
+    )?;
+    let rows: Vec<(i64, i64, u32, String, i64, i64)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    for (job, timeout_s, attempt, node, epoch, accepted) in rows {
+        if now - accepted
+            < timeout_s
+                .saturating_mul(1000)
+                .saturating_add(TIMEOUT_SLACK_MS)
+        {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO stop_requests (job, attempt, action, reason_code, requested_by, reason, requested_at_ms, sent_at_ms)
+             VALUES (?1, ?2, 'stop', 'timeout', 'timeout', 'the job exceeded its timeout', ?3, ?3)",
+            params![job, attempt, now],
+        )?;
+        tx.execute(
+            "UPDATE attempts SET phase = 'stopping', stop_requested = 1 WHERE job = ?1 AND attempt = ?2 AND phase IN ('launching', 'running')",
+            params![job, attempt],
+        )?;
+        store::set_job_state(tx, fx, u64_of(job), JobState::Stopping, now)?;
+        fx.send(
+            &node,
+            store::stop_job_frame(
+                u64_of(job),
+                attempt,
+                u64_of(epoch),
+                StopReason::Timeout,
+                core.config.hub.stop_grace_s,
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Runs the scheduler until shutdown: an assignment pass whenever something changed, and
+/// the periodic checks every second.
+pub(crate) async fn run(core: std::sync::Arc<Core>) {
+    let mut shutdown = core.shutdown_rx();
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let periodic = tokio::select! {
+            _ = shutdown.wait_for(|down| *down) => return,
+            () = core.kick.notified() => false,
+            _ = interval.tick() => true,
+        };
+        if periodic {
+            if let Err(e) = tick(&core) {
+                tracing::warn!(error = %e, "periodic checks failed");
+            }
+            if let Err(e) = crate::blobs::cleanup(&core) {
+                tracing::warn!(error = %e, "removing abandoned uploads failed");
+            }
+        }
+        if let Err(e) = assign(&core) {
+            tracing::warn!(error = %e, "scheduling pass failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use colonyctl_protocol::domain::{SnapshotMcpServer, SnapshotRequirements, VerdictMode};
+    use colonyctl_protocol::node::{OsInfo, ResourceInfo, RuntimeInfo, Software};
+
+    use super::*;
+
+    fn info(platform: Platform, resources: &[&str], roots: &[&str]) -> NodeInfo {
+        NodeInfo {
+            software: Software {
+                name: "colonyctl".into(),
+                version: "0".into(),
+            },
+            os: OsInfo {
+                platform: Some(platform),
+                name: "os".into(),
+                version: "1".into(),
+                arch: "x86_64".into(),
+            },
+            interactive_session: Some(true),
+            runtimes: vec![RuntimeInfo {
+                runtime: RuntimeId::Codex,
+                installed: true,
+                version: Some("0.179.0".into()),
+                logged_in: Some(true),
+                billing_mode: None,
+                warnings: vec![],
+            }],
+            resources: resources
+                .iter()
+                .map(|r| ResourceInfo {
+                    name: ResourceName::new(*r),
+                    description: None,
+                })
+                .collect(),
+            labels: vec![Label::new("android")],
+            max_parallel: 2,
+            allowed_runtimes: vec![RuntimeId::Codex],
+            max_permissions: Permissions::WorkspaceWrite,
+            accepts_inline_definitions: false,
+            mcp_commands: vec!["mobile-mcp".into()],
+            workspace_roots: roots.iter().map(|r| (*r).to_owned()).collect(),
+        }
+    }
+
+    fn caps(name: &str, info: NodeInfo, priority: i32) -> NodeCaps {
+        NodeCaps {
+            name: name.into(),
+            labels: info.labels.clone(),
+            info: Some(info),
+            priority,
+        }
+    }
+
+    fn needs(resources: &[&str], platform: Option<Platform>, dir: &str) -> Needs {
+        let def = ResolvedAgentDef {
+            runtime: RuntimeId::Codex,
+            model: None,
+            effort: None,
+            instructions: None,
+            skills: vec![],
+            mcp: BTreeMap::from([(
+                "mobile".to_owned(),
+                SnapshotMcpServer {
+                    command: Some("mobile-mcp".into()),
+                    ..SnapshotMcpServer::default()
+                },
+            )]),
+            permissions: Permissions::WorkspaceWrite,
+            requires: SnapshotRequirements::default(),
+            verdict: VerdictMode::Off,
+        };
+        let requires = Requirements {
+            resources: resources.iter().map(|r| ResourceName::new(*r)).collect(),
+            platform,
+            labels: vec![],
+        };
+        Needs::new(
+            &def,
+            requires,
+            &WorkspaceSpec::Directory { path: dir.into() },
+        )
+    }
+
+    #[test]
+    fn paths_are_compared_by_components() {
+        assert!(path_within("C:\\work\\repo", "C:/work", true));
+        assert!(path_within("c:/WORK", "C:/work/", true));
+        assert!(!path_within("C:/workshop", "C:/work", true));
+        assert!(!path_within("/Work/x", "/work", false));
+        assert!(path_within("/", "/", false));
+        assert!(path_within("/a", "/", false));
+    }
+
+    #[test]
+    fn unsatisfiable_lists_what_is_missing_and_who_has_it() {
+        let nodes = [
+            caps(
+                "win-laptop",
+                info(Platform::Windows, &["phone"], &["C:/work"]),
+                0,
+            ),
+            caps(
+                "mac-mini",
+                info(Platform::Macos, &[], &["/Users/x/work"]),
+                0,
+            ),
+        ];
+        assert!(unsatisfiable(&nodes, &needs(&["phone"], None, "C:/work/repo")).is_none());
+        let missing = unsatisfiable(
+            &nodes,
+            &needs(&["phone"], Some(Platform::Macos), "C:/work/a"),
+        )
+        .unwrap_or_default();
+        let kinds: Vec<_> = missing
+            .iter()
+            .map(|m| (m.requirement, m.value.clone()))
+            .collect();
+        assert!(kinds.contains(&(RequirementKind::Resource, "phone".into())));
+        assert!(kinds.contains(&(RequirementKind::Platform, "macos".into())));
+        let phone = missing
+            .iter()
+            .find(|m| m.requirement == RequirementKind::Resource)
+            .map(|m| m.nodes_with_it.clone())
+            .unwrap_or_default();
+        assert_eq!(phone, vec![NodeName::new("win-laptop")]);
+        // A directory outside every node's workspace roots.
+        let missing = unsatisfiable(&nodes, &needs(&[], None, "D:/elsewhere")).unwrap_or_default();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].requirement, RequirementKind::Workspace);
+        // No node at all.
+        assert!(unsatisfiable(&[], &needs(&[], None, "C:/work")).is_some());
+    }
+
+    #[test]
+    fn a_node_without_information_may_satisfy_anything() {
+        let unknown = NodeCaps {
+            name: "new".into(),
+            info: None,
+            labels: vec![],
+            priority: 0,
+        };
+        assert!(
+            unsatisfiable(&[unknown], &needs(&["phone"], Some(Platform::Linux), "/x")).is_none()
+        );
+    }
+
+    #[test]
+    fn availability_checks_capacity_leases_resources_and_rejections() {
+        let node = caps(
+            "win-laptop",
+            info(Platform::Windows, &["phone"], &["C:/work"]),
+            0,
+        );
+        let job = needs(&["phone"], None, "C:/work");
+        let ready = NodeState {
+            ready: true,
+            online: true,
+            accepts: true,
+            last_heartbeat_ms: 100,
+            info_changed_ms: 50,
+            ..NodeState::default()
+        };
+        assert_eq!(availability(&node, &ready, &job, &[]), Ok(()));
+        let offline = NodeState {
+            ready: false,
+            ..ready.clone()
+        };
+        assert_eq!(
+            availability(&node, &offline, &job, &[]),
+            Err(Block::Offline)
+        );
+        let full = NodeState {
+            running: 2,
+            ..ready.clone()
+        };
+        assert_eq!(availability(&node, &full, &job, &[]), Err(Block::Capacity));
+        let leased = NodeState {
+            leased: HashMap::from([("phone".to_owned(), 7)]),
+            ..ready.clone()
+        };
+        assert_eq!(
+            availability(&node, &leased, &job, &[]),
+            Err(Block::Resource("phone".into(), Some(7)))
+        );
+        let busy = NodeState {
+            resources: HashMap::from([("phone".to_owned(), (ResourceState::Busy, None))]),
+            ..ready.clone()
+        };
+        assert!(matches!(
+            availability(&node, &busy, &job, &[]),
+            Err(Block::Resource(..))
+        ));
+        // A temporary rejection lasts until the next heartbeat.
+        let busy_rejection = PastRejection {
+            node: "win-laptop".into(),
+            reason: RejectReason::ResourceBusy,
+            at_ms: 100,
+        };
+        assert_eq!(
+            availability(&node, &ready, &job, std::slice::from_ref(&busy_rejection)),
+            Err(Block::Rejected)
+        );
+        let later = NodeState {
+            last_heartbeat_ms: 101,
+            ..ready.clone()
+        };
+        assert_eq!(availability(&node, &later, &job, &[busy_rejection]), Ok(()));
+        // A lasting rejection lasts until node_info changes.
+        let lasting = PastRejection {
+            node: "win-laptop".into(),
+            reason: RejectReason::PolicyDenied,
+            at_ms: 100,
+        };
+        assert_eq!(
+            availability(&node, &later, &job, std::slice::from_ref(&lasting)),
+            Err(Block::Rejected)
+        );
+        assert!(lastingly_excluded(&lasting, &later));
+        let changed = NodeState {
+            info_changed_ms: 150,
+            ..later
+        };
+        assert_eq!(availability(&node, &changed, &job, &[lasting]), Ok(()));
+    }
+
+    #[test]
+    fn ranking_prefers_priority_then_fewer_running_jobs() {
+        let a = caps("a", info(Platform::Linux, &[], &[]), LOCAL_DEFAULT_PRIORITY);
+        let b = caps("b", info(Platform::Linux, &[], &[]), 0);
+        let c = caps("c", info(Platform::Linux, &[], &[]), 0);
+        let busy = NodeState {
+            running: 1,
+            ..NodeState::default()
+        };
+        let idle = NodeState::default();
+        let mut list = vec![(&a, &idle), (&b, &busy), (&c, &idle)];
+        rank(&mut list);
+        let order: Vec<&str> = list.iter().map(|(n, _)| n.name.as_str()).collect();
+        assert_eq!(order, vec!["c", "b", "a"]);
+    }
+
+    #[test]
+    fn waiting_reasons_follow_the_blocks() {
+        let w = waiting_for(&[
+            ("a".into(), Block::Offline),
+            ("b".into(), Block::Resource("phone".into(), Some(3))),
+        ]);
+        assert_eq!(w.reason, WaitReason::Resource);
+        assert_eq!(w.held_by, Some(JobId::new(3)));
+        assert_eq!(waiting_for(&[]).reason, WaitReason::NodeOffline);
+        assert_eq!(
+            waiting_for(&[("a".into(), Block::Rejected)]).reason,
+            WaitReason::Rejected
+        );
+    }
+}
