@@ -213,7 +213,9 @@ impl TestCluster {
             std::fs::create_dir_all(root.join(sub))?;
         }
         let home = root.join("home");
-        std::fs::create_dir_all(&home)?;
+        // Private from the start, as `colonyctl init` creates it: the hub refuses to
+        // restrict an existing directory holding files that are not colonyctl's.
+        colonyctl_platform::create_private_dir(&home)?;
         prepare(&home)?;
         let hub = start_hub(&home, &config).await?;
         let proxy = match TcpProxy::start(hub.node_addr()).await {

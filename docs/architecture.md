@@ -362,7 +362,8 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 `doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
 Windows sandbox readiness, `ANTHROPIC_API_KEY`, free disk space and data-directory location. `colonyctl up` runs in the
-foreground with a built-in local node; `up --install` registers autostart. `COLONYCTL_HOME` overrides the data directory.
+foreground with a built-in local node; `up --install` registers autostart. `COLONYCTL_HOME` overrides the data directory; colonyctl makes it private (user-only), so it must be new, empty or
+already colonyctl's: an existing directory of other files is refused rather than having their permissions changed.
 
 ## 12. Interfaces
 

@@ -39,13 +39,66 @@ pub fn is_private_file(path: &Path) -> Result<bool, PlatformError> {
     imp::is_private(path)
 }
 
-/// Creates `path` (and missing parents) as a directory only the current user can access,
-/// or restricts it if it exists. Used for the data directory.
+/// Files only colonyctl puts in its data directories; an existing directory holding one
+/// of them is colonyctl's.
+const OWN_ENTRIES: &[&str] = &[
+    "hub.lock",
+    "node.lock",
+    "colonyctl.db",
+    "node.db",
+    "colonyctl.toml",
+    "node.toml",
+    "api-token",
+    "node-token",
+];
+
+/// Creates `path` (and missing parents) as a directory only the current user can access.
+/// Used for the data directories.
+///
+/// An existing directory is left alone when it is private already. Otherwise it is only
+/// restricted when it is colonyctl's: empty, inside a private directory, or holding one
+/// of colonyctl's own files. Restricting a directory replaces the permissions of
+/// everything in it (on Windows the user-only ACL is inherited by the whole tree), so a
+/// data directory pointed at an existing directory of other files (a home directory, a
+/// project) is refused instead.
 pub fn create_private_dir(path: &Path) -> Result<(), PlatformError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if path.is_dir() {
+        if is_private_file(path).unwrap_or(false) {
+            return Ok(());
+        }
+        if !is_own_directory(path)? {
+            return Err(PlatformError::io(
+                "restrict access to",
+                path,
+                std::io::Error::other(
+                    "the directory already holds files colonyctl did not create, and making \
+                     it private would change their permissions too; use a new or empty directory",
+                ),
+            ));
+        }
+    } else if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| PlatformError::io("create directory", parent, e))?;
     }
     imp::create_private_dir(path)
+}
+
+/// Whether an existing directory is colonyctl's to restrict (see [`create_private_dir`]).
+fn is_own_directory(path: &Path) -> Result<bool, PlatformError> {
+    if path
+        .parent()
+        .is_some_and(|parent| is_private_file(parent).unwrap_or(false))
+    {
+        return Ok(true);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path).map_err(|e| PlatformError::io("list", path, e))? {
+        let entry = entry.map_err(|e| PlatformError::io("list", path, e))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names.is_empty()
+        || names
+            .iter()
+            .any(|name| OWN_ENTRIES.contains(&name.as_str())))
 }
 
 fn temp_path(dir: &Path, target: &Path) -> PathBuf {
@@ -443,11 +496,26 @@ mod tests {
         let data = dir.path().join("data");
         create_private_dir(&data).unwrap_or_else(|e| panic!("{e}"));
         assert!(is_private_file(&data).unwrap_or_else(|e| panic!("{e}")));
-        // Restricting an existing directory works too.
+        // Restricting an existing empty directory works too.
         let existing = dir.path().join("existing");
         fs::create_dir(&existing).unwrap_or_else(|e| panic!("{e}"));
         create_private_dir(&existing).unwrap_or_else(|e| panic!("{e}"));
         assert!(is_private_file(&existing).unwrap_or_else(|e| panic!("{e}")));
+        // So does one holding colonyctl's own files.
+        let own = dir.path().join("own");
+        fs::create_dir(&own).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(own.join("node.lock"), b"").unwrap_or_else(|e| panic!("{e}"));
+        create_private_dir(&own).unwrap_or_else(|e| panic!("{e}"));
+        assert!(is_private_file(&own).unwrap_or_else(|e| panic!("{e}")));
+        // A directory of other files is refused and left as it was.
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(other.join("notes.txt"), b"x").unwrap_or_else(|e| panic!("{e}"));
+        assert!(create_private_dir(&other).is_err());
+        assert!(!is_private_file(&other).unwrap_or(true));
+        // A private directory is left alone, whatever it holds.
+        fs::write(data.join("notes.txt"), b"x").unwrap_or_else(|e| panic!("{e}"));
+        create_private_dir(&data).unwrap_or_else(|e| panic!("{e}"));
         write_private_file(&data.join("api-token"), b"t").unwrap_or_else(|e| panic!("{e}"));
         assert!(is_private_file(&data.join("api-token")).unwrap_or_else(|e| panic!("{e}")));
     }
