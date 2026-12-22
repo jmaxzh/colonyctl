@@ -52,6 +52,12 @@ sandboxed for writing only. Likewise, browsers send the `colonyctl_board` cookie
 could read the token anyway, so the cookie adds no new exposure. To keep agents away from the API, do not give agents
 on the hub's machine `full-access`, or run the hub as a separate system user (architecture §10, §16).
 
+On a machine shared with other system users there is one more gap: clients do not check that what listens on
+`127.0.0.1:<api_port>` is the hub. While the hub is not running (before `up`, after it stopped), another user can
+listen on that port, and the CLI, the MCP server and `doctor` then send it the token; the token stays valid when the
+hub starts again. On such machines run the hub as a separate system user. If the token may have leaked, stop the hub
+and delete `api-token` in the data directory; `colonyctl up` creates a new one.
+
 ## 3. Routes
 
 | Method | Path | Request | Response | Errors |
