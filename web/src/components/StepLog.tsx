@@ -3,24 +3,28 @@ import { Button, Collapsible, Tag, Timeline, Typography } from '@douyinfe/semi-u
 import {
   IconAlertCircle,
   IconBulb,
+  IconChecklistStroked,
   IconComment,
   IconFile,
   IconHistogram,
   IconInfoCircle,
   IconTerminal,
+  IconWrench,
 } from '@douyinfe/semi-icons';
-import type { Step } from '../types';
-import { formatClockSeconds, formatDuration, formatTokens, formatUsd, lineCount } from '../lib/format';
+import type { StepPayload, StepView } from '../api/types';
+import { formatClockSeconds, formatDuration, formatTokens, lineCount } from '../lib/format';
+import type { LogItem } from '../lib/steps';
 import { Markdown } from './Markdown';
 import styles from './StepLog.module.css';
 
 type ItemType = NonNullable<ComponentProps<typeof Timeline.Item>['type']>;
+type Payload<K extends StepPayload['kind']> = Extract<StepPayload, { kind: K }>;
 
 const PREVIEW_LINES = 3;
 const LINE_HEIGHT = 18;
 const OUTPUT_PADDING_TOP = 6;
 
-function CommandOutput({ output, live }: { output: string; live: boolean }) {
+function ToolOutput({ output, live }: { output: string; live: boolean }) {
   const lines = lineCount(output);
   const collapsible = lines > PREVIEW_LINES;
   // The command in progress stays open: it is what the agent is doing right now.
@@ -54,125 +58,199 @@ function CommandOutput({ output, live }: { output: string; live: boolean }) {
   );
 }
 
-function ExitBadge({ exitCode }: { exitCode: number | null }) {
-  if (exitCode === null) {
+function ToolBadge({ status, exitCode }: { status: Payload<'tool_call'>['status']; exitCode: number | null }) {
+  if (exitCode !== null) {
     return (
-      <Tag size="small" color="blue" type="light">
-        running
+      <Tag size="small" color={exitCode === 0 ? 'green' : 'red'} type="light">
+        exit {exitCode}
       </Tag>
     );
   }
+  switch (status) {
+    case 'pending':
+    case 'in_progress':
+      return (
+        <Tag size="small" color="blue" type="light">
+          running
+        </Tag>
+      );
+    case 'completed':
+      return (
+        <Tag size="small" color="green" type="light">
+          done
+        </Tag>
+      );
+    case 'failed':
+      return (
+        <Tag size="small" color="red" type="light">
+          failed
+        </Tag>
+      );
+    default:
+      return null;
+  }
+}
+
+const CHANGE_VERB = { added: 'Added', modified: 'Modified', deleted: 'Deleted', renamed: 'Renamed' } as const;
+
+function ToolBody({ item, isLast }: { item: Extract<LogItem, { kind: 'tool' }>; isLast: boolean }) {
+  const call = item.call?.untrusted.kind === 'tool_call' ? item.call.untrusted : null;
+  const result = item.result?.untrusted.kind === 'tool_result' ? item.result.untrusted : null;
+  const status = result?.status ?? call?.status ?? 'completed';
+  const live = isLast && (status === 'in_progress' || status === 'pending');
+  const command = call === null || call.toolKind === 'command';
+  const title = call?.title ?? 'Tool result';
   return (
-    <Tag size="small" color={exitCode === 0 ? 'green' : 'red'} type="light">
-      exit {exitCode}
-    </Tag>
+    <div className={styles.command}>
+      <div className={styles.commandHead}>
+        {command ? (
+          <code className={styles.commandText}>
+            <span className={styles.prompt} aria-hidden>
+              $
+            </span>
+            {title}
+          </code>
+        ) : (
+          <span className={styles.toolTitle}>
+            {call?.mcpServer !== null && call?.mcpServer !== undefined && (
+              <span className={styles.muted}>{call.mcpServer} · </span>
+            )}
+            {title}
+          </span>
+        )}
+        <span className={styles.commandMeta}>
+          {result?.durationMs !== null && result?.durationMs !== undefined && (
+            <span className={styles.duration}>{formatDuration(result.durationMs)}</span>
+          )}
+          <ToolBadge status={status} exitCode={result?.exitCode ?? null} />
+        </span>
+      </div>
+      {result !== null && <ToolOutput output={result.output} live={live} />}
+    </div>
   );
 }
 
-const CHANGE_VERB = { added: 'Added', modified: 'Modified', deleted: 'Deleted' } as const;
-
-function StepBody({ step, isLast }: { step: Step; isLast: boolean }): ReactNode {
-  switch (step.kind) {
+function StepBody({ step }: { step: StepView }): ReactNode {
+  const payload = step.untrusted;
+  switch (payload.kind) {
     case 'lifecycle':
-      return <span className={styles.muted}>{step.text}</span>;
+      return <span className={styles.muted}>{payload.text ?? payload.event}</span>;
     case 'thinking':
       return (
         <Typography.Paragraph
           className={styles.thinking}
           ellipsis={{ rows: 2, expandable: true, collapsible: true, expandText: 'more', collapseText: 'less' }}
         >
-          {step.text}
+          {payload.text}
         </Typography.Paragraph>
       );
     case 'message':
       return (
         <div className={styles.message}>
-          <Markdown source={step.markdown} />
+          <Markdown source={payload.markdown} />
         </div>
       );
-    case 'command': {
-      const live = step.exitCode === null && isLast;
-      return (
-        <div className={styles.command}>
-          <div className={styles.commandHead}>
-            <code className={styles.commandText}>
-              <span className={styles.prompt} aria-hidden>
-                $
-              </span>
-              {step.command}
-            </code>
-            <span className={styles.commandMeta}>
-              {step.durationMs !== null && <span className={styles.duration}>{formatDuration(step.durationMs)}</span>}
-              <ExitBadge exitCode={step.exitCode} />
-            </span>
-          </div>
-          <CommandOutput output={step.output} live={live} />
-        </div>
-      );
-    }
-    case 'fileChange':
+    case 'file_change':
       return (
         <span className={styles.fileChange}>
-          <span className={styles.muted}>{CHANGE_VERB[step.change]}</span>
-          <code className={styles.path}>{step.path}</code>
-          <span className={styles.additions}>+{step.additions}</span>
-          <span className={styles.deletions}>−{step.deletions}</span>
+          <span className={styles.muted}>{CHANGE_VERB[payload.change] ?? payload.change}</span>
+          {payload.previousPath !== null && <code className={styles.path}>{payload.previousPath} →</code>}
+          <code className={styles.path}>{payload.path}</code>
+          {payload.additions !== null && <span className={styles.additions}>+{payload.additions}</span>}
+          {payload.deletions !== null && <span className={styles.deletions}>−{payload.deletions}</span>}
         </span>
       );
+    case 'plan':
+      return (
+        <ul className={styles.plan}>
+          {payload.entries.map((entry, index) => (
+            <li key={index} data-status={entry.status}>
+              {entry.content}
+            </li>
+          ))}
+        </ul>
+      );
     case 'usage': {
-      const u = step.usage;
-      const cost = u.estCostUsd === null ? '' : ` · ${formatUsd(u.estCostUsd)}`;
+      const t = payload.tokens;
       return (
         <span className={styles.muted}>
-          Usage so far: {formatTokens(u.inputTokens)} input ({formatTokens(u.cachedInputTokens)} cached) ·{' '}
-          {formatTokens(u.outputTokens)} output{cost}
+          Usage so far: {formatTokens(t.inputUncached + t.cacheRead)} input ({formatTokens(t.cacheRead)} cached) ·{' '}
+          {formatTokens(t.output)} output
         </span>
       );
     }
     case 'error':
-      return <span className={styles.error}>{step.text}</span>;
+      return (
+        <span className={styles.error}>
+          {payload.message}
+          {payload.code !== null && <span className={styles.muted}> · {payload.code}</span>}
+        </span>
+      );
+    default:
+      // tool_call and tool_result are shown as pairs; unknown kinds of later versions are skipped.
+      return null;
   }
 }
 
-function stepIcon(step: Step): { dot: ReactNode; type: ItemType } {
-  switch (step.kind) {
-    case 'lifecycle':
-      return { dot: <IconInfoCircle />, type: 'default' };
+function stepIcon(item: LogItem): { dot: ReactNode; type: ItemType } {
+  if (item.kind === 'tool') {
+    const call = item.call?.untrusted.kind === 'tool_call' ? item.call.untrusted : null;
+    const result = item.result?.untrusted.kind === 'tool_result' ? item.result.untrusted : null;
+    const status = result?.status ?? call?.status;
+    const type: ItemType =
+      status === 'failed' || (result?.exitCode ?? 0) !== 0
+        ? 'error'
+        : status === 'in_progress' || status === 'pending'
+          ? 'ongoing'
+          : 'default';
+    const dot = call === null || call.toolKind === 'command' ? <IconTerminal /> : <IconWrench />;
+    return { dot, type };
+  }
+  switch (item.step.untrusted.kind) {
     case 'thinking':
       return { dot: <IconBulb />, type: 'default' };
     case 'message':
       return { dot: <IconComment />, type: 'ongoing' };
-    case 'command':
-      return {
-        dot: <IconTerminal />,
-        type: step.exitCode === null ? 'ongoing' : step.exitCode === 0 ? 'default' : 'error',
-      };
-    case 'fileChange':
+    case 'file_change':
       return { dot: <IconFile />, type: 'default' };
+    case 'plan':
+      return { dot: <IconChecklistStroked />, type: 'default' };
     case 'usage':
       return { dot: <IconHistogram />, type: 'default' };
     case 'error':
       return { dot: <IconAlertCircle />, type: 'error' };
+    default:
+      return { dot: <IconInfoCircle />, type: 'default' };
   }
 }
 
-/** Job log in GitLab's spirit: one line per step, oldest first, newest at the bottom. */
-export function StepLog({ steps }: { steps: Step[] }) {
+/** Job log in GitLab's spirit: one line per step, oldest first, newest at the bottom. All of it is agent output. */
+export function StepLog({ items }: { items: readonly LogItem[] }) {
   return (
     <Timeline className={styles.log}>
-      {steps.map((step, index) => {
-        const { dot, type } = stepIcon(step);
+      {items.map((item, index) => {
+        const { dot, type } = stepIcon(item);
+        const first = item.kind === 'tool' ? (item.call ?? item.result) : item.step;
+        if (first === null) return null;
+        const isError = item.kind === 'step' && item.step.untrusted.kind === 'error';
         return (
           <Timeline.Item
-            key={step.id}
+            key={item.key}
             dot={dot}
             type={type}
-            className={`${styles.item} ${step.kind === 'error' ? styles.errorItem : ''}`}
+            className={`${styles.item} ${isError ? styles.errorItem : ''}`}
           >
-            <time className={styles.time} dateTime={step.at}>
-              {formatClockSeconds(step.at)}
+            <time className={styles.time} dateTime={first.nodeTime}>
+              {formatClockSeconds(first.nodeTime)}
             </time>
-            <StepBody step={step} isLast={index === steps.length - 1} />
+            {item.kind === 'tool' ? (
+              <ToolBody item={item} isLast={index === items.length - 1} />
+            ) : (
+              <StepBody step={item.step} />
+            )}
+            {(item.kind === 'step' ? item.step.truncated : (item.result?.truncated ?? item.call?.truncated)) && (
+              <span className={styles.muted}> (cut)</span>
+            )}
           </Timeline.Item>
         );
       })}

@@ -1,29 +1,41 @@
-import type { ComponentProps } from 'react';
-import { MarkdownRender } from '@douyinfe/semi-ui-19';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import styles from './Markdown.module.css';
 
-type MarkdownComponents = NonNullable<ComponentProps<typeof MarkdownRender>['components']>;
-
-const DefaultTable = MarkdownRender.defaultComponents.table;
-
-const components: MarkdownComponents = {
-  // Agent reports are short; Semi's table would paginate past 10 rows.
-  table: (props: ComponentProps<typeof DefaultTable>) => (
-    <DefaultTable {...props} size="small" pagination={false} />
+/**
+ * Agent-written Markdown is untrusted (api.md §1): no raw HTML (react-markdown escapes
+ * it), unsafe URLs are dropped by react-markdown's default URL check, links open in a
+ * new tab without a referrer, and images are never loaded: they appear as links
+ * (architecture §10).
+ */
+const components: Components = {
+  a: ({ node: _node, href, children, ...props }) => (
+    <a {...props} href={href} target="_blank" rel="noopener noreferrer nofollow">
+      {children}
+    </a>
+  ),
+  img: ({ src, alt }) => {
+    const text = alt === undefined || alt === '' ? 'image' : `image: ${alt}`;
+    if (typeof src !== 'string' || src === '') return <span className={styles.imageLink}>[{text}]</span>;
+    return (
+      <a className={styles.imageLink} href={src} target="_blank" rel="noopener noreferrer nofollow" title={src}>
+        [{text}]
+      </a>
+    );
+  },
+  table: ({ node: _node, children, ...props }) => (
+    <div className={styles.tableWrap}>
+      <table {...props}>{children}</table>
+    </div>
   ),
 };
 
-/**
- * Renders agent-written Markdown with Semi's MarkdownRender in plain `md`
- * mode: agent output is untrusted, so MDX (JSX and `{expressions}`) is off.
- */
 export function Markdown({ source, className }: { source: string; className?: string }) {
   return (
-    <MarkdownRender
-      className={`${styles.markdown} ${className ?? ''}`}
-      format="md"
-      raw={source}
-      components={components}
-    />
+    <div className={`${styles.markdown} ${className ?? ''}`}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components} skipHtml>
+        {source}
+      </ReactMarkdown>
+    </div>
   );
 }

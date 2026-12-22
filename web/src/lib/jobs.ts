@@ -1,169 +1,177 @@
-import type { Job, JobStatus, Step } from '../types';
+import type { JobView, Outcome, WaitingFor } from '../api/types';
 import { firstLine, formatClock } from './format';
 
-/** A running job with no new step for this long is flagged as quiet (likely stuck). */
-export const QUIET_AFTER_MS = 10 * 60_000;
+/**
+ * What the status column shows (architecture §12): the outcome of a finished job, or
+ * where an unfinished one is. `quiet` is a running job the hub flagged as quiet: it may
+ * be stuck. The verdict has its own column.
+ */
+export type DisplayStatus = 'queued' | 'running' | 'quiet' | 'done' | 'errored' | 'stopped' | 'lost';
 
-/** What the board shows for a job: its status, or `quiet` for a running job that went silent. */
-export type DisplayState = JobStatus | 'quiet';
+/** Outcomes for people; `Errored` jobs show theirs in the status tooltip. */
+export const OUTCOME_LABEL: Record<Outcome, string> = {
+  completed: 'Completed',
+  agent_error: 'Agent error',
+  infra_error: 'Infrastructure error',
+  quota_exhausted: 'Quota exhausted',
+  timeout: 'Timed out',
+  stopped: 'Stopped',
+  lost: 'Lost',
+};
 
-const FINISHED: ReadonlySet<JobStatus> = new Set(['passed', 'failed', 'blocked', 'stopped']);
+export const isUnfinished = (job: JobView): boolean => job.state !== 'finished';
 
-export const isFinished = (status: JobStatus): boolean => FINISHED.has(status);
-
-export const isActive = (job: Job): boolean => job.status === 'running';
-
-export function quietForMs(job: Job, now: number): number {
-  return job.status === 'running' ? Math.max(0, now - Date.parse(job.lastEventAt)) : 0;
+function outcomeStatus(outcome: Outcome | null): DisplayStatus {
+  switch (outcome) {
+    case 'completed':
+      return 'done';
+    case 'stopped':
+      return 'stopped';
+    case 'lost':
+      return 'lost';
+    default:
+      // `agent_error`, `infra_error`, `quota_exhausted`, `timeout`, and outcomes of later
+      // hub versions this board does not know.
+      return 'errored';
+  }
 }
 
-export function isQuiet(job: Job, now: number): boolean {
-  return quietForMs(job, now) > QUIET_AFTER_MS;
+export function displayStatus(job: JobView): DisplayStatus {
+  switch (job.state) {
+    case 'queued':
+      return 'queued';
+    case 'running':
+      return job.quietSince === null ? 'running' : 'quiet';
+    case 'assigned':
+    case 'stopping':
+      return 'running';
+    case 'finished':
+      return outcomeStatus(job.outcome);
+    default:
+      return 'running';
+  }
 }
 
-export function displayState(job: Job, now: number): DisplayState {
-  return isQuiet(job, now) ? 'quiet' : job.status;
+/**
+ * Whether a finished job counts as failed for the top bar and for sorting tasks: an
+ * outcome other than `completed` and `stopped`, or the verdict `failed` (api.md §5).
+ */
+export function isFailure(job: JobView): boolean {
+  if (job.state !== 'finished') return false;
+  if (job.verdict === 'failed') return true;
+  return job.outcome !== null && job.outcome !== 'completed' && job.outcome !== 'stopped';
 }
 
-/** Run time for started jobs, wait time for queued ones. */
-export function elapsedMs(job: Job, now: number): number {
-  if (job.status === 'queued' || job.startedAt === null) return now - Date.parse(job.createdAt);
-  const end = job.finishedAt === null ? now : Date.parse(job.finishedAt);
-  return end - Date.parse(job.startedAt);
-}
-
-export function totalTokens(job: Job): number | null {
-  return job.usage === null ? null : job.usage.inputTokens + job.usage.outputTokens;
-}
-
-export interface Activity {
-  /** `command` renders monospaced with a `$` prompt. */
-  kind: 'command' | 'text';
-  text: string;
-  tone: 'default' | 'muted' | 'danger';
-}
-
-function describeStep(step: Step): Activity | null {
-  switch (step.kind) {
-    case 'command':
-      return { kind: 'command', text: step.command, tone: 'default' };
-    case 'thinking':
-      return { kind: 'text', text: step.text, tone: 'muted' };
-    case 'message':
-      return { kind: 'text', text: firstLine(step.markdown), tone: 'default' };
-    case 'fileChange': {
-      const verb = step.change === 'added' ? 'Adding' : step.change === 'deleted' ? 'Deleting' : 'Editing';
-      return { kind: 'text', text: `${verb} ${step.path}`, tone: 'default' };
-    }
-    case 'error':
-      return { kind: 'text', text: step.text, tone: 'danger' };
-    case 'lifecycle':
-      return { kind: 'text', text: step.text, tone: 'muted' };
-    case 'usage':
+/** Whether the board offers `stop` (the job is placed or running) or `cancel` (still queued). */
+export function jobAction(job: JobView): 'stop' | 'cancel' | null {
+  switch (job.state) {
+    case 'queued':
+      return 'cancel';
+    case 'assigned':
+    case 'running':
+      return 'stop';
+    default:
       return null;
   }
 }
 
-/** One line answering "what is it doing right now" (or, once finished, "what came out of it"). */
-export function currentActivity(job: Job): Activity {
-  switch (job.status) {
-    case 'queued': {
-      const wait = job.waitingFor;
-      if (wait === null) return { kind: 'text', text: 'Waiting for a free node', tone: 'muted' };
+/**
+ * How long a quiet job has been silent: the hub flags it after `quietAfterS` without
+ * activity, and `quietSince` (hub clock) is when it did.
+ */
+export function quietForMs(job: JobView, now: number, quietAfterS: number): number {
+  if (job.state !== 'running' || job.quietSince === null) return 0;
+  return Math.max(0, now - Date.parse(job.quietSince)) + quietAfterS * 1_000;
+}
+
+/** Whether the elapsed column shows waiting time rather than run time. */
+export const isWaiting = (job: JobView): boolean =>
+  job.state === 'queued' || (job.state === 'assigned' && job.startedAt === null);
+
+/**
+ * Run time for started jobs, waiting time for queued ones, `null` when unknown.
+ * `durationMs` is node time as of the latest update, received at `receivedAt` (board
+ * clock); while the job runs the board adds the time since then. Queued jobs count from
+ * `queuedAt`, which is hub time and comparable with the board clock.
+ */
+export function elapsedMs(job: JobView, now: number, receivedAt: number): number | null {
+  if (isWaiting(job)) return Math.max(0, now - Date.parse(job.queuedAt));
+  if (job.state === 'finished') return job.durationMs;
+  if (job.durationMs !== null) return job.durationMs + Math.max(0, now - receivedAt);
+  return job.startedAt === null ? null : Math.max(0, now - Date.parse(job.startedAt));
+}
+
+/** All tokens of a job (input, cache reads and writes, output), or `null` before any usage. */
+export function totalTokens(job: JobView): number | null {
+  const t = job.tokens;
+  return t === null ? null : t.inputUncached + t.cacheRead + t.cacheWrite + t.output;
+}
+
+export interface Activity {
+  text: string;
+  tone: 'default' | 'muted' | 'danger';
+}
+
+export function waitingText(wait: WaitingFor | null): string {
+  if (wait === null) return 'Waiting for a free node';
+  const on = wait.node === null ? '' : ` on ${wait.node}`;
+  switch (wait.reason) {
+    case 'resource': {
       const holder = wait.heldBy === null ? '' : ` · held by #${wait.heldBy}`;
-      return { kind: 'text', text: `Waiting for ${wait.resource} on ${wait.node}${holder}`, tone: 'muted' };
+      return `Waiting for ${wait.resource ?? 'a resource'}${on}${holder}`;
     }
-    case 'running': {
-      for (let i = job.steps.length - 1; i >= 0; i -= 1) {
-        const step = job.steps[i];
-        const activity = step ? describeStep(step) : null;
-        if (activity) return activity;
-      }
-      return { kind: 'text', text: 'Starting', tone: 'muted' };
-    }
-    case 'stopped': {
-      const who = job.stoppedBy ?? 'the scheduler';
-      const when = job.finishedAt === null ? '' : ` at ${formatClock(job.finishedAt)}`;
-      return { kind: 'text', text: `Stopped by ${who}${when}`, tone: 'muted' };
-    }
-    case 'passed':
-    case 'failed':
-    case 'blocked':
-      return job.conclusion === null
-        ? { kind: 'text', text: 'No conclusion reported', tone: 'muted' }
-        : { kind: 'text', text: firstLine(job.conclusion), tone: 'default' };
+    case 'capacity':
+      return `Waiting for a free slot${on}`;
+    case 'quota':
+      return 'Waiting for agent quota';
+    case 'node_offline':
+      return wait.node === null ? 'Waiting for a node to come online' : `Waiting for ${wait.node} to come online`;
+    case 'rejected':
+      return `Rejected${wait.node === null ? '' : ` by ${wait.node}`} · waiting for a change`;
+    default:
+      return 'Waiting';
   }
 }
 
-/** The latest agent message, shown while the job has no conclusion yet. */
-export function latestMessage(job: Job): Extract<Step, { kind: 'message' }> | null {
-  for (let i = job.steps.length - 1; i >= 0; i -= 1) {
-    const step = job.steps[i];
-    if (step?.kind === 'message') return step;
-  }
-  return null;
+/** Who asked for a stop, for people: the board's own requests are the viewer's. */
+export function stopRequester(requestedBy: string): string {
+  return requestedBy === 'board' ? 'you' : requestedBy;
 }
 
-export type StateCounts = Record<DisplayState, number>;
-
-const emptyCounts = (): StateCounts => ({
-  queued: 0,
-  running: 0,
-  quiet: 0,
-  passed: 0,
-  failed: 0,
-  blocked: 0,
-  stopped: 0,
-});
-
-export interface TaskSummary {
-  total: number;
-  finished: number;
-  counts: StateCounts;
-  /** Job states in fixture order, for the segmented progress bar. */
-  states: { id: number; title: string; state: DisplayState }[];
-}
-
-export function summarizeTask(jobs: Job[], now: number): TaskSummary {
-  const counts = emptyCounts();
-  const states = jobs.map((job) => {
-    const state = displayState(job, now);
-    counts[state] += 1;
-    return { id: job.id, title: job.title, state };
-  });
-  return {
-    total: jobs.length,
-    finished: jobs.filter((job) => isFinished(job.status)).length,
-    counts,
-    states,
-  };
-}
-
-export interface BoardCounts {
-  running: number;
-  quiet: number;
-  queued: number;
-  failedToday: number;
-}
-
-export function boardCounts(jobs: Job[], now: number): BoardCounts {
-  const today = new Date(now).toDateString();
-  let running = 0;
-  let quiet = 0;
-  let queued = 0;
-  let failedToday = 0;
-  for (const job of jobs) {
-    const state = displayState(job, now);
-    if (state === 'running') running += 1;
-    else if (state === 'quiet') quiet += 1;
-    else if (state === 'queued') queued += 1;
-    else if (
-      state === 'failed' &&
-      job.finishedAt !== null &&
-      new Date(job.finishedAt).toDateString() === today
-    ) {
-      failedToday += 1;
+/** The single "now doing" line: what an unfinished job is doing, or what came out of a finished one. */
+export function currentActivity(job: JobView): Activity {
+  const u = job.untrusted;
+  switch (job.state) {
+    case 'queued':
+      return { text: waitingText(job.waitingFor), tone: 'muted' };
+    case 'assigned':
+      return { text: job.node === null ? 'Starting' : `Starting on ${job.node}`, tone: 'muted' };
+    case 'stopping': {
+      const who = job.stop === null ? '' : ` · requested by ${stopRequester(job.stop.requestedBy)}`;
+      return { text: `Stopping${who}`, tone: 'muted' };
     }
+    case 'running':
+      return u.nowDoing === null ? { text: 'Starting', tone: 'muted' } : { text: u.nowDoing, tone: 'default' };
+    default:
+      break;
   }
-  return { running, quiet, queued, failedToday };
+  const status = displayStatus(job);
+  if (status === 'stopped') {
+    const who = job.stop === null ? 'the hub' : stopRequester(job.stop.requestedBy);
+    const when = job.finishedAt === null ? '' : ` at ${formatClock(job.finishedAt)}`;
+    return { text: `Stopped by ${who}${when}`, tone: 'muted' };
+  }
+  if (status === 'lost') {
+    const later = job.nodeOutcome === null ? '' : ` · node later reported ${OUTCOME_LABEL[job.nodeOutcome] ?? job.nodeOutcome}`;
+    return { text: `Lost contact with ${job.node ?? 'the node'}${later}`, tone: 'muted' };
+  }
+  if (status === 'errored' && u.error !== null) return { text: firstLine(u.error), tone: 'danger' };
+  if (u.verdictSummary !== null) return { text: firstLine(u.verdictSummary), tone: 'default' };
+  if (u.finalMessage !== null && firstLine(u.finalMessage) !== '') {
+    return { text: firstLine(u.finalMessage), tone: 'default' };
+  }
+  if (status === 'errored') {
+    return { text: job.outcome === null ? 'Errored' : OUTCOME_LABEL[job.outcome] ?? 'Errored', tone: 'danger' };
+  }
+  return { text: 'No conclusion reported', tone: 'muted' };
 }

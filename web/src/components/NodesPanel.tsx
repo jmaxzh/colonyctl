@@ -1,17 +1,17 @@
 import { Badge, Progress, Tag, Tooltip } from '@douyinfe/semi-ui-19';
 import { IconLock, IconUnlock } from '@douyinfe/semi-icons';
-import type { Job, Node, RateLimit } from '../types';
-import { isQuiet } from '../lib/jobs';
+import type { JobId, JobView, NodeView, RateLimitSnapshot } from '../api/types';
+import { displayStatus } from '../lib/jobs';
 import { formatAgo, formatClock } from '../lib/format';
 import { jobHref } from '../lib/url';
 import { NodeLabel } from './NodeLabel';
 import styles from './NodesPanel.module.css';
 
 interface NodesPanelProps {
-  nodes: Node[];
-  jobs: Job[];
+  nodes: readonly NodeView[];
+  jobs: Iterable<JobView>;
   now: number;
-  onOpenJob: (id: number) => void;
+  onOpenJob: (id: JobId) => void;
 }
 
 function quotaColor(percent: number): string {
@@ -20,33 +20,58 @@ function quotaColor(percent: number): string {
   return 'var(--semi-color-primary)';
 }
 
-function Quota({ limit }: { limit: RateLimit }) {
-  const window = limit.window === 'daily' ? 'daily window' : `${limit.window} window`;
+/** `codex` → `Codex`, `claude-code` → `Claude`, `acp:gemini` → `Gemini`. */
+function runtimeLabel(runtime: string): string {
+  if (runtime === 'claude-code') return 'Claude';
+  const name = runtime.startsWith('acp:') ? runtime.slice(4) : runtime;
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** `300` → `5h window`, `1440` → `daily window`. */
+function windowLabel(minutes: number | null): string {
+  if (minutes === null) return 'quota';
+  if (minutes === 1_440) return 'daily window';
+  if (minutes === 10_080) return 'weekly window';
+  if (minutes % 60 === 0) return `${minutes / 60}h window`;
+  return `${minutes}m window`;
+}
+
+function Quota({ limit }: { limit: RateLimitSnapshot }) {
+  if (limit.usedPercent === null) return null;
+  const percent = Math.round(limit.usedPercent);
+  const name = `${runtimeLabel(limit.runtime)} ${windowLabel(limit.windowMinutes)}`;
   return (
     <div className={styles.quota}>
       <div className={styles.quotaText}>
-        <span className={styles.quotaName}>
-          {limit.provider} {window}
-        </span>
+        <span className={styles.quotaName}>{name}</span>
         <span className={styles.quotaValue}>
-          <strong>{limit.usedPercent}%</strong> · resets {formatClock(limit.resetsAt)}
+          <strong>{percent}%</strong>
+          {limit.resetsAt !== null && <> · resets {formatClock(limit.resetsAt)}</>}
         </span>
       </div>
       <Progress
-        percent={limit.usedPercent}
-        stroke={quotaColor(limit.usedPercent)}
+        percent={percent}
+        stroke={quotaColor(percent)}
         size="small"
-        aria-label={`${limit.provider} ${window} ${limit.usedPercent}% used`}
+        aria-label={`${name} ${percent}% used`}
         className={styles.quotaBar}
       />
     </div>
   );
 }
 
-function NodeItem({ node, jobs, now, onOpenJob }: { node: Node; jobs: Job[]; now: number; onOpenJob: (id: number) => void }) {
-  const running = jobs.filter((job) => job.node === node.name && job.status === 'running');
-  const quiet = running.filter((job) => isQuiet(job, now)).length;
-  const seen = formatAgo(now - Date.parse(node.lastSeenAt));
+function NodeItem({
+  node,
+  quiet,
+  now,
+  onOpenJob,
+}: {
+  node: NodeView;
+  quiet: number;
+  now: number;
+  onOpenJob: (id: JobId) => void;
+}) {
+  const seen = node.lastSeenAt === null ? 'never' : formatAgo(now - Date.parse(node.lastSeenAt));
 
   return (
     <li className={styles.node}>
@@ -60,11 +85,16 @@ function NodeItem({ node, jobs, now, onOpenJob }: { node: Node; jobs: Job[]; now
             offline
           </Tag>
         )}
+        {node.online && !node.acceptsNewWork && (
+          <Tag size="small" color="grey" type="light">
+            draining
+          </Tag>
+        )}
         <span className={styles.load}>
           {quiet > 0 && <span className={styles.quiet}>{quiet} quiet · </span>}
-          {running.length > 0 ? (
+          {node.running > 0 ? (
             <span>
-              <strong>{running.length}</strong>/{node.maxParallel} running
+              <strong>{node.running}</strong>/{node.maxParallel} running
             </span>
           ) : (
             <span className={styles.idle}>idle</span>
@@ -72,8 +102,8 @@ function NodeItem({ node, jobs, now, onOpenJob }: { node: Node; jobs: Job[]; now
         </span>
       </div>
       <div className={styles.meta}>
-        {node.os}
-        {node.isLocal ? ' · this machine · used last' : ` · priority ${node.priority}`}
+        {node.os ?? node.platform ?? 'Unknown system'}
+        {node.local ? ' · this machine · used last' : ` · priority ${node.priority}`}
       </div>
       {node.resources.length > 0 && (
         <div className={styles.resources}>
@@ -81,7 +111,7 @@ function NodeItem({ node, jobs, now, onOpenJob }: { node: Node; jobs: Job[]; now
             resource.heldBy === null ? (
               <span key={resource.name} className={styles.resource}>
                 <IconUnlock className={styles.resourceIcon} />
-                {resource.name} · free
+                {resource.name} · {resource.state === 'free' ? 'free' : resource.state}
               </span>
             ) : (
               <span key={resource.name} className={`${styles.resource} ${styles.held}`}>
@@ -102,7 +132,7 @@ function NodeItem({ node, jobs, now, onOpenJob }: { node: Node; jobs: Job[]; now
         </div>
       )}
       {node.rateLimits.map((limit) => (
-        <Quota key={`${limit.provider}-${limit.window}`} limit={limit} />
+        <Quota key={`${limit.runtime}-${limit.limitId}`} limit={limit} />
       ))}
     </li>
   );
@@ -110,6 +140,12 @@ function NodeItem({ node, jobs, now, onOpenJob }: { node: Node; jobs: Job[]; now
 
 export function NodesPanel({ nodes, jobs, now, onOpenJob }: NodesPanelProps) {
   const online = nodes.filter((node) => node.online).length;
+  const quietByNode = new Map<string, number>();
+  for (const job of jobs) {
+    if (job.node !== null && displayStatus(job) === 'quiet') {
+      quietByNode.set(job.node, (quietByNode.get(job.node) ?? 0) + 1);
+    }
+  }
   return (
     <section className={styles.panel} aria-labelledby="nodes-heading">
       <header className={styles.panelHeader}>
@@ -122,7 +158,13 @@ export function NodesPanel({ nodes, jobs, now, onOpenJob }: NodesPanelProps) {
       </header>
       <ul className={styles.list}>
         {nodes.map((node) => (
-          <NodeItem key={node.name} node={node} jobs={jobs} now={now} onOpenJob={onOpenJob} />
+          <NodeItem
+            key={node.name}
+            node={node}
+            quiet={quietByNode.get(node.name) ?? 0}
+            now={now}
+            onOpenJob={onOpenJob}
+          />
         ))}
       </ul>
     </section>

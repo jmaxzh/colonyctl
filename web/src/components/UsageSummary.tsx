@@ -1,21 +1,21 @@
 import { Descriptions } from '@douyinfe/semi-ui-19';
-import type { Usage } from '../types';
-import { formatExactNumber, formatTokens, formatUsd } from '../lib/format';
+import type { TokenCounts } from '../api/types';
+import { formatExactNumber, formatTokens } from '../lib/format';
 import styles from './UsageSummary.module.css';
 
 function Tokens({ value }: { value: number }) {
   return <span title={`${formatExactNumber(value)} tokens`}>{formatTokens(value)}</span>;
 }
 
-export function UsageSummary({ usage }: { usage: Usage }) {
+/** A job's token use over all attempts (api.md §3.2). */
+export function UsageSummary({ tokens, model }: { tokens: TokenCounts; model: string | null }) {
   const data = [
-    { key: 'Input', value: <Tokens value={usage.inputTokens} /> },
-    { key: 'Cached', value: <Tokens value={usage.cachedInputTokens} /> },
-    { key: 'Output', value: <Tokens value={usage.outputTokens} /> },
-    { key: 'Reasoning', value: <Tokens value={usage.reasoningTokens} /> },
-    { key: 'Est. cost', value: usage.estCostUsd === null ? '—' : formatUsd(usage.estCostUsd) },
-    { key: 'Model', value: usage.model ?? 'default' },
-    { key: 'Effort', value: usage.effort ?? 'default' },
+    { key: 'Input', value: <Tokens value={tokens.inputUncached} /> },
+    { key: 'Cache read', value: <Tokens value={tokens.cacheRead} /> },
+    { key: 'Cache write', value: <Tokens value={tokens.cacheWrite} /> },
+    { key: 'Output', value: <Tokens value={tokens.output} /> },
+    { key: 'Reasoning', value: tokens.reasoning === null ? '—' : <Tokens value={tokens.reasoning} /> },
+    { key: 'Model', value: model ?? 'default' },
   ];
   return <Descriptions className={styles.usage} row size="small" data={data} />;
 }

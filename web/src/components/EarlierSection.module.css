@@ -1,0 +1,33 @@
+.section {
+  border-top: 1px solid var(--board-divider);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 8px 4px 16px;
+}
+
+.heading {
+  margin: 0;
+  color: var(--semi-color-text-0);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.summary {
+  color: var(--semi-color-text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.load {
+  margin-left: auto;
+}
+
+.section > :last-child:not(.header) {
+  border-top: 1px solid var(--board-divider);
+}

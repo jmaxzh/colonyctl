@@ -185,3 +185,23 @@
   background: var(--board-error-tint);
   color: var(--semi-color-danger);
 }
+
+.toolTitle {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.plan {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.plan li[data-status='completed'] {
+  color: var(--semi-color-text-2);
+  text-decoration: line-through;
+}
+
+.plan li[data-status='in_progress'] {
+  font-weight: 500;
+}
