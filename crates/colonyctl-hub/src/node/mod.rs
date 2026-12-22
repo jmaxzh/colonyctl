@@ -355,6 +355,9 @@ async fn handshake(
         account_hmac_key: None,
     });
     if !send(socket, &welcome).await {
+        // The connection is registered (and the node recorded online): undo that, or the
+        // node would stay online, and its attempts never become lost, until it reconnects.
+        disconnected(core, &node, conn_id);
         return Err(End::Close);
     }
     core.publish(crate::core::Change::Node(node.clone()));
