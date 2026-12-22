@@ -81,6 +81,9 @@ pub enum RuntimeError {
     /// The node stopped receiving session events.
     #[error("the node stopped receiving session events")]
     NodeGone,
+    /// The operation is not implemented yet (M1a scaffolding; names the operation).
+    #[error("{0} is not implemented yet")]
+    NotImplemented(&'static str),
 }
 
 impl RuntimeError {

@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use colonyctl_protocol::config::NodeConfig;
 use colonyctl_protocol::domain::RuntimeId;
 
 use crate::RuntimeError;
+use crate::codex::{CodexOptions, CodexRuntime};
 use crate::info::RuntimeInfo;
 use crate::runtime::Runtime;
 
@@ -66,5 +68,40 @@ impl RuntimeRegistry {
             infos.push(runtime.detect().await);
         }
         infos
+    }
+}
+
+/// The runtimes a node offers by default: every runtime its policy
+/// (`[policy] allowed_runtimes` in `node.toml`) allows and this build implements, with
+/// default options (Codex detected as the user runs it). Allowed runtimes this build does
+/// not implement yet (Claude Code until M1b, ACP agents until M3) are left out, so the node
+/// does not report them.
+///
+/// Tests and the binary may build a [`RuntimeRegistry`] themselves instead, for example
+/// with a [`CodexRuntime`] pointed at the `fake-codex` test double.
+pub fn default_registry(config: &NodeConfig) -> RuntimeRegistry {
+    let mut registry = RuntimeRegistry::new();
+    for runtime in &config.policy.allowed_runtimes {
+        match runtime {
+            RuntimeId::Codex => {
+                registry.register(Arc::new(CodexRuntime::new(CodexOptions::new())));
+            }
+            RuntimeId::ClaudeCode | RuntimeId::Acp(_) => {}
+        }
+    }
+    registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_registry_follows_the_policy() {
+        let mut config = NodeConfig::default();
+        assert!(default_registry(&config).is_empty());
+        config.policy.allowed_runtimes = vec![RuntimeId::Codex, RuntimeId::ClaudeCode];
+        let registry = default_registry(&config);
+        assert_eq!(registry.ids().collect::<Vec<_>>(), vec![&RuntimeId::Codex]);
     }
 }

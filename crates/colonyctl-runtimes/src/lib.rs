@@ -13,7 +13,9 @@
 //!   [`Runtime::quota`] report.
 //! - [`AgentRequest`] and [`Decision`]: approvals and questions, answered from the
 //!   definition, never by waiting for a human.
-//! - [`RuntimeRegistry`]: the runtimes a node offers, keyed by [`RuntimeId`].
+//! - [`RuntimeRegistry`]: the runtimes a node offers, keyed by [`RuntimeId`];
+//!   [`default_registry`] builds it from a node's configuration.
+//! - [`CodexRuntime`] and [`CodexOptions`]: the Codex runtime (M1a).
 //!
 //! Every runtime does two things with the agent's output: it archives every line byte
 //! for byte with the node's receive time, and it parses lines leniently into steps that
@@ -39,6 +41,7 @@
 
 pub mod approval;
 pub mod archive;
+pub mod codex;
 mod error;
 pub mod info;
 pub mod io;
@@ -50,6 +53,7 @@ mod runtime;
 
 pub use approval::{AgentRequest, ApprovalPolicy, Decision};
 pub use archive::{Direction, RawArchive, RawHeader};
+pub use codex::{CodexOptions, CodexRuntime};
 pub use colonyctl_protocol::domain::RuntimeId;
 pub use error::RuntimeError;
 pub use info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
@@ -57,5 +61,5 @@ pub use io::{EventSink, SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd
 pub use job::{JobDir, JobSpec, TelemetryEndpoint};
 pub use plan::{EnvValue, LaunchPlan, PlannedFile, SecretSource};
 pub use redact::Redactor;
-pub use registry::RuntimeRegistry;
+pub use registry::{RuntimeRegistry, default_registry};
 pub use runtime::{AgentSession, Artifact, Runtime, SessionRef};
