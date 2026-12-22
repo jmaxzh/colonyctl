@@ -166,6 +166,9 @@ fn adopt(
     r: &RunningAttempt,
     now: i64,
 ) -> Result<bool, Fail> {
+    if r.lease_epoch.get() > store::MAX_COUNTER {
+        return Ok(false);
+    }
     let Some(job) = store::job(tx, r.job.get())? else {
         return Ok(false);
     };

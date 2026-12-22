@@ -487,16 +487,30 @@ pub(crate) fn uncollected_attempts(
 
 /// Takes the next value of a hub counter (`job` or `lease_epoch`).
 pub(crate) fn next_counter(conn: &Connection, name: &str) -> Result<u64, Fail> {
-    let next: i64 = conn.query_row(
-        "UPDATE hub_counters SET next = next + 1 WHERE name = ?1 RETURNING next - 1",
-        [name],
-        |r| r.get(0),
-    )?;
-    Ok(u64_of(next))
+    let next: Option<i64> = conn
+        .query_row(
+            "UPDATE hub_counters SET next = next + 1 WHERE name = ?1 AND next <= ?2
+             RETURNING next - 1",
+            params![name, i64_of(MAX_COUNTER)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    next.map(u64_of)
+        .ok_or_else(|| Fail::Other(format!("the hub's `{name}` counter is exhausted")))
 }
 
-/// Raises a hub counter so that its next value is above `seen`.
+/// The highest value a hub counter (job ids, lease epochs) may take: the largest integer
+/// JSON numbers carry exactly. Nodes report values above it as a protocol error.
+pub(crate) const MAX_COUNTER: u64 = (1 << 53) - 1;
+
+/// Raises a hub counter so that its next value is above `seen`. Refuses values above
+/// [`MAX_COUNTER`] (they would make the counter overflow).
 pub(crate) fn raise_counter(conn: &Connection, name: &str, seen: u64) -> Result<(), Fail> {
+    if seen > MAX_COUNTER {
+        return Err(Fail::Other(format!(
+            "`{name}` {seen} is above the hub's limit {MAX_COUNTER}"
+        )));
+    }
     conn.execute(
         "UPDATE hub_counters SET next = max(next, ?2 + 1) WHERE name = ?1",
         params![name, i64_of(seen)],

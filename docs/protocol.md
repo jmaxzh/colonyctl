@@ -284,7 +284,7 @@ After authentication, in this order:
 | Situation | Rule |
 |---|---|
 | `authenticate.ackedSeq` > the hub's `acked_seq` for the stream | The node already deleted `(hub acked_seq, ackedSeq]` because a hub acknowledged them, so this hub lost them: it records the range in `node_stream_gaps`, raises its ack to `ackedSeq`, and has lost state (below). This is the only rule that records lost events. |
-| `authenticate.highestLeaseEpoch` or `highestJobId` above what the hub has assigned | The hub has lost state (below). |
+| `authenticate.highestLeaseEpoch` or `highestJobId` above what the hub has assigned | The hub has lost state (below). Values above 2^53 - 1, there or in `running`, are refused with `protocol_error`: raising the hub's counters to them would make them overflow. |
 | The hub has lost state | It raises its job id and lease epoch counters above every value nodes report, replaces its instance id with a new one, records when, and pauses new work (`reconciling`) until its view matches the attempts nodes report. |
 | the hub has received a higher `seq` on this stream than `authenticate.highestSeq` | The node's outbox was restored or copied: `rejected stale_stream`. The node starts a new stream (new `streamId`, generation 1), moves its unsent events to it with new sequence numbers and `movedFrom` set, and reconnects. The same applies when a resent event's content differs from what the hub stored. |
 | `rejected stale_generation` (after authentication) | Another process already spoke for this stream with a higher generation. Since the data directory is locked, that was an earlier run of this node program; the node starts a new stream as above and reconnects. |

@@ -626,6 +626,29 @@ async fn an_unacknowledged_stop_on_an_offline_node_ends_lost() -> TestResult {
     hub.shutdown().await
 }
 
+/// Counters near the integer limit would overflow the hub's job and lease epoch
+/// counters: refused as a protocol error, and the hub keeps dispatching.
+#[tokio::test]
+async fn oversized_counters_are_refused_and_dispatch_goes_on() -> TestResult {
+    let hub = TestHub::start().await?;
+    let token = hub.provision("win-laptop").await?;
+    let mut spec = NodeSpec::new(token.clone(), node_info(&[]));
+    spec.highest_lease_epoch = Some(i64::MAX as u64 - 1);
+    spec.highest_job_id = Some(i64::MAX as u64 - 1);
+    let refused = FakeNode::connect(&hub.hub.node_url(), spec).await?;
+    let Err(rejected) = refused else {
+        return Err("the node was accepted".into());
+    };
+    assert_eq!(rejected.code, RejectCode::ProtocolError, "{rejected:?}");
+    let mut node = FakeNode::connect(&hub.hub.node_url(), NodeSpec::new(token, node_info(&[])))
+        .await?
+        .map_err(|r| format!("{r:?}"))?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let start = start_job(&mut node).await?;
+    assert_eq!(start.job.get(), job);
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn a_restored_hub_notices_from_authenticate_values() -> TestResult {
     let hub = TestHub::start().await?;

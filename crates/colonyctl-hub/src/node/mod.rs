@@ -411,6 +411,26 @@ fn authenticated(
     compatible: bool,
 ) -> Result<AuthOutcome, Fail> {
     let now = now_ms();
+    // Job ids and lease epochs above the largest exact JSON integer would overflow the
+    // hub's counters when it raises them to what the node reports.
+    let too_large =
+        auth.highest_lease_epoch
+            .is_some_and(|e| e.get() > store::MAX_COUNTER)
+            || auth
+                .highest_job_id
+                .is_some_and(|j| j.get() > store::MAX_COUNTER)
+            || auth.running.iter().any(|r| {
+                r.job.get() > store::MAX_COUNTER || r.lease_epoch.get() > store::MAX_COUNTER
+            });
+    if too_large {
+        return Ok(AuthOutcome::Reject(
+            RejectCode::ProtocolError,
+            format!(
+                "job ids and lease epochs must not exceed {}",
+                store::MAX_COUNTER
+            ),
+        ));
+    }
     core.write(|tx, fx| {
         let (enabled, known_instance): (bool, Option<String>) = tx.query_row(
             "SELECT enabled, instance_id FROM nodes WHERE name = ?1",
