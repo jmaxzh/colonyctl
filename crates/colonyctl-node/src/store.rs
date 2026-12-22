@@ -585,6 +585,11 @@ impl Store {
     /// The next `event_batch` to send after `cursor`, lifecycle first, filled up to
     /// [`MAX_EVENTS_PER_BATCH`] events and the frame limit; `None` when everything was
     /// sent. Advances the cursor.
+    ///
+    /// A `job_finished` is held back (with the lifecycle events after it) until every
+    /// earlier event of its job has been sent on this cursor: the hub applies frames in
+    /// order and finishes the job, waking waiters, when it applies `job_finished`, so the
+    /// job's steps and totals (its final message, its tokens) must be in by then.
     pub fn next_batch(&self, cursor: &mut SendCursor) -> Result<Option<EventBatch>, DbError> {
         let mut inner = self.lock();
         if cursor.stream_id != inner.stream.stream_id {
@@ -601,10 +606,10 @@ impl Store {
                 break;
             }
             let remaining = MAX_EVENTS_PER_BATCH - events.len();
-            let rows: Vec<OutboxRow> = {
+            let rows: Vec<(OutboxRow, String, Option<i64>)> = {
                 let mut select = inner.conn.prepare_cached(
                     "SELECT seq, node_time_ms, boot_id, event_json, moved_from_stream_id,
-                            moved_from_seq
+                            moved_from_seq, kind, job
                        FROM outbox
                       WHERE stream_id = ?1 AND priority = ?2 AND seq > ?3
                       ORDER BY seq LIMIT ?4",
@@ -619,18 +624,28 @@ impl Store {
                         ],
                         |row| {
                             Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
+                                (
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                    row.get(5)?,
+                                ),
+                                row.get(6)?,
+                                row.get(7)?,
                             ))
                         },
                     )?
                     .collect::<rusqlite::Result<_>>()?
             };
-            for (seq, node_time_ms, boot_id, json, moved_stream, moved_seq) in rows {
+            for ((seq, node_time_ms, boot_id, json, moved_stream, moved_seq), kind, job) in rows {
+                if kind == "job_finished"
+                    && let Some(job) = job
+                    && unsent_before(&inner.conn, &stream, job, seq, cursor)?
+                {
+                    break;
+                }
                 let moved_from = match (moved_stream, moved_seq) {
                     (Some(stream_id), Some(seq)) => Some(StreamPosition {
                         stream_id: StreamId::from_str(&stream_id).map_err(corrupt)?,
@@ -882,6 +897,35 @@ impl Store {
 /// `seq`, `node_time_ms`, `boot_id`, `event_json`, `moved_from_stream_id`,
 /// `moved_from_seq` of an outbox row.
 type OutboxRow = (i64, i64, String, String, Option<String>, Option<i64>);
+
+/// Whether telemetry or output of `job` committed before `seq` has not been sent on
+/// `cursor` yet.
+fn unsent_before(
+    conn: &Connection,
+    stream: &StreamId,
+    job: i64,
+    seq: i64,
+    cursor: &SendCursor,
+) -> Result<bool, DbError> {
+    let mut select = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM outbox
+                         WHERE stream_id = ?1 AND seq > ?2 AND seq < ?3 AND job = ?4
+                           AND ((priority = 1 AND seq > ?5) OR (priority = 2 AND seq > ?6)))",
+    )?;
+    let after = cursor.after[1].min(cursor.after[2]);
+    let exists: bool = select.query_row(
+        params![
+            stream.to_string(),
+            to_i64(after),
+            seq,
+            job,
+            to_i64(cursor.after[1]),
+            to_i64(cursor.after[2])
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
 
 const LAUNCH_SELECT: &str = "SELECT lease_epoch, job, attempt, state, boot_id, marker, pid,
                                     process_start_time, session_id, stop_requested,

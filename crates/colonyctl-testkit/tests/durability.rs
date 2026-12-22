@@ -198,3 +198,84 @@ async fn a_hard_killed_node_takes_the_agent_tree_with_it_and_reports_it_lost() -
     node.stop(Duration::from_secs(30))?;
     cluster.shutdown().await
 }
+
+/// A job that ends while the hub is down is finished by the hub only after its steps and
+/// totals arrived: a waiter woken by the finish gets the final message. The backlog is
+/// larger than one event batch, so the job's output cannot arrive with its end.
+#[tokio::test]
+async fn a_job_ending_while_the_hub_is_down_is_finished_with_its_final_message() -> TestResult {
+    let mut cluster = TestCluster::start(&fake_codex!()).await?;
+    std::fs::write(
+        cluster.fake_codex_scenario(),
+        json!({"scenario": "until-released"}).to_string(),
+    )?;
+    cluster.node_online().await?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let job = cluster
+        .api()?
+        .dispatch(TEST_AGENT, "Test until released.", &repo, json!({}))
+        .await?;
+    cluster
+        .api()?
+        .job_until(job, |v| v["state"] == "running")
+        .await?;
+
+    cluster.stop_hub(false).await?;
+    // More unsent events than one batch (128) holds.
+    eventually(Duration::from_secs(60), || async {
+        let node = cluster.node_db().ok()?;
+        let unsent: i64 = node
+            .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+            .ok()?;
+        (unsent > 150).then_some(())
+    })
+    .await?;
+    std::fs::write(cluster.codex_home().join("release"), "")?;
+    eventually(Duration::from_secs(30), || async {
+        let node = cluster.node_db().ok()?;
+        let finished: i64 = node
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE kind = 'job_finished'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        (finished == 1).then_some(())
+    })
+    .await?;
+
+    cluster.start_hub_again().await?;
+    let api = cluster.api()?;
+    // A long wait, answered when the hub finishes the job.
+    let (status, answer) = eventually(Duration::from_secs(30), || {
+        let api = api.clone();
+        async move {
+            api.post("/api/v1/wait", &json!({"jobs": [job], "timeoutS": 60}))
+                .await
+                .ok()
+                .filter(|(status, _)| *status == 200)
+        }
+    })
+    .await?;
+    assert_eq!(status, 200, "{answer}");
+    let view = &answer["finished"][0];
+    assert_eq!(view["outcome"], "completed", "{answer}");
+    let message = view["untrusted"]["finalMessage"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("released after"), "{answer}");
+    assert!(view["tokens"].is_object(), "{answer}");
+    // The hub applied every event of the job before its end.
+    let hub = cluster.hub_db()?;
+    let (finished_at, last_other): (i64, i64) = hub.query_row(
+        "SELECT (SELECT id FROM node_events WHERE job = ?1 AND kind = 'job_finished'),
+                (SELECT max(id) FROM node_events WHERE job = ?1 AND kind <> 'job_finished')",
+        [job as i64],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert!(last_other < finished_at, "{last_other} >= {finished_at}");
+    drop(hub);
+
+    cluster.shutdown().await
+}

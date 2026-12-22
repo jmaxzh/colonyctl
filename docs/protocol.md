@@ -217,7 +217,10 @@ Why it cannot be replayed or reflected:
 
 - `event_batch {streamId, generation, events: [{seq, nodeTime, bootId, movedFrom, event}]}` carries at most 128
   envelopes, and its encoded frame at most 1 MiB: batches are filled by size too. Events within a batch and across
-  batches may be out of `seq` order: lifecycle events are sent before older telemetry and output (§6.3).
+  batches may be out of `seq` order: lifecycle events are sent before older telemetry and output (§6.3). One
+  exception keeps a finished job complete: a `job_finished` (and the lifecycle events after it) waits until every
+  earlier event of the same job has been sent on the connection, because the hub finishes the job and wakes waiters
+  when it applies `job_finished`, and its final message and token totals come from those earlier events.
 - After committing (state, events and progress in one transaction), the hub sends
   `ack {streamId, generation, uptoSeq}`: **every** event of the stream with `seq <= uptoSeq` is committed (or recorded
   as lost, §7.1). It is cumulative: the hub acknowledges up to the highest sequence number below which it has no gaps.

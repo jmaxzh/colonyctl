@@ -137,6 +137,57 @@ fn lifecycle_goes_first_then_telemetry_then_output() {
     assert_eq!(again.map(|b| b.events.len()), Some(6));
 }
 
+/// The hub finishes a job when it applies `job_finished`: the job's earlier output and
+/// telemetry must reach it first, however the classes are ordered.
+#[test]
+fn job_finished_waits_for_the_jobs_earlier_events() {
+    let store = store();
+    store
+        .append(vec![
+            output("final message"),
+            telemetry("totals"),
+            finished("done"),
+            lifecycle(2),
+        ])
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut cursor = store.cursor(None);
+    let first = store
+        .next_batch(&mut cursor)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("no batch"));
+    // job_finished (3) and the lifecycle event after it (4) wait.
+    assert_eq!(seqs(&first), vec![2, 1]);
+    let second = store.next_batch(&mut cursor).ok().flatten();
+    assert_eq!(second.as_ref().map(seqs), Some(vec![3, 4]));
+    assert!(store.next_batch(&mut cursor).ok().flatten().is_none());
+
+    // Earlier events of another job do not hold it back.
+    let store = self::store();
+    let other = KnownEvent::Step(StepEvent {
+        job: JobId::new(9),
+        lease_epoch: LeaseEpoch::new(9),
+        step: Step {
+            attempt: AttemptNo::FIRST,
+            seq: 1,
+            node_time: Timestamp::now(),
+            source: None,
+            parser_version: "test/1".into(),
+            truncated: false,
+            turn_id: None,
+            payload: StepPayload::Message {
+                markdown: "other".to_owned(),
+            },
+        },
+    })
+    .into();
+    store
+        .append(vec![other, finished("done")])
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut cursor = store.cursor(None);
+    let batch = store.next_batch(&mut cursor).ok().flatten();
+    assert_eq!(batch.as_ref().map(seqs), Some(vec![2, 1]));
+}
+
 #[test]
 fn batches_hold_at_most_128_events_and_one_mib() {
     let store = store();

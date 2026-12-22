@@ -268,6 +268,13 @@ impl TestCluster {
     /// tasks like a crash) and starts it again on the same data directory. The node
     /// keeps running and reconnects through the proxy.
     pub async fn restart_hub(&mut self, graceful: bool) -> TestResult {
+        self.stop_hub(graceful).await?;
+        self.start_hub_again().await
+    }
+
+    /// Stops the hub like [`TestCluster::restart_hub`] without starting it again; the
+    /// node keeps running and keeps trying to reconnect.
+    pub async fn stop_hub(&mut self, graceful: bool) -> TestResult {
         if let Some(hub) = self.hub.take() {
             if graceful {
                 hub.shutdown().await?;
@@ -276,6 +283,11 @@ impl TestCluster {
             }
         }
         self.proxy.drop_connections();
+        Ok(())
+    }
+
+    /// Starts the hub again on the same data directory after [`TestCluster::stop_hub`].
+    pub async fn start_hub_again(&mut self) -> TestResult {
         let hub = start_hub(&self.data_dir(), &self.config).await?;
         self.proxy.set_target(hub.node_addr());
         self.hub = Some(hub);

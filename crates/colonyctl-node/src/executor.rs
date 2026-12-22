@@ -814,7 +814,13 @@ impl Executor {
         let mut session = match runtime.start(plan, io).await {
             Ok(session) => session,
             Err(e) => {
-                let _ = tokio::time::timeout(PUMP_DRAIN_TIMEOUT, pump).await;
+                let mut pump = pump;
+                if tokio::time::timeout(PUMP_DRAIN_TIMEOUT, &mut pump)
+                    .await
+                    .is_err()
+                {
+                    pump.abort();
+                }
                 let process = self.process_of(ids);
                 let mut end = End::not_started(
                     e.outcome(),
@@ -905,9 +911,17 @@ impl Executor {
                 (None, gone)
             }
         };
-        let collected = match tokio::time::timeout(PUMP_DRAIN_TIMEOUT, pump).await {
+        let mut pump = pump;
+        let collected = match tokio::time::timeout(PUMP_DRAIN_TIMEOUT, &mut pump).await {
             Ok(Ok(result)) => result,
-            _ => PumpResult::default(),
+            Ok(Err(_)) => PumpResult::default(),
+            Err(_) => {
+                // Nothing of the session may be committed after job_finished: the hub
+                // finishes the job when it applies it.
+                pump.abort();
+                errors.push("the agent's last events could not be recorded in time".to_owned());
+                PumpResult::default()
+            }
         };
         // Signals the driver did not wait for.
         while let Ok(signal) = signal_rx.try_recv() {
