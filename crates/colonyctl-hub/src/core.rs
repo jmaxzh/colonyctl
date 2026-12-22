@@ -27,6 +27,9 @@ use crate::util::now_ms;
 /// How often nodes send heartbeats, in seconds (`welcome.heartbeatIntervalS`).
 pub(crate) const HEARTBEAT_INTERVAL_S: u32 = 15;
 
+/// The upload lock of one blob of one node.
+pub(crate) type BlobLock = std::sync::Arc<tokio::sync::Mutex<()>>;
+
 /// An internal failure.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Fail {
@@ -217,8 +220,9 @@ pub(crate) struct Core {
     pub handshakes: Mutex<(i64, u32)>,
     /// Connections that have not authenticated yet.
     pub unauthenticated: AtomicUsize,
-    /// Serialises blob uploads.
-    pub blob_lock: tokio::sync::Mutex<()>,
+    /// Serialises the uploads of one blob of one node (`(node, sha256)`): a stuck upload
+    /// holds up only retries of the same blob, never other uploads.
+    pub blob_locks: Mutex<HashMap<(String, String), BlobLock>>,
     next_conn: AtomicU64,
 }
 
@@ -271,7 +275,7 @@ impl Core {
             shutdown,
             handshakes: Mutex::new((0, 0)),
             unauthenticated: AtomicUsize::new(0),
-            blob_lock: tokio::sync::Mutex::new(()),
+            blob_locks: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
         }
     }

@@ -115,6 +115,8 @@ pub enum BlobErrorCode {
     DigestMismatch,
     /// The blob does not exist (HTTP 404, downloads only).
     NotFound,
+    /// The chunk did not arrive in time (HTTP 503); retry from the current status.
+    Timeout,
     /// A code of a later version. Only received, never sent; clients rely on the HTTP
     /// status.
     #[serde(other)]

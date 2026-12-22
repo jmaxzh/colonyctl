@@ -37,6 +37,31 @@ pub(crate) const MAX_BLOB_BYTES_PER_NODE: u64 = 64 * 1024 * 1024 * 1024;
 /// How long an abandoned partial upload is kept, in milliseconds.
 const PARTIAL_UPLOAD_TTL_MS: i64 = 24 * 3600 * 1000;
 
+/// How long one chunk (at most 8 MiB) may take to arrive: 64 KiB/s at least.
+const CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(128);
+
+/// The lock of one blob of one node, held while its upload is checked and written.
+async fn blob_lock(
+    core: &Core,
+    node: &str,
+    sha: &Sha256Digest,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = core
+            .blob_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Locks nobody holds or waits for are dropped.
+        locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        std::sync::Arc::clone(
+            locks
+                .entry((node.to_owned(), sha.to_hex()))
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    lock.lock_owned().await
+}
+
 const PARTIAL_DIR: &str = "partial";
 
 /// The directory of complete blobs.
@@ -221,7 +246,7 @@ pub(crate) async fn upload(
             None,
         );
     }
-    let _serial = core.blob_lock.lock().await;
+    let _serial = blob_lock(&core, &node, &sha).await;
     let data_dir = core.data_dir.clone();
     // Check ownership, state and budgets before reading the body.
     let checked = core.write(|tx, _| {
@@ -279,13 +304,28 @@ pub(crate) async fn upload(
         Err(e) => return internal(e),
     }
     let limit = usize::try_from(MAX_BLOB_CHUNK_BYTES).unwrap_or(usize::MAX);
-    let Ok(bytes) = axum::body::to_bytes(body, limit).await else {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            BlobErrorCode::TooLarge,
-            format!("chunks are limited to {MAX_BLOB_CHUNK_BYTES} bytes"),
-            None,
-        );
+    let bytes = match tokio::time::timeout(CHUNK_TIMEOUT, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                BlobErrorCode::TooLarge,
+                format!("chunks are limited to {MAX_BLOB_CHUNK_BYTES} bytes"),
+                None,
+            );
+        }
+        // A stalled sender (a half-open tunnel) gives the blob up for its retries.
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                BlobErrorCode::Timeout,
+                format!(
+                    "the chunk did not arrive within {} s",
+                    CHUNK_TIMEOUT.as_secs()
+                ),
+                None,
+            );
+        }
     };
     let end = query.offset + bytes.len() as u64;
     if end > query.size {

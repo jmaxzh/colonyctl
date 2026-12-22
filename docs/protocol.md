@@ -438,8 +438,11 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
   a match makes the blob `complete`. Uploading a complete blob again is a no-op. Abandoned partial uploads are removed
   after a timeout and count against the hub's disk watermark until then.
 - Errors have the body `BlobError {code, message, status}`; codes `unauthorized` (401), `offset_mismatch` and
-  `size_mismatch` (409), `too_large` (413), `digest_mismatch` (422), `not_found` (404). Clients treat codes they do not
-  know as `unknown` and rely on the HTTP status.
+  `size_mismatch` (409), `too_large` (413), `digest_mismatch` (422), `not_found` (404), `timeout` (503: a chunk did not
+  arrive within 128 s, at least 64 KiB/s; retry from the status). Clients treat codes they do not know as `unknown` and
+  rely on the HTTP status.
+- Uploads of different blobs never wait for each other; only chunks of the same blob of the same node are taken one at
+  a time.
 - Downloads need the digest, which a node only learns for its own uploads and the bundles of its `start_job`
   commands; restricting downloads to exactly those is optional hardening.
 - The node fetches every blob in `start_job.bundles` while preparing the attempt, before accepting it, and checks its

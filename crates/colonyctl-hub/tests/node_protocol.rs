@@ -784,6 +784,58 @@ async fn an_incompatible_node_uploads_but_gets_no_work() -> TestResult {
     hub.shutdown().await
 }
 
+/// A stalled upload (a half-open tunnel) holds up nothing but its own blob.
+#[tokio::test]
+async fn a_stalled_upload_does_not_hold_up_other_blobs() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    hub.api.dispatch_ok("tester", "x").await?;
+    let start = start_job(&mut node).await?;
+    let token = node.welcome.blob_token.to_hex();
+    let addr = hub.hub.node_addr();
+    let query = |sha: &str, size: usize| {
+        format!(
+            "/v1/blobs/{sha}?job={}&attempt={}&leaseEpoch={}&kind=raw_output&offset=0&size={size}",
+            start.job.get(),
+            start.attempt.get(),
+            start.lease_epoch.get()
+        )
+    };
+    // Announces 100 bytes, sends 5 and then nothing.
+    let stalled_sha = colonyctl_protocol::Sha256Digest::of(b"stalled").to_hex();
+    let mut stalled = tokio::net::TcpStream::connect(addr).await?;
+    stalled
+        .write_all(
+            format!(
+                "PUT {} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\nhello",
+                query(&stalled_sha, 100)
+            )
+            .as_bytes(),
+        )
+        .await?;
+    stalled.flush().await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let data = b"another blob".to_vec();
+    let sha = colonyctl_protocol::Sha256Digest::of(&data).to_hex();
+    let other = tokio::time::timeout(
+        Duration::from_secs(10),
+        reqwest::Client::new()
+            .put(format!("http://{addr}{}", query(&sha, data.len())))
+            .bearer_auth(&token)
+            .body(data.clone())
+            .send(),
+    )
+    .await
+    .map_err(|_| "the second upload waited for the stalled one")??;
+    let done: serde_json::Value = other.json().await?;
+    assert_eq!(done["state"], "complete", "{done}");
+    drop(stalled);
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn the_blob_endpoint_checks_ownership_offsets_and_digests() -> TestResult {
     let hub = TestHub::start().await?;
