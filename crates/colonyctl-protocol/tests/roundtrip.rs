@@ -1201,7 +1201,14 @@ fn mcp_params_use_snake_case_and_convert() {
         serde_json::from_value(json!({ "job": 7, "tail": 3, "kinds": ["message"] }))
             .unwrap_or_else(|e| panic!("{e}"));
     let query = StepsQuery::from(&steps);
-    assert_eq!(query.limit, Some(mcp::DEFAULT_STEPS_LIMIT));
+    // A tail without a limit asks for the whole tail.
+    assert_eq!(query.limit, Some(3));
+    let page: mcp::GetJobStepsParams =
+        serde_json::from_value(json!({ "job": 7 })).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        StepsQuery::from(&page).limit,
+        Some(mcp::DEFAULT_STEPS_LIMIT)
+    );
     assert_eq!(query.kinds, Some(StepKindList(vec![StepKind::Message])));
     let stop: mcp::StopJobParams =
         serde_json::from_value(json!({ "job": 7 })).unwrap_or_else(|e| panic!("{e}"));
