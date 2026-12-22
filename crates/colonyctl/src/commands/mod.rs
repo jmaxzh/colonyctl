@@ -31,6 +31,7 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
         },
         Command::Init(args) => local::init(&Home::locate()?, args, out),
         Command::Doctor => doctor::doctor(&Home::locate()?, out).await,
+        Command::Board => jobs::board_link(&Home::locate()?.api_client()?, out).await,
         Command::Mcp => serve_mcp(env).await,
         Command::Dispatch(args) => {
             // Refuse before touching the data directory.

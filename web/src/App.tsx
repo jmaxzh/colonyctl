@@ -210,7 +210,7 @@ export default function App({ api }: { api: BoardApi }) {
           className={styles.notice}
           type="warning"
           closeIcon={null}
-          description="Not signed in. Open the one-time login link that colonyctl up printed; the board then connects by itself."
+          description="Not signed in. Open a one-time login link: colonyctl up prints one, and colonyctl board prints a new one. The board then connects by itself."
         />
       )}
       <main className={styles.layout}>

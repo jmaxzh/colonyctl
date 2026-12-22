@@ -5,6 +5,14 @@ use ts_rs::TS;
 use super::views::{JobView, NodeView, StepView, TaskView};
 use crate::Timestamp;
 
+/// A fresh one-time board login link: `POST /api/v1/board/login-links` (API token only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardLoginLink {
+    /// `http://127.0.0.1:<port>/board/login?code=<code>`: single use, valid for 10 minutes.
+    pub url: String,
+}
+
 /// How many days without activity a task stays in the snapshot.
 pub const BOARD_TASK_DAYS: u32 = 3;
 

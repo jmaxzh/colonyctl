@@ -70,7 +70,9 @@ pub async fn up(home: &Home, out: Output) -> Result<u8, Failure> {
             home.dir.display()
         );
         match &login {
-            Ok(link) => println!("Board: {link}\n  (one-time link, valid for 10 minutes)"),
+            Ok(link) => println!(
+                "Board: {link}\n  (one-time link, valid for 10 minutes; `colonyctl board` prints a new one)"
+            ),
             Err(e) => eprintln!("colonyctl: no board link: {e}"),
         }
         println!("Press Ctrl+C to stop.");

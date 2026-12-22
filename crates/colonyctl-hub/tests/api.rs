@@ -135,6 +135,26 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
         .send()
         .await?;
     assert_eq!(stop.status(), 404, "authorised, but there is no job 1");
+    // A used link says how to get a new one; the API token mints one, the cookie not.
+    let used = client.get(&link).send().await?;
+    assert!(used.text().await?.contains("colonyctl board"));
+    let minted = client
+        .post(hub.api.url("/api/v1/board/login-links"))
+        .header("Cookie", &pair)
+        .header("Origin", &origin)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(minted.status(), 403);
+    let (status, fresh) = hub
+        .api
+        .post("/api/v1/board/login-links", &json!({}))
+        .await?;
+    assert_eq!(status, 200, "{fresh}");
+    let fresh = fresh["url"].as_str().unwrap_or_default().to_owned();
+    assert!(fresh.starts_with(&format!("http://127.0.0.1:{port}/board/login?code=")));
+    assert_eq!(client.get(&fresh).send().await?.status(), 303);
+
     let bogus = client
         .get(hub.api.url("/api/v1/jobs"))
         .header("Cookie", "colonyctl_board=nope")

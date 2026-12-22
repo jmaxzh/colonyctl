@@ -30,8 +30,10 @@
 | CLI, MCP server, scripts | `Authorization: Bearer <token>`. `colonyctl up` creates the token (32 bytes from a CSPRNG, 64 hex characters, compared in constant time) in `<data dir>/api-token`, readable only by the user (on Windows: an ACL for the user alone); the data directory itself is user-only too. Clients read it from there. |
 | Board | the `colonyctl_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link |
 
-- **Board login.** `colonyctl up` prints `http://127.0.0.1:7600/board/login?code=<one-time code>`. The code is random,
-  single-use and valid for 10 minutes. `GET /board/login` exchanges it for a new session cookie and redirects to `/`
+- **Board login.** `colonyctl up` prints `http://127.0.0.1:7600/board/login?code=<one-time code>`; `colonyctl board`
+  (`POST /api/v1/board/login-links`, API token only) prints a new one at any time. The code is random,
+  single-use and valid for 10 minutes. An invalid, used or expired code gets a short page saying to run
+  `colonyctl board`. `GET /board/login` exchanges it for a new session cookie and redirects to `/`
   (the code leaves the address bar and history). The cookie authorises the `GET` routes, `GET /api/v1/events`, and
   `stop`/`cancel`; it never authorises dispatch.
 - **Host allow-list** (against DNS rebinding): the `Host` header must be `127.0.0.1:<port>` or `localhost:<port>`;
@@ -68,7 +70,8 @@ on the hub's machine `full-access`, or run the hub as a separate system user (ar
 | `POST` | `/api/v1/wait` | `WaitRequest` | `WaitResponse` | `invalid_request`, `not_found` |
 | `GET` | `/api/v1/board` | | `BoardSnapshot` | |
 | `GET` | `/api/v1/events` | query `job` (optional) | `text/event-stream` of `BoardEvent` | |
-| `GET` | `/board/login` | query `code` | `303` to `/` with the cookie | `401 unauthorized` |
+| `POST` | `/api/v1/board/login-links` | `{}` (API token only) | `BoardLoginLink` (`url`) | `forbidden` with the board cookie |
+| `GET` | `/board/login` | query `code` | `303` to `/` with the cookie | `401` with a short HTML page |
 
 ### 3.1 Dispatch
 
@@ -272,6 +275,7 @@ of the result exactly as the API returns it, and on failure the `ApiError` JSON 
 | `colonyctl wait [--any \| --all] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
 | `colonyctl stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
 | `colonyctl cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
+| `colonyctl board` | (none: a login link is for a person) | `POST /api/v1/board/login-links` |
 
 - The CLI and the MCP server find the API at `127.0.0.1:<[hub] api_port>` from `colonyctl.toml` in the data directory
   and read the token from `api-token` there, for every command or tool call; without the token they fail with

@@ -14,7 +14,8 @@ mod views;
 mod wait;
 
 pub use board::{
-    BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardEvent, BoardSnapshot,
+    BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardEvent, BoardLoginLink,
+    BoardSnapshot,
 };
 pub use dispatch::{
     DISPATCH_HASH_DOMAIN, DispatchRequest, DispatchResponse, JobActionResponse, JobList,
@@ -59,6 +60,9 @@ pub mod routes {
     pub const BOARD: &str = "/api/v1/board";
     /// `GET`: server-sent [`super::BoardEvent`]s.
     pub const EVENTS: &str = "/api/v1/events";
+    /// `POST` (API token only): a new one-time board login link
+    /// ([`super::BoardLoginLink`]).
+    pub const BOARD_LOGIN_LINKS: &str = "/api/v1/board/login-links";
     /// `GET`: exchanges a one-time code for the board cookie, then redirects to `/`.
     pub const BOARD_LOGIN: &str = "/board/login";
 }

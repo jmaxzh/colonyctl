@@ -78,6 +78,7 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         .route(paths::BOARD, get(routes::board))
         .route(paths::EVENTS, get(sse::events))
         .route(paths::BOARD_LOGIN, get(board::login))
+        .route(paths::BOARD_LOGIN_LINKS, post(board::login_link))
         .route("/api/{*rest}", axum::routing::any(routes::not_found))
         .fallback(board::asset)
         .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))

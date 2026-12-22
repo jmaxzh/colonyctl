@@ -218,6 +218,11 @@ fn quickstart_through_the_cli() -> TestResult {
             .then_some(())
     })
     .map_err(|e| format!("the local node did not come online: {e}"))?;
+    // A new board login link while `up` runs.
+    let link = json_ok(&dirs, &["board"])?;
+    let url = link["url"].as_str().unwrap_or_default();
+    assert!(url.contains("/board/login?code="), "{link}");
+
     let agents = json_ok(&dirs, &["status", "--agents"])?;
     assert_eq!(agents[0]["name"], "coder", "{agents}");
 

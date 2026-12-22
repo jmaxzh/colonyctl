@@ -4,14 +4,15 @@
 
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
-use axum::response::{IntoResponse, Response};
-use colonyctl_protocol::api::{BOARD_COOKIE_NAME, ErrorDetail};
+use axum::response::{Html, IntoResponse, Response};
+use colonyctl_protocol::api::{BOARD_COOKIE_NAME, BoardLoginLink, ErrorDetail, routes as paths};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 
-use super::ApiFail;
+use super::{ApiFail, Caller};
 use crate::core::Core;
 use crate::util::{ct_eq, now_ms, random_hex32};
 
@@ -72,11 +73,7 @@ pub(crate) async fn login(
         })
     });
     if !valid {
-        return ApiFail::new(
-            ErrorDetail::Unauthorized,
-            "the login link is invalid, used or expired; print a new one",
-        )
-        .into_response();
+        return login_failed();
     }
     let session = random_hex32();
     if let Ok(mut sessions) = core.sessions.lock() {
@@ -91,6 +88,38 @@ pub(crate) async fn login(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// A short page for a login link that is invalid, used or expired, saying how to get a
+/// new one.
+fn login_failed() -> Response {
+    let page = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+                <title>colonyctl board</title></head><body>\
+                <h1>This login link is invalid, used or expired</h1>\
+                <p>Run <code>colonyctl board</code> to print a new one-time login link.</p>\
+                </body></html>";
+    let mut response = (StatusCode::UNAUTHORIZED, Html(page)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `POST /api/v1/board/login-links` (API token only; the board cookie may not mint
+/// links): a new one-time login link.
+pub(crate) async fn login_link(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+) -> Response {
+    if !matches!(caller.map(|Extension(c)| c), Some(Caller::Token)) {
+        return ApiFail::new(ErrorDetail::Forbidden, "login links need the API token")
+            .into_response();
+    }
+    let code = new_login_code(&core);
+    axum::Json(BoardLoginLink {
+        url: format!("http://{}{}?code={code}", core.api_addr, paths::BOARD_LOGIN),
+    })
+    .into_response()
 }
 
 /// Serves the board's files; unknown paths without an extension get `index.html` so the

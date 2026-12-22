@@ -69,6 +69,8 @@ pub enum Command {
     Reprocess(LaterArgs),
     /// Delete old data (not available yet).
     Purge(LaterArgs),
+    /// Print a new one-time login link for the board (valid for 10 minutes).
+    Board,
     /// Check the data directory, the session, Codex, the ports and the API.
     Doctor,
     /// Write commented starting files `colonyctl.toml` and `node/node.toml`.

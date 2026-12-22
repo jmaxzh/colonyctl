@@ -241,6 +241,22 @@ pub async fn stop_or_cancel(
     })
 }
 
+/// `colonyctl board`: asks the hub for a new one-time board login link and prints it.
+pub async fn board_link(client: &ApiClient, out: Output) -> Result<u8, Failure> {
+    let value = client
+        .post(
+            &["api", "v1", "board", "login-links"],
+            &serde_json::json!({}),
+            REQUEST_TIMEOUT,
+        )
+        .await?;
+    print(
+        out,
+        value,
+        |link: colonyctl_protocol::api::BoardLoginLink| format!("{}\n", link.url),
+    )
+}
+
 /// `colonyctl wait`: long-polls `POST /api/v1/wait` (at most 280 s per call), continuing
 /// with the previous response's `pending`, until the jobs are done or `--timeout` has
 /// passed. Prints a [`WaitResponse`] whose `finished` gathers every call's; exits with 9
