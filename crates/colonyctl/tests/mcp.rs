@@ -124,6 +124,10 @@ async fn the_tools_and_their_parameter_schemas() {
     for tool in &listed {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
         assert!(tool.description.as_deref().is_some_and(|d| !d.is_empty()));
+        // Notes for developers stay out of what models read.
+        let text = schema.to_string();
+        assert!(!text.contains("highestJobId"), "{}", tool.name);
+        assert!(!text.contains("[`"), "{}: a rustdoc link", tool.name);
         match published.iter().find(|(name, _)| *name == tool.name) {
             Some((_, file)) => {
                 let text = std::fs::read_to_string(schemas_dir().join(format!("{file}.json")))

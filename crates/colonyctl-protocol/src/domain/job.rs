@@ -62,16 +62,15 @@ pub struct VerdictReport {
     pub summary: String,
 }
 
-/// The scheduler state of a job (architecture §7).
-///
-/// ```text
-/// queued -> assigned -> running -> finished
-///    |         |  `- rejected -> queued
-///    `---------`---- stop ----> stopping -> finished
-/// ```
-///
-/// A job is `finished` exactly when it has an [`Outcome`]; API views carry the outcome in
-/// a separate field that is non-null exactly in this state.
+// Architecture §7:
+//
+// queued -> assigned -> running -> finished
+//    |         |  `- rejected -> queued
+//    `---------`---- stop ----> stopping -> finished
+//
+// (A plain comment: the doc comment goes into the MCP tools' schemas, which models read.)
+/// The scheduler state of a job. A job is `finished` exactly when it has an outcome; API
+/// views carry the outcome in a separate field that is non-null exactly in this state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {

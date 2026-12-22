@@ -5,12 +5,8 @@ import type { ResourceName } from "./ResourceName";
 
 /**
  * What a job needs from a node. Used in agent definitions (`requires = { ... }`), as
- * additive overrides in a dispatch and in API views.
- *
- * Unknown keys are refused, so a misspelt requirement is an error rather than a job that
- * runs without its phone. Definition snapshots sent to nodes use
- * [`SnapshotRequirements`], which ignores unknown keys. Keys keep their TOML spelling on
- * every wire.
+ * additive overrides in a dispatch and in API views. Unknown keys are refused, so a
+ * misspelt requirement is an error rather than a job that runs without its phone.
  */
 export type Requirements = { 
 /**

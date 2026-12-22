@@ -71,56 +71,56 @@
       "minimum": 0
     },
     "JobId": {
-      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
     },
     "StepKind": {
-      "description": "The kind of a step (the `kind` tag of [`StepPayload`]), for filtering.",
+      "description": "The kind of a step, for filtering.",
       "oneOf": [
         {
-          "description": "[`StepPayload::Thinking`].",
+          "description": "The agent's reasoning.",
           "type": "string",
           "const": "thinking"
         },
         {
-          "description": "[`StepPayload::Message`].",
+          "description": "A message of the agent.",
           "type": "string",
           "const": "message"
         },
         {
-          "description": "[`StepPayload::ToolCall`].",
+          "description": "A tool call (a command, an MCP tool, a web search).",
           "type": "string",
           "const": "tool_call"
         },
         {
-          "description": "[`StepPayload::ToolResult`].",
+          "description": "A tool call's result.",
           "type": "string",
           "const": "tool_result"
         },
         {
-          "description": "[`StepPayload::FileChange`].",
+          "description": "A file the agent changed.",
           "type": "string",
           "const": "file_change"
         },
         {
-          "description": "[`StepPayload::Plan`].",
+          "description": "The agent's plan.",
           "type": "string",
           "const": "plan"
         },
         {
-          "description": "[`StepPayload::Usage`].",
+          "description": "Tokens used by a turn.",
           "type": "string",
           "const": "usage"
         },
         {
-          "description": "[`StepPayload::Error`].",
+          "description": "An error.",
           "type": "string",
           "const": "error"
         },
         {
-          "description": "[`StepPayload::Lifecycle`].",
+          "description": "A lifecycle event (turn started or ended, approvals, the process).",
           "type": "string",
           "const": "lifecycle"
         }

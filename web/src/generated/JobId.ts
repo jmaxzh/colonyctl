@@ -2,10 +2,5 @@
 
 /**
  * A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.
- *
- * The hub keeps the next job id in a persistent counter. When a node reports a higher
- * job id than the hub has assigned (`authenticate.highestJobId`), the hub has lost
- * state (for example it was restored from a backup) and raises the counter above it,
- * so a job id is never given to two different jobs.
  */
 export type JobId = number;

@@ -163,28 +163,29 @@ impl StepPayload {
     }
 }
 
-/// The kind of a step (the `kind` tag of [`StepPayload`]), for filtering.
+// The `kind` tag of `StepPayload`; each variant is the payload variant of the same name.
+/// The kind of a step, for filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StepKind {
-    /// [`StepPayload::Thinking`].
+    /// The agent's reasoning.
     Thinking,
-    /// [`StepPayload::Message`].
+    /// A message of the agent.
     Message,
-    /// [`StepPayload::ToolCall`].
+    /// A tool call (a command, an MCP tool, a web search).
     ToolCall,
-    /// [`StepPayload::ToolResult`].
+    /// A tool call's result.
     ToolResult,
-    /// [`StepPayload::FileChange`].
+    /// A file the agent changed.
     FileChange,
-    /// [`StepPayload::Plan`].
+    /// The agent's plan.
     Plan,
-    /// [`StepPayload::Usage`].
+    /// Tokens used by a turn.
     Usage,
-    /// [`StepPayload::Error`].
+    /// An error.
     Error,
-    /// [`StepPayload::Lifecycle`].
+    /// A lifecycle event (turn started or ended, approvals, the process).
     Lifecycle,
 }
 

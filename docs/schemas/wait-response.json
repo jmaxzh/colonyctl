@@ -49,13 +49,13 @@
       "minimum": 0
     },
     "JobId": {
-      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.\n\nThe hub keeps the next job id in a persistent counter. When a node reports a higher\njob id than the hub has assigned (`authenticate.highestJobId`), the hub has lost\nstate (for example it was restored from a backup) and raises the counter above it,\nso a job id is never given to two different jobs.",
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0
     },
     "JobState": {
-      "description": "The scheduler state of a job (architecture §7).\n\n```text\nqueued -> assigned -> running -> finished\n   |         |  `- rejected -> queued\n   `---------`---- stop ----> stopping -> finished\n```\n\nA job is `finished` exactly when it has an [`Outcome`]; API views carry the outcome in\na separate field that is non-null exactly in this state.",
+      "description": "The scheduler state of a job. A job is `finished` exactly when it has an outcome; API\nviews carry the outcome in a separate field that is non-null exactly in this state.",
       "oneOf": [
         {
           "description": "Waiting for a node.",
