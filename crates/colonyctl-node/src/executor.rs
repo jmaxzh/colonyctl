@@ -1107,6 +1107,10 @@ impl Executor {
     }
 
     fn record_spawn(&self, ids: AttemptIds, process: ProcessIdentity) {
+        if process.pid == 0 {
+            // Not a process (a test double); recording it would make recovery look for it.
+            return;
+        }
         if let Some(attempt) = self.attempts().get_mut(&ids.epoch.get()) {
             attempt.process = Some(process);
         }
@@ -1560,6 +1564,7 @@ impl Executor {
             let recorded = RecordedLaunch {
                 root: row
                     .pid
+                    .filter(|pid| *pid != 0)
                     .zip(row.process_start_time)
                     .map(|(pid, start_time)| colonyctl_platform::ProcessIdentity {
                         pid,
