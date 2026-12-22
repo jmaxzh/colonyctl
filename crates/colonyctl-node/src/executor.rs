@@ -861,14 +861,24 @@ impl Executor {
                         request = stop_requested(&mut stop), if stopped.is_none() => {
                             stopped = Some(request);
                             grace_until = Some(Instant::now() + request.grace);
-                            self.interrupt(ids, session.as_mut()).await;
+                            // The grace period also bounds the request itself.
+                            let _ = tokio::time::timeout(
+                                request.grace,
+                                self.interrupt(ids, session.as_mut()),
+                            )
+                            .await;
                         }
                         () = sleep_until_opt(timeout_at), if stopped.is_none() => {
                             timed_out = true;
                             let request = StopRequest { reason: StopReason::Timeout, grace: DEFAULT_STOP_GRACE };
                             stopped = Some(request);
                             grace_until = Some(Instant::now() + request.grace);
-                            self.interrupt(ids, session.as_mut()).await;
+                            // The grace period also bounds the request itself.
+                            let _ = tokio::time::timeout(
+                                request.grace,
+                                self.interrupt(ids, session.as_mut()),
+                            )
+                            .await;
                         }
                         () = sleep_until_opt(grace_until) => break,
                     }

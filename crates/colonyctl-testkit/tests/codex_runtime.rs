@@ -588,6 +588,35 @@ async fn dispose_ends_a_left_behind_grandchild_once_codex_exits() -> TestResult 
     Ok(())
 }
 
+/// A Codex that never answers `turn/interrupt` and ignores its input closing does not
+/// hold up a stop: interrupt returns at once and dispose ends the tree after its grace.
+#[tokio::test]
+async fn a_hanging_codex_is_ended_within_the_grace_period() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let attempt = Attempt::new("hang", definition)?;
+    let (mut session, mut events, _) = attempt.start().await?;
+    session.send("Go.").await?;
+    events_until(&mut events, |e| {
+        matches!(e, SessionEvent::Step(step) if matches!(step.payload, StepPayload::ToolCall { .. }))
+    })
+    .await?;
+    let started = Instant::now();
+    session.interrupt().await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    let grace = Duration::from_millis(500);
+    let exit = session.dispose(grace).await?;
+    assert_eq!(exit.exit.end, ProcessEnd::Killed);
+    assert!(started.elapsed() < grace + Duration::from_secs(10));
+    let (_, received) = attempt.log()?;
+    assert!(methods(&received).contains(&"turn/interrupt"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_configuration_error_fails_the_start_at_once() -> TestResult {
     let attempt = Attempt::new("config-error", definition())?;

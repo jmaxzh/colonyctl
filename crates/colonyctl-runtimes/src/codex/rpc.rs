@@ -30,6 +30,11 @@ use crate::archive::{Direction, RawArchive};
 /// output cannot be followed any more.
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
+/// How long one write to the agent's stdin may take. An agent that stopped reading its
+/// input is treated as gone ([`RuntimeError::SessionEnded`]): nothing may wait on it
+/// forever, least of all a stop.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How many stderr lines are kept for error messages.
 const STDERR_TAIL_LINES: usize = 20;
 
@@ -196,6 +201,18 @@ impl RpcClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RuntimeError> {
+        self.send_request(method, params, timeout).await?.await
+    }
+
+    /// Writes a request and returns, without waiting for the answer, a future that waits
+    /// for its result, at most `timeout` (counted once that future is first polled).
+    pub(crate) async fn send_request(
+        &self,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<impl Future<Output = Result<Value, RuntimeError>> + Send + 'static, RuntimeError>
+    {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         {
@@ -210,17 +227,24 @@ impl RpcClient {
             self.forget(id);
             return Err(e);
         }
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(Failure::Error(message)))) => {
-                Err(RuntimeError::Agent(format!("{method}: {message}")))
+        let pending = Arc::clone(&self.pending);
+        Ok(async move {
+            match tokio::time::timeout(timeout, receiver).await {
+                Ok(Ok(Ok(result))) => Ok(result),
+                Ok(Ok(Err(Failure::Error(message)))) => {
+                    Err(RuntimeError::Agent(format!("{method}: {message}")))
+                }
+                Ok(Ok(Err(Failure::Closed))) | Ok(Err(_)) => Err(RuntimeError::SessionEnded),
+                Err(_) => {
+                    pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .waiting
+                        .remove(&id);
+                    Err(RuntimeError::Timeout(method))
+                }
             }
-            Ok(Ok(Err(Failure::Closed))) | Ok(Err(_)) => Err(RuntimeError::SessionEnded),
-            Err(_) => {
-                self.forget(id);
-                Err(RuntimeError::Timeout(method))
-            }
-        }
+        })
     }
 
     /// Sends a notification.
@@ -258,11 +282,16 @@ impl RpcClient {
     }
 
     /// Closes the agent's stdin. Codex app-server exits gracefully when its input ends.
-    pub(crate) async fn close_stdin(&self) {
-        let writer = self.writer.lock().await.take();
-        if let Some(mut writer) = writer {
-            let _ = writer.shutdown().await;
-        }
+    /// Gives up after `timeout` (a write blocked on an agent that stopped reading holds
+    /// the input); the caller then ends the process tree anyway.
+    pub(crate) async fn close_stdin(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            let writer = self.writer.lock().await.take();
+            if let Some(mut writer) = writer {
+                let _ = writer.shutdown().await;
+            }
+        })
+        .await;
     }
 
     /// Stops reading the agent's output although it has not ended: the agent exited, but
@@ -299,17 +328,26 @@ impl RpcClient {
             archive.append(Direction::Sent, &line)?;
         }
         line.push(b'\n');
-        let written = async {
+        let written = tokio::time::timeout(WRITE_TIMEOUT, async {
             writer.write_all(&line).await?;
             writer.flush().await
-        }
-        .await;
-        written.map_err(|e| match e.kind() {
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
-                RuntimeError::SessionEnded
-            }
-            _ => RuntimeError::AgentIo(e),
         })
+        .await;
+        match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(match e.kind() {
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
+                    RuntimeError::SessionEnded
+                }
+                _ => RuntimeError::AgentIo(e),
+            }),
+            // The agent stopped reading its input; a partly written line leaves the
+            // stream unusable, so the input is dropped (closed) as well.
+            Err(_) => {
+                *guard = None;
+                Err(RuntimeError::SessionEnded)
+            }
+        }
     }
 }
 
@@ -547,6 +585,31 @@ mod tests {
         );
     }
 
+    /// An agent that stopped reading its input cannot block a writer, nor closing the
+    /// input, for longer than [`WRITE_TIMEOUT`].
+    #[tokio::test]
+    async fn a_write_to_an_agent_that_stopped_reading_times_out() {
+        let (client_side, _server_side) = tokio::io::duplex(1024);
+        let (client_read, client_write) = tokio::io::split(client_side);
+        let (client, _incoming) = RpcClient::start(client_read, client_write, None);
+        let started = std::time::Instant::now();
+        let big = "x".repeat(64 * 1024);
+        let result = client.notify("a/big", Some(json!({ "text": big }))).await;
+        assert!(
+            matches!(result, Err(RuntimeError::SessionEnded)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < WRITE_TIMEOUT + Duration::from_secs(5));
+        // The input is gone; closing it again returns at once.
+        let started = std::time::Instant::now();
+        client.close_stdin(Duration::from_secs(1)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            client.notify("a/next", None).await,
+            Err(RuntimeError::SessionEnded)
+        ));
+    }
+
     #[tokio::test]
     async fn notifications_and_server_requests_are_delivered() {
         let (client, mut incoming, mut server) = pair(None);
@@ -645,7 +708,7 @@ mod tests {
     #[tokio::test]
     async fn closing_stdin_ends_writes() {
         let (client, _incoming, mut server) = pair(None);
-        client.close_stdin().await;
+        client.close_stdin(SECOND).await;
         assert!(server.lines.next_line().await.ok().flatten().is_none());
         assert!(matches!(
             client.notify("initialized", None).await,

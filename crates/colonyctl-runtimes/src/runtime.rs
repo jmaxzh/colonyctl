@@ -108,7 +108,9 @@ pub trait AgentSession: Send {
     /// Asks the agent to end the current turn (Codex `turn/interrupt`, Claude Code's
     /// `interrupt` control request, ACP `session/cancel`). The turn's end arrives as an
     /// event; if it does not within the grace period, the node calls
-    /// [`AgentSession::dispose`], which ends the process tree.
+    /// [`AgentSession::dispose`], which ends the process tree. Returns once the request
+    /// is written, without waiting for the agent's answer, so the grace period is never
+    /// held up by an agent that does not answer.
     async fn interrupt(&mut self) -> Result<(), RuntimeError>;
 
     /// Answers a request the agent made, from the definition and without waiting for a

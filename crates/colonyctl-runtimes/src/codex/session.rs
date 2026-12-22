@@ -159,7 +159,7 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
     let established = match established {
         Ok(established) => established,
         Err(e) => {
-            client.close_stdin().await;
+            client.close_stdin(super::rpc::WRITE_TIMEOUT).await;
             if let Some(mut tree) = tree.lock().await.take() {
                 let _ = tree.kill_tree(KILL_TIMEOUT).await;
             }
@@ -380,14 +380,32 @@ impl AgentSession for CodexSession {
                 },
             }))
             .await?;
-        self.client
-            .request(
+        // Codex answers once the turn has ended, which may take long or never happen: the
+        // answer is awaited in the background, so the node's grace period runs from now.
+        let answer = self
+            .client
+            .send_request(
                 "turn/interrupt",
                 json!({ "threadId": self.thread_id, "turnId": turn }),
                 TURN_TIMEOUT,
             )
-            .await
-            .map(|_| ())
+            .await?;
+        let events = self.io.events.clone();
+        tokio::spawn(async move {
+            match answer.await {
+                Ok(_) | Err(RuntimeError::SessionEnded | RuntimeError::NodeGone) => {}
+                Err(e) => {
+                    let _ = events
+                        .notice(
+                            NoticeLevel::Warning,
+                            "interrupt_failed",
+                            format!("`turn/interrupt` failed: {e}"),
+                        )
+                        .await;
+                }
+            }
+        });
+        Ok(())
     }
 
     async fn on_request(&mut self, request: AgentRequest) -> Result<Decision, RuntimeError> {
@@ -400,8 +418,12 @@ impl AgentSession for CodexSession {
             state.disposing = true;
             state.interrupted
         };
-        // Codex exits when its input ends, after it flushed its last telemetry batch.
-        self.client.close_stdin().await;
+        // Codex exits when its input ends, after it flushed its last telemetry batch. The
+        // grace period runs from now, whether or not the input could be closed.
+        let deadline = tokio::time::Instant::now() + grace;
+        self.client
+            .close_stdin(grace.min(super::rpc::WRITE_TIMEOUT))
+            .await;
         let tree = self.tree.lock().await.take();
         let exit = match tree {
             None => ExitInfo {
@@ -412,7 +434,6 @@ impl AgentSession for CodexSession {
             Some(mut tree) => {
                 // Watches Codex itself: the rest of the tree (commands it started) may
                 // outlive it and is ended right after it exits.
-                let deadline = tokio::time::Instant::now() + grace;
                 let graceful = loop {
                     if let Some(status) = tree.root_try_wait()? {
                         break Some(status);
@@ -758,7 +779,7 @@ pub(crate) async fn app_server_call(
         client.request(method, params, PROBE_TIMEOUT).await
     }
     .await;
-    client.close_stdin().await;
+    client.close_stdin(super::rpc::WRITE_TIMEOUT).await;
     let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
     while tokio::time::Instant::now() < deadline {
         if matches!(tree.root_try_wait(), Ok(Some(_)) | Err(_)) {

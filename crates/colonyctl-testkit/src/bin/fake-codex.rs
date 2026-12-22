@@ -68,6 +68,9 @@ enum Scenario {
     UntilReleased,
     /// A turn whose final message is 10,000 characters long.
     LongMessage,
+    /// A turn that hangs once `turn/interrupt` arrives: never answers it, never ends the
+    /// turn and ignores its input closing.
+    Hang,
 }
 
 impl Scenario {
@@ -83,6 +86,7 @@ impl Scenario {
             "config-error" => Self::ConfigError,
             "until-released" => Self::UntilReleased,
             "long-message" => Self::LongMessage,
+            "hang" => Self::Hang,
             _ => return None,
         })
     }
@@ -584,6 +588,23 @@ impl Fake {
                     .collect();
                 final_message(self, "blocked", &summary.join(","));
                 self.complete(&turn, "completed", None);
+            }
+            Scenario::Hang => {
+                let command = json!({ "type": "commandExecution", "id": "call_1", "command": "sleep 600", "commandActions": [], "cwd": cwd, "status": "inProgress" });
+                self.notify("item/started", item("item/started", command));
+                loop {
+                    let Some(message) = self.next() else {
+                        return Some(self.input_closed());
+                    };
+                    if message["method"] == "turn/interrupt" {
+                        loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                        }
+                    }
+                    if let Some(code) = self.handle(&message) {
+                        return Some(code);
+                    }
+                }
             }
             Scenario::UntilInterrupted => {
                 let command = json!({ "type": "commandExecution", "id": "call_1", "command": "sleep 600", "commandActions": [], "cwd": cwd, "status": "inProgress" });
