@@ -17,6 +17,9 @@ export interface EarlierState {
   error: string | null;
 }
 
+/** See {@link Board.onStep}. */
+export type StepSubscription = (listener: (step: StepView) => void, onResync?: () => void) => () => void;
+
 export interface Board {
   data: BoardData;
   status: ConnectionStatus;
@@ -25,8 +28,12 @@ export interface Board {
   /** Tasks loaded through "Earlier" or a deep link, in load order. */
   loadedTasks: readonly TaskId[];
   earlier: EarlierState;
-  /** Listens to the focused job's new steps; returns the unsubscribe function. */
-  onStep: (listener: (step: StepView) => void) => () => void;
+  /**
+   * Listens to the focused job's new steps; returns the unsubscribe function. `onResync`
+   * is called whenever the stream (re)starts with a snapshot: the hub does not resend the
+   * steps that arrived while the board was not connected, so the listener fetches them.
+   */
+  onStep: StepSubscription;
   stopJob: (id: JobId) => Promise<JobActionResponse>;
   cancelJob: (id: JobId) => Promise<JobActionResponse>;
   loadEarlier: () => Promise<void>;
@@ -56,6 +63,7 @@ export function useBoard(api: BoardApi, focusJob: JobId | null): Board {
   // Kept across snapshots: what the board loaded on demand.
   const retained = useRef({ tasks: new Set<TaskId>(), jobs: new Set<JobId>() });
   const stepListeners = useRef(new Set<(step: StepView) => void>());
+  const resyncListeners = useRef(new Set<() => void>());
 
   useEffect(() => {
     let cancelled = false;
@@ -90,6 +98,9 @@ export function useBoard(api: BoardApi, focusJob: JobId | null): Board {
               for (const listener of stepListeners.current) listener(event.step);
               return;
             }
+            if (event.type === 'snapshot') {
+              for (const listener of resyncListeners.current) listener();
+            }
             setData((current) => applyEvent(current, event, at, retained.current));
           },
         },
@@ -97,10 +108,12 @@ export function useBoard(api: BoardApi, focusJob: JobId | null): Board {
     [api, focusJob],
   );
 
-  const onStep = useCallback((listener: (step: StepView) => void) => {
+  const onStep = useCallback<StepSubscription>((listener, onResync) => {
     stepListeners.current.add(listener);
+    if (onResync) resyncListeners.current.add(onResync);
     return () => {
       stepListeners.current.delete(listener);
+      if (onResync) resyncListeners.current.delete(onResync);
     };
   }, []);
 
