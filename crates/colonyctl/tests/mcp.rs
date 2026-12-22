@@ -248,6 +248,29 @@ async fn reads_map_onto_the_api() {
     let _ = client.cancel().await;
 }
 
+/// `list_jobs` keeps the orchestrator's context small: 20 jobs unless asked otherwise,
+/// agent-written text cut to 1 KiB per field and marked.
+#[tokio::test]
+async fn list_jobs_returns_short_results() {
+    let mut job = to_value(&finished_job(3));
+    job["untrusted"]["finalMessage"] = json!("m".repeat(16 * 1024));
+    job["untrusted"]["nowDoing"] = json!("n".repeat(2 * 1024));
+    let served = job.clone();
+    let api = FakeApi::start(move |_| (200, json!({"jobs": [served.clone()], "nextBefore": null})));
+    let home = api.home();
+    let client = connect(home.path(), &[]).await;
+    let (value, is_error) = result_json(&call(&client, tools::LIST_JOBS, json!({})).await);
+    assert!(!is_error);
+    let untrusted = &value["jobs"][0]["untrusted"];
+    assert_eq!(untrusted["finalMessage"].as_str().map(str::len), Some(1024));
+    assert_eq!(untrusted["finalMessageTruncated"], true);
+    assert_eq!(untrusted["nowDoing"].as_str().map(str::len), Some(1024));
+    assert_eq!(untrusted["truncated"], true);
+    let requests = api.requests();
+    assert_eq!(requests[0].query("limit"), Some("20"));
+    let _ = client.cancel().await;
+}
+
 #[tokio::test]
 async fn dispatch_identifies_the_codex_turn() {
     let response = to_value(&DispatchResponse {

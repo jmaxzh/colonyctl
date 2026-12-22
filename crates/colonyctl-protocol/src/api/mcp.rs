@@ -24,6 +24,13 @@ pub const DEFAULT_STEPS_LIMIT: u32 = 20;
 /// context.
 pub const MAX_STEP_TEXT_BYTES: usize = 4 * 1024;
 
+/// How many jobs `list_jobs` returns when the caller gives no `limit`.
+pub const DEFAULT_LIST_JOBS_LIMIT: u32 = 20;
+
+/// How much of each job's agent-written text (`untrusted`) `list_jobs` returns; `get_job`
+/// has it whole.
+pub const MAX_LISTED_TEXT_BYTES: usize = 1024;
+
 /// Tool names.
 pub mod tools {
     /// List agent definitions. No parameters; returns `AgentView[]`.
@@ -56,7 +63,7 @@ pub struct ListJobsParams {
     /// Only jobs in this state.
     #[serde(default)]
     pub state: Option<JobState>,
-    /// At most this many (default 50).
+    /// At most this many (default 20).
     #[serde(default)]
     pub limit: Option<u32>,
     /// Only jobs with a smaller id (paging).
@@ -69,7 +76,7 @@ impl From<ListJobsParams> for ListJobsQuery {
         Self {
             task: p.task,
             state: p.state,
-            limit: p.limit,
+            limit: Some(p.limit.unwrap_or(DEFAULT_LIST_JOBS_LIMIT)),
             before: p.before,
         }
     }

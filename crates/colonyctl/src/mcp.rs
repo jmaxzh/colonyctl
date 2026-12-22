@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use colonyctl_protocol::api::mcp::{
-    DispatchJobParams, GetJobStepsParams, JobParams, ListJobsParams, MAX_STEP_TEXT_BYTES,
-    StopJobParams, WaitJobsParams, tools,
+    DispatchJobParams, GetJobStepsParams, JobParams, ListJobsParams, MAX_LISTED_TEXT_BYTES,
+    MAX_STEP_TEXT_BYTES, StopJobParams, WaitJobsParams, tools,
 };
 use colonyctl_protocol::api::{ListJobsQuery, StepsQuery, WaitRequest, WaitRequestError};
 use colonyctl_protocol::steps::truncate_text;
@@ -80,7 +80,9 @@ impl ColonyMcp {
             tools::LIST_JOBS => {
                 let params: ListJobsParams = parse(name, arguments)?;
                 let query = query_pairs(&ListJobsQuery::from(params))?;
-                client.get(&["api", "v1", "jobs"], &query).await
+                let mut value = client.get(&["api", "v1", "jobs"], &query).await?;
+                cut_job_texts(&mut value, MAX_LISTED_TEXT_BYTES);
+                Ok(value)
             }
             tools::GET_JOB => {
                 let params: JobParams = parse(name, arguments)?;
@@ -162,8 +164,10 @@ pub fn tool_list() -> Vec<Tool> {
         .annotate(read_only()),
         tool(
             tools::LIST_JOBS,
-            "List jobs, newest first, optionally of one task or in one state. Pass the result's \
-             nextBefore as `before` for the next page.",
+            "List jobs, newest first, optionally of one task or in one state (20 unless `limit` \
+             says otherwise). Agent-written text is cut to 1 KiB per field (marked truncated); \
+             get_job has a job's full final message. Pass the result's nextBefore as `before` \
+             for the next page.",
             input(schema_for_input::<ListJobsParams>()),
         )
         .annotate(read_only()),
@@ -295,6 +299,34 @@ fn job_path(job: &colonyctl_protocol::ids::JobId, action: Option<&str>) -> Vec<S
 /// Cuts every text in the steps' `untrusted` payloads to `max` bytes and marks cut steps
 /// `truncated`. A tool call's `input` (any JSON) is also cut as a whole: when its JSON text
 /// is longer than `max`, it is replaced by that text, cut.
+/// Cuts the agent-written text of every job of a `JobList` to `max` bytes per field,
+/// marking jobs whose text was cut (`untrusted.truncated`).
+pub fn cut_job_texts(value: &mut Value, max: usize) {
+    let Some(jobs) = value.get_mut("jobs").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for job in jobs {
+        let Some(untrusted) = job.get_mut("untrusted").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let mut cut = false;
+        let mut untrusted_final_cut = false;
+        for (name, field) in untrusted.iter_mut() {
+            let field_cut = cut_strings(field, max);
+            cut |= field_cut && name != "finalMessage";
+            if field_cut && name == "finalMessage" {
+                untrusted_final_cut = true;
+            }
+        }
+        if untrusted_final_cut {
+            untrusted.insert("finalMessageTruncated".to_owned(), Value::Bool(true));
+        }
+        if cut {
+            untrusted.insert("truncated".to_owned(), Value::Bool(true));
+        }
+    }
+}
+
 pub fn cut_step_texts(value: &mut Value, max: usize) {
     let Some(steps) = value.get_mut("steps").and_then(Value::as_array_mut) else {
         return;

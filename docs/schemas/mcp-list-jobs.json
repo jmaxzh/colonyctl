@@ -17,7 +17,7 @@
       "default": null
     },
     "limit": {
-      "description": "At most this many (default 50).",
+      "description": "At most this many (default 20).",
       "type": [
         "integer",
         "null"
