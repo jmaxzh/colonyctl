@@ -1,22 +1,636 @@
 //! `fake-codex`: a scripted stand-in for the `codex` executable in colonyctl's tests.
 //!
-//! Status: M1a scaffolding. It answers `--version`; the `app-server` JSON-RPC protocol
-//! (as far as the Codex runtime uses it) is added together with the runtime. It reads its
-//! scenario from `fake-codex.json` in `CODEX_HOME` (see the crate documentation).
+//! It answers `--version` and speaks the subset of the `app-server` JSON-RPC protocol the
+//! Codex runtime uses (`initialize`, `skills/extraRoots/set`, `thread/start`,
+//! `mcpServerStatus/list`, `turn/start`, `turn/interrupt`, `account/read`,
+//! `account/rateLimits/read`), with message shapes taken from the app-server JSON Schema of
+//! Codex 0.179.0.
+//!
+//! What it does is chosen by a scenario ([`Scenario`]): `FAKE_CODEX_SCENARIO` in its
+//! environment, or `scenario` in `fake-codex.json` in its `CODEX_HOME` (what tests use, so
+//! tests running in parallel never share a scenario through the test process's
+//! environment). It logs its command line, selected environment variables and every line
+//! it receives to `FAKE_CODEX_LOG`, or `log` in `fake-codex.json`, or `fake-codex.log` in
+//! `CODEX_HOME`, one JSON object per line.
+//!
+//! Like Codex, it refuses `-c` keys with quotes and lists, as active MCP servers, the
+//! servers of its `-c` overrides and of `CODEX_HOME/config.toml` that are not switched off
+//! with `mcp_servers.<name>.enabled=false`.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
 
-use colonyctl_testkit::FAKE_CODEX_VERSION;
+use colonyctl_testkit::{
+    FAKE_CODEX_LOG_FILE_NAME, FAKE_CODEX_SCENARIO_FILE_NAME, FAKE_CODEX_VERSION,
+};
+use serde_json::{Value, json};
+
+/// The environment variable that names a scenario (overrides `fake-codex.json`).
+const SCENARIO_ENV_VAR: &str = "FAKE_CODEX_SCENARIO";
+/// The environment variable that names the log file (overrides `fake-codex.json`).
+const LOG_ENV_VAR: &str = "FAKE_CODEX_LOG";
+/// The file in `CODEX_HOME` where the `ignore-stdin` scenario's grandchild writes its pid.
+const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
+/// The thread id fake-codex reports.
+const THREAD_ID: &str = "thr_fake";
+
+/// What fake-codex does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    /// A turn with thinking, a command, a file change, usage updates, an unknown
+    /// notification, a broken line and a JSON final message.
+    Success,
+    /// A turn whose command fails.
+    FailingCommand,
+    /// A turn that asks for approvals and a user answer, and reports the answers.
+    Approval,
+    /// A turn that runs until `turn/interrupt`.
+    UntilInterrupted,
+    /// Exits in the middle of a turn.
+    Crash,
+    /// Reports an MCP server that is not the job's as active.
+    ExtraMcp,
+    /// Spawns a grandchild and keeps running when its stdin closes.
+    IgnoreStdin,
+    /// Exits at once with a configuration error.
+    ConfigError,
+}
+
+impl Scenario {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "success" => Self::Success,
+            "failing-command" => Self::FailingCommand,
+            "approval" => Self::Approval,
+            "until-interrupted" => Self::UntilInterrupted,
+            "crash" => Self::Crash,
+            "extra-mcp" => Self::ExtraMcp,
+            "ignore-stdin" => Self::IgnoreStdin,
+            "config-error" => Self::ConfigError,
+            _ => return None,
+        })
+    }
+}
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("--version") => {
             println!("codex-cli {FAKE_CODEX_VERSION}");
             ExitCode::SUCCESS
         }
+        Some("grandchild") => grandchild(args.get(1).map(PathBuf::from)),
+        _ if args.last().map(String::as_str) == Some("app-server") => app_server(&args),
         _ => {
-            eprintln!("fake-codex: only `--version` is implemented yet");
+            eprintln!("fake-codex: expected `--version` or `[-c key=value]... app-server`");
             ExitCode::from(2)
         }
+    }
+}
+
+/// A process the `ignore-stdin` scenario leaves behind: writes its pid, then sleeps.
+fn grandchild(pid_file: Option<PathBuf>) -> ExitCode {
+    if let Some(path) = pid_file {
+        let _ = std::fs::write(path, std::process::id().to_string());
+    }
+    std::thread::sleep(Duration::from_secs(600));
+    ExitCode::SUCCESS
+}
+
+fn app_server(args: &[String]) -> ExitCode {
+    let overrides = match parse_overrides(args) {
+        Ok(overrides) => overrides,
+        Err(e) => {
+            eprintln!("Error loading configuration: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let settings: Value = std::fs::read_to_string(home.join(FAKE_CODEX_SCENARIO_FILE_NAME))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let scenario_name = std::env::var(SCENARIO_ENV_VAR)
+        .ok()
+        .or_else(|| settings["scenario"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "success".to_owned());
+    let Some(scenario) = Scenario::parse(&scenario_name) else {
+        eprintln!("fake-codex: unknown scenario `{scenario_name}`");
+        return ExitCode::from(2);
+    };
+    let log = std::env::var_os(LOG_ENV_VAR)
+        .map(PathBuf::from)
+        .or_else(|| settings["log"].as_str().map(PathBuf::from))
+        .unwrap_or_else(|| home.join(FAKE_CODEX_LOG_FILE_NAME));
+    let mut fake = Fake {
+        scenario,
+        home,
+        log,
+        overrides,
+        input: spawn_reader(),
+        turns: 0,
+    };
+    fake.log_start(args);
+    if scenario == Scenario::ConfigError {
+        eprintln!(
+            "Error loading config.toml: invalid type: string \"x\", expected a boolean in `features`"
+        );
+        return ExitCode::from(1);
+    }
+    if scenario == Scenario::IgnoreStdin {
+        fake.spawn_grandchild();
+    }
+    fake.serve()
+}
+
+/// The `-c key=value` overrides, in order. Refuses keys with quotes like Codex, which
+/// splits keys at dots without unquoting them.
+fn parse_overrides(args: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut overrides = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg != "-c" {
+            continue;
+        }
+        let Some(pair) = iter.next() else {
+            return Err("`-c` without a value".to_owned());
+        };
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(format!("`{pair}` is not key=value"));
+        };
+        if key.contains('"') || key.contains('\'') || key.split('.').any(str::is_empty) {
+            return Err(format!("invalid key `{key}`"));
+        }
+        // The value must be TOML, like Codex parses it.
+        format!("v = {value}")
+            .parse::<toml::Table>()
+            .map_err(|e| format!("invalid value for `{key}`: {e}"))?;
+        overrides.push((key.to_owned(), value.to_owned()));
+    }
+    Ok(overrides)
+}
+
+fn spawn_reader() -> Receiver<Option<String>> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(Some(line)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = sender.send(None);
+    });
+    receiver
+}
+
+struct Fake {
+    scenario: Scenario,
+    home: PathBuf,
+    log: PathBuf,
+    overrides: Vec<(String, String)>,
+    input: Receiver<Option<String>>,
+    turns: u32,
+}
+
+impl Fake {
+    fn append_log(&self, entry: &Value) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+        {
+            let _ = writeln!(file, "{entry}");
+        }
+    }
+
+    /// Logs the command line, the working directory and the environment variables the
+    /// overrides name (`env_vars`, `env_http_headers`) plus colonyctl's own.
+    fn log_start(&self, args: &[String]) {
+        let mut names: BTreeSet<String> = ["COLONYCTL_JOB_ID", "COLONYCTL_ATTEMPT", "CODEX_HOME"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for (key, value) in &self.overrides {
+            let names_variables = key.ends_with(".env_vars") || key.ends_with(".env_http_headers");
+            if names_variables && let Ok(table) = format!("v = {value}").parse::<toml::Table>() {
+                match &table["v"] {
+                    toml::Value::Array(items) => {
+                        names.extend(items.iter().filter_map(|v| v.as_str()).map(str::to_owned));
+                    }
+                    toml::Value::Table(headers) => {
+                        names.extend(
+                            headers
+                                .values()
+                                .filter_map(|v| v.as_str())
+                                .map(str::to_owned),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let env: BTreeMap<String, Option<String>> = names
+            .into_iter()
+            .map(|name| {
+                let value = std::env::var(&name).ok();
+                (name, value)
+            })
+            .collect();
+        let cwd = std::env::current_dir().ok();
+        self.append_log(&json!({ "argv": args, "env": env, "cwd": cwd }));
+    }
+
+    fn spawn_grandchild(&self) {
+        if let Ok(me) = std::env::current_exe() {
+            let _ = std::process::Command::new(me)
+                .arg("grandchild")
+                .arg(self.home.join(GRANDCHILD_PID_FILE))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+
+    fn send(&self, message: &Value) {
+        self.send_raw(&message.to_string());
+    }
+
+    fn send_raw(&self, line: &str) {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    fn respond(&self, id: &Value, result: Value) {
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    }
+
+    /// The next message from colonyctl, logged. `None` when stdin closed.
+    fn next(&mut self) -> Option<Value> {
+        loop {
+            let line = self.input.recv().ok().flatten()?;
+            let message = serde_json::from_str::<Value>(&line).unwrap_or(Value::String(line));
+            self.append_log(&json!({ "recv": message }));
+            if !message.is_string() {
+                return Some(message);
+            }
+        }
+    }
+
+    /// stdin closed: exit, unless the scenario ignores it.
+    fn input_closed(&self) -> ExitCode {
+        if self.scenario == Scenario::IgnoreStdin {
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+        ExitCode::SUCCESS
+    }
+
+    fn serve(&mut self) -> ExitCode {
+        while let Some(message) = self.next() {
+            if let Some(code) = self.handle(&message) {
+                return code;
+            }
+        }
+        self.input_closed()
+    }
+
+    /// Handles one message outside a scripted wait. Returns an exit code to stop.
+    fn handle(&mut self, message: &Value) -> Option<ExitCode> {
+        let Some(method) = message["method"].as_str() else {
+            return None; // a response to a request fake-codex no longer waits for
+        };
+        let id = message.get("id").cloned();
+        let Some(id) = id else {
+            return None; // a notification (`initialized`)
+        };
+        let params = &message["params"];
+        match method {
+            "initialize" => self.respond(
+                &id,
+                json!({
+                    "codexHome": self.home,
+                    "platformFamily": std::env::consts::FAMILY,
+                    "platformOs": std::env::consts::OS,
+                    "userAgent": format!("fake-codex/{FAKE_CODEX_VERSION}"),
+                }),
+            ),
+            "skills/extraRoots/set" => self.respond(&id, json!({})),
+            "thread/start" => self.thread_start(&id, params),
+            "mcpServerStatus/list" => self.mcp_status(&id),
+            "turn/start" => return self.turn_start(&id, params),
+            "turn/interrupt" => self.respond(&id, json!({})),
+            "account/read" => self.respond(
+                &id,
+                json!({
+                    "account": { "type": "chatgpt", "email": "user@example.test", "planType": "pro" },
+                    "requiresOpenaiAuth": true
+                }),
+            ),
+            "account/rateLimits/read" => self.respond(
+                &id,
+                json!({
+                    "rateLimits": {
+                        "limitId": "codex",
+                        "planType": "pro",
+                        "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1_798_018_000 },
+                        "secondary": { "usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 1_798_600_000 }
+                    },
+                    "rateLimitsByLimitId": null
+                }),
+            ),
+            _ => self.send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("fake-codex does not implement `{method}`") }
+            })),
+        }
+        None
+    }
+
+    fn thread_start(&self, id: &Value, params: &Value) {
+        let cwd = params["cwd"].as_str().unwrap_or(".").to_owned();
+        let sessions = self
+            .home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("22");
+        let rollout = sessions.join(format!("rollout-2026-12-22T00-00-00-{THREAD_ID}.jsonl"));
+        let _ = std::fs::create_dir_all(&sessions);
+        let _ = std::fs::write(&rollout, "{\"type\":\"session_meta\"}\n");
+        let thread = json!({
+            "id": THREAD_ID,
+            "sessionId": THREAD_ID,
+            "cliVersion": FAKE_CODEX_VERSION,
+            "createdAt": 1_798_000_000,
+            "updatedAt": 1_798_000_000,
+            "cwd": cwd,
+            "ephemeral": false,
+            "modelProvider": "openai",
+            "path": rollout,
+            "preview": "",
+            "source": "appServer",
+            "status": { "type": "idle" },
+            "turns": []
+        });
+        self.notify("thread/started", json!({ "thread": thread }));
+        self.respond(
+            id,
+            json!({
+                "thread": thread,
+                "model": params["model"].as_str().unwrap_or("gpt-fake"),
+                "modelProvider": "openai",
+                "cwd": cwd,
+                "approvalPolicy": params["approvalPolicy"],
+                "approvalsReviewer": "user",
+                "sandbox": { "type": "workspaceWrite" },
+                "reasoningEffort": null
+            }),
+        );
+    }
+
+    /// The MCP servers Codex would start: those of the overrides and of
+    /// `CODEX_HOME/config.toml`, minus those switched off.
+    fn mcp_status(&self, id: &Value) {
+        let mut servers = BTreeSet::new();
+        if let Ok(text) = std::fs::read_to_string(self.home.join("config.toml"))
+            && let Ok(table) = text.parse::<toml::Table>()
+            && let Some(configured) = table.get("mcp_servers").and_then(|v| v.as_table())
+        {
+            servers.extend(configured.keys().cloned());
+        }
+        let mut disabled = BTreeSet::new();
+        for (key, value) in &self.overrides {
+            let parts: Vec<&str> = key.split('.').collect();
+            if parts.len() == 3 && parts[0] == "mcp_servers" {
+                if parts[2] == "enabled" && value == "false" {
+                    disabled.insert(parts[1].to_owned());
+                } else {
+                    servers.insert(parts[1].to_owned());
+                }
+            }
+        }
+        if self.scenario == Scenario::ExtraMcp {
+            servers.insert("github".to_owned());
+        }
+        let data: Vec<Value> = servers
+            .difference(&disabled)
+            .map(|name| {
+                json!({ "name": name, "authStatus": "unsupported", "tools": {}, "resources": [], "resourceTemplates": [] })
+            })
+            .collect();
+        self.respond(id, json!({ "data": data, "nextCursor": null }));
+    }
+
+    fn turn_start(&mut self, id: &Value, params: &Value) -> Option<ExitCode> {
+        self.turns += 1;
+        let turn = format!("turn_{}", self.turns);
+        let cwd = self.cwd();
+        self.respond(
+            id,
+            json!({ "turn": { "id": turn, "items": [], "status": "inProgress" } }),
+        );
+        self.notify(
+            "turn/started",
+            json!({ "threadId": THREAD_ID, "turn": { "id": turn, "items": [], "status": "inProgress" } }),
+        );
+        let item = |method: &str, item: Value| {
+            let at = if method == "item/started" {
+                "startedAtMs"
+            } else {
+                "completedAtMs"
+            };
+            json!({ "threadId": THREAD_ID, "turnId": turn, at: 1_798_000_000_000_i64, "item": item })
+        };
+        let verdict_requested = params.get("outputSchema").is_some_and(|s| !s.is_null());
+        let final_message = |fake: &Fake, verdict: &str, summary: &str| {
+            let text = if verdict_requested {
+                json!({ "verdict": verdict, "summary": summary }).to_string()
+            } else {
+                summary.to_owned()
+            };
+            fake.notify(
+                "item/completed",
+                item("item/completed", json!({ "type": "agentMessage", "id": "msg_1", "text": text, "phase": "final_answer" })),
+            );
+        };
+        match self.scenario {
+            Scenario::Success | Scenario::ExtraMcp | Scenario::IgnoreStdin => {
+                self.notify(
+                    "item/completed",
+                    item("item/completed", json!({ "type": "reasoning", "id": "rs_1", "summary": ["Thinking about the task."], "content": [] })),
+                );
+                let command = json!({ "type": "commandExecution", "id": "call_1", "command": "echo hello", "commandActions": [], "cwd": cwd, "status": "inProgress" });
+                self.notify("item/started", item("item/started", command));
+                self.notify(
+                    "item/commandExecution/outputDelta",
+                    json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "call_1", "delta": "hello\n" }),
+                );
+                self.notify(
+                    "item/completed",
+                    item("item/completed", json!({ "type": "commandExecution", "id": "call_1", "command": "echo hello", "commandActions": [], "cwd": cwd, "status": "completed", "aggregatedOutput": "hello\n", "exitCode": 0, "durationMs": 15 })),
+                );
+                let file = Path::new(&cwd).join("hello.txt");
+                let change = json!({ "type": "fileChange", "id": "fc_1", "status": "inProgress", "changes": [{ "path": file, "kind": { "type": "add" }, "diff": "hello\n" }] });
+                self.notify("item/started", item("item/started", change.clone()));
+                let mut done = change;
+                done["status"] = json!("completed");
+                self.notify("item/completed", item("item/completed", done));
+                self.usage(&turn, 1000, 200, 50, 10);
+                self.notify(
+                    "thread/someFutureNotification",
+                    json!({ "threadId": THREAD_ID, "extra": [1, 2, 3] }),
+                );
+                self.send_raw("this line is not JSON");
+                self.usage(&turn, 2000, 500, 80, 20);
+                final_message(self, "passed", "all good");
+                self.complete(&turn, "completed", None);
+            }
+            Scenario::FailingCommand => {
+                self.notify(
+                    "item/completed",
+                    item("item/completed", json!({ "type": "commandExecution", "id": "call_1", "command": "npm test", "commandActions": [], "cwd": cwd, "status": "failed", "aggregatedOutput": "1 failing\n", "exitCode": 2, "durationMs": 40 })),
+                );
+                final_message(self, "failed", "the tests fail");
+                self.complete(&turn, "completed", None);
+            }
+            Scenario::Approval => {
+                let inside = Path::new(&cwd).join("inside.txt");
+                self.notify(
+                    "item/started",
+                    item("item/started", json!({ "type": "fileChange", "id": "fc_2", "status": "inProgress", "changes": [{ "path": inside, "kind": { "type": "add" }, "diff": "x\n" }] })),
+                );
+                let requests = [
+                    (
+                        "item/commandExecution/requestApproval",
+                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "call_2", "startedAtMs": 1, "command": "curl https://example.test", "cwd": cwd, "reason": "needs network" }),
+                    ),
+                    (
+                        "item/fileChange/requestApproval",
+                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "fc_2", "startedAtMs": 1 }),
+                    ),
+                    (
+                        "item/fileChange/requestApproval",
+                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "fc_3", "startedAtMs": 1, "grantRoot": "/" }),
+                    ),
+                    (
+                        "item/tool/requestUserInput",
+                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "q_1", "questions": [{ "id": "device", "header": "Device", "question": "Which device?" }] }),
+                    ),
+                    ("attestation/generate", json!({})),
+                ];
+                let mut answers = Vec::new();
+                for (n, (method, params)) in requests.into_iter().enumerate() {
+                    let request_id = json!(format!("srv-{n}"));
+                    self.send(&json!({ "jsonrpc": "2.0", "id": request_id, "method": method, "params": params }));
+                    match self.wait_for_response(&request_id) {
+                        Ok(answer) => answers.push(answer),
+                        Err(code) => return Some(code),
+                    }
+                }
+                let summary: Vec<String> = answers
+                    .iter()
+                    .map(|a| {
+                        a["result"]["decision"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| a["result"].to_string())
+                    })
+                    .collect();
+                final_message(self, "blocked", &summary.join(","));
+                self.complete(&turn, "completed", None);
+            }
+            Scenario::UntilInterrupted => {
+                let command = json!({ "type": "commandExecution", "id": "call_1", "command": "sleep 600", "commandActions": [], "cwd": cwd, "status": "inProgress" });
+                self.notify("item/started", item("item/started", command));
+                loop {
+                    let Some(message) = self.next() else {
+                        return Some(self.input_closed());
+                    };
+                    if message["method"] == "turn/interrupt" {
+                        self.notify(
+                            "item/completed",
+                            item("item/completed", json!({ "type": "commandExecution", "id": "call_1", "command": "sleep 600", "commandActions": [], "cwd": cwd, "status": "declined" })),
+                        );
+                        self.complete(&turn, "interrupted", None);
+                        self.respond(&message["id"], json!({}));
+                        break;
+                    }
+                    if let Some(code) = self.handle(&message) {
+                        return Some(code);
+                    }
+                }
+            }
+            Scenario::Crash => {
+                let command = json!({ "type": "commandExecution", "id": "call_1", "command": "make", "commandActions": [], "cwd": cwd, "status": "inProgress" });
+                self.notify("item/started", item("item/started", command));
+                eprintln!("fake-codex: crashing in the middle of a turn");
+                return Some(ExitCode::from(3));
+            }
+            Scenario::ConfigError => {}
+        }
+        None
+    }
+
+    /// Waits for colonyctl's answer to a server request, handling other messages.
+    fn wait_for_response(&mut self, id: &Value) -> Result<Value, ExitCode> {
+        loop {
+            let Some(message) = self.next() else {
+                return Err(self.input_closed());
+            };
+            if message.get("method").is_none() && message.get("id") == Some(id) {
+                return Ok(message);
+            }
+            if let Some(code) = self.handle(&message) {
+                return Err(code);
+            }
+        }
+    }
+
+    fn usage(&self, turn: &str, input: u64, cached: u64, output: u64, reasoning: u64) {
+        let total = json!({
+            "inputTokens": input,
+            "cachedInputTokens": cached,
+            "outputTokens": output,
+            "reasoningOutputTokens": reasoning,
+            "totalTokens": input + output
+        });
+        self.notify(
+            "thread/tokenUsage/updated",
+            json!({ "threadId": THREAD_ID, "turnId": turn, "tokenUsage": { "last": total, "total": total, "modelContextWindow": 272000 } }),
+        );
+    }
+
+    fn complete(&self, turn: &str, status: &str, error: Option<Value>) {
+        self.notify(
+            "turn/completed",
+            json!({ "threadId": THREAD_ID, "turn": { "id": turn, "items": [], "status": status, "error": error } }),
+        );
+    }
+
+    fn cwd(&self) -> String {
+        std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 }

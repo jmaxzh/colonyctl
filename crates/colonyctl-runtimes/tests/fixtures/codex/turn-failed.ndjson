@@ -1,0 +1,9 @@
+# A failing turn: a failed command, a malformed item, a broken line, a deprecation notice, a retried error and a
+# turn that ends because the account ran out of quota (hand-written from the app-server JSON Schema of 0.179.0).
+{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_1","turn":{"id":"turn_1","items":[],"status":"inProgress"}}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_1","turnId":"turn_1","completedAtMs":1,"item":{"type":"commandExecution","id":"call_9","command":"npm test","commandActions":[],"cwd":"/work/app","status":"failed","aggregatedOutput":"1 failing\n","exitCode":1,"durationMs":800,"newField":{"kept":"in the archive"}}}}
+{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_1","turnId":"turn_1","completedAtMs":2,"item":{"type":"commandExecution","id":5,"command":"ls"}}}
+{"jsonrpc":"2.0","method":"item/completed","params":
+{"jsonrpc":"2.0","method":"deprecationNotice","params":{"summary":"Model is deprecated","details":null}}
+{"jsonrpc":"2.0","method":"error","params":{"threadId":"thr_1","turnId":"turn_1","willRetry":true,"error":{"message":"You've hit your usage limit.","codexErrorInfo":"usageLimitExceeded","additionalDetails":null}}}
+{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","items":[],"status":"failed","error":{"message":"You've hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}}}}

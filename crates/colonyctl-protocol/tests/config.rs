@@ -157,6 +157,9 @@ mcp_commands = ["{root}/tools/mobile-mcp"]
 description = "Android test phone"
 probe = ["adb", "get-state"]
 pre_use = ["adb", "shell", "input", "keyevent", "KEYCODE_WAKEUP"]
+
+[runtimes.codex]
+executable = "{root}/tools/codex/codex"
 "#
     );
     let config = NodeConfig::from_toml_str(&text).unwrap_or_else(|e| panic!("{e}"));
@@ -182,10 +185,19 @@ pre_use = ["adb", "shell", "input", "keyevent", "KEYCODE_WAKEUP"]
     assert!(!config.policy.allows_mcp_command("npx"));
     let phone = &config.resources[&ResourceName::new("phone")];
     assert_eq!(phone.probe_timeout_s, 10);
+    assert_eq!(
+        config.runtimes.codex.executable,
+        Some(std::path::PathBuf::from(format!(
+            "{root}/tools/codex/codex"
+        )))
+    );
+    assert!(empty.runtimes.codex.executable.is_none());
 
     assert!(NodeConfig::from_toml_str("[policy]\nallow_runtimes = [\"codex\"]\n").is_err());
     assert!(NodeConfig::from_toml_str("[node]\nmax_parallel = 0\n").is_err());
     assert!(NodeConfig::from_toml_str("[resources.x]\nprobe = []\n").is_err());
     assert!(NodeConfig::from_toml_str("[resources.Phone]\n").is_err());
     assert!(NodeConfig::from_toml_str("[policy]\nworkspace_roots = [\"work\"]\n").is_err());
+    assert!(NodeConfig::from_toml_str("[runtimes.codex]\nexecutable = \"codex\"\n").is_err());
+    assert!(NodeConfig::from_toml_str("[runtimes.codex]\npath = \"/x\"\n").is_err());
 }

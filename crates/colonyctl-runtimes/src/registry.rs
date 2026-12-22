@@ -73,7 +73,8 @@ impl RuntimeRegistry {
 
 /// The runtimes a node offers by default: every runtime its policy
 /// (`[policy] allowed_runtimes` in `node.toml`) allows and this build implements, with
-/// default options (Codex detected as the user runs it). Allowed runtimes this build does
+/// default options: Codex detected as the user runs it, or the executable set in
+/// `[runtimes.codex] executable`. Allowed runtimes this build does
 /// not implement yet (Claude Code until M1b, ACP agents until M3) are left out, so the node
 /// does not report them.
 ///
@@ -84,7 +85,11 @@ pub fn default_registry(config: &NodeConfig) -> RuntimeRegistry {
     for runtime in &config.policy.allowed_runtimes {
         match runtime {
             RuntimeId::Codex => {
-                registry.register(Arc::new(CodexRuntime::new(CodexOptions::new())));
+                let mut options = CodexOptions::new();
+                if let Some(executable) = &config.runtimes.codex.executable {
+                    options = options.with_executable(executable);
+                }
+                registry.register(Arc::new(CodexRuntime::new(options)));
             }
             RuntimeId::ClaudeCode | RuntimeId::Acp(_) => {}
         }
@@ -103,5 +108,25 @@ mod tests {
         config.policy.allowed_runtimes = vec![RuntimeId::Codex, RuntimeId::ClaudeCode];
         let registry = default_registry(&config);
         assert_eq!(registry.ids().collect::<Vec<_>>(), vec![&RuntimeId::Codex]);
+    }
+
+    #[tokio::test]
+    async fn the_configured_codex_executable_is_used() {
+        let mut config = NodeConfig::default();
+        config.policy.allowed_runtimes = vec![RuntimeId::Codex];
+        let missing = std::env::temp_dir()
+            .join("colonyctl-missing")
+            .join("codex.exe");
+        config.runtimes.codex.executable = Some(missing.clone());
+        let codex = default_registry(&config)
+            .require(&RuntimeId::Codex)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let info = codex.detect().await;
+        assert!(!info.installed);
+        assert!(
+            info.warnings.iter().any(|w| w.contains("codex.exe")),
+            "{:?}",
+            info.warnings
+        );
     }
 }

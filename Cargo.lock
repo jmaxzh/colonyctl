@@ -166,6 +166,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -177,8 +178,10 @@ dependencies = [
  "colonyctl-platform",
  "colonyctl-protocol",
  "colonyctl-runtimes",
+ "serde_json",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

@@ -57,6 +57,8 @@ let node: NodeHandle = Node::start(NodeOptions::new(node_dir, hub.node_url(), to
 node.shutdown().await?;
 ```
 
+- `default_registry` runs the Codex the node finds (the newest installation; on Windows inside the Codex app
+  package), or the executable set in `node.toml` (`[runtimes.codex] executable`).
 - The options decide; the configuration keys that say the same (`[hub] data_dir`, `api_port`, `node_port`;
   `[node] data_dir`, `hub_url`, `token_file`) are read by the binary only, which turns them into options.
 - `Hub::start` returns once the hub serves requests. `Node::start` returns once the node's local state is ready and
@@ -152,10 +154,19 @@ cluster gives the hub and node handles, the API token, and the paths; `shutdown`
 directory.
 
 `fake-codex` is a binary of the test kit that stands in for the `codex` executable: the node's Codex runtime runs it
-through `CodexOptions::with_executable`. It answers `--version` and will speak the `app-server` JSON-RPC protocol as
-far as the runtime uses it. It reads its scenario from `fake-codex.json` in its `CODEX_HOME`; every cluster has its
-own, so tests running in parallel never share a scenario through environment variables. Cargo exposes the binary's
-path only to the test kit's own integration tests, through the `fake_codex!()` macro.
+through `CodexOptions::with_executable`. It answers `--version` and speaks the `app-server` JSON-RPC protocol as far
+as the runtime uses it. It reads its scenario from `fake-codex.json` in its `CODEX_HOME`
+(`colonyctl_testkit::write_fake_codex_scenario`); every cluster has its own, so tests running in parallel never share
+a scenario through environment variables (`FAKE_CODEX_SCENARIO` overrides the file for manual runs). Scenarios:
+`success` (thinking, a command, a file change, usage, a JSON final message), `failing-command`, `approval` (server
+requests the runtime must answer), `until-interrupted`, `crash` (exits mid-turn), `extra-mcp` (an MCP server that is
+not the job's is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind),
+`config-error` (exits at once). Like Codex it refuses quoted `-c` keys and reports as active the MCP servers of its
+`-c` overrides and of `CODEX_HOME/config.toml` that are not switched off. It logs its command line, colonyctl's
+environment variables and every message it receives to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so
+tests can check what colonyctl sent. Cargo exposes the binary's path only to the test kit's own integration tests,
+through the `fake_codex!()` macro. `tests/codex_runtime.rs` drives the Codex runtime against it without a hub or
+node.
 
 ## 6. Checks
 

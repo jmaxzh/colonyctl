@@ -24,6 +24,9 @@ use crate::ids::{Label, ResourceName};
 /// [resources.phone]
 /// description = "Android test phone"
 /// probe = ["adb", "get-state"]
+///
+/// [runtimes.codex]
+/// executable = "C:/tools/codex/codex.exe"
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +40,27 @@ pub struct NodeConfig {
     /// Exclusive resources by name.
     #[serde(default)]
     pub resources: BTreeMap<ResourceName, ResourceDef>,
+    /// Settings of individual runtimes.
+    #[serde(default)]
+    pub runtimes: RuntimeSettings,
+}
+
+/// `[runtimes]`: settings of individual runtimes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeSettings {
+    /// `[runtimes.codex]`.
+    pub codex: CodexSettings,
+}
+
+/// `[runtimes.codex]`: how the node finds Codex.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexSettings {
+    /// The Codex executable to run (an absolute path). Unset (the default), the node runs
+    /// the newest Codex it finds where the user's Codex is installed (on Windows inside
+    /// the Codex app package, on macOS bundled with the app, otherwise on `PATH`).
+    pub executable: Option<PathBuf>,
 }
 
 /// `[node]`.
@@ -188,6 +212,18 @@ impl NodeConfig {
             return Err(ConfigError::Invalid(format!(
                 "`policy.workspace_roots` entries must be absolute paths: `{}`",
                 root.display()
+            )));
+        }
+        if let Some(executable) = self
+            .runtimes
+            .codex
+            .executable
+            .as_ref()
+            .filter(|path| !path.is_absolute())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "`runtimes.codex.executable` must be an absolute path: `{}`",
+                executable.display()
             )));
         }
         if self.node.max_parallel == 0 {

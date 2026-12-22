@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "NodeConfig",
-  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n```",
+  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n```",
   "type": "object",
   "properties": {
     "node": {
@@ -39,10 +39,34 @@
           "$ref": "#/$defs/ResourceDef"
         }
       }
+    },
+    "runtimes": {
+      "description": "Settings of individual runtimes.",
+      "$ref": "#/$defs/RuntimeSettings",
+      "default": {
+        "codex": {
+          "executable": null
+        }
+      }
     }
   },
   "additionalProperties": false,
   "$defs": {
+    "CodexSettings": {
+      "description": "`[runtimes.codex]`: how the node finds Codex.",
+      "type": "object",
+      "properties": {
+        "executable": {
+          "description": "The Codex executable to run (an absolute path). Unset (the default), the node runs\nthe newest Codex it finds where the user's Codex is installed (on Windows inside\nthe Codex app package, on macOS bundled with the app, otherwise on `PATH`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "Label": {
       "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
       "type": "string",
@@ -222,6 +246,20 @@
       "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
       "type": "string",
       "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "RuntimeSettings": {
+      "description": "`[runtimes]`: settings of individual runtimes.",
+      "type": "object",
+      "properties": {
+        "codex": {
+          "description": "`[runtimes.codex]`.",
+          "$ref": "#/$defs/CodexSettings",
+          "default": {
+            "executable": null
+          }
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

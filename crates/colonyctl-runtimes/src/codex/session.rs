@@ -1,0 +1,708 @@
+//! A running `codex app-server`: starting it, the session, and short-lived app-server
+//! calls for `detect` and `quota`.
+//!
+//! A background task (the pump) reads what Codex sends: notifications become steps and
+//! events ([`super::parse`]), server requests are answered at once from the
+//! [`crate::ApprovalPolicy`], and when Codex's output ends without the node disposing
+//! the session, it reports [`SessionEvent::Exited`].
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use colonyctl_platform::ProcessTree;
+use colonyctl_protocol::ids::SessionId;
+use colonyctl_protocol::node::{ExitInfo, NoticeLevel, ProcessEnd};
+use colonyctl_protocol::steps::{StepPayload, lifecycle};
+use serde_json::{Value, json};
+use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
+
+use super::args::SessionPlan;
+use super::discover::version_warning;
+use super::parse::{self, PARSER_VERSION, Parsed, Parser};
+use super::rpc::{Incoming, METHOD_NOT_FOUND, RpcClient};
+use crate::RuntimeError;
+use crate::approval::{AgentRequest, Decision};
+use crate::io::{SessionEvent, SessionExit, SessionIo, StepDraft, exit_info, process_identity};
+use crate::plan::LaunchPlan;
+use crate::runtime::{AgentSession, SessionRef};
+use colonyctl_protocol::Timestamp;
+use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::steps::RawSpan;
+
+/// How long each request while starting may take (`thread/start` waits for MCP servers).
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long `turn/start` and `turn/interrupt` may take to be accepted.
+const TURN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long short-lived app-server calls may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long ending a process tree may take before it is reported as still running.
+const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the exit status after Codex's output ended.
+const EXIT_STATUS_WAIT: Duration = Duration::from_secs(2);
+/// How long `dispose` lets the pump finish the messages Codex sent before it exited.
+const PUMP_DRAIN: Duration = Duration::from_secs(2);
+/// How often a process is polled while waiting for it.
+const POLL: Duration = Duration::from_millis(25);
+/// The most pages of `mcpServerStatus/list` read.
+const MAX_STATUS_PAGES: usize = 50;
+
+type SharedTree = Arc<tokio::sync::Mutex<Option<ProcessTree>>>;
+
+/// What the session and its pump share.
+#[derive(Debug, Default)]
+struct State {
+    /// The turn in progress, for `interrupt`.
+    current_turn: Option<String>,
+    /// Turns that ended, so a late `turn/start` answer does not revive one.
+    finished: HashSet<String>,
+    /// Whether an interrupt was sent.
+    interrupted: bool,
+    /// Whether the node is disposing the session (then an exit is expected).
+    disposing: bool,
+}
+
+fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A Codex session ([`AgentSession`]).
+pub(crate) struct CodexSession {
+    client: Arc<RpcClient>,
+    tree: SharedTree,
+    state: Arc<Mutex<State>>,
+    pump: Option<JoinHandle<()>>,
+    plan: SessionPlan,
+    session: SessionRef,
+    io: SessionIo,
+    thread_id: String,
+    turns: u32,
+}
+
+impl std::fmt::Debug for CodexSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexSession")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CodexSession {
+    fn drop(&mut self) {
+        // The pump holds the process tree; without it the tree is dropped and ended.
+        if let Some(pump) = self.pump.take() {
+            pump.abort();
+        }
+    }
+}
+
+/// What `thread/start` reported.
+struct Established {
+    thread_id: String,
+    transcript: Option<PathBuf>,
+    version: Option<String>,
+    model: Option<String>,
+}
+
+/// Spawns Codex from a resolved plan and establishes the session.
+pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSession, RuntimeError> {
+    let settings = SessionPlan::from_plan(&plan)?;
+    let mut tree = ProcessTree::spawn(plan.command()?)?;
+    let identity = tree.identity();
+    let (stdin, stdout, stderr) = match (tree.take_stdin(), tree.take_stdout(), tree.take_stderr())
+    {
+        (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+        _ => {
+            return Err(RuntimeError::Protocol(
+                "Codex was started without pipes".to_owned(),
+            ));
+        }
+    };
+    let (client, incoming) = RpcClient::start(stdout, stdin, Some(io.archive.clone()));
+    let stderr_reader = client.read_stderr(stderr);
+    let tree: SharedTree = Arc::new(tokio::sync::Mutex::new(Some(tree)));
+
+    let established = async {
+        io.events
+            .emit(SessionEvent::Spawned {
+                process: process_identity(identity),
+            })
+            .await?;
+        let established = establish(&client, &settings).await?;
+        io.events
+            .emit(SessionEvent::SessionStarted {
+                session_id: SessionId::new(&established.thread_id),
+                runtime_version: established.version.clone(),
+                transcript: established.transcript.clone(),
+            })
+            .await?;
+        if let Some(warning) = established.version.as_deref().and_then(version_warning) {
+            io.events
+                .notice(NoticeLevel::Warning, "unknown_cli_version", warning)
+                .await?;
+        }
+        check_isolation(&client, &settings.mcp_servers).await?;
+        Ok::<_, RuntimeError>(established)
+    }
+    .await;
+    let established = match established {
+        Ok(established) => established,
+        Err(e) => {
+            client.close_stdin().await;
+            if let Some(mut tree) = tree.lock().await.take() {
+                let _ = tree.kill_tree(KILL_TIMEOUT).await;
+            }
+            let _ = tokio::time::timeout(EXIT_STATUS_WAIT, stderr_reader).await;
+            return Err(explain(e, &client, &io));
+        }
+    };
+
+    let session_id = SessionId::new(&established.thread_id);
+    let state = Arc::new(Mutex::new(State::default()));
+    let pump = Pump {
+        client: Arc::clone(&client),
+        io: io.clone(),
+        state: Arc::clone(&state),
+        tree: Arc::clone(&tree),
+        parser: Parser::new(
+            session_id.clone(),
+            settings.cwd.clone(),
+            established.model.clone().or_else(|| settings.model.clone()),
+            settings.output_schema.is_some(),
+        ),
+    };
+    let pump = tokio::spawn(pump.run(incoming));
+    Ok(CodexSession {
+        session: SessionRef {
+            runtime: RuntimeId::Codex,
+            job: settings.job,
+            attempt: settings.attempt,
+            lease_epoch: settings.lease_epoch,
+            session_id,
+            job_dir: settings.job_dir.clone(),
+            working_dir: settings.cwd.clone(),
+            transcript: established.transcript,
+            runtime_version: established.version,
+        },
+        client,
+        tree,
+        state,
+        pump: Some(pump),
+        plan: settings,
+        io,
+        thread_id: established.thread_id,
+        turns: 0,
+    })
+}
+
+/// A start error with what Codex wrote to stderr when it exited.
+fn explain(error: RuntimeError, client: &RpcClient, io: &SessionIo) -> RuntimeError {
+    match error {
+        RuntimeError::SessionEnded => {
+            let tail = client.stderr_tail();
+            let tail = io.redactor.redact_str(&tail);
+            if tail.is_empty() {
+                RuntimeError::Agent("Codex exited while the session was being started".to_owned())
+            } else {
+                RuntimeError::Agent(format!(
+                    "Codex exited while the session was being started: {tail}"
+                ))
+            }
+        }
+        other => other,
+    }
+}
+
+async fn initialize(client: &RpcClient, timeout: Duration) -> Result<(), RuntimeError> {
+    client
+        .request(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "colonyctl",
+                    "title": "colonyctl",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }),
+            timeout,
+        )
+        .await?;
+    client.notify("initialized", None).await
+}
+
+async fn establish(
+    client: &RpcClient,
+    settings: &SessionPlan,
+) -> Result<Established, RuntimeError> {
+    initialize(client, START_TIMEOUT).await?;
+    client
+        .request(
+            "skills/extraRoots/set",
+            json!({ "extraRoots": settings.skill_roots }),
+            START_TIMEOUT,
+        )
+        .await?;
+    let started = client
+        .request(
+            "thread/start",
+            settings.thread_start_params(),
+            START_TIMEOUT,
+        )
+        .await?;
+    let thread = &started["thread"];
+    let thread_id = thread["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| RuntimeError::Protocol("`thread/start` returned no thread id".to_owned()))?;
+    let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    Ok(Established {
+        thread_id: thread_id.to_owned(),
+        transcript: text(&thread["path"]).map(PathBuf::from),
+        version: text(&thread["cliVersion"]),
+        model: text(&started["model"]),
+    })
+}
+
+/// Refuses the job when an MCP server other than the job's own is active.
+async fn check_isolation(client: &RpcClient, expected: &[String]) -> Result<(), RuntimeError> {
+    let mut active = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_STATUS_PAGES {
+        let params = match &cursor {
+            Some(cursor) => json!({ "cursor": cursor }),
+            None => json!({}),
+        };
+        let page = client
+            .request("mcpServerStatus/list", params, START_TIMEOUT)
+            .await?;
+        let data = page["data"].as_array().ok_or_else(|| {
+            RuntimeError::Protocol("`mcpServerStatus/list` returned no `data`".to_owned())
+        })?;
+        active.extend(
+            data.iter()
+                .filter_map(|server| server["name"].as_str())
+                .map(str::to_owned),
+        );
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut extra: Vec<String> = active
+        .into_iter()
+        .filter(|name| !expected.contains(name))
+        .collect();
+    extra.sort();
+    extra.dedup();
+    if extra.is_empty() {
+        Ok(())
+    } else {
+        Err(RuntimeError::IsolationFailed { active: extra })
+    }
+}
+
+#[async_trait]
+impl AgentSession for CodexSession {
+    fn session_id(&self) -> &SessionId {
+        &self.session.session_id
+    }
+
+    fn session_ref(&self) -> SessionRef {
+        self.session.clone()
+    }
+
+    async fn send(&mut self, prompt: &str) -> Result<(), RuntimeError> {
+        if self.client.is_closed() {
+            return Err(RuntimeError::SessionEnded);
+        }
+        if lock(&self.state).current_turn.is_some() {
+            return Err(RuntimeError::Protocol(
+                "a turn is still running; wait for it to end".to_owned(),
+            ));
+        }
+        let params = self
+            .plan
+            .turn_start_params(&self.thread_id, prompt, self.turns == 0);
+        let result = self
+            .client
+            .request("turn/start", params, TURN_TIMEOUT)
+            .await?;
+        self.turns += 1;
+        if let Some(id) = result["turn"]["id"].as_str() {
+            let mut state = lock(&self.state);
+            if state.current_turn.is_none() && !state.finished.contains(id) {
+                state.current_turn = Some(id.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    async fn interrupt(&mut self) -> Result<(), RuntimeError> {
+        let turn = {
+            let mut state = lock(&self.state);
+            if state.current_turn.is_some() {
+                state.interrupted = true;
+            }
+            state.current_turn.clone()
+        };
+        let Some(turn) = turn else {
+            return self
+                .io
+                .events
+                .notice(
+                    NoticeLevel::Info,
+                    "nothing_to_interrupt",
+                    "no turn is running",
+                )
+                .await;
+        };
+        self.io
+            .events
+            .emit(SessionEvent::Step(StepDraft {
+                node_time: Timestamp::now(),
+                source: None,
+                parser_version: PARSER_VERSION.to_owned(),
+                turn_id: Some(colonyctl_protocol::ids::TurnId::new(&turn)),
+                payload: StepPayload::Lifecycle {
+                    event: lifecycle::INTERRUPT_SENT.to_owned(),
+                    text: None,
+                },
+            }))
+            .await?;
+        self.client
+            .request(
+                "turn/interrupt",
+                json!({ "threadId": self.thread_id, "turnId": turn }),
+                TURN_TIMEOUT,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn on_request(&mut self, request: AgentRequest) -> Result<Decision, RuntimeError> {
+        Ok(self.io.approvals.decide(&request))
+    }
+
+    async fn dispose(mut self: Box<Self>, grace: Duration) -> Result<SessionExit, RuntimeError> {
+        let interrupted = {
+            let mut state = lock(&self.state);
+            state.disposing = true;
+            state.interrupted
+        };
+        // Codex exits when its input ends, after it flushed its last telemetry batch.
+        self.client.close_stdin().await;
+        let tree = self.tree.lock().await.take();
+        let exit = match tree {
+            None => ExitInfo {
+                code: None,
+                signal: None,
+                end: ProcessEnd::Exited,
+            },
+            Some(mut tree) => {
+                let deadline = tokio::time::Instant::now() + grace;
+                let graceful = loop {
+                    if let Some(status) = tree.try_wait()? {
+                        break Some(status);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    tokio::time::sleep(POLL).await;
+                };
+                match graceful {
+                    Some(status) => {
+                        // Ends what the root left behind (Unix: the rest of its group).
+                        tree.kill_tree(KILL_TIMEOUT).await?;
+                        let end = if interrupted {
+                            ProcessEnd::Interrupted
+                        } else {
+                            ProcessEnd::Exited
+                        };
+                        exit_info(status, end)
+                    }
+                    None => {
+                        let _ = self
+                            .io
+                            .events
+                            .emit(SessionEvent::Step(StepDraft {
+                                node_time: Timestamp::now(),
+                                source: None,
+                                parser_version: PARSER_VERSION.to_owned(),
+                                turn_id: None,
+                                payload: StepPayload::Lifecycle {
+                                    event: lifecycle::PROCESS_TREE_KILLED.to_owned(),
+                                    text: Some(format!(
+                                        "Codex did not exit within {} ms of its input closing",
+                                        grace.as_millis()
+                                    )),
+                                },
+                            }))
+                            .await;
+                        let status = tree.kill_tree(KILL_TIMEOUT).await?;
+                        exit_info(status, ProcessEnd::Killed)
+                    }
+                }
+            }
+        };
+        if let Some(mut pump) = self.pump.take()
+            && tokio::time::timeout(PUMP_DRAIN, &mut pump).await.is_err()
+        {
+            pump.abort();
+        }
+        self.io.archive.sync()?;
+        Ok(SessionExit { exit })
+    }
+}
+
+/// Reads what Codex sends while the session runs.
+struct Pump {
+    client: Arc<RpcClient>,
+    io: SessionIo,
+    state: Arc<Mutex<State>>,
+    tree: SharedTree,
+    parser: Parser,
+}
+
+impl Pump {
+    async fn run(mut self, mut incoming: UnboundedReceiver<Incoming>) {
+        while let Some(message) = incoming.recv().await {
+            if let Err(RuntimeError::NodeGone) = self.handle(message).await {
+                return;
+            }
+        }
+        if !lock(&self.state).disposing {
+            let _ = self.report_exit().await;
+        }
+    }
+
+    async fn handle(&mut self, message: Incoming) -> Result<(), RuntimeError> {
+        match message {
+            Incoming::Notification {
+                method,
+                params,
+                span,
+                at,
+            } => {
+                for parsed in self.parser.notification(&method, &params) {
+                    self.output(parsed, span, at).await?;
+                }
+                Ok(())
+            }
+            Incoming::Request {
+                id,
+                method,
+                params,
+                span,
+                at,
+            } => self.answer(id, &method, &params, span, at).await,
+            Incoming::Unparsable { error, span, at } => {
+                self.step(span, at, None, parse::unparsable_line(&error))
+                    .await
+            }
+        }
+    }
+
+    async fn output(
+        &mut self,
+        parsed: Parsed,
+        span: Option<RawSpan>,
+        at: Timestamp,
+    ) -> Result<(), RuntimeError> {
+        match parsed {
+            Parsed::Step { turn_id, payload } => {
+                self.io
+                    .events
+                    .emit(SessionEvent::Step(StepDraft {
+                        node_time: at,
+                        source: span,
+                        parser_version: PARSER_VERSION.to_owned(),
+                        turn_id,
+                        payload,
+                    }))
+                    .await
+            }
+            Parsed::Event(event) => self.io.events.emit(event).await,
+            Parsed::TurnStarted(id) => {
+                let mut state = lock(&self.state);
+                if !state.finished.contains(&id) {
+                    state.current_turn = Some(id);
+                }
+                Ok(())
+            }
+            Parsed::TurnCompleted(id) => {
+                let mut state = lock(&self.state);
+                if state.current_turn.as_deref() == Some(id.as_str()) {
+                    state.current_turn = None;
+                }
+                state.finished.insert(id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Answers a server request from the approval policy, at once, and records the
+    /// answer as a step.
+    async fn answer(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: &Value,
+        span: Option<RawSpan>,
+        at: Timestamp,
+    ) -> Result<(), RuntimeError> {
+        let (request, reply) = parse::server_request(method, params, &self.parser);
+        let decision = self.io.approvals.decide(&request);
+        let sent = match reply.result(&decision) {
+            Some(result) => self.client.respond(&id, result).await,
+            None => {
+                self.client
+                    .respond_error(
+                        &id,
+                        METHOD_NOT_FOUND,
+                        "colonyctl does not handle this request",
+                    )
+                    .await
+            }
+        };
+        // Codex may have exited meanwhile; the exit is reported when its output ends.
+        if let Err(e) = sent
+            && !matches!(e, RuntimeError::SessionEnded)
+        {
+            return Err(e);
+        }
+        let event = if decision.is_allowed() {
+            lifecycle::APPROVAL_GRANTED
+        } else {
+            lifecycle::APPROVAL_DENIED
+        };
+        let turn_id = params["turnId"]
+            .as_str()
+            .map(colonyctl_protocol::ids::TurnId::new);
+        self.step(
+            span,
+            at,
+            turn_id,
+            StepPayload::Lifecycle {
+                event: event.to_owned(),
+                text: Some(parse::describe(&request, &decision)),
+            },
+        )
+        .await
+    }
+
+    async fn step(
+        &self,
+        source: Option<RawSpan>,
+        at: Timestamp,
+        turn_id: Option<colonyctl_protocol::ids::TurnId>,
+        payload: StepPayload,
+    ) -> Result<(), RuntimeError> {
+        self.io
+            .events
+            .emit(SessionEvent::Step(StepDraft {
+                node_time: at,
+                source,
+                parser_version: PARSER_VERSION.to_owned(),
+                turn_id,
+                payload,
+            }))
+            .await
+    }
+
+    /// Codex's output ended while the node was not disposing the session: it exited on
+    /// its own (a crash, or a configuration error).
+    async fn report_exit(&self) -> Result<(), RuntimeError> {
+        let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
+        let status = loop {
+            let polled = match self.tree.lock().await.as_mut() {
+                Some(tree) => tree.try_wait().ok().flatten(),
+                None => break None,
+            };
+            if polled.is_some() || tokio::time::Instant::now() >= deadline {
+                break polled;
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        let exit = match status {
+            Some(status) => exit_info(status, ProcessEnd::Exited),
+            None => ExitInfo {
+                code: None,
+                signal: None,
+                end: ProcessEnd::Exited,
+            },
+        };
+        let during_turn = lock(&self.state).current_turn.clone();
+        let mut text = match exit.code {
+            Some(code) => format!("Codex exited with code {code}"),
+            None => "Codex closed its output".to_owned(),
+        };
+        if during_turn.is_some() {
+            text.push_str(" during a turn");
+        }
+        let stderr = self.client.stderr_tail();
+        if !stderr.is_empty() {
+            text.push_str(": ");
+            text.push_str(&self.io.redactor.redact_str(&stderr));
+        }
+        self.step(
+            None,
+            Timestamp::now(),
+            during_turn.map(colonyctl_protocol::ids::TurnId::new),
+            StepPayload::Lifecycle {
+                event: lifecycle::PROCESS_EXITED.to_owned(),
+                text: Some(text),
+            },
+        )
+        .await?;
+        self.io.events.emit(SessionEvent::Exited { exit }).await
+    }
+}
+
+/// Starts a short-lived `codex app-server` (no job, no archive), initializes it, makes
+/// one request and ends it. Used by `detect` (`account/read`) and `quota`
+/// (`account/rateLimits/read`). Nothing of the answer is logged.
+pub(crate) async fn app_server_call(
+    program: &Path,
+    codex_home: Option<&Path>,
+    args: Vec<String>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, RuntimeError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(home) = codex_home {
+        command.env(super::CODEX_HOME_ENV_VAR, home);
+    }
+    let mut tree = ProcessTree::spawn(command)?;
+    let (Some(stdin), Some(stdout)) = (tree.take_stdin(), tree.take_stdout()) else {
+        return Err(RuntimeError::Protocol(
+            "Codex was started without pipes".to_owned(),
+        ));
+    };
+    let (client, _incoming) = RpcClient::start(stdout, stdin, None);
+    let result = async {
+        initialize(&client, PROBE_TIMEOUT).await?;
+        client.request(method, params, PROBE_TIMEOUT).await
+    }
+    .await;
+    client.close_stdin().await;
+    let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if matches!(tree.try_wait(), Ok(Some(_)) | Err(_)) {
+            break;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    let _ = tree.kill_tree(KILL_TIMEOUT).await;
+    result
+}
