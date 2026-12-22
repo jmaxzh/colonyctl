@@ -1,10 +1,11 @@
 [package]
 name = "colonyctl"
-description = "A headless scheduler for fleets of coding agents across your machines."
+description = "One binary for a fleet of coding agents: the CLI, the MCP server, and the hub and node programs as subcommands."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [[bin]]
@@ -12,7 +13,8 @@ name = "colonyctl"
 path = "src/main.rs"
 
 [dependencies]
-colonyctl-core = { path = "../colonyctl-core" }
-colonyctl-hub = { path = "../colonyctl-hub" }
-colonyctl-node = { path = "../colonyctl-node" }
-colonyctl-mcp = { path = "../colonyctl-mcp" }
+colonyctl-protocol.workspace = true
+colonyctl-platform.workspace = true
+colonyctl-runtimes.workspace = true
+colonyctl-node.workspace = true
+colonyctl-hub.workspace = true

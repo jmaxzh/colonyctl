@@ -1,11 +1,11 @@
 [package]
 name = "colonyctl-platform"
-description = "Platform differences: autostart in the user's login session (Windows Task Scheduler, macOS LaunchAgent, systemd user units), process-tree control, paths."
+description = "Platform differences for colonyctl: autostart, process trees, paths and the credential store. Depends on nothing else in the workspace."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-colonyctl-core = { path = "../colonyctl-core" }

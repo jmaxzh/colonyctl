@@ -1,4 +1,5 @@
-//! The hub: scheduling and resource leases, storage (raw archive + SQLite), HTTP API, live updates for the board, Parquet export.
+//! The colonyctl hub: scheduling, leases, SQLite storage (state, events and inbound
+//! progress committed in one transaction), the HTTP API and board on 127.0.0.1:7600,
+//! the node protocol endpoint on 7601, and SSH tunnel upkeep.
 //!
-//! Status: placeholder created in M0; implementation starts in M1.
-//! See `docs/architecture.md` for where this crate sits.
+//! Status: M1a in progress. See docs/architecture.md §3, §5–§7 and §12.

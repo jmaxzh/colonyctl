@@ -1,7 +1,7 @@
-//! The `colonyctl` command: one binary that runs the hub, the node program,
-//! the CLI and the MCP server as subcommands.
+//! The `colonyctl` command: one binary that holds the CLI, the MCP server (stdio)
+//! and the hub and node programs as subcommands.
 //!
-//! Status: placeholder created in M0; subcommands arrive in M1.
+//! Status: M1a in progress. See docs/architecture.md.
 
 fn main() {
     let version = env!("CARGO_PKG_VERSION");

@@ -6,41 +6,18 @@ version = 4
 name = "colonyctl"
 version = "0.0.0"
 dependencies = [
- "colonyctl-core",
  "colonyctl-hub",
- "colonyctl-mcp",
  "colonyctl-node",
-]
-
-[[package]]
-name = "colonyctl-core"
-version = "0.0.0"
-dependencies = [
+ "colonyctl-platform",
  "colonyctl-protocol",
-]
-
-[[package]]
-name = "colonyctl-delivery"
-version = "0.0.0"
-dependencies = [
- "colonyctl-core",
- "colonyctl-protocol",
+ "colonyctl-runtimes",
 ]
 
 [[package]]
 name = "colonyctl-hub"
 version = "0.0.0"
 dependencies = [
- "colonyctl-core",
- "colonyctl-delivery",
- "colonyctl-protocol",
-]
-
-[[package]]
-name = "colonyctl-mcp"
-version = "0.0.0"
-dependencies = [
- "colonyctl-core",
+ "colonyctl-platform",
  "colonyctl-protocol",
 ]
 
@@ -48,8 +25,6 @@ dependencies = [
 name = "colonyctl-node"
 version = "0.0.0"
 dependencies = [
- "colonyctl-core",
- "colonyctl-delivery",
  "colonyctl-platform",
  "colonyctl-protocol",
  "colonyctl-runtimes",
@@ -58,9 +33,6 @@ dependencies = [
 [[package]]
 name = "colonyctl-platform"
 version = "0.0.0"
-dependencies = [
- "colonyctl-core",
-]
 
 [[package]]
 name = "colonyctl-protocol"
@@ -70,6 +42,6 @@ version = "0.0.0"
 name = "colonyctl-runtimes"
 version = "0.0.0"
 dependencies = [
- "colonyctl-core",
  "colonyctl-platform",
+ "colonyctl-protocol",
 ]

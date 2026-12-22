@@ -357,9 +357,6 @@ colonyctl            CLI, MCP server, wiring
 ├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
 └─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
 ```
-
-The current skeleton still has the nine crates of the first draft; it is reorganised at the start of M1a.
-
 ## 14. Testing
 
 - Unit tests (`cargo nextest`).

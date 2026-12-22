@@ -1,4 +1,6 @@
-//! Runtime adapters that launch and drive coding agents: Codex (app-server), Claude Code (the user's own claude CLI, stream-json) and any ACP agent. Forked from vibe-kanban's executors crate (Apache-2.0) in M1.
+//! Runtimes that drive coding agents: Codex through `codex app-server`, Claude Code
+//! through the user's own `claude` CLI in stream-json mode (M1b), and ACP agents (M3).
+//! Every runtime archives the agent's raw output byte for byte and parses it leniently
+//! into steps.
 //!
-//! Status: placeholder created in M0; implementation starts in M1.
-//! See `docs/architecture.md` for where this crate sits.
+//! Status: M1a in progress. See docs/architecture.md §8 and ADRs 0012 and 0018.

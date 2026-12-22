@@ -1,13 +1,13 @@
 [package]
 name = "colonyctl-hub"
-description = "The hub: scheduling and resource leases, storage (raw archive + SQLite), HTTP API, live updates for the board, Parquet export."
+description = "The colonyctl hub: scheduling, leases, SQLite storage, HTTP API, board, node protocol endpoint and SSH tunnels."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-colonyctl-protocol = { path = "../colonyctl-protocol" }
-colonyctl-core = { path = "../colonyctl-core" }
-colonyctl-delivery = { path = "../colonyctl-delivery" }
+colonyctl-protocol.workspace = true
+colonyctl-platform.workspace = true
