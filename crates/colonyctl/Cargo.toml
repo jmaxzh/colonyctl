@@ -18,3 +18,21 @@ colonyctl-platform.workspace = true
 colonyctl-runtimes.workspace = true
 colonyctl-node.workspace = true
 colonyctl-hub.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+# Plain HTTP to 127.0.0.1 only: no TLS, no system proxy.
+reqwest = { workspace = true, features = ["json"] }
+rmcp = { workspace = true, default-features = false, features = ["server", "transport-io"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+rmcp = { workspace = true, default-features = false, features = ["server", "client", "transport-io", "transport-child-process"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
