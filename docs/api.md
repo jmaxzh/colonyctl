@@ -188,7 +188,7 @@ with `before`).
 ## 6. Dispatcher identity and tasks
 
 A job belongs to a task. Unless `task` is given, the task is the dispatching session, `<kind>:<sessionId>`; when the
-session is unknown, the hub creates a new task for the job.
+session is unknown, the hub creates a new task for the job (`<kind>:job-<job id>`).
 
 | Dispatch path | `kind` | `sessionId` | `turnId` |
 |---|---|---|---|
