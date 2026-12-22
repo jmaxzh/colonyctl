@@ -102,7 +102,7 @@ How a definition is applied per job (items marked *spike* are verified before im
 | Skills | `skills/extraRoots/set` plus a `skill` input item | packaged as a plugin dir, `--plugin-dir` (skills are namespaced `<plugin>:<skill>`) | placed where the agent looks in the working dir |
 | Session id | from `thread/start` | chosen up front with `--session-id` | `sessionId` |
 | Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
-| Permissions | `approvalPolicy`, `sandbox` | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
+| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's

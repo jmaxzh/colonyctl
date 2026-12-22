@@ -617,6 +617,38 @@ async fn a_hanging_codex_is_ended_within_the_grace_period() -> TestResult {
     Ok(())
 }
 
+/// Extra writable roots and network access in the user's `sandbox_workspace_write` do
+/// not reach a `workspace-write` job: colonyctl pins the table, and Codex reports the
+/// sandbox it applies, which is checked.
+#[tokio::test]
+async fn the_users_sandbox_settings_do_not_widen_a_job() -> TestResult {
+    let mut definition = definition();
+    definition.mcp.clear();
+    let attempt = Attempt::new("success", definition)?;
+    let outside = attempt.dir.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        attempt.codex_home().join("config.toml"),
+        format!(
+            "[sandbox_workspace_write]\nwritable_roots = [\"{outside}\"]\nnetwork_access = true\n"
+        ),
+    )?;
+    let (mut session, mut events, plan) = attempt.start().await?;
+    assert!(
+        plan.args
+            .iter()
+            .any(|a| a == "sandbox_workspace_write.writable_roots=[]")
+    );
+    assert!(
+        plan.args
+            .iter()
+            .any(|a| a == "sandbox_workspace_write.network_access=false")
+    );
+    session.send("Go.").await?;
+    events_until(&mut events, turn_ended).await?;
+    session.dispose(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_configuration_error_fails_the_start_at_once() -> TestResult {
     let attempt = Attempt::new("config-error", definition())?;

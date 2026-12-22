@@ -402,7 +402,9 @@ fn job_server_args(
 }
 
 /// The overrides every Codex process colonyctl starts gets: no ChatGPT apps, plugins or
-/// computer use, no analytics, no telemetry exporters.
+/// computer use, no analytics, no telemetry exporters, and a `workspace-write` sandbox
+/// that writes only the working directory, without network access, whatever the
+/// user's or a project's `sandbox_workspace_write` says.
 pub(crate) fn isolation_args() -> Vec<String> {
     let mut args = Vec::new();
     for (key, value) in [
@@ -415,6 +417,8 @@ pub(crate) fn isolation_args() -> Vec<String> {
         ("otel.exporter", "\"none\""),
         ("otel.metrics_exporter", "\"none\""),
         ("otel.trace_exporter", "\"none\""),
+        ("sandbox_workspace_write.writable_roots", "[]"),
+        ("sandbox_workspace_write.network_access", "false"),
     ] {
         push(&mut args, key, value.to_owned());
     }
@@ -559,7 +563,7 @@ mod tests {
         plan.args.iter().map(String::as_str).collect()
     }
 
-    const ISOLATION: [&str; 18] = [
+    const ISOLATION: [&str; 22] = [
         "-c",
         "features.apps=false",
         "-c",
@@ -578,6 +582,10 @@ mod tests {
         r#"otel.metrics_exporter="none""#,
         "-c",
         r#"otel.trace_exporter="none""#,
+        "-c",
+        "sandbox_workspace_write.writable_roots=[]",
+        "-c",
+        "sandbox_workspace_write.network_access=false",
     ];
 
     /// A resolved `\\?\` working directory reaches Codex in its plain form, as the

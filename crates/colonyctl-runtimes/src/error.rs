@@ -42,6 +42,11 @@ pub enum RuntimeError {
         /// The unexpected servers.
         active: Vec<String>,
     },
+    /// After start, the agent reports a sandbox wider than the job's permissions (for
+    /// example a writable root outside the working directory, or network access, from
+    /// the user's or a project's Codex configuration); the job is not run.
+    #[error("the agent's sandbox is wider than the job's permissions: {0}")]
+    SandboxWidened(String),
     /// A launch plan is malformed (for example a file outside the job directory).
     #[error("invalid launch plan: {0}")]
     InvalidPlan(String),

@@ -432,10 +432,49 @@ impl Fake {
                 "cwd": cwd,
                 "approvalPolicy": params["approvalPolicy"],
                 "approvalsReviewer": "user",
-                "sandbox": { "type": "workspaceWrite" },
+                "sandbox": self.sandbox(params["sandbox"].as_str().unwrap_or("workspace-write")),
                 "reasoningEffort": null
             }),
         );
+    }
+
+    /// The sandbox policy Codex would apply for `mode`: for `workspace-write` the
+    /// `sandbox_workspace_write` table of `CODEX_HOME/config.toml`, overridden by `-c`.
+    fn sandbox(&self, mode: &str) -> Value {
+        let kind = match mode {
+            "read-only" => "readOnly",
+            "danger-full-access" => "dangerFullAccess",
+            _ => "workspaceWrite",
+        };
+        if kind != "workspaceWrite" {
+            return json!({ "type": kind });
+        }
+        let mut settings: BTreeMap<String, Value> = BTreeMap::new();
+        if let Ok(text) = std::fs::read_to_string(self.home.join("config.toml"))
+            && let Ok(table) = text.parse::<toml::Table>()
+            && let Some(configured) = table
+                .get("sandbox_workspace_write")
+                .and_then(|v| v.as_table())
+        {
+            for (key, value) in configured {
+                if let Ok(value) = serde_json::to_value(value) {
+                    settings.insert(key.clone(), value);
+                }
+            }
+        }
+        for (key, value) in &self.overrides {
+            if let Some(name) = key.strip_prefix("sandbox_workspace_write.")
+                && let Ok(table) = format!("v = {value}").parse::<toml::Table>()
+                && let Ok(value) = serde_json::to_value(&table["v"])
+            {
+                settings.insert(name.to_owned(), value);
+            }
+        }
+        json!({
+            "type": kind,
+            "writableRoots": settings.get("writable_roots").cloned().unwrap_or_else(|| json!([])),
+            "networkAccess": settings.get("network_access").cloned().unwrap_or(Value::Bool(false)),
+        })
     }
 
     /// The MCP servers Codex would start: those of the overrides and of

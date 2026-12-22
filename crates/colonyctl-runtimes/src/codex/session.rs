@@ -265,6 +265,7 @@ async fn establish(
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| RuntimeError::Protocol("`thread/start` returned no thread id".to_owned()))?;
+    check_sandbox(&started["sandbox"], &settings.sandbox, &settings.cwd)?;
     let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     Ok(Established {
         thread_id: thread_id.to_owned(),
@@ -272,6 +273,61 @@ async fn establish(
         version: text(&thread["cliVersion"]),
         model: text(&started["model"]),
     })
+}
+
+/// Refuses the job when the sandbox `thread/start` reports is wider than the one asked
+/// for (`requested`, a sandbox mode): a stronger kind, network access, or a writable root
+/// outside the working directory. A Codex that reports no sandbox is not checked.
+pub(crate) fn check_sandbox(
+    sandbox: &Value,
+    requested: &str,
+    cwd: &Path,
+) -> Result<(), RuntimeError> {
+    if !sandbox.is_object() {
+        return Ok(());
+    }
+    let rank = |kind: &str| match kind {
+        "readOnly" | "read-only" => Some(0),
+        "workspaceWrite" | "workspace-write" => Some(1),
+        "dangerFullAccess" | "danger-full-access" => Some(2),
+        _ => None,
+    };
+    let allowed = rank(requested).unwrap_or(0);
+    if allowed == 2 {
+        return Ok(());
+    }
+    let widened = |detail: String| Err(RuntimeError::SandboxWidened(detail));
+    let kind = sandbox["type"].as_str().unwrap_or_default();
+    match rank(kind) {
+        Some(actual) if actual <= allowed => {}
+        _ => {
+            return widened(format!(
+                "`{requested}` was asked for, Codex reports `{kind}`"
+            ));
+        }
+    }
+    if sandbox["networkAccess"] == Value::Bool(true) {
+        return widened("network access is enabled".to_owned());
+    }
+    let cwd_resolved =
+        colonyctl_platform::paths::resolve(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let roots = sandbox["writableRoots"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for root in roots {
+        let Some(root) = root.as_str() else {
+            return widened(format!("unreadable writable root {root}"));
+        };
+        let inside = colonyctl_platform::paths::resolve(Path::new(root))
+            .is_ok_and(|root| colonyctl_platform::paths::is_within(&root, &cwd_resolved));
+        if !inside {
+            return widened(format!(
+                "writable root `{root}` is outside the working directory"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the job when an MCP server other than the job's own is active.
@@ -789,4 +845,64 @@ pub(crate) async fn app_server_call(
     }
     let _ = tree.kill_tree(KILL_TIMEOUT).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sandbox_wider_than_asked_for_is_refused() {
+        let work = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let cwd = work.path().join("repo");
+        std::fs::create_dir_all(cwd.join("out")).unwrap_or_else(|e| panic!("{e}"));
+        let inner = cwd.join("out").to_string_lossy().into_owned();
+        let outer = work.path().to_string_lossy().into_owned();
+        let check = |sandbox: Value, requested: &str| check_sandbox(&sandbox, requested, &cwd);
+        let refused = |result: Result<(), RuntimeError>| {
+            matches!(result, Err(RuntimeError::SandboxWidened(_)))
+        };
+
+        assert!(check(Value::Null, "workspace-write").is_ok());
+        assert!(
+            check(
+                json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false}),
+                "workspace-write"
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                json!({"type": "workspaceWrite", "writableRoots": [inner]}),
+                "workspace-write"
+            )
+            .is_ok()
+        );
+        assert!(check(json!({"type": "readOnly"}), "workspace-write").is_ok());
+        assert!(
+            check(
+                json!({"type": "dangerFullAccess", "networkAccess": true}),
+                "danger-full-access"
+            )
+            .is_ok()
+        );
+
+        assert!(refused(check(
+            json!({"type": "workspaceWrite", "writableRoots": [outer]}),
+            "workspace-write"
+        )));
+        assert!(refused(check(
+            json!({"type": "workspaceWrite", "networkAccess": true}),
+            "workspace-write"
+        )));
+        assert!(refused(check(
+            json!({"type": "workspaceWrite"}),
+            "read-only"
+        )));
+        assert!(refused(check(
+            json!({"type": "dangerFullAccess"}),
+            "workspace-write"
+        )));
+        assert!(refused(check(json!({"type": "somethingNew"}), "read-only")));
+    }
 }
