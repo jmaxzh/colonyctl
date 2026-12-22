@@ -264,3 +264,16 @@ of the result exactly as the API returns it, and on failure the `ApiError` JSON 
 | `colonyctl wait [--any \| --all] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
 | `colonyctl stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
 | `colonyctl cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
+
+- The CLI and the MCP server find the API at `127.0.0.1:<[hub] api_port>` from `colonyctl.toml` in the data directory
+  and read the token from `api-token` there, for every command or tool call; without the token they fail with
+  `hub_unreachable`.
+- `wait` repeats `POST /api/v1/wait` (at most 280 s per call), continuing with `pending`, until the jobs are done or
+  `--timeout` (default 4 h) has passed, and prints one `WaitResponse` whose `finished` gathers every call's. After a
+  first answer it keeps retrying through `unavailable` and `hub_unreachable` (a restarting hub) until the timeout.
+- `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
+  current directory.
+- `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
+- Commands that later milestones add (`down`, `node install|drain|forget`, `up --install`, `label`, `exp`, `reprocess`,
+  `purge`, `self-update`) fail with `invalid_request` (exit 2). `up`, `node run`, `init` and `doctor` have no API
+  type; with `--json` they print a small object of their own. `doctor` exits with 1 when a check failed.
