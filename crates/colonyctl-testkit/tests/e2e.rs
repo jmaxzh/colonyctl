@@ -75,6 +75,24 @@ async fn a_job_runs_to_completion_with_steps_usage_verdict_and_raw_archive() -> 
     assert!(tokens.is_object(), "{view}");
     assert_eq!(tokens["output"], 80, "{view}");
 
+    // Codex runs in, and the hub records, the plain form of the working directory: on
+    // Windows `cmd.exe` refuses a `\\?\` one.
+    let cwd = cluster
+        .fake_codex_log()
+        .iter()
+        .rev()
+        .find(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
+        .and_then(|entry| entry["cwd"].as_str().map(str::to_owned))
+        .ok_or("fake-codex logged no working directory")?;
+    assert!(!cwd.starts_with(r"\\?\"), "{cwd}");
+    assert!(std::path::Path::new(&cwd).ends_with("repo"), "{cwd}");
+    let recorded: String = cluster.hub_db()?.query_row(
+        "SELECT working_directory FROM attempts WHERE job = ?1",
+        [job as i64],
+        |row| row.get(0),
+    )?;
+    assert_eq!(recorded, cwd);
+
     let steps = api.steps(job).await?;
     let kinds: Vec<&str> = steps
         .iter()

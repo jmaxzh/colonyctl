@@ -180,7 +180,40 @@ pub(crate) fn resolve_workspace(
             ),
         ));
     }
-    Ok(resolved)
+    working_dir_for_programs(&resolved).ok_or_else(|| {
+        Rejection::new(
+            RejectReason::WorkspaceUnavailable,
+            format!(
+                "workspace `{}` cannot be the working directory of the agent's programs: \
+                 its path is too long or has no plain form",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// The longest working directory, in UTF-16 units, Windows programs accept without long
+/// path support (`SetCurrentDirectory`: `MAX_PATH` - 2, including a trailing `\`).
+#[cfg(windows)]
+const MAX_WORKING_DIR_UNITS: usize = 257;
+
+/// The form of a checked workspace that the agent and the programs it runs get as their
+/// working directory, or `None` if there is none. The containment check above uses the
+/// resolved (on Windows `\\?\`-prefixed) form; programs compare paths lexically, and
+/// `cmd.exe` refuses a `\\?\` working directory (it falls back to `C:\Windows`).
+pub(crate) fn working_dir_for_programs(resolved: &Path) -> Option<PathBuf> {
+    let plain = paths::plain(resolved);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let text = plain.as_os_str();
+        if text.to_string_lossy().starts_with(r"\\?\")
+            || text.encode_wide().count() > MAX_WORKING_DIR_UNITS
+        {
+            return None;
+        }
+    }
+    Some(plain)
 }
 
 /// The result of a resource probe.
@@ -391,7 +424,14 @@ mod tests {
         let dirspec = |p: &Path| WorkspaceSpec::Directory {
             path: p.to_string_lossy().into_owned(),
         };
-        assert!(resolve_workspace(&config, &node_dir, &dirspec(&inside)).is_ok());
+        let resolved = resolve_workspace(&config, &node_dir, &dirspec(&inside))
+            .unwrap_or_else(|e| panic!("{}", e.detail));
+        // Programs get the plain form, never `\\?\` (cmd.exe refuses it).
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "{resolved:?}"
+        );
+        assert!(resolved.is_dir());
         let reason = |config: &NodeConfig, p: &Path| {
             resolve_workspace(config, &node_dir, &dirspec(p))
                 .err()
@@ -411,6 +451,21 @@ mod tests {
         assert_eq!(reason(&wide, &node_dir), Some(RejectReason::PolicyDenied));
         assert_eq!(reason(&wide, &home), Some(RejectReason::PolicyDenied));
         assert!(reason(&wide, &inside).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn working_directories_too_long_for_programs_are_refused() {
+        let long = PathBuf::from(format!(r"\\?\C:\{}", "a".repeat(300)));
+        assert_eq!(working_dir_for_programs(&long), None);
+        assert_eq!(
+            working_dir_for_programs(Path::new(r"\\?\C:\work\repo")),
+            Some(PathBuf::from(r"C:\work\repo"))
+        );
+        assert_eq!(
+            working_dir_for_programs(Path::new(r"\\?\Volume{0}\repo")),
+            None
+        );
     }
 
     #[tokio::test]

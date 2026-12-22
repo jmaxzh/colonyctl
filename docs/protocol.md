@@ -459,7 +459,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Unauthenticated connections / handshakes per second | 16 / 10 |
 | Reconnect delay after `rejected` | at least 5 s |
 | Per job and per node | blob bytes limited by the hub (M1a: 16 GiB per job, 64 GiB per node, not configurable yet); on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
-| Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, colonyctl's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check |
+| Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, colonyctl's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check; the agent then runs in, and `job_started.workingDirectory` reports, the plain form (on Windows without the `\\?\` prefix, which `cmd.exe` refuses); a directory whose plain form is longer than Windows programs accept without long path support (257 UTF-16 units) is refused as `workspace_unavailable` |
 
 ## 11. Conformance
 

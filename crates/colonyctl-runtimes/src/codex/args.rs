@@ -205,6 +205,9 @@ pub(crate) fn build_plan(
         )));
     }
 
+    // Codex, its commands and `cmd.exe` get the plain form: `cmd.exe` refuses a `\\?\`
+    // working directory, and Codex compares paths lexically.
+    let cwd = colonyctl_platform::paths::plain(&job.working_dir);
     let mut env: BTreeMap<String, EnvValue> = job.base_env().into_iter().collect();
     if let Some(home) = codex_home {
         env.insert(
@@ -302,7 +305,7 @@ pub(crate) fn build_plan(
         attempt: job.attempt,
         lease_epoch: job.lease_epoch,
         job_dir: dir.path().to_path_buf(),
-        cwd: job.working_dir.clone(),
+        cwd: cwd.clone(),
         model: definition.model.clone(),
         sandbox: sandbox_mode(definition.permissions).to_owned(),
         developer_instructions: definition.instructions.clone(),
@@ -319,7 +322,7 @@ pub(crate) fn build_plan(
         env,
         mcp_env,
         env_remove: Vec::new(),
-        cwd: job.working_dir.clone(),
+        cwd,
         files: Vec::new(),
         session: serde_json::to_value(&session).map_err(|e| {
             RuntimeError::InvalidPlan(format!("cannot encode the session settings: {e}"))
@@ -576,6 +579,26 @@ mod tests {
         "-c",
         r#"otel.trace_exporter="none""#,
     ];
+
+    /// A resolved `\\?\` working directory reaches Codex in its plain form, as the
+    /// process's working directory and as `thread/start`'s `cwd`.
+    #[cfg(windows)]
+    #[test]
+    fn the_working_directory_is_given_in_plain_form() {
+        let mut spec = job(definition());
+        spec.working_dir = PathBuf::from(r"\\?\C:\work\app");
+        let plan = build_plan(
+            &spec,
+            &JobDir::new(r"C:\data\jobs\12-1-57"),
+            Path::new(r"C:\bin\codex.exe"),
+            None,
+            &UserConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(plan.cwd, PathBuf::from(r"C:\work\app"));
+        let session = SessionPlan::from_plan(&plan).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(session.thread_start_params()["cwd"], r"C:\work\app");
+    }
 
     #[test]
     fn golden_args_without_mcp_servers() {
