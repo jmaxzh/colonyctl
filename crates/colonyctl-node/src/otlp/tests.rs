@@ -787,6 +787,41 @@ async fn the_archive_stops_growing_at_its_limit() {
     assert_eq!(MAX_ARCHIVE_BYTES, 256 * 1024 * 1024);
 }
 
+/// An exporter that got no answer in time sends its batch again: the request counts once,
+/// as the hub stores it once and waits for as many rows as the summary reports.
+#[tokio::test]
+async fn a_batch_sent_twice_counts_its_requests_once() {
+    let h = Harness::start().await;
+    let registration = h.register(Some(Arc::new(colonyctl_runtimes::claude::ClaudeTelemetry)));
+    let attribute = |key: &str, value: Value| json!({ "key": key, "value": value });
+    let batch = json!({"resourceLogs": [{"scopeLogs": [{"logRecords": [{
+        "body": {"stringValue": "claude_code.api_request"},
+        "attributes": [
+            attribute("event.name", json!({"stringValue": "api_request"})),
+            attribute("session.id", json!({"stringValue": "s"})),
+            attribute("request_id", json!({"stringValue": "req_1"})),
+            attribute("input_tokens", json!({"intValue": "3"})),
+            attribute("output_tokens", json!({"intValue": "2"})),
+        ]
+    }]}]}]})
+    .to_string();
+    for _ in 0..2 {
+        let (status, _, _) = h
+            .post(
+                &format!("{}/v1/logs", registration.endpoint().base_url),
+                "application/json",
+                false,
+                batch.clone().into_bytes(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    registration.retire_after(Duration::ZERO).await;
+    let events = h.events().await;
+    assert_eq!(of_kind(&events, "usage").len(), 1, "{events:?}");
+    assert_eq!(of_kind(&events, "usage_summary")[0]["records"], 1);
+}
+
 /// The endpoint stays open for 10 seconds after the attempt ended, then closes and
 /// reports the telemetry source complete.
 #[tokio::test(start_paused = true)]

@@ -41,7 +41,7 @@
 
 mod convert;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -162,6 +162,9 @@ struct Endpoint {
 struct EndpointState {
     /// Usage records sent.
     usage_records: u64,
+    /// The vendor's request ids of the usage records sent: an exporter that got no answer
+    /// in time sends its batch again, and the hub stores a request once.
+    usage_ids: HashSet<String>,
     /// The values of personal attributes seen, masked in the archive.
     personal: Redactor,
     /// Bytes appended to the archive.
@@ -666,7 +669,9 @@ async fn handle_records(
     for record in &records {
         if let Some(mapper) = mapper {
             let mapping = mapper.map(record, state.usage_records + 1);
-            if let Some(mut usage) = mapping.usage {
+            if let Some(mut usage) = mapping.usage
+                && (usage.request_id_derived || state.usage_ids.insert(usage.request_id.clone()))
+            {
                 usage.raw_usage_json = limit_raw_usage(usage.raw_usage_json, shared.redactor());
                 let event = KnownEvent::Usage(UsageEvent {
                     job: owner.job,
