@@ -253,22 +253,31 @@ async fn a_hard_killed_node_takes_the_agent_tree_with_it_and_reports_it_lost() -
     .await?;
     assert!(agent.is_running() && grandchild.is_running());
 
-    node.kill()?;
-    let killed_at = std::time::Instant::now();
-    eventually(
-        Duration::from_secs(10).saturating_sub(killed_at.elapsed()),
-        || async { (!agent.is_running() && !grandchild.is_running()).then_some(()) },
-    )
-    .await
-    .map_err(|e| {
-        format!(
-            "fake-codex {} or its grandchild {} survived the node: {e}",
-            agent.pid, grandchild.pid
+    // The tree ends with the node on Windows (its Job Object closes); on macOS and Linux
+    // the node kills the recorded process group when it starts again (architecture §7).
+    let tree_gone = |since: std::time::Instant, when: &'static str| async move {
+        eventually(
+            Duration::from_secs(10).saturating_sub(since.elapsed()),
+            || async { (!agent.is_running() && !grandchild.is_running()).then_some(()) },
         )
-    })?;
+        .await
+        .map_err(|e| {
+            format!(
+                "fake-codex {} or its grandchild {} survived {when}: {e}",
+                agent.pid, grandchild.pid
+            )
+        })
+    };
+    node.kill()?;
+    if cfg!(windows) {
+        tree_gone(std::time::Instant::now(), "the node").await?;
+    }
 
     // The node comes back: the attempt is reported lost and never runs again.
     let mut node = cluster.spawn_node(&test_node!())?;
+    if !cfg!(windows) {
+        tree_gone(std::time::Instant::now(), "the node's restart").await?;
+    }
     let view = api.finished(job).await?;
     assert_eq!(view["outcome"], "lost", "{view}");
     assert_eq!(view["attempts"], 1, "{view}");

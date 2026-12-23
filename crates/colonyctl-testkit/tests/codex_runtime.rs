@@ -622,9 +622,15 @@ async fn a_hanging_codex_is_ended_within_the_grace_period() -> TestResult {
     );
     let grace = Duration::from_millis(500);
     let exit = session.dispose(grace).await?;
-    assert_eq!(exit.exit.end, ProcessEnd::Killed);
-    assert!(started.elapsed() < grace + Duration::from_secs(10));
     let (_, received) = attempt.log()?;
+    assert_eq!(
+        exit.exit.end,
+        ProcessEnd::Killed,
+        "{:?}; fake-codex received {:?}",
+        exit.exit,
+        methods(&received)
+    );
+    assert!(started.elapsed() < grace + Duration::from_secs(10));
     assert!(methods(&received).contains(&"turn/interrupt"));
     Ok(())
 }
