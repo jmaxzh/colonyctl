@@ -1,6 +1,7 @@
 //! The [`Runtime`] and [`AgentSession`] traits (architecture §8).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use crate::info::{QuotaSnapshot, RuntimeInfo};
 use crate::io::{SessionExit, SessionIo};
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
+use crate::telemetry::TelemetryMapper;
 
 /// An agent CLI plus the code that drives it: Codex, Claude Code, or an ACP agent.
 ///
@@ -83,6 +85,14 @@ pub trait Runtime: Send + Sync {
     /// (`~/.codex/auth.json`, `~/.claude/.credentials.json`) are returned; the node checks
     /// the resolved paths again before uploading.
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError>;
+
+    /// How to read the agent's OpenTelemetry, if the runtime knows it: which attributes
+    /// may leave the node, and which records are API requests or name the account
+    /// ([`crate::telemetry`]). `None` (the default): the node still archives what the
+    /// agent sends to the attempt's endpoint, but forwards no attributes and maps no usage.
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        None
+    }
 }
 
 /// A running agent session.

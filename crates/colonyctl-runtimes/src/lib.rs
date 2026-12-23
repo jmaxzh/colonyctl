@@ -15,6 +15,8 @@
 //!   definition, never by waiting for a human.
 //! - [`RuntimeRegistry`]: the runtimes a node offers, keyed by [`RuntimeId`];
 //!   [`default_registry`] builds it from a node's configuration.
+//! - [`TelemetryRecord`] and [`TelemetryMapper`]: how a runtime reads its agent's
+//!   OpenTelemetry, which the node receives per attempt ([`Runtime::telemetry`]).
 //! - [`CodexRuntime`] and [`CodexOptions`]: the Codex runtime (M1a).
 //!
 //! Every runtime does two things with the agent's output: it archives every line byte
@@ -35,6 +37,7 @@
 //! | `dispose` | close stdin and wait (the last telemetry batch is only sent on a graceful exit), then end the tree |
 //! | `resume` | a new attempt (M3): `thread/resume` of the earlier attempt's thread with the new attempt's plan; never after a node restart |
 //! | `collect` | the rollout file as a transcript |
+//! | `telemetry` | completed responses (`codex.sse_event`) as `otel` usage, the account id (`user.account_id`), an allow-list of attributes ([`codex::CodexTelemetry`]) |
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -50,6 +53,7 @@ pub mod plan;
 pub mod redact;
 pub mod registry;
 mod runtime;
+pub mod telemetry;
 
 pub use approval::{AgentRequest, ApprovalPolicy, Decision};
 pub use archive::{Direction, RawArchive, RawHeader};
@@ -63,3 +67,4 @@ pub use plan::{EnvValue, LaunchPlan, PlannedFile, SecretSource};
 pub use redact::Redactor;
 pub use registry::{RuntimeRegistry, codex_options, default_registry};
 pub use runtime::{AgentSession, Artifact, Runtime, SessionRef};
+pub use telemetry::{TelemetryMapper, TelemetryMapping, TelemetryRecord};

@@ -35,6 +35,9 @@ mod discover;
 mod parse;
 mod rpc;
 mod session;
+mod telemetry;
+
+pub use telemetry::CodexTelemetry;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -52,6 +55,7 @@ use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+use crate::telemetry::TelemetryMapper;
 
 /// The environment variable that names Codex's configuration directory (default
 /// `~/.codex`).
@@ -436,6 +440,12 @@ impl Runtime for CodexRuntime {
             path: file,
             media_type: Some("application/x-ndjson".to_owned()),
         }])
+    }
+
+    /// Codex's completed responses as telemetry usage (cross-checking only; the rollout
+    /// is authoritative) and its account id ([`CodexTelemetry`]).
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        Some(Arc::new(CodexTelemetry))
     }
 }
 
