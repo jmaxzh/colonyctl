@@ -128,6 +128,7 @@ pub struct TelemetryEndpoint {
 /// | `session.json` | the [`crate::SessionRef`] once the session started |
 /// | `skills/<name>/` | skill bundles, unpacked by the node before `prepare` |
 /// | `config/` | files the runtime generates (MCP configuration, output schemas) |
+/// | `plugin/` | Claude Code: the job's skills as a plugin (`--plugin-dir`), copied from `skills/` |
 /// | `otel/` | telemetry the attempt's endpoint received (`otlp.bin`) |
 /// | `artifacts/` | files collected for upload |
 ///
@@ -243,8 +244,9 @@ impl JobDir {
         Ok(self.root.join(relative))
     }
 
-    /// Writes the plan's files and the plan itself (`launch.json`). Secrets are still
-    /// references at this point; a plan with resolved secrets cannot be serialised.
+    /// Writes the plan's files, makes its copies ([`crate::PlannedCopy`]) and writes the
+    /// plan itself (`launch.json`). Secrets are still references at this point; a plan
+    /// with resolved secrets cannot be serialised.
     pub fn write_plan(&self, plan: &LaunchPlan) -> Result<(), RuntimeError> {
         for file in &plan.files {
             let path = self.resolve(&file.path)?;
@@ -258,6 +260,11 @@ impl JobDir {
                 std::fs::write(&path, &file.contents)
                     .map_err(|e| RuntimeError::io("write", &path, e))?;
             }
+        }
+        for copy in &plan.copies {
+            let from = self.resolve(&copy.from)?;
+            let to = self.resolve(&copy.to)?;
+            copy_tree(&from, &to)?;
         }
         let json = serde_json::to_vec_pretty(plan)
             .map_err(|e| RuntimeError::InvalidPlan(format!("cannot serialise the plan: {e}")))?;
@@ -273,6 +280,39 @@ impl JobDir {
         serde_json::from_slice(&bytes)
             .map_err(|e| RuntimeError::InvalidPlan(format!("{}: {e}", path.display())))
     }
+}
+
+/// Copies the directory `from` to `to`, regular files and directories only: anything else
+/// (a symbolic link, which could point outside the job directory) refuses the copy.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), RuntimeError> {
+    let meta = std::fs::symlink_metadata(from).map_err(|e| RuntimeError::io("read", from, e))?;
+    if !meta.is_dir() {
+        return Err(RuntimeError::InvalidPlan(format!(
+            "{} is not a directory",
+            from.display()
+        )));
+    }
+    std::fs::create_dir_all(to).map_err(|e| RuntimeError::io("create directory", to, e))?;
+    let entries = std::fs::read_dir(from).map_err(|e| RuntimeError::io("read", from, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| RuntimeError::io("read", from, e))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .map_err(|e| RuntimeError::io("read", &source, e))?;
+        if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target).map_err(|e| RuntimeError::io("copy", &source, e))?;
+        } else {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "{} is neither a regular file nor a directory",
+                source.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_plain_component(name: &str) -> bool {
@@ -301,5 +341,60 @@ mod tests {
         assert!(dir.resolve(Path::new("config/mcp.json")).is_ok());
         assert!(dir.resolve(Path::new("../escape")).is_err());
         assert!(dir.resolve(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn plans_copy_directories_inside_the_job_directory() {
+        use crate::plan::{PlannedCopy, PlannedFile};
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = JobDir::new(temp.path().join("12-1-57"));
+        dir.create().unwrap_or_else(|e| panic!("{e}"));
+        let skill = dir.skill_dir("kit").unwrap_or_else(|| panic!("bad name"));
+        std::fs::create_dir_all(skill.join("scripts")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(skill.join("SKILL.md"), "# Kit\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(skill.join("scripts").join("run.sh"), "echo\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut plan = LaunchPlan {
+            runtime: RuntimeId::ClaudeCode,
+            program: PathBuf::from("claude"),
+            args: vec![],
+            env: Default::default(),
+            mcp_env: Default::default(),
+            env_remove: vec![],
+            cwd: PathBuf::from("."),
+            files: vec![PlannedFile {
+                path: PathBuf::from("plugin/.claude-plugin/plugin.json"),
+                contents: "{}".into(),
+                private: false,
+            }],
+            copies: vec![PlannedCopy {
+                from: PathBuf::from("skills/kit"),
+                to: PathBuf::from("plugin/skills/kit"),
+            }],
+            session: serde_json::Value::Null,
+        };
+        dir.write_plan(&plan).unwrap_or_else(|e| panic!("{e}"));
+        let copied = dir.path().join("plugin").join("skills").join("kit");
+        assert_eq!(
+            std::fs::read_to_string(copied.join("scripts").join("run.sh"))
+                .ok()
+                .as_deref(),
+            Some("echo\n")
+        );
+        assert!(copied.join("SKILL.md").is_file());
+        assert!(dir.read_plan().is_ok_and(|read| read.copies == plan.copies));
+
+        // Nothing outside the job directory, and only directories.
+        for (from, to) in [
+            ("../x", "plugin/x"),
+            ("skills/kit", "../../x"),
+            ("launch.json", "x"),
+        ] {
+            plan.copies = vec![PlannedCopy {
+                from: PathBuf::from(from),
+                to: PathBuf::from(to),
+            }];
+            assert!(dir.write_plan(&plan).is_err(), "{from} -> {to}");
+        }
     }
 }

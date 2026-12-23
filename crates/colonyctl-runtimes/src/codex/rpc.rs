@@ -19,16 +19,13 @@ use std::time::Duration;
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::steps::RawSpan;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::RuntimeError;
 use crate::archive::{Direction, RawArchive};
-
-/// The longest line accepted from the agent. Longer lines end the session: the agent's
-/// output cannot be followed any more.
-pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+use crate::lines::read_line;
 
 /// How long one write to the agent's stdin may take. An agent that stopped reading its
 /// input is treated as gone ([`RuntimeError::SessionEnded`]): nothing may wait on it
@@ -352,34 +349,6 @@ impl RpcClient {
                 *guard = None;
                 Err(RuntimeError::SessionEnded)
             }
-        }
-    }
-}
-
-/// Reads one line without its `\n`, at most [`MAX_LINE_BYTES`]. `None` at the end of
-/// the stream; a final line without `\n` is returned.
-async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
-        }
-        let (chunk, found) = match available.iter().position(|&b| b == b'\n') {
-            Some(i) => (&available[..i], Some(i + 1)),
-            None => (available, None),
-        };
-        if line.len() + chunk.len() > MAX_LINE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the agent wrote a line longer than the limit",
-            ));
-        }
-        line.extend_from_slice(chunk);
-        let consumed = found.unwrap_or(available.len());
-        reader.consume(consumed);
-        if found.is_some() {
-            return Ok(Some(line));
         }
     }
 }

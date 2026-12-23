@@ -1,6 +1,6 @@
 [package]
 name = "colonyctl-testkit"
-description = "Test support for colonyctl: a hub and node in-process or in processes of their own, the fake-codex test double and the end-to-end tests. Never published."
+description = "Test support for colonyctl: a hub and node in-process or in processes of their own, the fake-codex and fake-claude test doubles and the end-to-end tests. Never published."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,10 @@ publish = false
 [[bin]]
 name = "fake-codex"
 path = "src/bin/fake-codex.rs"
+
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake-claude.rs"
 
 [[bin]]
 name = "test-node"

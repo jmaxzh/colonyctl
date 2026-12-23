@@ -47,6 +47,22 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 - Not a login broker. colonyctl launches the agent CLIs you installed and logged in to; it never handles your
   credentials.
 
+## Claude Code support and how it is tested
+
+colonyctl drives the `claude` CLI you installed and logged in to, in headless stream-json mode (`claude -p`); it does
+not use the Agent SDK ([ADR 0007](docs/adr/0007-launch-users-claude-cli.md)). Each job gets its own MCP servers
+(`--mcp-config` with `--strict-mcp-config`), its skills as a plugin, a session id chosen up front, and permissions
+narrowed to its definition. Claude Code's sandbox does not run on native Windows, so there `workspace-write` jobs can
+edit files but get no shell tool.
+
+colonyctl's tests never run the real `claude` CLI
+([ADR 0018](docs/adr/0018-claude-code-without-real-cli.md)). The runtime follows Claude Code's documentation and the
+Agent SDK's published TypeScript types (the version and the date they were checked are in
+[docs/validation.md](docs/validation.md#claude-code-documentation-check-2026-12-23) and in `colonyctl doctor`), and is
+tested with hand-written stream-json fixtures and `fake-claude`, a test double that accepts only the CLI's documented
+flags. Apart from an early spike that confirmed a few flags (S5), the real CLI has not been part of the project's
+checks. If a job misbehaves, its raw output archive shows exactly what Claude Code sent.
+
 ## Quickstart (M1a, pre-release)
 
 > **M1a is a pre-release.** It runs Codex jobs on one machine. Its end-to-end tests drive the hub, the node and the

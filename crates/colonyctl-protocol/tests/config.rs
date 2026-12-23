@@ -168,6 +168,9 @@ pre_use = ["adb", "shell", "input", "keyevent", "KEYCODE_WAKEUP"]
 
 [runtimes.codex]
 executable = "{root}/tools/codex/codex"
+
+[runtimes.claude-code]
+executable = "{root}/tools/claude/claude"
 "#
     );
     let config = NodeConfig::from_toml_str(&text).unwrap_or_else(|e| panic!("{e}"));
@@ -201,6 +204,13 @@ executable = "{root}/tools/codex/codex"
         )))
     );
     assert!(empty.runtimes.codex.executable.is_none());
+    assert_eq!(
+        config.runtimes.claude_code.executable,
+        Some(std::path::PathBuf::from(format!(
+            "{root}/tools/claude/claude"
+        )))
+    );
+    assert!(empty.runtimes.claude_code.executable.is_none());
 
     assert!(NodeConfig::from_toml_str("[policy]\nallow_runtimes = [\"codex\"]\n").is_err());
     assert!(NodeConfig::from_toml_str("[node]\nmax_parallel = 0\n").is_err());
@@ -209,6 +219,10 @@ executable = "{root}/tools/codex/codex"
     assert!(NodeConfig::from_toml_str("[policy]\nworkspace_roots = [\"work\"]\n").is_err());
     assert!(NodeConfig::from_toml_str("[runtimes.codex]\nexecutable = \"codex\"\n").is_err());
     assert!(NodeConfig::from_toml_str("[runtimes.codex]\npath = \"/x\"\n").is_err());
+    assert!(
+        NodeConfig::from_toml_str("[runtimes.claude-code]\nexecutable = \"claude\"\n").is_err()
+    );
+    assert!(NodeConfig::from_toml_str("[runtimes.claude_code]\nexecutable = \"/x\"\n").is_err());
 }
 
 /// `mcp_commands` entries are a command (any arguments, as in M1a) or a command with a

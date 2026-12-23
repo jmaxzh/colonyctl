@@ -51,6 +51,16 @@ pub enum RuntimeError {
         /// The unexpected servers.
         active: Vec<String>,
     },
+    /// After start, the agent reports a permission mode other than the one the job asked
+    /// for (Claude Code's `system/init`; managed settings can force a mode); the job is not
+    /// run.
+    #[error("the agent runs in permission mode `{reported}` instead of `{expected}`")]
+    PermissionMode {
+        /// The mode the job asked for.
+        expected: String,
+        /// The mode the agent reported (empty when it reported none).
+        reported: String,
+    },
     /// After start, the agent reports a sandbox wider than the job's permissions (for
     /// example a writable root outside the working directory, or network access, from
     /// the user's or a project's Codex configuration); the job is not run.

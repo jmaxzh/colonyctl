@@ -1039,6 +1039,13 @@ impl Executor {
             match &turn {
                 Some((TurnStatus::Completed, _)) => Outcome::Completed,
                 Some((TurnStatus::QuotaExhausted, _)) => Outcome::QuotaExhausted,
+                // The agent does not run as the job asked (Claude Code's `system/init`).
+                Some((TurnStatus::IsolationFailed, error)) => {
+                    if let Some(error) = error {
+                        errors.insert(0, error.clone());
+                    }
+                    Outcome::InfraError
+                }
                 Some((TurnStatus::Interrupted, _)) if stop_requested => Outcome::Stopped,
                 _ if stopped.is_some() => Outcome::Stopped,
                 Some((_, error)) => {

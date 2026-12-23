@@ -18,6 +18,7 @@
 //! | `home/` | colonyctl's data directory, used by the hub (`colonyctl_hub::layout`) |
 //! | `home/node/` | the node's data directory (`colonyctl_node::layout`), with `node-token` written from [`colonyctl_hub::HubHandle::provision_node`] like `colonyctl up` does |
 //! | `codex/` | `CODEX_HOME` of the Codex runtime and of `fake-codex` |
+//! | `claude/` | `CLAUDE_CONFIG_DIR` of the Claude Code runtime and of `fake-claude`, when the cluster offers it ([`TestCluster::start_with_claude`]) |
 //! | `work/` | the node's only workspace root |
 //! | `hub.toml` | the hub configuration, written for `test-hub` when the hub runs in a process of its own ([`TestCluster::start_with_hub_process`]) |
 //!
@@ -31,6 +32,15 @@
 //! receives to [`FAKE_CODEX_LOG_FILE_NAME`] there. The scenarios are listed in
 //! `docs/development.md` §5.1. Its path is only known to this crate's integration tests:
 //! use [`fake_codex!`].
+//!
+//! # fake-claude
+//!
+//! `fake-claude` (`src/bin/fake-claude.rs`) stands in for the `claude` executable: it
+//! accepts only the CLI reference's flags, reads stream-json on stdin and writes messages
+//! shaped after the Agent SDK types, from the scenario in [`FAKE_CLAUDE_SCENARIO_FILE_NAME`]
+//! in its `CLAUDE_CONFIG_DIR` ([`write_fake_claude_scenario`]), and logs to
+//! [`FAKE_CLAUDE_LOG_FILE_NAME`] there (`docs/development.md` §5.2). Use [`fake_claude!`]
+//! and [`fake_claude_options`]. No test runs the real `claude` CLI (ADR 0018).
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -55,7 +65,9 @@ use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::NodeName;
 use colonyctl_protocol::node::NODE_WS_PATH;
 use colonyctl_protocol::node::auth::NodeToken;
-use colonyctl_runtimes::{CodexOptions, CodexRuntime, RuntimeRegistry};
+use colonyctl_runtimes::{
+    ClaudeCodeRuntime, ClaudeOptions, CodexOptions, CodexRuntime, RuntimeRegistry,
+};
 use tempfile::TempDir;
 
 mod api;
@@ -114,6 +126,44 @@ pub const FAKE_CODEX_SCENARIO_FILE_NAME: &str = "fake-codex.json";
 /// environment variables and every message it receives (one JSON object per line).
 pub const FAKE_CODEX_LOG_FILE_NAME: &str = "fake-codex.log";
 
+/// The path of the `fake-claude` binary, as a `PathBuf`. Only usable in this crate's
+/// integration tests (`tests/`), where Cargo sets `CARGO_BIN_EXE_fake-claude`.
+#[macro_export]
+macro_rules! fake_claude {
+    () => {
+        ::std::path::PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))
+    };
+}
+
+/// The version `fake-claude --version` reports (`<version> (Claude Code)`): the Claude Code
+/// version whose documentation the runtime follows.
+pub const FAKE_CLAUDE_VERSION: &str = colonyctl_runtimes::claude::FOLLOWED_CLI_VERSION;
+
+/// The file in `CLAUDE_CONFIG_DIR` from which `fake-claude` reads its scenario.
+pub const FAKE_CLAUDE_SCENARIO_FILE_NAME: &str = "fake-claude.json";
+
+/// The file in `CLAUDE_CONFIG_DIR` where `fake-claude` logs its command line, the names of
+/// its environment variables and every line it receives (one JSON object per line).
+pub const FAKE_CLAUDE_LOG_FILE_NAME: &str = "fake-claude.log";
+
+/// Makes `fake-claude` run `scenario` (for example `success` or `until-interrupted`, see
+/// `docs/development.md` §5.2) when it is started with `config_dir` as
+/// `CLAUDE_CONFIG_DIR`.
+pub fn write_fake_claude_scenario(config_dir: &Path, scenario: &str) -> TestResult {
+    std::fs::create_dir_all(config_dir)?;
+    let text = serde_json::json!({ "scenario": scenario }).to_string();
+    std::fs::write(config_dir.join(FAKE_CLAUDE_SCENARIO_FILE_NAME), text)?;
+    Ok(())
+}
+
+/// The options of a test node's Claude Code runtime: `fake_claude` with `config_dir` as
+/// `CLAUDE_CONFIG_DIR`. Tests never let the runtime look for a `claude` of its own.
+pub fn fake_claude_options(fake_claude: &Path, config_dir: &Path) -> ClaudeOptions {
+    ClaudeOptions::new()
+        .with_executable(fake_claude)
+        .with_config_dir(config_dir)
+}
+
 /// Makes `fake-codex` run `scenario` (for example `success` or `until-interrupted`, see
 /// `docs/development.md` §5.1) when it is started with `codex_home` as `CODEX_HOME`.
 pub fn write_fake_codex_scenario(codex_home: &Path, scenario: &str) -> TestResult {
@@ -139,6 +189,25 @@ pub fn hub_config() -> TestResult<HubConfig> {
     );
     Ok(HubConfig::from_toml_str(&text)?)
 }
+
+/// The Claude Code agent [`claude_hub_config`] adds: `workspace-write`, with a structured
+/// verdict.
+pub const CLAUDE_AGENT: &str = "claude-tester";
+
+/// [`hub_config`] with the Claude Code agent [`CLAUDE_AGENT`].
+pub fn claude_hub_config() -> TestResult<HubConfig> {
+    let mut config = hub_config()?;
+    let text = format!(
+        "[agents.{CLAUDE_AGENT}]\nruntime = \"claude-code\"\npermissions = \"workspace-write\"\nverdict = \"structured\"\n"
+    );
+    config
+        .agents
+        .extend(HubConfig::from_toml_str(&text)?.agents);
+    Ok(config)
+}
+
+/// The directory of a cluster that is `CLAUDE_CONFIG_DIR` for its Claude Code runtime.
+const CLAUDE_DIR_NAME: &str = "claude";
 
 /// A node configuration that allows Codex with `workspace-write` in directories under
 /// `workspace_root`.
@@ -290,6 +359,35 @@ impl TestCluster {
         Ok(cluster)
     }
 
+    /// Like [`TestCluster::start`], with [`claude_hub_config`] and a node that also offers
+    /// Claude Code: its runtime runs `fake_claude` (pass [`fake_claude!`]) with the
+    /// cluster's `claude/` directory as `CLAUDE_CONFIG_DIR` ([`TestCluster::claude_config_dir`];
+    /// write the scenario there with [`write_fake_claude_scenario`]).
+    pub async fn start_with_claude(fake_codex: &Path, fake_claude: &Path) -> TestResult<Self> {
+        let fake_claude = fake_claude.to_path_buf();
+        Self::start_customized(
+            fake_codex,
+            None,
+            claude_hub_config()?,
+            |_| Ok(()),
+            move |options, codex_home| {
+                let config_dir = codex_home.with_file_name(CLAUDE_DIR_NAME);
+                options
+                    .config
+                    .policy
+                    .allowed_runtimes
+                    .push(RuntimeId::ClaudeCode);
+                options
+                    .runtimes
+                    .register(Arc::new(ClaudeCodeRuntime::new(fake_claude_options(
+                        &fake_claude,
+                        &config_dir,
+                    ))));
+            },
+        )
+        .await
+    }
+
     /// Starts the hub only, provisions the node `local` and writes its token, like
     /// `colonyctl up` does; start the node with [`TestCluster::spawn_node`].
     pub async fn start_hub_only(fake_codex: &Path, config: HubConfig) -> TestResult<Self> {
@@ -304,7 +402,7 @@ impl TestCluster {
     ) -> TestResult<Self> {
         let dir = tempfile::Builder::new().prefix("cc").tempdir()?;
         let root = dir.path();
-        for sub in ["codex", "work"] {
+        for sub in ["codex", "work", CLAUDE_DIR_NAME] {
             std::fs::create_dir_all(root.join(sub))?;
         }
         let home = root.join("home");
@@ -516,6 +614,21 @@ impl TestCluster {
     /// What `fake-codex` logged, one JSON value per line.
     pub fn fake_codex_log(&self) -> Vec<serde_json::Value> {
         std::fs::read_to_string(self.codex_home().join(FAKE_CODEX_LOG_FILE_NAME))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// `CLAUDE_CONFIG_DIR` of the Claude Code runtime and `fake-claude`
+    /// ([`TestCluster::start_with_claude`]).
+    pub fn claude_config_dir(&self) -> PathBuf {
+        self.dir.path().join(CLAUDE_DIR_NAME)
+    }
+
+    /// What `fake-claude` logged, one JSON value per line.
+    pub fn fake_claude_log(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.claude_config_dir().join(FAKE_CLAUDE_LOG_FILE_NAME))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())

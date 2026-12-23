@@ -93,6 +93,9 @@ pub struct StepDraft {
     pub parser_version: String,
     /// The vendor's turn id, if known.
     pub turn_id: Option<TurnId>,
+    /// The tool call of the subagent whose step this is (Claude Code's
+    /// `parent_tool_use_id`), if any; `parentCallId` on the wire (protocol 1.1).
+    pub parent_call_id: Option<String>,
     /// What happened.
     pub payload: StepPayload,
 }
@@ -103,7 +106,7 @@ impl StepDraft {
     /// [`MAX_STEP_TEXT_BYTES`], paths to [`MAX_PATH_BYTES`] and plans to
     /// [`MAX_PLAN_ENTRIES`] entries of [`MAX_PLAN_ENTRY_BYTES`].
     pub fn into_step(self, attempt: AttemptNo, seq: u64, redactor: &Redactor) -> Step {
-        let (payload, truncated) = limit_payload(self.payload, redactor);
+        let (payload, mut truncated) = limit_payload(self.payload, redactor);
         Step {
             attempt,
             seq,
@@ -112,7 +115,10 @@ impl StepDraft {
             parser_version: self.parser_version,
             truncated,
             turn_id: self.turn_id,
-            parent_call_id: None,
+            parent_call_id: self.parent_call_id.map(|mut id| {
+                cut(&mut id, MAX_STEP_ID_BYTES, &mut truncated);
+                id
+            }),
             payload,
         }
     }
@@ -238,6 +244,21 @@ pub fn limit_raw_usage(mut value: serde_json::Value, redactor: &Redactor) -> ser
     }
 }
 
+/// The JSON Schema of the verdict report ([`VerdictReport`]) every runtime asks for when
+/// a definition wants a structured verdict (Codex `outputSchema`, Claude Code
+/// `--json-schema`): every property required, no others allowed.
+pub fn verdict_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "verdict": { "type": "string", "enum": ["passed", "failed", "blocked"] },
+            "summary": { "type": "string" }
+        },
+        "required": ["verdict", "summary"],
+        "additionalProperties": false
+    })
+}
+
 /// How the agent reported its verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -299,6 +320,10 @@ pub enum TurnStatus {
     Failed,
     /// The account ran out of quota (outcome `quota_exhausted`).
     QuotaExhausted,
+    /// The runtime ended the turn because the agent does not run as the job asked, which
+    /// it could only tell after the start (Claude Code's `system/init` reports another
+    /// permission mode or an MCP server that is not the job's): outcome `infra_error`.
+    IsolationFailed,
 }
 
 /// A warning or note from a session.
@@ -392,6 +417,7 @@ impl EventSink {
             source,
             parser_version: parser_version.to_owned(),
             turn_id: None,
+            parent_call_id: None,
             payload,
         }))
         .await
@@ -442,12 +468,14 @@ mod tests {
             }),
             parser_version: "test/1".into(),
             turn_id: None,
+            parent_call_id: Some("toolu_1".into()),
             payload: StepPayload::Message {
                 markdown: format!("key sk-secret {}", "x".repeat(MAX_STEP_TEXT_BYTES)),
             },
         };
         let step = draft.into_step(AttemptNo::FIRST, 1, &redactor);
         assert!(step.truncated);
+        assert_eq!(step.parent_call_id.as_deref(), Some("toolu_1"));
         let StepPayload::Message { markdown } = &step.payload else {
             panic!("wrong payload");
         };
@@ -461,6 +489,7 @@ mod tests {
             source: None,
             parser_version: "test/1".into(),
             turn_id: None,
+            parent_call_id: None,
             payload,
         }
     }

@@ -1,0 +1,633 @@
+//! The Claude Code runtime: drives the user's own `claude` CLI in headless stream-json
+//! mode (`claude -p`, ADR 0007; architecture §4 and §8; ADR 0023 for permissions,
+//! telemetry and usage).
+//!
+//! colonyctl never runs the real `claude` CLI in its spikes and tests (ADR 0018): this
+//! runtime follows Claude Code's documentation (code.claude.com: CLI reference, headless
+//! mode, environment variables, monitoring, sessions, permission modes, settings,
+//! sandboxing, MCP, plugins) and the TypeScript declarations of the Agent SDK
+//! ([`SDK_TYPES_VERSION`]), checked on [`DOCS_CHECKED`] (`docs/validation.md`, "Claude
+//! Code documentation check"). It is tested with hand-written stream-json fixtures and the
+//! `fake-claude` test double (`crates/colonyctl-testkit`).
+//!
+//! | Step | Claude Code |
+//! |---|---|
+//! | `detect` | find the `claude` the user installed ([`ClaudeOptions::executable`] or `[runtimes.claude-code] executable`, otherwise the newest of `PATH`, `~/.local/bin` and npm's global directory, never the desktop app's own copy), `--version`, `claude auth status` (cached for a minute); billing `subscription` for `claude.ai` and `oauth_token` logins, `api` for API keys, key helpers, third-party providers and whenever `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set (`-p` always uses them) |
+//! | `quota` | the latest `rate_limit_event` a session of this runtime reported, if any |
+//! | `prepare` | the command line, `config/mcp.json`, `config/settings.json`, `config/instructions.md`, the skills as a plugin in `plugin/` (see `args`); refuses efforts the CLI does not list and MCP server names that cannot name tools |
+//! | `start` | spawn a process tree with the session id chosen up front (`--session-id`), send `Spawned` and `SessionStarted` at once |
+//! | `send` | one stream-json user message on stdin; `system/init` is checked whenever it arrives (permission mode, only the job's MCP servers), and a mismatch interrupts the turn and ends it as `infra_error` |
+//! | output | every line archived, then parsed leniently (parser `claude-stream-json/1`); `result` ends the turn, `is_error` decides |
+//! | `interrupt` | the `interrupt` control request; the turn ends with `error_during_execution` |
+//! | `dispose` | close stdin (Claude Code exits and flushes its telemetry), wait for the grace period, end the tree |
+//! | `resume` | not implemented (M3) |
+//! | `collect` | `<session id>.jsonl` under the configuration directory's `projects/*/` and the files in `projects/*/<session id>/subagents/`, as transcripts (not parsed, ADR 0023) |
+
+mod args;
+mod discover;
+mod parse;
+mod session;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::ids::ArtifactName;
+use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
+use colonyctl_protocol::usage::RateLimitSnapshot;
+
+pub use discover::CLAUDE_CONFIG_DIR_ENV_VAR;
+
+use crate::RuntimeError;
+use crate::info::{LoginState, QuotaSnapshot, RuntimeInfo};
+use crate::io::SessionIo;
+use crate::job::{JobDir, JobSpec};
+use crate::plan::LaunchPlan;
+use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+
+/// The version of the Agent SDK's TypeScript declarations
+/// (`@anthropic-ai/claude-agent-sdk`) whose message and control-request types the runtime
+/// follows. The SDK's version tracks the CLI it bundles ([`FOLLOWED_CLI_VERSION`]).
+pub const SDK_TYPES_VERSION: &str = "0.3.357";
+
+/// The Claude Code version the followed SDK declarations bundle. Older CLIs get a
+/// warning: they may lack flags and fields the runtime uses.
+pub const FOLLOWED_CLI_VERSION: &str = "2.1.357";
+
+/// When Claude Code's documentation and the SDK declarations were last checked against
+/// what the runtime uses (`docs/validation.md`).
+pub const DOCS_CHECKED: &str = "2026-12-23";
+
+/// How long a `claude auth status` answer is reused: the documentation does not say
+/// whether the command goes online, so it is not run for every attempt.
+const AUTH_CACHE: Duration = Duration::from_secs(60);
+
+/// The largest settings file `doctor` reads.
+const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How the Claude Code runtime finds `claude` and its configuration.
+///
+/// Built with [`ClaudeOptions::new`] (or `default()`) and the `with_*` methods; more
+/// fields may be added without breaking callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClaudeOptions {
+    /// The `claude` executable to run. `None` finds the one the user installed (on
+    /// `PATH`, in `~/.local/bin`, in npm's global directory; the newest wins). When set,
+    /// detection only asks this executable for its version and login.
+    pub executable: Option<PathBuf>,
+    /// Claude Code's configuration directory, where `projects/` holds the transcripts.
+    /// `None` uses `CLAUDE_CONFIG_DIR` from the node's environment, or `~/.claude`. When
+    /// set, the runtime also sets `CLAUDE_CONFIG_DIR` to it for `claude`, so that both
+    /// agree (tests point it at a temporary directory).
+    pub config_dir: Option<PathBuf>,
+}
+
+impl ClaudeOptions {
+    /// Options that detect everything.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Runs `executable` instead of the detected `claude`.
+    pub fn with_executable(mut self, executable: impl Into<PathBuf>) -> Self {
+        self.executable = Some(executable.into());
+        self
+    }
+
+    /// Uses `config_dir` as Claude Code's configuration directory.
+    pub fn with_config_dir(mut self, config_dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(config_dir.into());
+        self
+    }
+}
+
+/// A `claude auth status` answer and when it was read.
+#[derive(Debug, Clone)]
+struct CachedAuth {
+    program: PathBuf,
+    at: Instant,
+    status: discover::AuthStatus,
+}
+
+/// The Claude Code runtime ([`RuntimeId::ClaudeCode`]). One `claude -p` process per
+/// attempt.
+#[derive(Debug, Clone)]
+pub struct ClaudeCodeRuntime {
+    options: ClaudeOptions,
+    /// The installation found by the last discovery, when no executable is configured.
+    discovered: Arc<Mutex<Option<discover::Installation>>>,
+    auth: Arc<Mutex<Option<CachedAuth>>>,
+    /// The latest rate limit snapshot of each limit, from any session of this runtime.
+    latest: Arc<Mutex<BTreeMap<String, RateLimitSnapshot>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ClaudeCodeRuntime {
+    /// A Claude Code runtime with `options`. Does not touch the file system or run
+    /// anything; problems are reported by [`Runtime::detect`].
+    pub fn new(options: ClaudeOptions) -> Self {
+        Self {
+            options,
+            discovered: Arc::new(Mutex::new(None)),
+            auth: Arc::new(Mutex::new(None)),
+            latest: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// The options the runtime was created with.
+    pub fn options(&self) -> &ClaudeOptions {
+        &self.options
+    }
+
+    /// Claude Code's configuration directory: the option, `CLAUDE_CONFIG_DIR`, or
+    /// `~/.claude`.
+    pub fn config_dir(&self) -> Option<PathBuf> {
+        self.options
+            .config_dir
+            .clone()
+            .or_else(discover::default_config_dir)
+    }
+
+    /// The installation to run: the configured executable (asked for its version), or
+    /// the one discovery found (which runs once if [`Runtime::detect`] has not run yet).
+    async fn installation(&self) -> Result<discover::Installation, RuntimeError> {
+        if let Some(path) = &self.options.executable {
+            if !path.is_file() {
+                return Err(RuntimeError::NotInstalled { runtime: self.id() });
+            }
+            let version = discover::version_of(path).await.ok();
+            return Ok(discover::Installation {
+                path: path.clone(),
+                version: version.unwrap_or_default(),
+            });
+        }
+        let cached = lock(&self.discovered).clone();
+        if let Some(found) = cached.filter(|found| found.path.is_file()) {
+            return Ok(found);
+        }
+        let discovery = discover::discover(None).await;
+        lock(&self.discovered).clone_from(&discovery.chosen);
+        discovery
+            .chosen
+            .ok_or(RuntimeError::NotInstalled { runtime: self.id() })
+    }
+
+    /// `claude auth status` of `program`, at most [`AUTH_CACHE`] old.
+    async fn auth_status(&self, program: &Path) -> Result<discover::AuthStatus, String> {
+        let cached = lock(&self.auth).clone();
+        if let Some(cached) = cached
+            && cached.program == program
+            && cached.at.elapsed() < AUTH_CACHE
+        {
+            return Ok(cached.status);
+        }
+        let status = discover::auth_status(program, self.options.config_dir.as_deref()).await?;
+        *lock(&self.auth) = Some(CachedAuth {
+            program: program.to_path_buf(),
+            at: Instant::now(),
+            status: status.clone(),
+        });
+        Ok(status)
+    }
+
+    /// What `colonyctl doctor` reports beyond [`Runtime::detect`]: whether Claude Code's
+    /// sandbox can run here, and warnings about the user's and managed settings files
+    /// (telemetry variables or network domains that would override or widen a job's).
+    /// Reads settings files only, never credential files, and runs nothing.
+    pub fn diagnose(&self) -> Diagnosis {
+        let mut files = Vec::new();
+        if let Some(dir) = self.config_dir() {
+            files.push(dir.join("settings.json"));
+        }
+        files.extend(managed_settings_files());
+        let mut settings_warnings = Vec::new();
+        for file in files {
+            if let Some(warning) = settings_warning(&file) {
+                settings_warnings.push(warning);
+            }
+        }
+        Diagnosis {
+            sdk_types_version: SDK_TYPES_VERSION,
+            followed_cli_version: FOLLOWED_CLI_VERSION,
+            docs_checked: DOCS_CHECKED,
+            sandbox: if cfg!(windows) {
+                SandboxSupport::NotOnNativeWindows
+            } else {
+                SandboxSupport::Available
+            },
+            api_key_variables: discover::api_key_variables(),
+            settings_warnings,
+        }
+    }
+}
+
+/// What [`ClaudeCodeRuntime::diagnose`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Diagnosis {
+    /// [`SDK_TYPES_VERSION`].
+    pub sdk_types_version: &'static str,
+    /// [`FOLLOWED_CLI_VERSION`].
+    pub followed_cli_version: &'static str,
+    /// [`DOCS_CHECKED`].
+    pub docs_checked: &'static str,
+    /// Whether `workspace-write` jobs get Claude Code's sandbox and a shell.
+    pub sandbox: SandboxSupport,
+    /// `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`, when set in the node's environment:
+    /// jobs then bill the API key.
+    pub api_key_variables: Vec<&'static str>,
+    /// Settings files that set telemetry variables (`OTEL_*`,
+    /// `CLAUDE_CODE_ENABLE_TELEMETRY`) or sandbox network domains, which jobs cannot
+    /// override (managed settings) or which are merged into theirs (domains).
+    pub settings_warnings: Vec<String>,
+}
+
+/// Whether Claude Code's sandbox is available where the node runs (sandboxing page: macOS,
+/// Linux and WSL2, not native Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SandboxSupport {
+    /// macOS, Linux or WSL2: `workspace-write` jobs run Bash in the sandbox (on Linux it
+    /// needs `bubblewrap` and `socat`; a job fails at start if the sandbox cannot run).
+    Available,
+    /// Native Windows: `workspace-write` jobs get file edits but no shell tool.
+    NotOnNativeWindows,
+}
+
+/// Managed settings files (settings page): they rank above a job's `--settings`.
+fn managed_settings_files() -> Vec<PathBuf> {
+    let dir = if cfg!(windows) {
+        PathBuf::from(r"C:\Program Files\ClaudeCode")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/ClaudeCode")
+    } else {
+        PathBuf::from("/etc/claude-code")
+    };
+    let mut files = vec![dir.join("managed-settings.json")];
+    if let Ok(entries) = std::fs::read_dir(dir.join("managed-settings.d")) {
+        let mut more: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect();
+        more.sort();
+        files.extend(more);
+    }
+    files
+}
+
+/// A warning when the settings file `path` sets telemetry variables in its `env` or
+/// sandbox network domains. Missing, unreadable or oversized files give none.
+fn settings_warning(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    settings_findings(&text).map(|found| format!("{}: {found}", path.display()))
+}
+
+/// What a settings file's text sets that matters for jobs, if anything.
+fn settings_findings(text: &str) -> Option<String> {
+    let settings: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut found: Vec<String> = settings
+        .get("env")
+        .and_then(serde_json::Value::as_object)
+        .map(|env| {
+            env.keys()
+                .filter(|k| k.starts_with("OTEL_") || *k == "CLAUDE_CODE_ENABLE_TELEMETRY")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut notes = Vec::new();
+    if !found.is_empty() {
+        found.sort();
+        notes.push(format!(
+            "sets {} in `env`; managed settings override a job's telemetry, user settings are \
+             overridden by it",
+            found.join(", ")
+        ));
+    }
+    let domains = settings
+        .pointer("/sandbox/network/allowedDomains")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|d| !d.is_empty());
+    if domains {
+        notes.push(
+            "allows network domains for sandboxed commands; they also apply to \
+             `workspace-write` jobs, since settings merge arrays"
+                .to_owned(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+#[async_trait]
+impl Runtime for ClaudeCodeRuntime {
+    fn id(&self) -> RuntimeId {
+        RuntimeId::ClaudeCode
+    }
+
+    /// Skills (as a plugin, `--plugin-dir`), telemetry (OTLP/HTTP to the attempt's endpoint,
+    /// set in the environment and the job's `--settings`) and a structured verdict
+    /// (`--json-schema`).
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            skills: true,
+            telemetry: true,
+            structured_verdict: true,
+        }
+    }
+
+    async fn detect(&self) -> RuntimeInfo {
+        let discovery = discover::discover(self.options.executable.as_deref()).await;
+        let mut info = RuntimeInfo::not_installed(self.id());
+        info.warnings = discovery.warnings;
+        let Some(found) = discovery.chosen else {
+            return info;
+        };
+        if self.options.executable.is_none() {
+            *lock(&self.discovered) = Some(found.clone());
+        }
+        info.installed = true;
+        info.version = Some(found.version.clone());
+        let keys = discover::api_key_variables();
+        match self.auth_status(&found.path).await {
+            Ok(status) => {
+                info.login = status.login;
+                info.billing = discover::billing(status.method.as_deref(), !keys.is_empty());
+            }
+            Err(e) => {
+                info.login = LoginState::Unknown;
+                info.billing = discover::billing(None, !keys.is_empty());
+                info.warnings
+                    .push(format!("cannot read Claude Code's login state: {e}"));
+            }
+        }
+        if !keys.is_empty() {
+            info.warnings.push(format!(
+                "{} is set in the node's environment: `claude -p` always uses it, so jobs are \
+                 billed to that API key, not to a subscription",
+                keys.join(" and ")
+            ));
+        }
+        info.executable = Some(found.path);
+        info
+    }
+
+    async fn quota(&self) -> Option<QuotaSnapshot> {
+        let windows: Vec<RateLimitSnapshot> = lock(&self.latest).values().cloned().collect();
+        let observed_at = windows.iter().map(|w| w.observed_at).max()?;
+        let raw = serde_json::to_value(&windows).unwrap_or(serde_json::Value::Null);
+        Some(QuotaSnapshot {
+            runtime: self.id(),
+            observed_at,
+            plan: None,
+            windows,
+            raw,
+        })
+    }
+
+    async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
+        let found = self.installation().await?;
+        for skill in &job.definition().skills {
+            let present = dir
+                .skill_dir(&skill.name)
+                .map(|d| d.join(args::SKILL_FILE_NAME))
+                .is_some_and(|file| file.is_file());
+            if !present {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "skill `{}` has no {} in the job directory",
+                    skill.name,
+                    args::SKILL_FILE_NAME
+                )));
+            }
+        }
+        let inherited_otel: Vec<String> = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| name.starts_with("OTEL_"))
+            .collect();
+        args::build_plan(
+            job,
+            dir,
+            &found.path,
+            Some(found.version.as_str()).filter(|v| !v.is_empty()),
+            self.options.config_dir.as_deref(),
+            args::Host::current(),
+            &inherited_otel,
+        )
+    }
+
+    async fn start(
+        &self,
+        plan: LaunchPlan,
+        io: SessionIo,
+    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
+        if plan.runtime != RuntimeId::ClaudeCode {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "the Claude Code runtime cannot start a `{}` plan",
+                plan.runtime
+            )));
+        }
+        Ok(Box::new(
+            session::start(plan, io, Arc::clone(&self.latest)).await?,
+        ))
+    }
+
+    async fn resume(
+        &self,
+        _plan: LaunchPlan,
+        _previous: &SessionRef,
+        _io: SessionIo,
+    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
+        Err(RuntimeError::NotImplemented("ClaudeCodeRuntime::resume"))
+    }
+
+    /// The session's transcript and its subagents' transcripts, found by session id under
+    /// the configuration directory's `projects/` (the directory name encodes the working
+    /// directory, and long names are cut and hashed in a way the documentation does not
+    /// give, so it is searched, not computed).
+    async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
+        let Some(dir) = self.config_dir() else {
+            return Ok(Vec::new());
+        };
+        Ok(transcripts(&dir, session.session_id.as_str()))
+    }
+}
+
+/// How deep files below a session's `subagents/` directory are looked for.
+const SUBAGENT_DEPTH: usize = 4;
+
+/// The transcripts of session `session_id` under `config_dir/projects/`: regular files
+/// only, never outside `projects/`, never a credential file.
+fn transcripts(config_dir: &Path, session_id: &str) -> Vec<Artifact> {
+    let resolve = |path: &Path| {
+        std::path::absolute(path)
+            .and_then(|p| colonyctl_platform::paths::resolve(&p))
+            .ok()
+    };
+    let Some(projects) = resolve(&config_dir.join("projects")) else {
+        return Vec::new();
+    };
+    // A session id names a file: anything that is not a plain name is not looked for.
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Vec::new();
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&projects) else {
+        return Vec::new();
+    };
+    let mut projects_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    projects_dirs.sort();
+    for project in projects_dirs {
+        found.push(project.join(format!("{session_id}.jsonl")));
+        collect_files(
+            &project.join(session_id).join("subagents"),
+            SUBAGENT_DEPTH,
+            &mut found,
+        );
+    }
+    found
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let file = resolve(&path)?;
+            let name = file.file_name()?.to_str()?.to_owned();
+            let credential = name.eq_ignore_ascii_case(".credentials.json");
+            if credential || !colonyctl_platform::paths::is_within(&file, &projects) {
+                return None;
+            }
+            Some(Artifact {
+                kind: ArtifactKind::Transcript,
+                name: name.parse::<ArtifactName>().ok()?,
+                path: file,
+                media_type: Some("application/x-ndjson".to_owned()),
+            })
+        })
+        .collect()
+}
+
+/// The regular files below `dir`, at most `depth` directories deep, in name order.
+fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        match entry.file_type() {
+            Ok(t) if t.is_file() => out.push(entry.path()),
+            Ok(t) if t.is_dir() && depth > 0 => collect_files(&entry.path(), depth - 1, out),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colonyctl_protocol::Timestamp;
+
+    #[test]
+    fn options_build() {
+        let runtime = ClaudeCodeRuntime::new(
+            ClaudeOptions::new()
+                .with_executable("fake-claude")
+                .with_config_dir("claude-home"),
+        );
+        assert_eq!(runtime.id(), RuntimeId::ClaudeCode);
+        assert_eq!(
+            runtime.options().executable.as_deref(),
+            Some(Path::new("fake-claude"))
+        );
+        assert_eq!(runtime.config_dir(), Some(PathBuf::from("claude-home")));
+        let capabilities = runtime.capabilities();
+        assert!(capabilities.skills && capabilities.telemetry && capabilities.structured_verdict);
+    }
+
+    #[test]
+    fn settings_that_matter_for_jobs_are_reported() {
+        assert_eq!(settings_findings(r#"{"model":"x"}"#), None);
+        assert_eq!(settings_findings("not json"), None);
+        let otel = settings_findings(
+            r#"{"env":{"OTEL_EXPORTER_OTLP_ENDPOINT":"http://collector","CLAUDE_CODE_ENABLE_TELEMETRY":"1","X":"y"}}"#,
+        )
+        .unwrap_or_default();
+        assert!(
+            otel.contains("CLAUDE_CODE_ENABLE_TELEMETRY, OTEL_EXPORTER_OTLP_ENDPOINT"),
+            "{otel}"
+        );
+        let domains =
+            settings_findings(r#"{"sandbox":{"network":{"allowedDomains":["example.test"]}}}"#)
+                .unwrap_or_default();
+        assert!(domains.contains("network domains"), "{domains}");
+    }
+
+    #[test]
+    fn transcripts_are_found_by_session_id_inside_projects_only() {
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = temp.path().join("claude");
+        let session = "1f0e8a52-3c1d-5b7e-9a2f-6d4c8b0e1a33";
+        let project = config.join("projects").join("-home-me-project");
+        let subagents = project.join(session).join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(project.join(format!("{session}.jsonl")), "{}\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(project.join("other.jsonl"), "{}\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(subagents.join("agent-a1.jsonl"), "{}\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(config.join(".credentials.json"), "{}").unwrap_or_else(|e| panic!("{e}"));
+
+        let found = transcripts(&config, session);
+        let names: Vec<&str> = found.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [format!("{session}.jsonl").as_str(), "agent-a1.jsonl"]
+        );
+        assert!(found.iter().all(|a| a.kind == ArtifactKind::Transcript));
+        assert!(transcripts(&config, "../x").is_empty());
+        assert!(transcripts(&config, "").is_empty());
+        assert!(transcripts(&temp.path().join("missing"), session).is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_is_the_latest_rate_limit_seen() {
+        let runtime = ClaudeCodeRuntime::new(ClaudeOptions::new().with_executable("x"));
+        assert!(runtime.quota().await.is_none());
+        let snapshot = RateLimitSnapshot {
+            runtime: RuntimeId::ClaudeCode,
+            limit_id: "five_hour".into(),
+            plan: None,
+            window_minutes: Some(300),
+            used: None,
+            limit: None,
+            used_percent: None,
+            resets_at: None,
+            observed_at: Timestamp::now(),
+            status: Some(colonyctl_protocol::usage::RateLimitStatus::Rejected),
+        };
+        lock(&runtime.latest).insert("five_hour".into(), snapshot.clone());
+        let quota = runtime.quota().await.unwrap_or_else(|| panic!("no quota"));
+        assert_eq!(quota.windows, vec![snapshot.clone()]);
+        assert_eq!(quota.observed_at, snapshot.observed_at);
+        assert!(quota.is_exhausted());
+    }
+}

@@ -47,6 +47,41 @@ the CLI reference and the Agent SDK TypeScript reference on 2026-12-22):
   has not ended after a grace period is ended together with its process tree (see S3).
 - Tests: hand-written fixtures and the `fake-claude` test double ([architecture §14](architecture.md#14-testing)).
 
+## Claude Code documentation check (2026-12-23)
+
+The Claude Code runtime is built from Claude Code's documentation and the Agent SDK's published TypeScript
+declarations, never from runs of the real CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)). Every flag,
+field and value it uses was checked against these sources on 2026-12-23. The code records the SDK type version
+(`colonyctl_runtimes::claude::SDK_TYPES_VERSION`, shown by `colonyctl doctor`): `@anthropic-ai/claude-agent-sdk`
+0.3.357, whose `claudeCodeVersion` is 2.1.357 (the SDK's version tracks the CLI it bundles). Older CLIs get a warning.
+Pages are under `https://code.claude.com/docs/en/`.
+
+| What the runtime uses | Source |
+|---|---|
+| `-p`, `--input-format stream-json`, `--output-format stream-json`, `--verbose`; `--session-id` (a valid UUID); `--model`; `--effort` (`low`, `medium`, `high`, `xhigh`, `max`, `ultracode`); `--append-system-prompt-file`; `--mcp-config` (JSON files or strings) with `--strict-mcp-config`; `--plugin-dir` (one path per flag); `--json-schema` (inline JSON); `--permission-mode` (`default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`); `--tools` (comma-separated built-in tools; MCP tools are not affected); `--allowedTools`; `--settings` (a regular file of at most 2 MiB) | `cli-reference` |
+| `claude --version`; `claude auth status`: JSON, exit code 0 when logged in and 1 when not, `authMethod` one of `none`, `claude.ai`, `oauth_token`, `api_key`, `api_key_helper`, `third_party` | `cli-reference` |
+| `system/init` is the first event unless startup events come first; `is_error` can be `true` with `subtype: success`; denials as `permission_denied` messages and the result's `permission_denials`; `-p` shows no trust dialog and runs project hooks | `headless` |
+| what `dontAsk`, `acceptEdits` (edits inside the working directory) and `bypassPermissions` allow | `permission-modes` |
+| the built-in tools in the allow-lists: `Read`, `Glob`, `Grep`, `TodoWrite`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `Agent`, `TaskStop`, `Skill`, `ToolSearch`, `ListMcpResourcesTool`, `ReadMcpResourceTool`, `Edit`, `Write`, `NotebookEdit`, `Bash`; the network tools left out: `WebFetch`, `WebSearch` | `tools-reference` |
+| settings precedence (managed, `--settings`, local, project, user); a settings file's `env` replaces inherited variables; array settings merge across scopes; `sandbox.enabled`, `sandbox.autoAllowBashIfSandboxed`, `sandbox.allowUnsandboxedCommands` (`false` from `--settings` makes Claude Code ignore `dangerouslyDisableSandbox`), `sandbox.failIfUnavailable`; managed settings file locations | `settings`, `settings-reference` |
+| the sandbox runs on macOS, Linux and WSL2, not native Windows; it is not a security boundary | `sandboxing` |
+| `CLAUDE_CONFIG_DIR`; `DISABLE_AUTOUPDATER`, `DISABLE_ERROR_REPORTING`; `DISABLE_TELEMETRY` also turns off feature flags (so jobs do not set it); `CLAUDECODE` is set for the processes Claude Code starts | `env-vars` |
+| with `-p`, `ANTHROPIC_API_KEY` is always used when present; `ANTHROPIC_AUTH_TOKEN` | `authentication` |
+| `CLAUDE_CODE_ENABLE_TELEMETRY`, `OTEL_LOGS_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf`), `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_LOGS_EXPORT_INTERVAL`, `OTEL_METRIC_EXPORT_INTERVAL`; the `claude_code.api_request` event and its attributes (`model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `cost_usd`, `request_id` when the response carries a request id); standard attributes such as `session.id`, `user.account_uuid`, `user.email` | `monitoring-usage` |
+| transcripts at `projects/<project>/<session id>.jsonl` (long directory names are cut and hashed), subagents' under `projects/<project>/<session id>/subagents/`; the entry format is internal | `sessions`, `claude-directory` |
+| the MCP configuration format (`mcpServers`, stdio `command`/`args`/`env`, HTTP `type`/`url`/`headers`); `${VAR}` expansion in those fields | `mcp` |
+| `mcp__<server>__*` permission rules | `permissions` |
+| a plugin is `.claude-plugin/plugin.json` with a `name` and `skills/<name>/SKILL.md`; skills are named `<plugin>:<skill>` | `plugins/create` |
+| messages: `SDKUserMessage` (what the runtime writes); `SDKSystemMessage` (`init`: `permissionMode`, `mcp_servers`, `model`, `claude_code_version`, `apiKeySource`); `SDKAssistantMessage` (`parent_tool_use_id`, `error`); `SDKResultMessage` (`subtype`, `is_error`, `result`, `errors`, `usage`, `modelUsage` with `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, `thinkingTokens`, `total_cost_usd`, `permission_denials`, `structured_output`); `SDKRateLimitEvent` (`status` `allowed`, `allowed_warning`, `rejected`; `rateLimitType`; `resetsAt`); `system` subtypes `compact_boundary`, `status`, `api_retry`, `task_*`, `permission_denied`; tool inputs (`sdk-tools.d.ts`) | Agent SDK declarations 0.3.357 |
+| the interrupt: `SDKControlRequest` `{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"}}`, answered by `SDKControlResponse`; the interrupted turn ends with `error_during_execution` | Agent SDK declarations 0.3.357, `agent-sdk/typescript` |
+
+Not documented, and handled so that a wrong guess fails visibly or safely: whether `system/init` precedes the first
+prompt (checked whenever it arrives), whether `--mcp-config` files expand `${VAR}` (an unexpanded secret fails the
+server's authentication, nothing leaks), whether `--settings` may set OTel variables (also set in the process), whether
+subagents inherit `--tools` (their tool calls are recorded with their parent), the values of `apiKeySource` (kept as
+reported), and the units of `rate_limit_event`'s `resetsAt` (read as seconds or milliseconds by size) and
+`utilization` (kept in the raw archive only).
+
 ## S4 — Telemetry egress and token reconciliation (2026-12-22): passed, one limitation
 
 | Check | Result |
