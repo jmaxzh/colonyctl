@@ -228,7 +228,8 @@ pub(crate) struct NodeState {
     pub running: u32,
     /// Resources with an unreleased lease, and the job holding each.
     pub leased: HashMap<String, u64>,
-    /// Resource states from its latest heartbeat.
+    /// Resource states from its latest heartbeat and the probe results since
+    /// ([`crate::core::NodeLive::take_heartbeat_resources`]).
     pub resources: HashMap<String, (ResourceState, Option<u64>)>,
     /// When its latest heartbeat or probe result arrived.
     pub last_heartbeat_ms: i64,

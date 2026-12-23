@@ -19,7 +19,8 @@ use colonyctl_protocol::node::auth::{AuthRole, AuthTranscript, NodeToken, Nonce}
 use colonyctl_protocol::node::{
     Authenticate, EventBatch, EventEnvelope, Heartbeat, Hello, HubFrame, KnownEvent, NodeEvent,
     NodeFrame, NodeInfo, OsInfo, OutboxStats, PROTOCOL_VERSION, ProtocolVersion, Rejected,
-    ResourceInfo, RunningAttempt, RuntimeInfo, Software, Welcome, decode_frame, encode_frame,
+    ResourceInfo, ResourceStatus, RunningAttempt, RuntimeInfo, Software, Welcome, decode_frame,
+    encode_frame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -501,11 +502,19 @@ impl FakeNode {
     }
 
     pub async fn heartbeat(&mut self, running: Vec<RunningAttempt>) -> TestResult {
+        self.heartbeat_with(running, vec![]).await
+    }
+
+    pub async fn heartbeat_with(
+        &mut self,
+        running: Vec<RunningAttempt>,
+        resources: Vec<ResourceStatus>,
+    ) -> TestResult {
         let frame = NodeFrame::Heartbeat(Heartbeat {
             node_time: Timestamp::now(),
             boot_id: self.spec.boot.clone(),
             running,
-            resources: vec![],
+            resources,
             free_disk_bytes: None,
             rate_limits: vec![],
             outbox: OutboxStats::default(),

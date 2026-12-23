@@ -764,16 +764,8 @@ fn on_heartbeat(core: &Arc<Core>, session: &Session, heartbeat: Heartbeat) {
     let resources_changed = {
         let mut live = core.live();
         let entry = live.entry(session.node.clone()).or_default();
-        let changed = entry
-            .resources
-            .iter()
-            .map(|r| (&r.name, r.state, r.held_by))
-            .ne(heartbeat
-                .resources
-                .iter()
-                .map(|r| (&r.name, r.state, r.held_by)))
+        let changed = entry.take_heartbeat_resources(&heartbeat.resources)
             || entry.draining != heartbeat.draining;
-        entry.resources = heartbeat.resources.clone();
         entry.rate_limits = heartbeat.rate_limits.clone();
         entry.draining = heartbeat.draining;
         entry.last_heartbeat_ms = now;
@@ -819,12 +811,7 @@ fn on_probe(core: &Arc<Core>, node: &str, result: ProbeResult) {
     {
         let mut live = core.live();
         let entry = live.entry(node.to_owned()).or_default();
-        for status in result.resources {
-            match entry.resources.iter_mut().find(|r| r.name == status.name) {
-                Some(existing) => *existing = status,
-                None => entry.resources.push(status),
-            }
-        }
+        entry.take_probed_resources(result.resources);
         entry.last_heartbeat_ms = now_ms();
     }
     let mut fx = Effects::default();

@@ -15,8 +15,9 @@ use std::sync::{Mutex, MutexGuard};
 use colonyctl_protocol::Sha256Digest;
 use colonyctl_protocol::api::{ApiError, ErrorDetail, WaitingFor};
 use colonyctl_protocol::config::HubConfig;
+use colonyctl_protocol::ids::{JobId, ResourceName};
 use colonyctl_protocol::node::auth::{AccountHmacKey, BlobToken};
-use colonyctl_protocol::node::{HubFrame, Rejected, ResourceStatus};
+use colonyctl_protocol::node::{HubFrame, Rejected, ResourceState, ResourceStatus};
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -167,8 +168,12 @@ pub(crate) struct NodeLive {
     /// When the attempts the node reports were last reconciled with the hub's (hub
     /// clock; protocol §7.2). A job a node rejected with `stale_epoch` waits for this.
     pub reconciled_at_ms: i64,
-    /// Resource states from the latest heartbeat.
+    /// Resource states from the latest heartbeat and the probe results since
+    /// ([`Self::take_heartbeat_resources`]).
     pub resources: Vec<ResourceStatus>,
+    /// The resources whose state in `resources` a probe result reported after the latest
+    /// heartbeat.
+    probed: HashSet<ResourceName>,
     /// Quotas from the latest heartbeat.
     pub rate_limits: Vec<RateLimitSnapshot>,
     /// Whether the node is draining.
@@ -179,6 +184,53 @@ impl NodeLive {
     /// Whether the node is connected.
     pub(crate) fn online(&self) -> bool {
         self.conn.is_some()
+    }
+
+    /// Takes the resource states of a heartbeat; returns whether they changed.
+    ///
+    /// A heartbeat runs no probe commands: it reports a resource that has a probe as
+    /// `unknown` unless an attempt holds it or processes of an ended attempt still run.
+    /// Such an `unknown` tells nothing new about a `free`, `busy` or `missing` that a
+    /// probe result reported since the previous heartbeat, so that state stays until the
+    /// next heartbeat. Every other state the heartbeat reports replaces it, and its
+    /// `unknown` replaces `held` and a `busy` that names a job: the heartbeat would still
+    /// report those if they were still true.
+    pub(crate) fn take_heartbeat_resources(&mut self, reported: &[ResourceStatus]) -> bool {
+        fn key(r: &ResourceStatus) -> (&ResourceName, ResourceState, Option<JobId>) {
+            (&r.name, r.state, r.held_by)
+        }
+        let probed = std::mem::take(&mut self.probed);
+        let merged: Vec<ResourceStatus> = reported
+            .iter()
+            .map(|status| {
+                let kept = (status.state == ResourceState::Unknown
+                    && probed.contains(&status.name))
+                .then(|| self.resources.iter().find(|r| r.name == status.name))
+                .flatten()
+                .filter(|r| {
+                    r.held_by.is_none()
+                        && matches!(
+                            r.state,
+                            ResourceState::Free | ResourceState::Busy | ResourceState::Missing
+                        )
+                });
+                kept.unwrap_or(status).clone()
+            })
+            .collect();
+        let changed = !self.resources.iter().map(key).eq(merged.iter().map(key));
+        self.resources = merged;
+        changed
+    }
+
+    /// Takes the resource states of a probe result.
+    pub(crate) fn take_probed_resources(&mut self, probed: Vec<ResourceStatus>) {
+        for status in probed {
+            self.probed.insert(status.name.clone());
+            match self.resources.iter_mut().find(|r| r.name == status.name) {
+                Some(existing) => *existing = status,
+                None => self.resources.push(status),
+            }
+        }
     }
 }
 
@@ -412,4 +464,70 @@ impl Core {
 /// Waits until `rx` turns `true`.
 pub(crate) async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|down| *down).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use colonyctl_protocol::Timestamp;
+
+    use super::*;
+
+    fn status(state: ResourceState, held_by: Option<u64>) -> ResourceStatus {
+        ResourceStatus {
+            name: ResourceName::new("phone"),
+            state,
+            held_by: held_by.map(JobId::new),
+            detail: None,
+            checked_at: Timestamp::now(),
+        }
+    }
+
+    fn state(node: &NodeLive) -> Option<(ResourceState, Option<u64>)> {
+        node.resources
+            .first()
+            .map(|r| (r.state, r.held_by.map(JobId::get)))
+    }
+
+    #[test]
+    fn a_heartbeat_unknown_keeps_what_a_probe_reported_since_the_previous_heartbeat() {
+        let unknown = [status(ResourceState::Unknown, None)];
+        for probed in [
+            ResourceState::Busy,
+            ResourceState::Free,
+            ResourceState::Missing,
+        ] {
+            let mut node = NodeLive::default();
+            assert!(node.take_heartbeat_resources(&unknown));
+            node.take_probed_resources(vec![status(probed, None)]);
+            // The next heartbeat runs no probe: its `unknown` is no news.
+            assert!(!node.take_heartbeat_resources(&unknown), "{probed:?}");
+            assert_eq!(state(&node), Some((probed, None)));
+            // The one after it no longer counts the probe as recent.
+            assert!(node.take_heartbeat_resources(&unknown), "{probed:?}");
+            assert_eq!(state(&node), Some((ResourceState::Unknown, None)));
+        }
+    }
+
+    #[test]
+    fn a_heartbeat_replaces_what_it_reports_itself() {
+        let mut node = NodeLive::default();
+        // A state the heartbeat knows replaces a probed one.
+        node.take_probed_resources(vec![status(ResourceState::Busy, None)]);
+        assert!(node.take_heartbeat_resources(&[status(ResourceState::Held, Some(7))]));
+        assert_eq!(state(&node), Some((ResourceState::Held, Some(7))));
+        // `held` or a `busy` naming a job, probed or not, ends when the heartbeat says
+        // `unknown`: the attempt released the resource, or its processes are gone.
+        for (probed, held_by) in [
+            (ResourceState::Held, Some(7)),
+            (ResourceState::Busy, Some(7)),
+        ] {
+            node.take_probed_resources(vec![status(probed, held_by)]);
+            assert!(node.take_heartbeat_resources(&[status(ResourceState::Unknown, None)]));
+            assert_eq!(state(&node), Some((ResourceState::Unknown, None)));
+        }
+        // A resource the heartbeat no longer lists is gone.
+        node.take_probed_resources(vec![status(ResourceState::Free, None)]);
+        assert!(node.take_heartbeat_resources(&[]));
+        assert!(node.resources.is_empty());
+    }
 }

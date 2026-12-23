@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::{Outcome, Verdict, VerdictReport};
-use colonyctl_protocol::ids::{AttemptNo, InstanceId, JobId, LeaseEpoch, Seq};
+use colonyctl_protocol::ids::{AttemptNo, InstanceId, JobId, LeaseEpoch, ResourceName, Seq};
 use colonyctl_protocol::node::auth::{NodeToken, Nonce};
 use colonyctl_protocol::node::blob::BlobStatus;
 use colonyctl_protocol::node::{
     AttemptPhase, ExitInfo, HubFrame, JobAccepted, JobFinished, JobRejected, JobStarted,
-    KnownEvent, NodeFrame, PauseReason, ProcessEnd, ProcessIdentity, RejectCode, RejectReason,
-    RunningAttempt, StartJob, StepEvent, StopReason,
+    KnownEvent, NodeFrame, PauseReason, ProbeResult, ProcessEnd, ProcessIdentity, RejectCode,
+    RejectReason, ResourceState, ResourceStatus, RunningAttempt, StartJob, StepEvent, StopReason,
 };
 use colonyctl_protocol::steps::{Step, StepPayload};
 use common::{
@@ -456,6 +456,65 @@ async fn repeated_temporary_rejections_back_off() -> TestResult {
         .await?;
     let view = hub.api.job_until(job, |j| j["state"] == "finished").await?;
     assert_eq!(view["outcome"], "infra_error");
+    hub.shutdown().await
+}
+
+/// Sends a notice and waits for its ack: the hub has handled every frame sent before.
+async fn sync(node: &mut FakeNode) -> TestResult {
+    let seq = node.next_seq;
+    node.next_seq += 1;
+    node.send_raw_events(vec![(seq, notice("sync"))]).await?;
+    Ok(())
+}
+
+fn phone(state: ResourceState) -> ResourceStatus {
+    ResourceStatus {
+        name: ResourceName::new("phone"),
+        state,
+        held_by: None,
+        detail: None,
+        checked_at: Timestamp::now(),
+    }
+}
+
+async fn phone_state(hub: &TestHub) -> TestResult<serde_json::Value> {
+    let nodes: Vec<serde_json::Value> = hub.api.get("/api/v1/nodes").await?;
+    Ok(nodes[0]["resources"][0]["state"].clone())
+}
+
+/// A heartbeat runs no probe commands: its `unknown` for a resource does not hide a
+/// `busy` that a probe result reported since the previous heartbeat, and the next
+/// heartbeat's does (protocol §8.1).
+#[tokio::test]
+async fn a_heartbeat_does_not_hide_a_newer_probe_result() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&["phone"])).await?;
+    node.heartbeat_with(vec![], vec![phone(ResourceState::Unknown)])
+        .await?;
+    node.send(&NodeFrame::ProbeResult(ProbeResult {
+        probe_id: 1,
+        resources: vec![phone(ResourceState::Busy)],
+        runtimes: vec![],
+    }))
+    .await?;
+    node.heartbeat_with(vec![], vec![phone(ResourceState::Unknown)])
+        .await?;
+    sync(&mut node).await?;
+    assert_eq!(phone_state(&hub).await?, "busy");
+    // The job waits for the phone instead of being sent to a node that would reject it.
+    let job = hub.api.dispatch_ok("phone-tester", "x").await?;
+    let view = hub
+        .api
+        .job_until(job, |j| j["waitingFor"]["reason"] == "resource")
+        .await?;
+    assert_eq!(view["waitingFor"]["resource"], "phone", "{view}");
+    node.no_command(Duration::from_millis(1500)).await?;
+    // The next heartbeat no longer counts the probe as recent.
+    node.heartbeat_with(vec![], vec![phone(ResourceState::Unknown)])
+        .await?;
+    let start = start_job(&mut node).await?;
+    assert_eq!(start.job.get(), job);
+    assert_eq!(phone_state(&hub).await?, "unknown");
     hub.shutdown().await
 }
 
