@@ -332,10 +332,12 @@ token with 404; otherwise it answers like a collector, with an empty `Export*Ser
 request is
 
 1. appended to the attempt's `otel/otlp.bin`, decompressed, with the values of personal attributes and known secrets
-   masked (format in [data model §3.2](data-model.md#32-what-happened-inside-an-attempt));
+   masked (format in [data model §3.2](data-model.md#32-what-happened-inside-an-attempt)), up to 256 MiB per attempt;
+   beyond, requests are no longer archived (one notice) but still read;
 2. sent as `otel` events with the attributes the runtime allows (§9.7, [protocol §8.3](protocol.md#83-events-event_batch-envelopes-tagged-by-kind));
 3. read by the runtime (`Runtime::telemetry`): API requests become `usage` records of source `otel`, and an account id
-   becomes `session_info.accountHmac`.
+   becomes `session_info.accountHmac`, sent when the endpoint closes; when the attempt's records name different account
+   ids, none is sent, but a `telemetry_accounts_differ` notice (§10).
 
 The endpoint is closed 10 seconds after the attempt ended, so that the agent's last export still arrives (Codex sends
 its last metrics only when it exits gracefully). Then the node reports the source complete (`usage_summary`) and
@@ -448,6 +450,7 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
 | Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint |
+| Other system users sending telemetry to an attempt's endpoint | not prevented: Codex gets the endpoint, token included, on its command line, which other users can read (`ps` on Unix); any local process that has it can send records there, which the node attributes to the attempt (`otel` events; `usage` records, for Claude Code the usage of record, so forged ones show as a reconciliation mismatch). The damage is bounded: requests are limited to 4 MiB, the attempt's archive to 256 MiB (then it stops growing, with a notice), events by the node's backlog limits, and when the records name different account ids no account HMAC is sent, but a notice, so another user cannot attribute the attempt to an account of their choice once the agent reports its own |
 | Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files) |
 | A workspace's repository naming commands for git to run | the node runs `git status` in the workspace for the environment fingerprint (§9.6), with the repository's configuration, as the node's user and outside any sandbox, also for `read-only` jobs. It switches `core.fsmonitor` and the untracked cache off and takes no optional locks, so no file system monitor starts and nothing is written; commit and branch are read from the git directory without running git. Other configured commands, such as a clean filter for a file whose timestamps changed, can still run: workspace roots are directories the node's owner lists, trusted like a project whose hooks Claude Code runs |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |

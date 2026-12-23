@@ -69,7 +69,8 @@ requests the attempt's telemetry endpoint accepted, in the order they arrived, e
 length, a JSON header (`signal`: `logs`, `metrics` or `traces`; `receivedAt`, node time; `contentType`:
 `application/x-protobuf` or `application/json`; `gzip`: whether the request was compressed), a 4-byte big-endian body
 length and the body, decompressed. The values of personal attributes (§3.3) and known secrets are masked byte for
-byte with `*`, which keeps every length, so the bodies still decode.
+byte with `*`, which keeps every length, so the bodies still decode. It grows to at most 256 MiB per attempt; the node
+archives no later request and sends a `telemetry_archive_full` notice, while the records still become events.
 
 ### 3.3 Usage, quota and telemetry
 

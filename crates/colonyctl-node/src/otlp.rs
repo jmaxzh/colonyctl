@@ -18,14 +18,22 @@
 //!    masked byte for byte (same length, so the archive still decodes). `collect {otel}`
 //!    uploads it as an `otel` artifact once the endpoint is closed. Records are
 //!    `u32` big-endian header length, the header (JSON: `signal`, `receivedAt`,
-//!    `contentType`, `gzip`), `u32` big-endian body length, the body;
+//!    `contentType`, `gzip`), `u32` big-endian body length, the body. The archive stops
+//!    growing at [`MAX_ARCHIVE_BYTES`], with one notice; later requests still become
+//!    events;
 //! 2. turned into `otel` events, one per request (split when larger than the event limit),
 //!    with only the attributes the runtime's [`TelemetryMapper`] allows and never a personal
 //!    one; strings are cut to [`MAX_ATTRIBUTE_BYTES`];
-//! 3. read by the mapper: usage records become `usage` events, and the first account id
+//! 3. read by the mapper: usage records become `usage` events, and the account id
 //!    becomes `session_info {sessionId, accountHmac}` (`HMAC-SHA256(welcome.accountHmacKey,
-//!    id)`; the id itself never leaves the node), sent once the node knows the attempt's
-//!    session id ([`SessionLink`]), or when the endpoint closes without one.
+//!    id)`; the id itself never leaves the node), sent when the endpoint closes, with the
+//!    attempt's session id if the node knows it ([`SessionLink`]). When the records name
+//!    different account ids, no HMAC is sent, but a notice.
+//!
+//! The endpoint's token is no secret from other local users: Codex gets the endpoint on
+//! its command line, which `ps` shows them on Unix. What they can send there is bounded:
+//! the archive by its cap, the account by the check for different ids, and requests and
+//! events by the node's limits (architecture §10).
 //!
 //! An endpoint is closed [`RETIRE_DELAY`] after its attempt ended (its process tree
 //! confirmed gone, or given up on), so that the agent's last export arrives. Then, if the
@@ -51,7 +59,8 @@ use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, SessionId};
 use colonyctl_protocol::node::auth::{AccountHmac, AccountHmacKey};
 use colonyctl_protocol::node::limits::MAX_EVENT_BYTES;
 use colonyctl_protocol::node::{
-    KnownEvent, OtelEvent, OtelRecord, OtelSignal, SessionInfoEvent, UsageEvent, UsageSummaryEvent,
+    KnownEvent, NoticeEvent, NoticeLevel, OtelEvent, OtelRecord, OtelSignal, SessionInfoEvent,
+    UsageEvent, UsageSummaryEvent,
 };
 use colonyctl_protocol::steps::truncate_text;
 use colonyctl_protocol::usage::UsageSource;
@@ -73,6 +82,9 @@ pub(crate) const RETIRE_DELAY: Duration = Duration::from_secs(10);
 
 /// The archive of an attempt's requests, in the job directory's `otel/`.
 pub(crate) const ARCHIVE_FILE_NAME: &str = "otlp.bin";
+
+/// The largest an attempt's archive grows; later requests are not archived.
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The media type of the uploaded archive.
 pub(crate) const ARCHIVE_MEDIA_TYPE: &str = "application/octet-stream";
@@ -108,6 +120,8 @@ struct Shared {
     events: EventQueue,
     store: Arc<Store>,
     account_key: Arc<RwLock<Option<AccountHmacKey>>>,
+    /// The largest an attempt's archive grows ([`MAX_ARCHIVE_BYTES`]; less in tests).
+    archive_limit: u64,
 }
 
 impl Shared {
@@ -150,8 +164,15 @@ struct EndpointState {
     usage_records: u64,
     /// The values of personal attributes seen, masked in the archive.
     personal: Redactor,
-    /// An account id not turned into `session_info` yet (no key or no session id yet).
-    pending_account: Option<String>,
+    /// Bytes appended to the archive.
+    archived: u64,
+    /// The archive reached [`MAX_ARCHIVE_BYTES`] (the notice was sent).
+    archive_full: bool,
+    /// The first account id the records named.
+    account: Option<String>,
+    /// A record named another account id than [`Self::account`].
+    accounts_differ: bool,
+    /// The account was dealt with: its HMAC or the notice sent.
     account_sent: bool,
     /// The attempt's agent session, once the node knows it ([`SessionLink::set`]).
     session_id: Option<SessionId>,
@@ -180,6 +201,16 @@ impl Receiver {
         store: Arc<Store>,
         account_key: Arc<RwLock<Option<AccountHmacKey>>>,
     ) -> std::io::Result<Arc<Self>> {
+        Self::start_with(events, store, account_key, MAX_ARCHIVE_BYTES).await
+    }
+
+    /// [`Self::start`] with another archive limit.
+    async fn start_with(
+        events: EventQueue,
+        store: Arc<Store>,
+        account_key: Arc<RwLock<Option<AccountHmacKey>>>,
+        archive_limit: u64,
+    ) -> std::io::Result<Arc<Self>> {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -188,6 +219,7 @@ impl Receiver {
             events,
             store,
             account_key,
+            archive_limit,
         });
         let app = Router::new()
             .route("/otlp/{token}/v1/{signal}", post(export))
@@ -304,13 +336,12 @@ impl Registration {
     pub fn session_link(&self) -> SessionLink {
         SessionLink {
             endpoint: self.endpoint.clone(),
-            shared: self.shared.clone(),
         }
     }
 
-    /// Closes the endpoint after `delay`: waits for requests still being handled, sends a
-    /// pending account HMAC if the key arrived meanwhile, and reports the telemetry usage
-    /// source complete (`usage_summary`) if the runtime maps usage.
+    /// Closes the endpoint after `delay`: waits for requests still being handled, sends the
+    /// account HMAC ([`send_account`]), and reports the telemetry usage source complete
+    /// (`usage_summary`) if the runtime maps usage.
     pub async fn retire_after(mut self, delay: Duration) {
         tokio::time::sleep(delay).await;
         self.shared.endpoints().remove(&self.token);
@@ -353,12 +384,11 @@ impl Drop for Registration {
     }
 }
 
-/// Tells an endpoint its attempt's session id, so that the `session_info` it sends
-/// carries it: the hub attaches the account HMAC to the session row.
+/// Tells an endpoint its attempt's session id, so that the `session_info` it sends when
+/// it closes carries it: the hub attaches the account HMAC to the session row.
 #[derive(Clone)]
 pub(crate) struct SessionLink {
     endpoint: Arc<Endpoint>,
-    shared: Arc<Shared>,
 }
 
 impl std::fmt::Debug for SessionLink {
@@ -370,11 +400,10 @@ impl std::fmt::Debug for SessionLink {
 }
 
 impl SessionLink {
-    /// Records the session id and sends an account HMAC that waited for it.
+    /// Records the session id.
     pub async fn set(&self, session_id: SessionId) {
         let mut state = self.endpoint.state.lock().await;
         state.session_id = Some(session_id);
-        send_account(&self.shared, &self.endpoint, &mut state).await;
     }
 }
 
@@ -449,17 +478,7 @@ async fn export(
     if let Ok(records) = &records {
         learn_personal_values(&state.personal, records);
     }
-    if let Err(e) = append_archive(
-        &endpoint.archive,
-        shared.redactor(),
-        &state.personal,
-        signal,
-        format,
-        gzip,
-        &body,
-    ) {
-        tracing::warn!(error = %e, job = %endpoint.owner.job, "cannot archive a telemetry request");
-    }
+    archive(&shared, &endpoint, &mut state, signal, format, gzip, &body).await;
     let records = match records {
         Ok(records) => records,
         Err(e) => {
@@ -534,16 +553,82 @@ fn learn_personal_values(personal: &Redactor, records: &[TelemetryRecord]) {
     }
 }
 
-/// Appends one request to the archive, masked.
-fn append_archive(
-    path: &std::path::Path,
+/// Appends one request to the attempt's archive, masked, unless the archive would grow
+/// beyond its limit ([`MAX_ARCHIVE_BYTES`]): then it stops growing, and the first request
+/// it refuses sends a notice.
+async fn archive(
+    shared: &Shared,
+    endpoint: &Endpoint,
+    state: &mut EndpointState,
+    signal: OtelSignal,
+    format: Format,
+    gzip: bool,
+    body: &[u8],
+) {
+    if state.archive_full {
+        return;
+    }
+    let record = match archive_record(
+        shared.redactor(),
+        &state.personal,
+        signal,
+        format,
+        gzip,
+        body,
+    ) {
+        Ok(record) => record,
+        Err(e) => {
+            tracing::warn!(error = %e, job = %endpoint.owner.job, "cannot archive a telemetry request");
+            return;
+        }
+    };
+    let size = record.len() as u64;
+    if state.archived.saturating_add(size) > shared.archive_limit {
+        state.archive_full = true;
+        let message = format!(
+            "the attempt's telemetry archive reached its limit of {} bytes: later telemetry \
+             requests are not archived, their records are still sent",
+            shared.archive_limit
+        );
+        let event = notice(endpoint.owner, "telemetry_archive_full", message);
+        shared.events.push(event.into()).await;
+        return;
+    }
+    let appended = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&endpoint.archive)
+        .and_then(|mut file| file.write_all(&record));
+    match appended {
+        Ok(()) => state.archived += size,
+        Err(e) => {
+            tracing::warn!(error = %e, job = %endpoint.owner.job, "cannot archive a telemetry request");
+        }
+    }
+}
+
+/// A warning notice about the attempt.
+fn notice(owner: Owner, code: &str, message: String) -> KnownEvent {
+    KnownEvent::Notice(NoticeEvent {
+        level: NoticeLevel::Warning,
+        code: code.to_owned(),
+        message,
+        job: Some(owner.job),
+        attempt: Some(owner.attempt),
+        lease_epoch: Some(owner.epoch),
+        truncated: false,
+    })
+}
+
+/// One request as an archive record, masked.
+fn archive_record(
     secrets: &Redactor,
     personal: &Redactor,
     signal: OtelSignal,
     format: Format,
     gzip: bool,
     body: &[u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<u8>> {
     let masked = secrets.redact(body);
     let masked = personal.redact(&masked);
     let header = serde_json::json!({
@@ -563,11 +648,7 @@ fn append_archive(
     record.extend_from_slice(header.as_bytes());
     record.extend_from_slice(&length(masked.len())?);
     record.extend_from_slice(&masked);
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(&record)
+    Ok(record)
 }
 
 /// Maps, filters and sends the records of one request.
@@ -596,31 +677,45 @@ async fn handle_records(
                 shared.events.push(event.into()).await;
                 state.usage_records += 1;
             }
-            if let Some(account) = mapping.account_id
-                && !state.account_sent
-                && state.pending_account.is_none()
-            {
-                state.pending_account = Some(account);
+            if let Some(account) = mapping.account_id {
+                match &state.account {
+                    None => state.account = Some(account),
+                    Some(first) => state.accounts_differ |= *first != account,
+                }
             }
         }
         let (record, cut) = forward(record, mapper);
         truncated |= cut;
         forwarded.push(record);
     }
-    send_account(shared, endpoint, state).await;
     for event in otel_events(owner, signal, forwarded, truncated) {
         shared.events.push(event.into()).await;
     }
 }
 
-/// Sends `session_info {sessionId, accountHmac}` once, when an account id, the hub's key
-/// and the attempt's session id are known; without a session id only when the endpoint
-/// closes (the agent never reported its session).
+/// When the endpoint closes, once every record arrived: sends `session_info {sessionId,
+/// accountHmac}` with the account id the records named and the attempt's session id (none
+/// if the agent never reported its session), if the hub's key is known. When the records
+/// named different account ids, for example because another local user sent records to
+/// the endpoint, no account is sent, but a notice.
 async fn send_account(shared: &Shared, endpoint: &Endpoint, state: &mut EndpointState) {
-    if state.account_sent || (state.session_id.is_none() && !state.closed) {
+    if state.account_sent {
         return;
     }
-    let Some(account) = &state.pending_account else {
+    if state.accounts_differ {
+        let event = notice(
+            endpoint.owner,
+            "telemetry_accounts_differ",
+            "the attempt's telemetry named different account ids: no account is recorded for \
+             it"
+            .to_owned(),
+        );
+        shared.events.push(event.into()).await;
+        state.account_sent = true;
+        state.account = None;
+        return;
+    }
+    let Some(account) = &state.account else {
         return;
     };
     let key = *shared
@@ -650,7 +745,7 @@ async fn send_account(shared: &Shared, endpoint: &Endpoint, state: &mut Endpoint
     });
     shared.events.push(event.into()).await;
     state.account_sent = true;
-    state.pending_account = None;
+    state.account = None;
 }
 
 /// A record as it leaves the node: the allowed attributes (the resource's, then the

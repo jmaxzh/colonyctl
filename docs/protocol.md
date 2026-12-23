@@ -489,9 +489,11 @@ allow-list names ([data model §3.3](data-model.md#33-usage-quota-and-telemetry)
 is kept only where the runtime allows it and when it is at most 1 KiB, and a record that alone exceeds the event limit
 loses its attributes and body; any of these marks the request's events `truncated`. The same records may give `usage`
 events (source `otel`; where the agent gives no request id, the id is `<session id>:<position>` with
-`requestIdDerived`) and one `session_info` with `sessionId` and `accountHmac`, sent once the node knows an account id,
-`welcome.accountHmacKey` and the attempt's session id; without a session id only when the endpoint closes. The endpoint closes 10 s after the attempt ended; then the node sends `usage_summary {source:
-otel}` if the runtime reads usage from telemetry. These events may arrive after the attempt's `job_finished`.
+`requestIdDerived`) and one `session_info` with `accountHmac`, and `sessionId` if the node knows it, sent when the
+endpoint closes, once every record arrived, if the node knows an account id and `welcome.accountHmacKey`. When the
+records name different account ids (another local user may have sent some, architecture §10), the node sends no
+`accountHmac` but a `notice` with code `telemetry_accounts_differ`. The endpoint closes 10 s after the attempt ended;
+then the node sends `usage_summary {source: otel}` if the runtime reads usage from telemetry. These events may arrive after the attempt's `job_finished`.
 
 ### 8.4 Where the hub's columns come from
 

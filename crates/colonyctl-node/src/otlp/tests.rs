@@ -32,6 +32,11 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with(MAX_ARCHIVE_BYTES).await
+    }
+
+    /// A receiver whose archives grow to at most `archive_limit` bytes.
+    async fn start_with(archive_limit: u64) -> Self {
         let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let dir = JobDir::new(temp.path().join("1-1-7"));
         dir.create().unwrap_or_else(|e| panic!("{e}"));
@@ -49,9 +54,10 @@ impl Harness {
         );
         let (events, _writer) = EventQueue::start(store.clone());
         let key = Arc::new(RwLock::new(Some(AccountHmacKey::from_bytes([7; 32]))));
-        let receiver = Receiver::start(events.clone(), store.clone(), key.clone())
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
+        let receiver =
+            Receiver::start_with(events.clone(), store.clone(), key.clone(), archive_limit)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
         Self {
             receiver,
             store,
@@ -218,8 +224,8 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 }
 
 /// A protobuf export answers like a collector; its records become an `otel` event
-/// without the account or the e-mail address, usage events with derived ids, and one
-/// `session_info` with the account's HMAC.
+/// without the account or the e-mail address, usage events with derived ids, and, once
+/// the endpoint closes, one `session_info` with the account's HMAC.
 #[tokio::test]
 async fn protobuf_logs_become_events_without_personal_attributes() {
     let h = Harness::start().await;
@@ -274,15 +280,12 @@ async fn protobuf_logs_become_events_without_personal_attributes() {
     assert_eq!(usage[1]["record"]["cacheRead"], 200);
     assert_eq!(usage[2]["record"]["output"], 30);
 
-    let info = of_kind(&events, "session_info");
-    assert_eq!(info.len(), 1, "sent once");
-    let expected = AccountHmacKey::from_bytes([7; 32])
-        .account_hmac(ACCOUNT)
-        .unwrap_or_default();
-    assert_eq!(info[0]["accountHmac"], expected.as_str());
-    assert_eq!(info[0]["sessionId"], "thr_1");
+    assert!(
+        of_kind(&events, "session_info").is_empty(),
+        "not before the close"
+    );
 
-    // A second request sends no second `session_info`, and positions go on.
+    // Positions go on in a second request.
     let (status, _, _) = h
         .post(
             &format!("{base}/v1/logs"),
@@ -293,13 +296,22 @@ async fn protobuf_logs_become_events_without_personal_attributes() {
         .await;
     assert_eq!(status, StatusCode::OK);
     let events = h.events().await;
-    assert_eq!(of_kind(&events, "session_info").len(), 1);
     assert_eq!(
         of_kind(&events, "usage")
             .last()
             .map(|u| u["record"]["requestId"].clone()),
         Some(json!("thr_1:4"))
     );
+
+    registration.retire_after(Duration::ZERO).await;
+    let events = h.events().await;
+    let info = of_kind(&events, "session_info");
+    assert_eq!(info.len(), 1, "sent once");
+    let expected = AccountHmacKey::from_bytes([7; 32])
+        .account_hmac(ACCOUNT)
+        .unwrap_or_default();
+    assert_eq!(info[0]["accountHmac"], expected.as_str());
+    assert_eq!(info[0]["sessionId"], "thr_1");
 }
 
 /// JSON is tolerated, gzip is decompressed, and both are archived decompressed with what
@@ -656,11 +668,10 @@ async fn an_account_seen_before_the_key_is_sent_later() {
     assert_eq!(summary[0]["dropped"], 0);
 }
 
-/// An account id seen before the node knew the attempt's session waits for it, so that
-/// the hub can attach the HMAC to the session; it goes without one only when the endpoint
-/// closes.
+/// The account HMAC goes when the endpoint closes, once every record arrived: with the
+/// attempt's session id when the node learnt it meanwhile, without one otherwise.
 #[tokio::test]
-async fn an_account_waits_for_the_session_id() {
+async fn the_account_is_sent_when_the_endpoint_closes() {
     let h = Harness::start().await;
     let registration = h.codex();
     let url = format!("{}/v1/logs", registration.endpoint().base_url);
@@ -669,19 +680,19 @@ async fn an_account_waits_for_the_session_id() {
         .post(&url, "application/x-protobuf", false, body.clone())
         .await;
     assert_eq!(status, StatusCode::OK);
+    registration
+        .session_link()
+        .set(SessionId::new("thr_1"))
+        .await;
     assert!(of_kind(&h.events().await, "session_info").is_empty());
-    let link = registration.session_link();
-    link.set(SessionId::new("thr_1")).await;
+    registration.retire_after(Duration::ZERO).await;
     let events = h.events().await;
     let info = of_kind(&events, "session_info");
     assert_eq!(info.len(), 1);
     assert_eq!(info[0]["sessionId"], "thr_1");
     assert!(info[0]["accountHmac"].is_string());
-    // Once only.
-    link.set(SessionId::new("thr_1")).await;
-    assert_eq!(of_kind(&h.events().await, "session_info").len(), 1);
 
-    // Without a session id, at the close.
+    // Without a session id.
     let other = h.codex();
     let (status, _, _) = h
         .post(
@@ -692,12 +703,88 @@ async fn an_account_waits_for_the_session_id() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(of_kind(&h.events().await, "session_info").len(), 1);
     other.retire_after(Duration::ZERO).await;
     let events = h.events().await;
     let info = of_kind(&events, "session_info");
     assert_eq!(info.len(), 2);
     assert!(info[1]["sessionId"].is_null(), "{}", info[1]);
+}
+
+/// Records that name different account ids, for example because another local user who
+/// read the endpoint sent some, give no account HMAC but a notice; the records still
+/// become events.
+#[tokio::test]
+async fn different_account_ids_give_no_account() {
+    let h = Harness::start().await;
+    let registration = h.codex();
+    registration
+        .session_link()
+        .set(SessionId::new("thr_1"))
+        .await;
+    let url = format!("{}/v1/logs", registration.endpoint().base_url);
+    let mut forged = response(5, 0, 5);
+    for attribute in &mut forged.attributes {
+        if attribute.key == "user.account_id" {
+            *attribute = text("user.account_id", "account-forged");
+        }
+    }
+    for records in [vec![forged], vec![response(1, 0, 1)]] {
+        let (status, _, _) = h
+            .post(
+                &url,
+                "application/x-protobuf",
+                false,
+                logs(records).encode_to_vec(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    registration.retire_after(Duration::ZERO).await;
+    let events = h.events().await;
+    assert!(of_kind(&events, "session_info").is_empty(), "{events:?}");
+    let notices: Vec<&Value> = of_kind(&events, "notice")
+        .into_iter()
+        .filter(|n| n["code"] == "telemetry_accounts_differ")
+        .collect();
+    assert_eq!(notices.len(), 1, "{events:?}");
+    assert_eq!(notices[0]["job"], 1);
+    assert_eq!(of_kind(&events, "usage").len(), 2);
+    let text = serde_json::to_string(&events).unwrap_or_default();
+    assert!(
+        !text.contains("account-forged") && !text.contains(ACCOUNT),
+        "{text}"
+    );
+}
+
+/// The archive stops growing at its limit, with one notice; later requests still become
+/// events.
+#[tokio::test]
+async fn the_archive_stops_growing_at_its_limit() {
+    let one = logs(vec![response(1, 0, 1)]).encode_to_vec();
+    // Room for two requests and their record headers, not for three.
+    let limit = (one.len() as u64 + 200) * 2;
+    let h = Harness::start_with(limit).await;
+    let registration = h.codex();
+    let url = format!("{}/v1/logs", registration.endpoint().base_url);
+    for _ in 0..4 {
+        let (status, _, _) = h
+            .post(&url, "application/x-protobuf", false, one.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let archive = h.archive();
+    assert_eq!(archived(&archive).len(), 2);
+    assert!(archive.len() as u64 <= limit);
+    let events = h.events().await;
+    assert_eq!(of_kind(&events, "otel").len(), 4);
+    assert_eq!(of_kind(&events, "usage").len(), 4);
+    let notices: Vec<&Value> = of_kind(&events, "notice")
+        .into_iter()
+        .filter(|n| n["code"] == "telemetry_archive_full")
+        .collect();
+    assert_eq!(notices.len(), 1, "{events:?}");
+    assert_eq!(notices[0]["level"], "warning");
+    assert_eq!(MAX_ARCHIVE_BYTES, 256 * 1024 * 1024);
 }
 
 /// The endpoint stays open for 10 seconds after the attempt ended, then closes and
