@@ -13,7 +13,7 @@
 //!
 //! | Message | Becomes |
 //! |---|---|
-//! | `system/init` | a `session_started` step; checked by the session ([`check_init`]) |
+//! | `system/init` | a `session_started` step; checked by the session ([`check_init`]) and reported ([`InitReport::details`]) |
 //! | `assistant` | `text` → message (an error text when the message carries `error`), `thinking` → thinking, `tool_use` → tool call (Bash: a command; Edit, Write, NotebookEdit: a file edit, plus a file change once its result succeeds; TodoWrite: plus a plan; `mcp__<server>__<tool>`: an MCP tool) |
 //! | `user` | `tool_result` blocks → tool results |
 //! | `parent_tool_use_id` set | the step's `parentCallId` (a subagent's step) |
@@ -28,13 +28,16 @@ use std::path::{Path, PathBuf};
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::{RuntimeId, VerdictReport};
 use colonyctl_protocol::ids::SessionId;
+use colonyctl_protocol::node::ActiveMcpServer;
 use colonyctl_protocol::steps::{
     FileChangeKind, PlanEntry, PlanEntryStatus, StepPayload, ToolKind, ToolStatus, lifecycle,
+    truncate_text,
 };
 use colonyctl_protocol::usage::{CumulativeUsage, RateLimitSnapshot, RateLimitStatus, TokenCounts};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-use crate::io::{SessionEvent, TurnEnd, TurnStatus, VerdictOutcome};
+use crate::info::BillingMode;
+use crate::io::{SessionDetails, SessionEvent, TurnEnd, TurnStatus, VerdictOutcome};
 
 /// The parser version recorded on every step.
 pub(crate) const PARSER_VERSION: &str = "claude-stream-json/1";
@@ -88,7 +91,8 @@ pub(crate) enum Parsed {
     Init(InitReport),
 }
 
-/// What `system/init` reported that the session checks or shows.
+/// What `system/init` reported that the session checks, shows or reports
+/// ([`InitReport::details`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InitReport {
     /// `claude_code_version`.
@@ -103,6 +107,104 @@ pub(crate) struct InitReport {
     pub session_id: Option<String>,
     /// `apiKeySource` (its values are kept as reported).
     pub api_key_source: Option<String>,
+    /// `tools`: the tools the session offers.
+    pub tools: Vec<String>,
+    /// `plugins`: the names of the loaded plugins (their paths stay on the node).
+    pub plugins: Vec<String>,
+    /// `skills`: the names of the loaded skills.
+    pub skills: Vec<String>,
+    /// `agents`: the names of the subagents the session can start.
+    pub agents: Vec<String>,
+    /// `output_style`.
+    pub output_style: Option<String>,
+}
+
+/// The most entries of each list a session report holds.
+const MAX_REPORTED_NAMES: usize = 256;
+/// The longest name a session report holds, in bytes.
+const MAX_REPORTED_NAME_BYTES: usize = 256;
+
+impl InitReport {
+    /// What the session reports about itself from `system/init`
+    /// ([`SessionEvent::SessionInfo`]): the CLI version, the model, the billing mode the
+    /// runtime detected, the MCP servers that are not switched off, and the report for the
+    /// environment fingerprint: the tools, MCP servers with their status, plugins, skills,
+    /// subagents, model, permission mode, output style and API key source, as names only
+    /// (sorted, at most [`MAX_REPORTED_NAMES`] of each, each cut to
+    /// [`MAX_REPORTED_NAME_BYTES`]). The account comes with the telemetry instead.
+    pub(crate) fn details(&self, billing: Option<BillingMode>) -> SessionDetails {
+        let cut = |text: &str| truncate_text(text, MAX_REPORTED_NAME_BYTES).0.to_owned();
+        let names = |list: &[String]| {
+            let mut names: Vec<String> = list.iter().map(|name| cut(name)).collect();
+            names.sort();
+            names.dedup();
+            names.truncate(MAX_REPORTED_NAMES);
+            Value::from(names)
+        };
+        let mut servers: Vec<(String, String)> = self
+            .mcp_servers
+            .iter()
+            .map(|(name, status)| (cut(name), cut(status)))
+            .collect();
+        servers.sort();
+        servers.truncate(MAX_REPORTED_NAMES);
+        let mut report = Map::new();
+        report.insert("tools".to_owned(), names(&self.tools));
+        report.insert(
+            "mcpServers".to_owned(),
+            Value::Array(
+                servers
+                    .iter()
+                    .map(|(name, status)| json!({ "name": name, "status": status }))
+                    .collect(),
+            ),
+        );
+        report.insert("plugins".to_owned(), names(&self.plugins));
+        report.insert("skills".to_owned(), names(&self.skills));
+        report.insert("agents".to_owned(), names(&self.agents));
+        for (key, value) in [
+            ("model", &self.model),
+            ("permissionMode", &self.permission_mode),
+            ("outputStyle", &self.output_style),
+            ("apiKeySource", &self.api_key_source),
+        ] {
+            if let Some(value) = value {
+                report.insert(key.to_owned(), Value::String(cut(value)));
+            }
+        }
+        SessionDetails {
+            cli_version: self.version.clone(),
+            model: self.model.clone(),
+            billing,
+            active_mcp: Some(
+                servers
+                    .into_iter()
+                    .filter(|(_, status)| status != "disabled")
+                    .map(|(name, status)| ActiveMcpServer { name, status })
+                    .collect(),
+            ),
+            report: Some(report),
+            ..SessionDetails::default()
+        }
+    }
+}
+
+/// The strings of a list field of `system/init`: string entries, or the `name` of object
+/// entries (`plugins` are `{name, path}`).
+fn name_list(message: &Value, key: &str) -> Vec<String> {
+    message
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::String(name) => Some(name.clone()),
+                    other => other.get("name")?.as_str().map(str::to_owned),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Why `system/init` shows that the job does not run as asked.
@@ -284,6 +386,11 @@ impl Parser {
                 .unwrap_or_default(),
             session_id: text("session_id"),
             api_key_source: text("apiKeySource"),
+            tools: name_list(message, "tools"),
+            plugins: name_list(message, "plugins"),
+            skills: name_list(message, "skills"),
+            agents: name_list(message, "agents"),
+            output_style: text("output_style"),
         };
         if init.model.is_some() {
             self.model.clone_from(&init.model);
@@ -1107,6 +1214,68 @@ mod tests {
         );
         let missing = InitReport::default();
         assert!(check_init(&missing, "dontAsk", &[]).is_err());
+    }
+
+    /// `system/init` becomes the session's report: names only (plugin paths stay on the
+    /// node), sorted, with the servers that are not switched off as the active ones.
+    #[test]
+    fn init_becomes_the_session_report() {
+        let mut p = parser(false);
+        let init = json!({
+            "type": "system", "subtype": "init", "session_id": "8d0c",
+            "claude_code_version": "2.1.357", "model": "claude-fable-5-2",
+            "permissionMode": "acceptEdits", "apiKeySource": "none", "output_style": "default",
+            "cwd": "/home/me/project",
+            "tools": ["Read", "Edit", "Bash", "mcp__mobile__tap"],
+            "mcp_servers": [{"name": "mobile", "status": "connected"}, {"name": "old", "status": "disabled"}],
+            "plugins": [{"name": "colonyctl-job", "path": "/home/me/data/jobs/12-1-57/plugin"}],
+            "skills": ["colonyctl-job:api-kit"],
+            "agents": ["general-purpose", "Explore"],
+            "slash_commands": ["compact"]
+        });
+        let report = p
+            .line(&init)
+            .into_iter()
+            .find_map(|parsed| match parsed {
+                Parsed::Init(init) => Some(init),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no init"));
+        let details = report.details(Some(BillingMode::Subscription));
+        assert_eq!(details.cli_version.as_deref(), Some("2.1.357"));
+        assert_eq!(details.model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(details.billing, Some(BillingMode::Subscription));
+        assert_eq!(details.account_id, None);
+        assert_eq!(
+            details.active_mcp,
+            Some(vec![ActiveMcpServer {
+                name: "mobile".into(),
+                status: "connected".into()
+            }])
+        );
+        assert_eq!(
+            details.report.map(Value::Object),
+            Some(json!({
+                "tools": ["Bash", "Edit", "Read", "mcp__mobile__tap"],
+                "mcpServers": [{"name": "mobile", "status": "connected"}, {"name": "old", "status": "disabled"}],
+                "plugins": ["colonyctl-job"],
+                "skills": ["colonyctl-job:api-kit"],
+                "agents": ["Explore", "general-purpose"],
+                "model": "claude-fable-5-2",
+                "permissionMode": "acceptEdits",
+                "outputStyle": "default",
+                "apiKeySource": "none"
+            }))
+        );
+        // A sparse init still reports what it has.
+        let sparse = InitReport::default().details(None);
+        assert_eq!(sparse.active_mcp, Some(vec![]));
+        let mut keys: Vec<String> = sparse
+            .report
+            .map(|r| r.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        assert_eq!(keys, ["agents", "mcpServers", "plugins", "skills", "tools"]);
     }
 
     #[test]

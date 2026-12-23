@@ -47,6 +47,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::RuntimeError;
+use crate::info::BillingMode;
 use crate::job::{JOB_ENV_VAR, JobDir, JobSpec, TelemetryEndpoint};
 use crate::plan::{EnvValue, LaunchPlan, PlannedCopy, PlannedFile};
 
@@ -163,6 +164,10 @@ pub(crate) struct SessionPlan {
     /// Whether a structured verdict was asked for (`--json-schema`).
     #[serde(default)]
     pub verdict: bool,
+    /// How the account is billed, as `prepare` detected it (`billingMode` on the wire:
+    /// `subscription` or `api`), if known.
+    #[serde(default)]
+    pub billing: Option<String>,
 }
 
 impl SessionPlan {
@@ -170,6 +175,15 @@ impl SessionPlan {
     pub(crate) fn from_plan(plan: &LaunchPlan) -> Result<Self, RuntimeError> {
         serde_json::from_value(plan.session.clone())
             .map_err(|e| RuntimeError::InvalidPlan(format!("not a Claude Code launch plan: {e}")))
+    }
+
+    /// The billing mode `prepare` detected, if known.
+    pub(crate) fn billing_mode(&self) -> Option<BillingMode> {
+        match self.billing.as_deref() {
+            Some("subscription") => Some(BillingMode::Subscription),
+            Some("api") => Some(BillingMode::Api),
+            _ => None,
+        }
     }
 }
 
@@ -218,18 +232,33 @@ pub(crate) fn session_id(job: &JobSpec) -> Uuid {
     Uuid::new_v5(&SESSION_NAMESPACE, format!("{instance}/{epoch}").as_bytes())
 }
 
-/// Builds the launch plan for `job` from what `prepare` found: the program and its
-/// version, the configuration directory when colonyctl sets one, the host, and the names
-/// of the `OTEL_*` variables the node's environment holds. Pure: touches no files.
+/// What `prepare` found about the installation that runs a job.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Found<'a> {
+    /// The program.
+    pub program: &'a Path,
+    /// Its version, if known.
+    pub version: Option<&'a str>,
+    /// How its account is billed.
+    pub billing: BillingMode,
+}
+
+/// Builds the launch plan for `job` from what `prepare` found: the installation, the
+/// configuration directory when colonyctl sets one, the host, and the names of the
+/// `OTEL_*` variables the node's environment holds. Pure: touches no files.
 pub(crate) fn build_plan(
     job: &JobSpec,
     dir: &JobDir,
-    program: &Path,
-    version: Option<&str>,
+    found: Found<'_>,
     config_dir: Option<&Path>,
     host: Host,
     inherited_otel: &[String],
 ) -> Result<LaunchPlan, RuntimeError> {
+    let Found {
+        program,
+        version,
+        billing,
+    } = found;
     let definition = job.definition();
     if definition.runtime != RuntimeId::ClaudeCode {
         return Err(RuntimeError::InvalidPlan(format!(
@@ -406,6 +435,7 @@ pub(crate) fn build_plan(
         permission_mode: mode.to_owned(),
         mcp_servers: definition.mcp.keys().cloned().collect(),
         verdict,
+        billing: billing.as_wire().map(str::to_owned),
     };
     let plan = LaunchPlan {
         runtime: RuntimeId::ClaudeCode,
@@ -625,8 +655,11 @@ mod tests {
         build_plan(
             &job(definition),
             &dir(),
-            Path::new("/home/me/.local/bin/claude"),
-            Some("2.1.357"),
+            Found {
+                program: Path::new("/home/me/.local/bin/claude"),
+                version: Some("2.1.357"),
+                billing: BillingMode::Subscription,
+            },
             None,
             host,
             &[],
@@ -707,6 +740,7 @@ mod tests {
         assert_eq!(session.permission_mode, "dontAsk");
         assert!(!session.verdict);
         assert_eq!(session.version.as_deref(), Some("2.1.357"));
+        assert_eq!(session.billing_mode(), Some(BillingMode::Subscription));
         // No network and no shell tool, no edits.
         for tool in [
             "WebFetch",
@@ -921,8 +955,11 @@ mod tests {
         let plan = build_plan(
             &spec,
             &dir(),
-            Path::new("claude"),
-            None,
+            Found {
+                program: Path::new("claude"),
+                version: None,
+                billing: BillingMode::Unknown,
+            },
             Some(Path::new("/home/me/claude-config")),
             Host::Unix,
             &inherited,

@@ -127,9 +127,10 @@ How a definition is applied per job (items marked *spike* are verified before im
   telemetry variables; the same variables are set in its process, where inherited `OTEL_*` variables are removed. For
   `workspace-write` on macOS and Linux it also switches on the sandbox (`enabled`, `autoAllowBashIfSandboxed`,
   `allowUnsandboxedCommands = false`, `failIfUnavailable`) without network domains.
-- Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime checks it
-  whenever it arrives: a permission mode other than the one asked for (managed settings can force one), or an active
-  MCP server that is not the job's, interrupts the turn and ends the attempt as `infra_error`.
+- Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime reports it
+  (`session_info`, §8) and checks it whenever it arrives: a permission mode other than the one asked for (managed
+  settings can force one), or an active MCP server that is not the job's, interrupts the turn and ends the attempt as
+  `infra_error`.
 - The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before M3.
 - Every dispatch stores an immutable snapshot (full prompt, definition, content hashes of skills and MCP config) and an
   environment fingerprint (§9.6).
@@ -273,8 +274,10 @@ Once a session knows its details, it sends `SessionEvent::SessionInfo`: the CLI 
 billing mode, the account id (which the node turns into an HMAC and never sends) and a report of what the agent says it
 loaded. Codex sends it after `mcpServerStatus/list` while starting: every listed MCP server with its status and tool
 names, and a digest of the effective configuration `config/read` returned while preparing, secrets masked. Claude
-Code's comes from its `system/init` message (tools, MCP servers with status, plugins, skills, subagents, model,
-permission mode, output style, API key source, version). `fingerprint_inputs` names the agent's configuration files
+Code sends one as soon as it started (the CLI version and the billing mode detection found: `claude auth status` and
+the API key variables), and another when its `system/init` message arrives: the version, the model, the MCP servers
+that are not switched off, and a report of its tools, MCP servers with status, plugins, skills and subagents (names
+only, sorted), model, permission mode, output style and API key source. Its account id comes with its telemetry. `fingerprint_inputs` names the agent's configuration files
 for the environment fingerprint (§9.6), each with a label instead of its path and the format it is masked in: for
 Codex `CODEX_HOME`'s `config.toml` (without its `projects` table, which lists every folder the user trusts; its
 effect on the job is in the effective configuration), `AGENTS.md` and `skills/`; for Claude Code its configuration directory's

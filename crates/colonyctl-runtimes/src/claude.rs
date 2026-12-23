@@ -15,13 +15,14 @@
 //! | `detect` | find the `claude` the user installed ([`ClaudeOptions::executable`] or `[runtimes.claude-code] executable`, otherwise the newest of `PATH`, `~/.local/bin` and npm's global directory, never the desktop app's own copy), `--version`, `claude auth status` (cached for a minute); billing `subscription` for `claude.ai` and `oauth_token` logins, `api` for API keys, key helpers, third-party providers and whenever `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set (`-p` always uses them) |
 //! | `quota` | the latest `rate_limit_event` a session of this runtime reported, if any |
 //! | `prepare` | the command line, `config/mcp.json`, `config/settings.json`, `config/instructions.md`, the skills as a plugin in `plugin/` (see `args`); refuses efforts the CLI does not list and MCP server names that cannot name tools |
-//! | `start` | spawn a process tree with the session id chosen up front (`--session-id`), send `Spawned` and `SessionStarted` at once |
-//! | `send` | one stream-json user message on stdin; `system/init` is checked whenever it arrives (permission mode, only the job's MCP servers), and a mismatch interrupts the turn and ends it as `infra_error` |
+//! | `start` | spawn a process tree with the session id chosen up front (`--session-id`), send `Spawned`, `SessionStarted` and `SessionInfo` (CLI version, billing mode) at once |
+//! | `send` | one stream-json user message on stdin; `system/init` is reported whenever it arrives (`SessionInfo` with the CLI version, model, active MCP servers and a report of its tools, MCP servers, plugins, skills, subagents, model, permission mode, output style and API key source) and checked (permission mode, only the job's MCP servers): a mismatch interrupts the turn and ends it as `infra_error` |
 //! | output | every line archived, then parsed leniently (parser `claude-stream-json/1`); `result` ends the turn, `is_error` decides |
 //! | `interrupt` | the `interrupt` control request; the turn ends with `error_during_execution` |
 //! | `dispose` | close stdin (Claude Code exits and flushes its telemetry), wait for the grace period, end the tree |
 //! | `resume` | not implemented (M3) |
 //! | `collect` | `<session id>.jsonl` under the configuration directory's `projects/*/` and the files in `projects/*/<session id>/subagents/`, as transcripts (not parsed, ADR 0023) |
+//! | `fingerprint_inputs` | the configuration directory's `settings.json`, `CLAUDE.md`, `rules/`, `skills/`, `agents/`; the managed settings; the working directory's `.claude/settings.json`, `.claude/settings.local.json`, `CLAUDE.md`, `.mcp.json` |
 //! | `telemetry` | `claude_code.api_request` events as `otel` usage keyed by `request_id` (the usage of record), the account id (`user.account_uuid`), an allow-list of attributes ([`ClaudeTelemetry`]) |
 
 mod args;
@@ -45,6 +46,7 @@ pub use discover::CLAUDE_CONFIG_DIR_ENV_VAR;
 pub use telemetry::ClaudeTelemetry;
 
 use crate::RuntimeError;
+use crate::fingerprint::{FingerprintInput, claude_code_inputs};
 use crate::info::{LoginState, QuotaSnapshot, RuntimeInfo};
 use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
@@ -88,6 +90,12 @@ pub struct ClaudeOptions {
     /// set, the runtime also sets `CLAUDE_CONFIG_DIR` to it for `claude`, so that both
     /// agree (tests point it at a temporary directory).
     pub config_dir: Option<PathBuf>,
+    /// The directory of Claude Code's managed settings files (`managed-settings.json`,
+    /// `managed-settings.d/`, `managed-mcp.json`), read for the environment fingerprint and
+    /// the settings checks. `None` uses the platform's
+    /// ([`crate::fingerprint::claude_code_managed_dir`]); tests point it at a directory of
+    /// their own, so that the machine's managed settings do not change their results.
+    pub managed_settings_dir: Option<PathBuf>,
 }
 
 impl ClaudeOptions {
@@ -105,6 +113,12 @@ impl ClaudeOptions {
     /// Uses `config_dir` as Claude Code's configuration directory.
     pub fn with_config_dir(mut self, config_dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(config_dir.into());
+        self
+    }
+
+    /// Reads Claude Code's managed settings from `dir` instead of the platform's directory.
+    pub fn with_managed_settings_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.managed_settings_dir = Some(dir.into());
         self
     }
 }
@@ -159,6 +173,14 @@ impl ClaudeCodeRuntime {
             .or_else(discover::default_config_dir)
     }
 
+    /// The directory of Claude Code's managed settings: the option, or the platform's.
+    pub fn managed_settings_dir(&self) -> Option<PathBuf> {
+        self.options
+            .managed_settings_dir
+            .clone()
+            .or_else(crate::fingerprint::claude_code_managed_dir)
+    }
+
     /// The installation to run: the configured executable (asked for its version), or
     /// the one discovery found (which runs once if [`Runtime::detect`] has not run yet).
     async fn installation(&self) -> Result<discover::Installation, RuntimeError> {
@@ -210,7 +232,9 @@ impl ClaudeCodeRuntime {
         if let Some(dir) = self.config_dir() {
             files.push(dir.join("settings.json"));
         }
-        files.extend(managed_settings_files());
+        files.extend(managed_settings_files(
+            self.managed_settings_dir().as_deref(),
+        ));
         let mut settings_warnings = Vec::new();
         for file in files {
             if let Some(warning) = settings_warning(&file) {
@@ -265,14 +289,12 @@ pub enum SandboxSupport {
     NotOnNativeWindows,
 }
 
-/// Managed settings files (settings page): they rank above a job's `--settings`.
-fn managed_settings_files() -> Vec<PathBuf> {
-    let dir = if cfg!(windows) {
-        PathBuf::from(r"C:\Program Files\ClaudeCode")
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/ClaudeCode")
-    } else {
-        PathBuf::from("/etc/claude-code")
+/// The managed settings files in `dir` (settings page): `managed-settings.json` and the
+/// `.json` files of `managed-settings.d/` in name order. They rank above a job's
+/// `--settings`.
+fn managed_settings_files(dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(dir) = dir else {
+        return Vec::new();
     };
     let mut files = vec![dir.join("managed-settings.json")];
     if let Ok(entries) = std::fs::read_dir(dir.join("managed-settings.d")) {
@@ -419,11 +441,20 @@ impl Runtime for ClaudeCodeRuntime {
             .filter_map(|(name, _)| name.into_string().ok())
             .filter(|name| name.starts_with("OTEL_"))
             .collect();
+        // The node detected the runtime just before, so the login is usually cached.
+        let keys = !discover::api_key_variables().is_empty();
+        let billing = match self.auth_status(&found.path).await {
+            Ok(status) => discover::billing(status.method.as_deref(), keys),
+            Err(_) => discover::billing(None, keys),
+        };
         args::build_plan(
             job,
             dir,
-            &found.path,
-            Some(found.version.as_str()).filter(|v| !v.is_empty()),
+            args::Found {
+                program: &found.path,
+                version: Some(found.version.as_str()).filter(|v| !v.is_empty()),
+                billing,
+            },
             self.options.config_dir.as_deref(),
             args::Host::current(),
             &inherited_otel,
@@ -471,6 +502,21 @@ impl Runtime for ClaudeCodeRuntime {
     /// ([`ClaudeTelemetry`]).
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
         Some(Arc::new(ClaudeTelemetry))
+    }
+
+    /// The configuration directory's settings, instructions, rules, skills and subagents,
+    /// the managed settings and the working directory's settings, instructions and
+    /// `.mcp.json` ([`crate::fingerprint::claude_code_inputs`]); never credential files.
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> {
+        self.config_dir()
+            .map(|config| {
+                claude_code_inputs(
+                    &config,
+                    self.managed_settings_dir().as_deref(),
+                    &job.working_dir,
+                )
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -573,6 +619,61 @@ mod tests {
         assert_eq!(runtime.config_dir(), Some(PathBuf::from("claude-home")));
         let capabilities = runtime.capabilities();
         assert!(capabilities.skills && capabilities.telemetry && capabilities.structured_verdict);
+    }
+
+    /// The fingerprint hashes the configured directories and the job's working directory,
+    /// never a credential file.
+    #[test]
+    fn fingerprint_inputs_are_the_configuration_and_the_workspace() {
+        use colonyctl_platform::AttemptMarker;
+        use colonyctl_protocol::domain::{
+            AgentDefSnapshot, Permissions, ResolvedAgentDef, SnapshotRequirements, VerdictMode,
+        };
+        use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
+
+        let runtime = ClaudeCodeRuntime::new(
+            ClaudeOptions::new()
+                .with_executable("fake-claude")
+                .with_config_dir("/home/me/claude")
+                .with_managed_settings_dir("/home/me/managed"),
+        );
+        let definition = ResolvedAgentDef {
+            runtime: RuntimeId::ClaudeCode,
+            model: None,
+            effort: None,
+            instructions: None,
+            skills: vec![],
+            mcp: BTreeMap::new(),
+            permissions: Permissions::ReadOnly,
+            requires: SnapshotRequirements::default(),
+            verdict: VerdictMode::Off,
+        };
+        let job = JobSpec {
+            job: JobId::new(1),
+            task: TaskId::new("cli:1"),
+            attempt: AttemptNo::FIRST,
+            lease_epoch: LeaseEpoch::new(2),
+            agent: AgentDefSnapshot::new(AgentName::new("c"), false, definition)
+                .unwrap_or_else(|e| panic!("{e}")),
+            prompt: "x".into(),
+            working_dir: PathBuf::from("/home/me/project"),
+            telemetry: None,
+            timeout: None,
+            marker: AttemptMarker::new("n", 2),
+        };
+        let inputs = runtime.fingerprint_inputs(&job);
+        assert_eq!(inputs.len(), 12);
+        assert_eq!(inputs[0].label, "claude-config/settings.json");
+        assert_eq!(
+            inputs[0].path,
+            Path::new("/home/me/claude").join("settings.json")
+        );
+        assert_eq!(
+            inputs[5].path,
+            Path::new("/home/me/managed").join("managed-settings.json")
+        );
+        assert_eq!(inputs[11].label, "workspace/.mcp.json");
+        assert!(inputs.iter().all(|i| !i.label.contains("/home/me")));
     }
 
     #[test]

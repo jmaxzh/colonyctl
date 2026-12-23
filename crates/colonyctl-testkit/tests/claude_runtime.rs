@@ -12,7 +12,7 @@ use colonyctl_protocol::domain::{
     SnapshotMcpServer, SnapshotRequirements, Verdict, VerdictMode,
 };
 use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
-use colonyctl_protocol::node::{ArtifactKind, ProcessEnd};
+use colonyctl_protocol::node::{ActiveMcpServer, ArtifactKind, ProcessEnd};
 use colonyctl_protocol::steps::{FileChangeKind, StepPayload, ToolKind, lifecycle};
 use colonyctl_protocol::usage::{RateLimitStatus, TokenCounts};
 use colonyctl_runtimes::archive::read_archive;
@@ -20,7 +20,7 @@ use colonyctl_runtimes::io::VerdictOutcome;
 use colonyctl_runtimes::{
     AgentSession, ApprovalPolicy, BillingMode, ClaudeCodeRuntime, ClaudeOptions, EventSink, JobDir,
     JobSpec, LaunchPlan, LoginState, RawArchive, RawHeader, Redactor, Runtime, RuntimeError,
-    SessionEvent, TelemetryEndpoint, TurnEnd, TurnStatus,
+    SessionDetails, SessionEvent, TelemetryEndpoint, TurnEnd, TurnStatus,
 };
 use colonyctl_testkit::{
     FAKE_CLAUDE_LOG_FILE_NAME, FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION, TestResult,
@@ -243,6 +243,13 @@ async fn drain(receiver: &mut Receiver<SessionEvent>) -> Vec<SessionEvent> {
     rest
 }
 
+/// Whether the test's environment holds an API key, which makes Claude Code bill it.
+fn api_key_in_env() -> bool {
+    ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
 /// The messages of `kind` (`type`) fake-claude received.
 fn received<'a>(lines: &'a [Value], kind: &str) -> Vec<&'a Value> {
     lines.iter().filter(|m| m["type"] == kind).collect()
@@ -256,10 +263,7 @@ async fn detect_reports_the_version_the_login_and_the_billing() -> TestResult {
     assert_eq!(info.version.as_deref(), Some(FAKE_CLAUDE_VERSION));
     assert_eq!(info.login, LoginState::LoggedIn);
     assert_eq!(info.executable, Some(fake_claude!()));
-    let api_key_in_env = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
-    if api_key_in_env {
+    if api_key_in_env() {
         assert_eq!(info.billing, BillingMode::Api);
         assert!(info.warnings.iter().any(|w| w.contains("API key")));
     } else {
@@ -312,6 +316,54 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     };
     assert_eq!(started.as_str(), session_id);
     assert_eq!(runtime_version.as_deref(), Some(FAKE_CLAUDE_VERSION));
+
+    // The session reports itself at once (version, billing) and again with `system/init`.
+    let infos: Vec<&SessionDetails> = seen
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::SessionInfo(details) => Some(details),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(infos.len(), 2, "{infos:?}");
+    assert!(matches!(seen[2], SessionEvent::SessionInfo(_)));
+    let billing = if api_key_in_env() {
+        BillingMode::Api
+    } else {
+        BillingMode::Subscription
+    };
+    assert_eq!(infos[0].cli_version.as_deref(), Some(FAKE_CLAUDE_VERSION));
+    assert_eq!(infos[0].billing, Some(billing));
+    assert_eq!(infos[0].report, None);
+    let init = infos[1];
+    assert_eq!(init.cli_version.as_deref(), Some(FAKE_CLAUDE_VERSION));
+    assert_eq!(init.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(init.billing, Some(billing));
+    assert_eq!(
+        init.active_mcp,
+        Some(vec![ActiveMcpServer {
+            name: "mobile".into(),
+            status: "connected".into()
+        }])
+    );
+    let report = Value::Object(init.report.clone().ok_or("no report")?);
+    assert_eq!(report["permissionMode"], "acceptEdits");
+    assert_eq!(report["outputStyle"], "default");
+    assert_eq!(report["apiKeySource"], "none");
+    assert_eq!(
+        report["mcpServers"],
+        json!([{"name": "mobile", "status": "connected"}])
+    );
+    let tools = report["tools"].as_array().ok_or("no tools")?;
+    assert!(tools.contains(&json!("Edit")) && !tools.contains(&json!("WebFetch")));
+    assert_eq!(report["plugins"], json!([]));
+    // Names only: no path of the test machine.
+    assert!(
+        !report
+            .to_string()
+            .contains(&*attempt.dir.path().to_string_lossy()),
+        "{report}"
+    );
 
     let payloads = steps(&seen);
     let started_steps = lifecycle_texts(&seen, lifecycle::SESSION_STARTED);

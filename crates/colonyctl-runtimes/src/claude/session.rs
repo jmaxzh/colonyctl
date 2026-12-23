@@ -3,9 +3,11 @@
 //!
 //! - A reader task archives every stdout line byte for byte as it arrives and hands it to
 //!   the pump; another archives stderr and keeps its last lines for error messages.
+//! - Right after the start the session reports what it knows of itself (`SessionInfo`:
+//!   the CLI version and the billing mode `prepare` detected).
 //! - The pump parses lines ([`super::parse`]) into events, answers control requests the
 //!   CLI sends (none are expected: permissions come from the mode and the allow-list) with
-//!   an error, and checks `system/init` whenever it arrives: a permission mode other than
+//!   an error, and reports and checks `system/init` whenever it arrives: a permission mode other than
 //!   the one asked for, or an MCP server that is not the job's, interrupts the turn and
 //!   ends it as [`TurnStatus::IsolationFailed`] (outcome `infra_error`). The prompt is not
 //!   held back until `init`: the documentation does not say whether `init` comes before
@@ -44,8 +46,8 @@ use crate::RuntimeError;
 use crate::approval::{AgentRequest, Decision};
 use crate::archive::{Direction, RawArchive};
 use crate::io::{
-    SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd, TurnStatus, exit_info,
-    process_identity,
+    SessionDetails, SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd, TurnStatus,
+    exit_info, process_identity,
 };
 use crate::lines::read_line;
 use crate::plan::LaunchPlan;
@@ -232,6 +234,15 @@ pub(crate) async fn start(
                 runtime_version: settings.version.clone(),
                 transcript: None,
             })
+            .await?;
+        // What is known before `system/init`, which may come only after the prompt (or
+        // never, if Claude Code fails first).
+        io.events
+            .emit(SessionEvent::SessionInfo(SessionDetails {
+                cli_version: settings.version.clone(),
+                billing: settings.billing_mode(),
+                ..SessionDetails::default()
+            }))
             .await
     }
     .await;
@@ -640,6 +651,14 @@ impl Pump {
             }
             Parsed::Event(event) => self.io.events.emit(event).await,
             Parsed::Init(init) => {
+                // Reported whatever the check finds: what Claude Code loaded explains a
+                // refusal too.
+                self.io
+                    .events
+                    .emit(SessionEvent::SessionInfo(
+                        init.details(self.settings.billing_mode()),
+                    ))
+                    .await?;
                 match parse::check_init(
                     &init,
                     &self.settings.permission_mode,

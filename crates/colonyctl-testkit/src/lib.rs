@@ -156,12 +156,19 @@ pub fn write_fake_claude_scenario(config_dir: &Path, scenario: &str) -> TestResu
     Ok(())
 }
 
+/// The directory in a test's `CLAUDE_CONFIG_DIR` that stands in for the machine's managed
+/// settings directory ([`fake_claude_options`]); it exists only when a test creates it.
+pub const FAKE_CLAUDE_MANAGED_DIR_NAME: &str = "managed";
+
 /// The options of a test node's Claude Code runtime: `fake_claude` with `config_dir` as
-/// `CLAUDE_CONFIG_DIR`. Tests never let the runtime look for a `claude` of its own.
+/// `CLAUDE_CONFIG_DIR`, and `config_dir/managed` ([`FAKE_CLAUDE_MANAGED_DIR_NAME`]) as the
+/// managed settings directory, so that the machine's managed settings never change a
+/// test's result. Tests never let the runtime look for a `claude` of its own.
 pub fn fake_claude_options(fake_claude: &Path, config_dir: &Path) -> ClaudeOptions {
     ClaudeOptions::new()
         .with_executable(fake_claude)
         .with_config_dir(config_dir)
+        .with_managed_settings_dir(config_dir.join(FAKE_CLAUDE_MANAGED_DIR_NAME))
 }
 
 /// Makes `fake-codex` run `scenario` (for example `success` or `until-interrupted`, see
