@@ -92,7 +92,7 @@ macOS, `~/.local/share/colonyctl` on Linux (`COLONYCTL_HOME` overrides it).
   ```
 
 **4. Start the hub and its local node.** On Windows, run it in your desktop session (not over SSH): Codex's sandbox
-does not work outside it.
+does not work outside it, and a node started over SSH refuses `read-only` and `workspace-write` jobs.
 
 ```powershell
 colonyctl up

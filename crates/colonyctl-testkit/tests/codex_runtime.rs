@@ -23,7 +23,7 @@ use colonyctl_runtimes::{
 };
 use colonyctl_testkit::{
     FAKE_CODEX_LOG_FILE_NAME, FAKE_CODEX_VERSION, TestResult, eventually, fake_codex,
-    write_fake_codex_scenario,
+    fake_codex_options, write_fake_codex_scenario,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -74,11 +74,7 @@ impl Attempt {
             codex.join("config.toml"),
             "[mcp_servers.node_repl]\ncommand = \"node\"\n",
         )?;
-        let runtime = CodexRuntime::new(
-            CodexOptions::new()
-                .with_executable(fake_codex!())
-                .with_codex_home(&codex),
-        );
+        let runtime = CodexRuntime::new(fake_codex_options(&fake_codex!(), &codex));
         let lease_epoch = LeaseEpoch::new(3);
         let spec = JobSpec {
             job: JobId::new(7),
@@ -800,7 +796,9 @@ async fn drain(receiver: &mut Receiver<SessionEvent>) -> Vec<SessionEvent> {
 async fn prepare_refuses_what_cannot_run() -> TestResult {
     let attempt = Attempt::new("success", definition())?;
     let missing = CodexRuntime::new(
-        CodexOptions::new().with_executable(attempt.dir.path().join("no-codex.exe")),
+        CodexOptions::new()
+            .with_executable(attempt.dir.path().join("no-codex.exe"))
+            .with_interactive_session(true),
     );
     let error = missing
         .prepare(&attempt.spec, &attempt.job_dir)
@@ -833,5 +831,72 @@ async fn prepare_refuses_what_cannot_run() -> TestResult {
         .await?;
     assert_eq!(plan.program, fake_codex!());
     assert!(Path::new(&plan.cwd).is_dir());
+    Ok(())
+}
+
+/// In Windows session 0 Codex's sandboxed commands time out (spike S1): `detect` warns,
+/// and `prepare` refuses `read-only` and `workspace-write` jobs before it starts anything,
+/// with a reason that keeps the hub from offering the job to this node again. A
+/// `full-access` job runs without the sandbox and is prepared.
+#[tokio::test]
+async fn outside_the_desktop_session_sandboxed_jobs_are_refused() -> TestResult {
+    let mut attempt = Attempt::new("success", definition())?;
+    attempt.runtime = CodexRuntime::new(
+        fake_codex_options(&fake_codex!(), &attempt.codex_home()).with_interactive_session(false),
+    );
+    let info = attempt.runtime.detect().await;
+    assert!(info.installed, "{info:?}");
+    assert!(
+        info.warnings
+            .iter()
+            .any(|w| w.contains("session 0") && w.contains("desktop session")),
+        "{:?}",
+        info.warnings
+    );
+    // The warning reaches the hub with the runtime (`node_info`).
+    assert_eq!(info.to_wire().warnings, info.warnings);
+    let started = |attempt: &Attempt| {
+        std::fs::read_to_string(attempt.codex_home().join(FAKE_CODEX_LOG_FILE_NAME))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("\"argv\""))
+            .count()
+    };
+    let before = started(&attempt);
+
+    for permissions in [Permissions::ReadOnly, Permissions::WorkspaceWrite] {
+        let mut definition = definition();
+        definition.permissions = permissions;
+        attempt.spec.agent = AgentDefSnapshot::new(AgentName::new("tester"), false, definition)?;
+        let error = attempt
+            .runtime
+            .prepare(&attempt.spec, &attempt.job_dir)
+            .await
+            .err()
+            .ok_or("prepared a sandboxed job in session 0")?;
+        assert!(
+            matches!(error, RuntimeError::Unavailable { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.reject_reason(),
+            Some(colonyctl_protocol::node::RejectReason::RuntimeUnavailable)
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("session 0") && text.contains("desktop session"),
+            "{text}"
+        );
+    }
+    assert_eq!(started(&attempt), before, "nothing was started");
+
+    let mut definition = definition();
+    definition.permissions = Permissions::FullAccess;
+    attempt.spec.agent = AgentDefSnapshot::new(AgentName::new("tester"), false, definition)?;
+    let plan = attempt
+        .runtime
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await?;
+    assert_eq!(plan.session["sandbox"], "danger-full-access");
     Ok(())
 }

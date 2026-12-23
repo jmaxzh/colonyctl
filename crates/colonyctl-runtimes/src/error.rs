@@ -24,6 +24,15 @@ pub enum RuntimeError {
         /// The runtime.
         runtime: RuntimeId,
     },
+    /// The runtime is installed but cannot run this job where the node runs now (Codex's
+    /// sandbox in Windows session 0); the node started differently, or another node, can.
+    #[error("{runtime} cannot run this job on this node: {detail}")]
+    Unavailable {
+        /// The runtime.
+        runtime: RuntimeId,
+        /// Why, and what to change.
+        detail: String,
+    },
     /// The definition asks for something the runtime cannot honour. Refused, never
     /// approximated (ADR 0014).
     #[error("{runtime} cannot honour `{option}`: {detail}")]
@@ -106,7 +115,7 @@ impl RuntimeError {
     /// [`RuntimeError::outcome`] (`exit.end = not_started` if the process never started).
     pub fn reject_reason(&self) -> Option<RejectReason> {
         match self {
-            Self::UnknownRuntime(_) | Self::NotInstalled { .. } => {
+            Self::UnknownRuntime(_) | Self::NotInstalled { .. } | Self::Unavailable { .. } => {
                 Some(RejectReason::RuntimeUnavailable)
             }
             Self::NotLoggedIn { .. } => Some(RejectReason::RuntimeNotLoggedIn),

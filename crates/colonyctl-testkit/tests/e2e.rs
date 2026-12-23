@@ -4,9 +4,12 @@
 use std::process::Command;
 use std::time::Duration;
 
+use colonyctl_protocol::config::HubConfig;
+use colonyctl_protocol::domain::Permissions;
 use colonyctl_testkit::{
-    FAKE_CODEX_VERSION, JUDGE_AGENT, TEST_AGENT, TestCluster, TestResult, eventually, fake_codex,
-    hub_config, node_config, process_alive, write_fake_codex_scenario,
+    FAKE_CODEX_VERSION, JUDGE_AGENT, TEST_AGENT, TestCluster, TestResult, codex_registry,
+    eventually, fake_codex, fake_codex_options, hub_config, node_config, process_alive,
+    write_fake_codex_scenario,
 };
 use serde_json::json;
 
@@ -241,5 +244,74 @@ async fn a_job_with_skills_is_refused_until_m1b() -> TestResult {
         .filter(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
         .count();
     assert_eq!(runs, 0, "nothing ran");
+    cluster.shutdown().await
+}
+
+/// How many jobs fake-codex ran (its log entries that carry a job id).
+fn job_runs(cluster: &TestCluster) -> usize {
+    cluster
+        .fake_codex_log()
+        .into_iter()
+        .filter(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
+        .count()
+}
+
+/// A node in Windows session 0 (acted out: its Codex runtime is told so), where Codex's
+/// sandboxed commands time out, refuses `read-only` and `workspace-write` jobs with
+/// `runtime_unavailable` and says why; with no other node they end as `infra_error`
+/// without running. A `full-access` job runs without the sandbox and completes. The
+/// warning of the node's Codex runtime reaches the hub in `node_info`.
+#[tokio::test]
+async fn a_node_in_session_0_refuses_jobs_that_need_codexs_sandbox() -> TestResult {
+    let mut config = hub_config()?;
+    let text = "[agents.reader]\nruntime = \"codex\"\npermissions = \"read-only\"\n\n\
+                [agents.unboxed]\nruntime = \"codex\"\npermissions = \"full-access\"\n";
+    config.agents.extend(HubConfig::from_toml_str(text)?.agents);
+    let fake_codex = fake_codex!();
+    let cluster = TestCluster::start_with_node(&fake_codex, config, |options, codex_home| {
+        options.config.policy.max_permissions = Permissions::FullAccess;
+        options.runtimes = codex_registry(
+            fake_codex_options(&fake_codex, codex_home).with_interactive_session(false),
+        );
+    })
+    .await?;
+    write_fake_codex_scenario(&cluster.codex_home(), "success")?;
+    cluster.node_online().await?;
+    let api = cluster.api()?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+
+    for agent in ["reader", TEST_AGENT] {
+        let job = api
+            .dispatch(agent, "Look around.", &repo, json!({}))
+            .await?;
+        let view = api.finished(job).await?;
+        assert_eq!(view["outcome"], "infra_error", "{view}");
+        assert_eq!(
+            view["lastRejection"]["reason"], "runtime_unavailable",
+            "{view}"
+        );
+        let error = view["untrusted"]["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("runtime_unavailable: "), "{error}");
+        assert!(
+            error.contains("session 0") && error.contains("desktop session"),
+            "{error}"
+        );
+    }
+    assert_eq!(job_runs(&cluster), 0, "no sandboxed job ran");
+
+    let job = api
+        .dispatch("unboxed", "Look around.", &repo, json!({}))
+        .await?;
+    let view = api.finished(job).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+    assert_eq!(job_runs(&cluster), 1);
+
+    let info: String = cluster.hub_db()?.query_row(
+        "SELECT info_json FROM nodes WHERE name = 'local'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(info.contains("session 0"), "{info}");
     cluster.shutdown().await
 }

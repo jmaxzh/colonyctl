@@ -385,7 +385,8 @@ pub enum RejectReason {
     ResourceBusy,
     /// A required resource is not present.
     ResourceMissing,
-    /// The runtime is not installed or not working.
+    /// The runtime is not installed or not working, or cannot run the job where the node
+    /// runs now (Codex's sandbox in Windows session 0).
     RuntimeUnavailable,
     /// The runtime is not logged in.
     RuntimeNotLoggedIn,

@@ -10,6 +10,12 @@
 //!   servers, every other configured MCP server switched off, apps, plugins, analytics and
 //!   telemetry exporters off, and the MCP servers' variables hidden from the agent's
 //!   commands.
+//! - Outside an interactive desktop session (Windows session 0, for example over SSH)
+//!   Codex's sandboxed commands time out (spike S1): [`Runtime::detect`] warns, and
+//!   [`Runtime::prepare`] refuses `read-only` and `workspace-write` jobs, before anything
+//!   starts, with [`RuntimeError::Unavailable`]. `full-access` jobs run without the
+//!   sandbox. [`CodexOptions::interactive_session`] replaces the operating system's answer
+//!   in tests.
 //! - [`Runtime::start`] spawns Codex as a process tree, initializes it, starts a thread
 //!   (its id is the session id) and refuses to run when an MCP server other than the
 //!   job's own is active.
@@ -35,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use colonyctl_protocol::Timestamp;
-use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::ArtifactName;
 use colonyctl_protocol::node::ArtifactKind;
 use serde_json::{Value, json};
@@ -69,12 +75,24 @@ pub struct CodexOptions {
     /// or `~/.codex`. When set, the runtime also sets `CODEX_HOME` to it in the agent's
     /// environment, so that Codex and the runtime agree.
     pub codex_home: Option<PathBuf>,
+    /// Whether this process runs in an interactive desktop session. `None` asks the
+    /// operating system ([`colonyctl_platform::interactive_session`]); tests set it, for
+    /// example to `false` to act as a node in Windows session 0, where Codex's sandboxed
+    /// commands time out and jobs that need the sandbox are refused.
+    pub interactive_session: Option<bool>,
 }
 
 impl CodexOptions {
     /// Options that detect everything.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Answers whether this process runs in an interactive desktop session instead of
+    /// asking the operating system.
+    pub fn with_interactive_session(mut self, interactive: bool) -> Self {
+        self.interactive_session = Some(interactive);
+        self
     }
 
     /// Runs `executable` instead of the detected Codex.
@@ -116,6 +134,14 @@ impl CodexRuntime {
     /// The executable override, if any.
     pub fn executable(&self) -> Option<&Path> {
         self.options.executable.as_deref()
+    }
+
+    /// Whether this process runs in an interactive desktop session: the option, or the
+    /// operating system's answer (`None` when it cannot be told).
+    fn interactive_session(&self) -> Option<bool> {
+        self.options
+            .interactive_session
+            .or_else(colonyctl_platform::interactive_session)
     }
 
     /// Codex's configuration directory: the option, `CODEX_HOME`, or `~/.codex`.
@@ -194,6 +220,35 @@ impl CodexRuntime {
     }
 }
 
+/// The warning `detect` reports outside an interactive session (Windows session 0), where
+/// Codex's sandboxed commands time out (spike S1).
+const SESSION_0_WARNING: &str = "not running in the desktop session (Windows session 0, \
+     for example over SSH or as a service): Codex's sandboxed commands time out there, so \
+     jobs with `read-only` or `workspace-write` permissions are refused; start colonyctl in \
+     the desktop session";
+
+/// Why a job with `permissions` cannot run when `interactive` says this process is not in
+/// an interactive session (Windows session 0), or `None` when it can. `read-only` and
+/// `workspace-write` run in Codex's sandbox, whose commands time out there (spike S1);
+/// `full-access` runs without it ([`args::sandbox_mode`]). Nothing is refused when the
+/// session cannot be told.
+fn sandbox_refusal(interactive: Option<bool>, permissions: Permissions) -> Option<RuntimeError> {
+    let name = match permissions {
+        Permissions::ReadOnly => "read-only",
+        Permissions::WorkspaceWrite => "workspace-write",
+        Permissions::FullAccess => return None,
+    };
+    (interactive == Some(false)).then(|| RuntimeError::Unavailable {
+        runtime: RuntimeId::Codex,
+        detail: format!(
+            "`{name}` permissions need Codex's sandbox, and the node runs in Windows session 0 \
+             (for example started over SSH or as a service), where sandboxed commands time \
+             out; start the node in the desktop session, or use `full-access` permissions \
+             (no sandbox) deliberately"
+        ),
+    })
+}
+
 /// Login state and billing from an `account/read` answer. The account's e-mail address
 /// is not looked at.
 fn account_state(answer: &Value) -> (LoginState, BillingMode) {
@@ -253,6 +308,9 @@ impl Runtime for CodexRuntime {
         }
         info.installed = true;
         info.version = Some(found.version);
+        if self.interactive_session() == Some(false) {
+            info.warnings.push(SESSION_0_WARNING.to_owned());
+        }
         match session::app_server_call(
             &found.path,
             self.options.codex_home.as_deref(),
@@ -286,6 +344,12 @@ impl Runtime for CodexRuntime {
     }
 
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
+        // Before anything is started: the job's commands would time out.
+        if let Some(refusal) =
+            sandbox_refusal(self.interactive_session(), job.definition().permissions)
+        {
+            return Err(refusal);
+        }
         let program = self.program().await?;
         let user = self.user_config(&program, job).await?;
         for skill in &job.definition().skills {
@@ -373,6 +437,8 @@ impl Runtime for CodexRuntime {
 
 #[cfg(test)]
 mod tests {
+    use colonyctl_protocol::node::RejectReason;
+
     use super::*;
 
     #[test]
@@ -427,5 +493,32 @@ mod tests {
             runtime.options().codex_home.as_deref(),
             Some(Path::new("codex-home"))
         );
+        // Unset, the operating system answers (always interactive outside Windows).
+        assert_eq!(
+            runtime.interactive_session(),
+            colonyctl_platform::interactive_session()
+        );
+        let session_0 = CodexRuntime::new(CodexOptions::new().with_interactive_session(false));
+        assert_eq!(session_0.interactive_session(), Some(false));
+    }
+
+    #[test]
+    fn only_sandboxed_jobs_are_refused_outside_the_desktop_session() {
+        let refused = |interactive, permissions| {
+            sandbox_refusal(interactive, permissions).map(|e| (e.reject_reason(), e.to_string()))
+        };
+        for permissions in [Permissions::ReadOnly, Permissions::WorkspaceWrite] {
+            let (reason, text) = refused(Some(false), permissions)
+                .unwrap_or_else(|| panic!("{permissions:?} accepted in session 0"));
+            assert_eq!(reason, Some(RejectReason::RuntimeUnavailable));
+            assert!(text.contains("session 0"), "{text}");
+            assert!(text.contains("desktop session"), "{text}");
+            assert!(text.contains("full-access"), "{text}");
+            // In the desktop session, and when the session cannot be told, it runs.
+            assert!(refused(Some(true), permissions).is_none());
+            assert!(refused(None, permissions).is_none());
+        }
+        // No sandbox, nothing to time out.
+        assert!(refused(Some(false), Permissions::FullAccess).is_none());
     }
 }

@@ -131,16 +131,28 @@ pub fn node_config(workspace_root: &Path) -> NodeConfig {
     config
 }
 
-/// The node registry of a test node: the Codex runtime running `fake_codex` with
-/// `codex_home` as `CODEX_HOME`.
-pub fn fake_codex_registry(fake_codex: &Path, codex_home: &Path) -> RuntimeRegistry {
+/// The options of a test node's Codex runtime: `fake_codex` with `codex_home` as
+/// `CODEX_HOME`, in an interactive desktop session whatever session the tests run in (over
+/// SSH on Windows they run in session 0, where the runtime would refuse sandboxed jobs).
+/// Tests that act as a node in session 0 change it with
+/// [`CodexOptions::with_interactive_session`].
+pub fn fake_codex_options(fake_codex: &Path, codex_home: &Path) -> CodexOptions {
+    CodexOptions::new()
+        .with_executable(fake_codex)
+        .with_codex_home(codex_home)
+        .with_interactive_session(true)
+}
+
+/// The node registry of a test node: one Codex runtime with `options`.
+pub fn codex_registry(options: CodexOptions) -> RuntimeRegistry {
     let mut runtimes = RuntimeRegistry::new();
-    runtimes.register(Arc::new(CodexRuntime::new(
-        CodexOptions::new()
-            .with_executable(fake_codex)
-            .with_codex_home(codex_home),
-    )));
+    runtimes.register(Arc::new(CodexRuntime::new(options)));
     runtimes
+}
+
+/// The node registry of a test node: the Codex runtime with [`fake_codex_options`].
+pub fn fake_codex_registry(fake_codex: &Path, codex_home: &Path) -> RuntimeRegistry {
+    codex_registry(fake_codex_options(fake_codex, codex_home))
 }
 
 /// A hub and its local node, in a temporary directory that is removed when the cluster
@@ -183,15 +195,37 @@ impl TestCluster {
         config: HubConfig,
         prepare: impl FnOnce(&Path) -> TestResult,
     ) -> TestResult<Self> {
+        Self::start_customized(fake_codex, config, prepare, |_, _| {}).await
+    }
+
+    /// Like [`TestCluster::start_with`]; `node` changes the in-process node's options
+    /// before it starts, for example its policy or its runtimes (built with
+    /// [`fake_codex_options`] and [`codex_registry`]). It gets the options and the
+    /// cluster's `CODEX_HOME`.
+    pub async fn start_with_node(
+        fake_codex: &Path,
+        config: HubConfig,
+        node: impl FnOnce(&mut NodeOptions, &Path),
+    ) -> TestResult<Self> {
+        Self::start_customized(fake_codex, config, |_| Ok(()), node).await
+    }
+
+    async fn start_customized(
+        fake_codex: &Path,
+        config: HubConfig,
+        prepare: impl FnOnce(&Path) -> TestResult,
+        node: impl FnOnce(&mut NodeOptions, &Path),
+    ) -> TestResult<Self> {
         let mut cluster = Self::start_hub_prepared(fake_codex, config, prepare).await?;
         let token = cluster.read_node_token()?;
-        let options = NodeOptions::new(
+        let mut options = NodeOptions::new(
             cluster.node_data_dir(),
             cluster.node_url(),
             token,
             node_config(&cluster.workspace()),
             fake_codex_registry(fake_codex, &cluster.codex_home()),
         );
+        node(&mut options, &cluster.codex_home());
         cluster.node = Some(Node::start(options).await?);
         Ok(cluster)
     }

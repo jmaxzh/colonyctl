@@ -2,7 +2,8 @@
 //!
 //! On Windows, agents must run in the logged-in user's desktop session: in session 0
 //! (services, SSH logins) Codex's sandboxed command execution times out (spike S1). The
-//! node reports the result in `node_info` and `doctor` checks it.
+//! node reports the result in `node_info`, the Codex runtime refuses jobs that need its
+//! sandbox and warns, and `doctor` checks it.
 
 /// Whether the current process runs in an interactive session, if that can be told.
 ///

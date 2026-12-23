@@ -59,6 +59,10 @@ node.shutdown().await?;
 
 - `default_registry` runs the Codex the node finds (the newest installation; on Windows inside the Codex app
   package), or the executable set in `node.toml` (`[runtimes.codex] executable`).
+- The Codex runtime asks the operating system whether it runs in the desktop session; in Windows session 0 it
+  refuses `read-only` and `workspace-write` jobs (architecture §11). `CodexOptions::with_interactive_session` gives
+  the answer instead: the test kit's runtimes (`colonyctl_testkit::fake_codex_options`) say `true`, so tests behave
+  the same over SSH as in the desktop session, and a test acts as a node in session 0 with `false`.
 - The options decide; the configuration keys that say the same (`[hub] data_dir`, `api_port`, `node_port`;
   `[node] data_dir`, `hub_url`, `token_file`) are read by the binary only, which turns them into options.
 - `Hub::start` returns once the hub serves requests. `Node::start` returns once the node's local state is ready and
@@ -186,7 +190,7 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 
 | Test | What it shows |
 |---|---|
-| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills is refused until M1b |
+| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills is refused until M1b; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
 | `colonyctl-testkit/tests/durability.rs` | two hub restarts (one crash, one clean) and a dropped connection during a job lose and duplicate no event (sequence numbers and counts compared between `node.db` and `colonyctl.db`) and start the agent once; the crash is `HubHandle::crash` in the test process (connections end without a goodbye, nothing about them is recorded, tasks are aborted), not a killed process, so a transaction cut off halfway is not covered and killing `colonyctl up` stays a manual acceptance check; a job that ends while the hub is down is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
 | `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |
 | `colonyctl/tests/e2e_mcp.rs` | `colonyctl mcp` against a real hub: `dispatch_job` with Codex turn metadata groups the job under the thread, `wait_jobs` returns it, `get_job_steps` cuts text to 4 KiB, dispatch inside a job is refused |
