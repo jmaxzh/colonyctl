@@ -13,7 +13,7 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::{JobId, Label, NodeName, ResourceName};
 use colonyctl_protocol::node::{NodeInfo, RejectHandling, RejectReason, ResourceState, StopReason};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::LOCAL_NODE_NAME;
 use crate::core::{Core, Effects, Fail};
@@ -315,6 +315,54 @@ pub(crate) fn awaiting_reconciliation<'a>(
         .map(|r| r.node.as_str())
 }
 
+/// Whether `node` rejected the job with `stale_epoch` after the hub last reconciled the
+/// attempts it reports (at `reconciled_at_ms`, hub clock): one of the signs that the hub
+/// lost state, without which it adopts no attempt it does not know (protocol §7.2). The
+/// same rejection keeps the job from every node until then ([`awaiting_reconciliation`]).
+pub(crate) fn stale_epoch_since(
+    rejections: &[PastRejection],
+    node: &str,
+    reconciled_at_ms: i64,
+) -> bool {
+    rejections.iter().any(|r| {
+        r.node == node
+            && r.reason.handling() == RejectHandling::Reconcile
+            && reconciled_at_ms <= r.at_ms
+    })
+}
+
+/// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
+/// requirements of `job` that do not change from moment to moment: the scheduler's
+/// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
+/// permissions, MCP commands, workspace roots) without free capacity, busy or leased
+/// resources, login state and past rejections. A node that never reported its
+/// information meets nothing here.
+pub(crate) fn meets_lasting_requirements(
+    core: &Core,
+    conn: &Connection,
+    node: &str,
+    job: &JobCore,
+) -> Result<bool, Fail> {
+    let row: Option<(bool, Option<String>)> = conn
+        .query_row(
+            "SELECT local, info_json FROM nodes WHERE name = ?1 AND enabled = 1",
+            [node],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((local, Some(info_json))) = row else {
+        return Ok(false);
+    };
+    let Ok(info) = serde_json::from_str::<NodeInfo>(&info_json) else {
+        return Ok(false);
+    };
+    let Some(needs) = job_needs(conn, job)? else {
+        return Ok(false);
+    };
+    let caps = node_caps(core, node.to_owned(), local, Some(info));
+    Ok(failed_requirements(&caps, &needs).is_empty())
+}
+
 /// Whether a lasting rejection keeps the node away from the job.
 pub(crate) fn lastingly_excluded(rejection: &PastRejection, state: &NodeState) -> bool {
     rejection.reason.handling() == RejectHandling::ExcludeNode
@@ -565,10 +613,16 @@ pub(crate) fn node_states(
 }
 
 /// One assignment pass: offers every queued job, in dispatch order, to the best node that
-/// can take it now.
+/// can take it now. Assigns nothing while the hub waits to reconcile with a node that
+/// showed it lost state ([`store::reconcile_pending`]): that node may still run jobs that
+/// are queued in the hub's records, and another node would run them a second time
+/// (protocol §7.1).
 pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
     let now = now_ms();
     let waiting = core.write(|tx, fx| {
+        if !store::reconcile_pending(tx)?.is_empty() {
+            return Ok(HashMap::new());
+        }
         let caps = load_caps(core, tx)?;
         let mut states = node_states(core, tx)?;
         let mut waiting = HashMap::new();
@@ -719,7 +773,8 @@ pub(crate) fn any_eligible_node(core: &Core, tx: &Connection, job: &JobCore) -> 
     }))
 }
 
-/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`,
+/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`
+/// (and such a node no longer holds up new work if the hub waited to reconcile with it),
 /// running jobs become quiet, and jobs past their timeout are stopped.
 pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     let now = now_ms();
@@ -739,15 +794,17 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     let known_live: HashSet<String> = core.live().keys().cloned().collect();
     core.write(|tx, fx| {
         // Nodes that never connected since the hub started count from the hub's start.
+        let gone = |node: &str| {
+            offline.iter().any(|n| n == node)
+                || (!known_live.contains(node) && now - core.started_ms >= lost_after_ms)
+        };
         let mut stmt = tx.prepare("SELECT DISTINCT node FROM attempts WHERE phase IN ('assigned', 'launching', 'running', 'stopping')")?;
         let busy: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
         drop(stmt);
         for node in busy {
-            let gone = offline.contains(&node)
-                || (!known_live.contains(&node) && now - core.started_ms >= lost_after_ms);
-            if !gone {
+            if !gone(&node) {
                 continue;
             }
             for attempt in store::live_attempts(tx, &node)? {
@@ -758,6 +815,22 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
                     store::Unreported::NodeUnreachable,
                     now,
                 )?;
+            }
+        }
+        // A node that showed the hub lost state and then stayed offline beyond
+        // `lost_after_s` no longer holds up new work: its attempts the hub knows ended as
+        // `lost` above and are never assigned again. Jobs it ran without the hub knowing
+        // can now go to another node (a window protocol §7.1 documents); without this,
+        // one node that never returns would stop all work.
+        for pending in store::reconcile_pending(tx)? {
+            if gone(&pending.node) && store::remove_reconcile_pending(tx, &pending.node)? {
+                tracing::warn!(
+                    node = %pending.node,
+                    "a node that showed lost state stayed offline beyond lost_after_s: \
+                     no longer waiting to reconcile with it"
+                );
+                fx.hub_paused = true;
+                fx.kick = true;
             }
         }
         quiet(core, tx, fx, now)?;

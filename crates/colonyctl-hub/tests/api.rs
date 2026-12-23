@@ -9,6 +9,50 @@ use common::{TestHub, TestResult, node_info};
 use futures_util::StreamExt;
 use serde_json::json;
 
+/// The health endpoint answers a challenge with the hub's proof that it holds the data
+/// directory's API token, without any credential; without a challenge it answers as
+/// before (api §2).
+#[tokio::test]
+async fn health_answers_a_challenge_with_the_hub_proof() -> TestResult {
+    use colonyctl_protocol::api::{HubChallenge, HubProof};
+    let hub = TestHub::start().await?;
+    let client = &hub.api.client;
+    let plain: serde_json::Value = client
+        .get(hub.api.url("/api/v1/health"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(plain, json!({"status": "ok"}));
+
+    let challenge = HubChallenge::random();
+    let answer = client
+        .get(
+            hub.api
+                .url(&format!("/api/v1/health?challenge={}", challenge.to_hex())),
+        )
+        .send()
+        .await?;
+    assert_eq!(answer.status(), 200);
+    let body: serde_json::Value = answer.json().await?;
+    assert_eq!(body["status"], "ok");
+    let proof: HubProof = serde_json::from_value(body["proof"].clone())?;
+    assert!(proof.verify(&hub.api.token, &challenge));
+    assert!(!proof.verify(&hub.api.token, &HubChallenge::random()));
+
+    for bad in ["", "abc", &"A".repeat(64), &"0".repeat(63)] {
+        let answer = client
+            .get(hub.api.url(&format!("/api/v1/health?challenge={bad}")))
+            .send()
+            .await?;
+        assert_eq!(answer.status(), 400, "{bad:?}");
+        let body: serde_json::Value = answer.json().await?;
+        assert_eq!(body["code"], "invalid_request", "{bad:?}");
+        assert_eq!(body["field"], "challenge", "{bad:?}");
+    }
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn requests_need_the_token_except_health() -> TestResult {
     let hub = TestHub::start().await?;

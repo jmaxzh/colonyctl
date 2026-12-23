@@ -8,6 +8,7 @@ use std::path::Path;
 use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
 use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
 use colonyctl_platform::{DataDirLock, PlatformError, interactive_session, is_private_file};
+use colonyctl_protocol::api::ErrorDetail;
 use colonyctl_protocol::config::HubConfig;
 use colonyctl_runtimes::{CodexOptions, CodexRuntime, LoginState, Runtime};
 use serde::Serialize;
@@ -312,6 +313,10 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
         }
         Err(failure) => check("api", Status::Fail, failure.to_string()),
         Ok(client) => match client.health().await {
+            // Something answers but is not this data directory's hub: never only a warning.
+            Err(failure) if failure.error.detail == ErrorDetail::HubUnverified => {
+                check("api", Status::Fail, failure.to_string())
+            }
             Err(_) if hub_running != Held::Yes => check(
                 "api",
                 Status::Warn,
@@ -322,7 +327,10 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
                 Ok(_) => check(
                     "api",
                     Status::Ok,
-                    format!("{} answers and accepts the token", client.base_url()),
+                    format!(
+                        "{} proves it is this data directory's hub and accepts the token",
+                        client.base_url()
+                    ),
                 ),
                 Err(failure) => check(
                     "api",

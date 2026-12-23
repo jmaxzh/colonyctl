@@ -51,6 +51,17 @@
         "null"
       ]
     },
+    "pausedReason": {
+      "description": "Why it takes no new work: `reconciling` for every node, online or not, while the hub\nwaits to reconcile with a node that showed that the hub lost state (`hubPaused` in\nthe board snapshot); otherwise the reason of an online node that is paused itself\n(for example `incompatible_version`), else `null`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PauseReason"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "platform": {
       "description": "The operating system family.",
       "anyOf": [
@@ -123,6 +134,23 @@
     "NodeName": {
       "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
       "type": "string"
+    },
+    "PauseReason": {
+      "description": "Why new work is paused. Receivers treat values they do not know as paused.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "incompatible_version",
+            "reconciling",
+            "draining",
+            "disabled"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
+      ]
     },
     "Platform": {
       "description": "An operating system family.",

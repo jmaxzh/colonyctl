@@ -171,6 +171,17 @@
           "description": "When the snapshot was taken (hub clock).",
           "$ref": "#/$defs/Timestamp"
         },
+        "hubPaused": {
+          "description": "Set while the hub assigns no new work to any node because it waits to reconcile\nwith nodes that showed that it lost state (for example after a restore from a\nbackup); `null` otherwise.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubPause"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "jobs": {
           "description": "Their jobs, as described above.",
           "type": "array",
@@ -291,6 +302,27 @@
           "type": "string",
           "const": "renamed"
         }
+      ]
+    },
+    "HubPause": {
+      "description": "Why the hub assigns no new work to any node: these nodes showed at their connection that\nthe hub lost state (`docs/protocol.md` §7.1), and it has not reconciled with them yet.\nThe hub stops waiting for a node once it has reconciled with it, or once the node\nstayed offline beyond `[hub] lost_after_s` and its running attempts ended as `lost`.",
+      "type": "object",
+      "properties": {
+        "nodes": {
+          "description": "The nodes the hub waits for, in the order they showed the loss.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NodeName"
+          }
+        },
+        "since": {
+          "description": "Since when the hub pauses: when the first of them showed the loss (hub clock).",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "nodes",
+        "since"
       ]
     },
     "JobId": {
@@ -678,6 +710,17 @@
             "null"
           ]
         },
+        "pausedReason": {
+          "description": "Why it takes no new work: `reconciling` for every node, online or not, while the hub\nwaits to reconcile with a node that showed that the hub lost state (`hubPaused` in\nthe board snapshot); otherwise the reason of an online node that is paused itself\n(for example `incompatible_version`), else `null`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PauseReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "platform": {
           "description": "The operating system family.",
           "anyOf": [
@@ -773,6 +816,23 @@
           "description": "The attempt's end is unknown: the node crashed or stayed offline beyond the\nthreshold. Nothing is retried automatically.",
           "type": "string",
           "const": "lost"
+        }
+      ]
+    },
+    "PauseReason": {
+      "description": "Why new work is paused. Receivers treat values they do not know as paused.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "incompatible_version",
+            "reconciling",
+            "draining",
+            "disabled"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
         }
       ]
     },

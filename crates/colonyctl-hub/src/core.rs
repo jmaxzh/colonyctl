@@ -89,6 +89,9 @@ pub(crate) enum Change {
     Job(u64),
     /// A node.
     Node(String),
+    /// The nodes the hub waits to reconcile with changed (`BoardSnapshot.hubPaused`, and
+    /// every node's `pausedReason`).
+    HubPaused,
     /// A new step of a job.
     Step {
         /// The job.
@@ -115,6 +118,8 @@ pub(crate) struct Effects {
     pub finished: bool,
     /// Something changed that may allow new assignments.
     pub kick: bool,
+    /// The nodes the hub waits to reconcile with changed.
+    pub hub_paused: bool,
 }
 
 impl Effects {
@@ -159,6 +164,13 @@ pub(crate) struct ConnInfo {
     pub online_since_ms: i64,
     /// Lease epochs this connection was already sent `stop_job (lease_revoked)` for.
     pub revoked_sent: HashSet<u64>,
+    /// Whether this connection's `authenticate` showed that the hub lost state or that
+    /// the node's instance changed: one of the signs without which the hub adopts no
+    /// attempt it does not know (protocol §7.2).
+    pub lost_state_sign: bool,
+    /// The `highestLeaseEpoch` of this connection's `authenticate` (0 when none): the hub
+    /// adopts no attempt with a higher epoch (protocol §7.2).
+    pub highest_lease_epoch: u64,
 }
 
 /// What the hub knows about a node beyond the database.
@@ -382,6 +394,9 @@ impl Core {
         }
         for (job, attempt, seq) in fx.steps {
             self.publish(Change::Step { job, attempt, seq });
+        }
+        if fx.hub_paused {
+            self.publish(Change::HubPaused);
         }
         for (node, frame) in fx.frames {
             self.send_frame(&node, frame);

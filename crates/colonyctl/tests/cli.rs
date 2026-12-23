@@ -108,6 +108,13 @@ fn status_of_a_job_prints_the_api_json() {
             .iter()
             .all(|r| r.authorization.as_deref() == Some(&format!("Bearer {}", common::TOKEN)))
     );
+    // Each request with the token came after a health check with a fresh challenge and
+    // without the token (api §2).
+    let checks = api.health_checks();
+    assert_eq!(checks.len(), requests.len());
+    assert!(checks.iter().all(|c| c.authorization.is_none()));
+    assert!(checks.iter().all(|c| c.query("challenge").is_some()));
+    assert_ne!(checks[0].query("challenge"), checks[1].query("challenge"));
 }
 
 #[test]
@@ -176,10 +183,27 @@ fn every_error_code_has_its_exit_code() {
     assert_eq!(stderr_json(&output)["code"], "teapot");
     assert_eq!(stderr_json(&output)["extra"], 1);
 
-    // A wrong token.
+    // Another token than the hub's: the hub's proof does not match it, so the token is
+    // not sent at all (api §2).
     let api = FakeApi::start(|_| (200, json!([])));
     let home = api.home();
-    std::fs::write(home.path().join("api-token"), "wrong").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(home.path().join("api-token"), "1".repeat(64)).unwrap_or_else(|e| panic!("{e}"));
+    let output = run(home.path(), &["status", "--agents", "--json"]);
+    assert_eq!(code(&output), 8);
+    let refused = stderr_json(&output);
+    assert_eq!(refused["code"], "hub_unverified");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("api-token")),
+        "{refused}"
+    );
+    assert!(api.requests().is_empty());
+    assert_eq!(api.health_checks().len(), 1);
+
+    // A token the hub does not take (the hub's own check, behind the proof).
+    let api = FakeApi::start(|_| error(ErrorDetail::Unauthorized, "bad token"));
+    let home = api.home();
     let output = run(home.path(), &["status", "--agents", "--json"]);
     assert_eq!(code(&output), 7);
     assert_eq!(stderr_json(&output)["code"], "unauthorized");

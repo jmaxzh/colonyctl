@@ -255,6 +255,19 @@
       ]
     },
     {
+      "description": "The CLI or the MCP server did not send the API token: what answers on the API port\ncould not prove that it is the hub of this data directory (the health endpoint's\nanswer to a challenge, [`super::hub_proof`]).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "hub_unverified"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
       "description": "An unexpected error (HTTP 500).",
       "type": "object",
       "properties": {

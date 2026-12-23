@@ -572,3 +572,84 @@ pub(crate) fn counter_highest(conn: &Connection, name: &str) -> Result<u64, Fail
     )?;
     Ok(u64_of(next - 1))
 }
+
+/// The `hub_meta` key of the nodes the hub waits to reconcile with after they showed that
+/// it lost state (data model §3.5): a JSON array of [`PendingNode`]. Absent means none.
+pub(crate) const RECONCILE_PENDING_KEY: &str = "reconcile_pending";
+
+/// A node whose `authenticate` showed that the hub lost state, and which the hub has not
+/// reconciled with yet. While any is pending the scheduler assigns no new work to any node
+/// (protocol §7.1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingNode {
+    /// The node.
+    pub node: String,
+    /// When it showed the loss (hub clock).
+    pub since_ms: i64,
+}
+
+/// The nodes the hub waits to reconcile with, in the order they showed the loss. A value
+/// the hub cannot read is an error: treating it as empty would assign work during a
+/// reconciliation.
+pub(crate) fn reconcile_pending(conn: &Connection) -> Result<Vec<PendingNode>, Fail> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT value FROM hub_meta WHERE key = ?1",
+            [RECONCILE_PENDING_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match text {
+        None => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            Fail::Other(format!(
+                "hub_meta.{RECONCILE_PENDING_KEY} is not a list of pending nodes: {e}"
+            ))
+        }),
+    }
+}
+
+fn store_reconcile_pending(conn: &Connection, pending: &[PendingNode]) -> Result<(), Fail> {
+    if pending.is_empty() {
+        conn.execute(
+            "DELETE FROM hub_meta WHERE key = ?1",
+            [RECONCILE_PENDING_KEY],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![RECONCILE_PENDING_KEY, serde_json::to_string(pending)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// Adds `node` to the nodes the hub waits to reconcile with; a node already there keeps
+/// its time. Returns whether it was added.
+pub(crate) fn add_reconcile_pending(conn: &Connection, node: &str, now: i64) -> Result<bool, Fail> {
+    let mut pending = reconcile_pending(conn)?;
+    if pending.iter().any(|p| p.node == node) {
+        return Ok(false);
+    }
+    pending.push(PendingNode {
+        node: node.to_owned(),
+        since_ms: now,
+    });
+    store_reconcile_pending(conn, &pending)?;
+    Ok(true)
+}
+
+/// Removes `node` from the nodes the hub waits to reconcile with. Returns whether it was
+/// there.
+pub(crate) fn remove_reconcile_pending(conn: &Connection, node: &str) -> Result<bool, Fail> {
+    let mut pending = reconcile_pending(conn)?;
+    let before = pending.len();
+    pending.retain(|p| p.node != node);
+    if pending.len() == before {
+        return Ok(false);
+    }
+    store_reconcile_pending(conn, &pending)?;
+    Ok(true)
+}

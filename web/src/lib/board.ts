@@ -2,6 +2,7 @@ import type {
   BoardCounts,
   BoardEvent,
   BoardSnapshot,
+  HubPause,
   JobId,
   JobView,
   NodeName,
@@ -161,6 +162,21 @@ export function boardOrder(layout: BoardLayout): JobView[] {
 /** The top bar's "running" excludes quiet jobs, which have their own count. */
 export const activeRunning = (counts: BoardCounts): number => Math.max(0, counts.running - counts.quiet);
 
+/** Nodes the pause notice names before it counts the rest. */
+const PAUSE_NOTICE_NODES = 3;
+
+/**
+ * The top bar's notice while the hub assigns no new work to any node, because it lost state
+ * (for example after a restore from a backup) and waits to reconcile with the nodes that
+ * showed it; `null` otherwise.
+ */
+export function pauseNotice(paused: HubPause | null): string | null {
+  if (paused === null || paused.nodes.length === 0) return null;
+  const named = paused.nodes.slice(0, PAUSE_NOTICE_NODES).join(', ');
+  const more = paused.nodes.length - PAUSE_NOTICE_NODES;
+  return `New work paused: reconciling with ${named}${more > 0 ? ` and ${more} more` : ''}`;
+}
+
 // ---------------------------------------------------------------------------
 // Board state: the snapshot plus the stream's updates
 // ---------------------------------------------------------------------------
@@ -173,6 +189,8 @@ export interface BoardData {
   tasks: ReadonlyMap<TaskId, TaskView>;
   jobs: ReadonlyMap<JobId, JobView>;
   nodes: ReadonlyMap<NodeName, NodeView>;
+  /** Set while the hub assigns no new work to any node (it reconciles after losing state). */
+  hubPaused: HubPause | null;
   /** When each job view arrived (board clock), to advance running durations. */
   receivedAt: ReadonlyMap<JobId, number>;
 }
@@ -193,6 +211,7 @@ export function emptyBoard(): BoardData {
     tasks: new Map(),
     jobs: new Map(),
     nodes: new Map(),
+    hubPaused: null,
     receivedAt: new Map(),
   };
 }
@@ -225,6 +244,7 @@ export function applySnapshot(
     tasks,
     jobs,
     nodes: new Map(snapshot.nodes.map((node) => [node.name, node])),
+    hubPaused: snapshot.hubPaused,
     receivedAt: received,
   };
 }
