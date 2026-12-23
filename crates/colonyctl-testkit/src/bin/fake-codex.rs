@@ -13,9 +13,11 @@
 //! it receives to `FAKE_CODEX_LOG`, or `log` in `fake-codex.json`, or `fake-codex.log` in
 //! `CODEX_HOME`, one JSON object per line.
 //!
-//! Like Codex, it refuses `-c` keys with quotes and lists, as active MCP servers, the
-//! servers of its `-c` overrides and of `CODEX_HOME/config.toml` that are not switched off
-//! with `mcp_servers.<name>.enabled=false`.
+//! Like Codex, it refuses `-c` keys with quotes. Like Codex 0.180 without a thread,
+//! `mcpServerStatus/list` lists every MCP server of its `-c` overrides and of its
+//! configuration files, those switched off with `mcp_servers.<name>.enabled=false`
+//! included, with no `runtimeStatus`; `config/read` reports the files merged with the
+//! `-c` overrides of `mcp_servers.*`, so a switched-off server says `enabled = false`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
@@ -436,8 +438,9 @@ impl Fake {
                     .map(PathBuf::from)
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_else(|| PathBuf::from("."));
-                let config = serde_json::to_value(self.effective_config(&cwd))
-                    .unwrap_or(Value::Null);
+                let mut config = self.effective_config(&cwd);
+                self.apply_mcp_overrides(&mut config);
+                let config = serde_json::to_value(config).unwrap_or(Value::Null);
                 self.respond(&id, json!({ "config": config, "origins": {} }));
             }
             "turn/start" => return self.turn_start(&id, params),
@@ -580,39 +583,55 @@ impl Fake {
         merged
     }
 
-    fn mcp_status(&self, id: &Value) {
-        let mut servers = BTreeSet::new();
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if let Some(configured) = self
-            .effective_config(&cwd)
-            .get("mcp_servers")
-            .and_then(|v| v.as_table())
-        {
-            servers.extend(
-                configured
-                    .iter()
-                    .filter(|(_, v)| v.get("enabled").and_then(toml::Value::as_bool) != Some(false))
-                    .map(|(name, _)| name.clone()),
-            );
-        }
-        let mut disabled = BTreeSet::new();
+    /// Merges the `-c` overrides of `mcp_servers.<name>.<key>` into `config`, as Codex's
+    /// effective configuration has them (`true` and `false` as booleans).
+    fn apply_mcp_overrides(&self, config: &mut toml::Table) {
         for (key, value) in &self.overrides {
             let parts: Vec<&str> = key.split('.').collect();
-            if parts.len() == 3 && parts[0] == "mcp_servers" {
-                if parts[2] == "enabled" && value == "false" {
-                    disabled.insert(parts[1].to_owned());
-                } else {
-                    servers.insert(parts[1].to_owned());
+            let [section, name, field] = parts[..] else {
+                continue;
+            };
+            if section != "mcp_servers" {
+                continue;
+            }
+            let value = match value.as_str() {
+                "true" => toml::Value::Boolean(true),
+                "false" => toml::Value::Boolean(false),
+                other => toml::Value::String(other.trim_matches('"').to_owned()),
+            };
+            let servers = config
+                .entry("mcp_servers")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(servers) = servers.as_table_mut() {
+                let server = servers
+                    .entry(name)
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if let Some(server) = server.as_table_mut() {
+                    server.insert(field.to_owned(), value);
                 }
             }
         }
+    }
+
+    /// Every configured MCP server, switched off or not, like Codex 0.180 without a
+    /// thread: the job's own (from `-c`), the configuration files' and, in the
+    /// `extra-mcp` scenario, an active `github` server.
+    fn mcp_status(&self, id: &Value) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut config = self.effective_config(&cwd);
+        self.apply_mcp_overrides(&mut config);
+        let mut servers: BTreeSet<String> = config
+            .get("mcp_servers")
+            .and_then(|v| v.as_table())
+            .map(|servers| servers.keys().cloned().collect())
+            .unwrap_or_default();
         if self.scenario == Scenario::ExtraMcp {
             servers.insert("github".to_owned());
         }
         let data: Vec<Value> = servers
-            .difference(&disabled)
+            .iter()
             .map(|name| {
-                json!({ "name": name, "authStatus": "unsupported", "tools": {}, "resources": [], "resourceTemplates": [] })
+                json!({ "name": name, "runtimeStatus": null, "authStatus": "unsupported", "tools": {}, "resources": [], "resourceTemplates": [] })
             })
             .collect();
         self.respond(id, json!({ "data": data, "nextCursor": null }));

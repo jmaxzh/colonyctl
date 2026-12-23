@@ -347,16 +347,20 @@ async fn a_successful_turn_end_to_end() -> TestResult {
             "initialized",
             "skills/extraRoots/set",
             "thread/start",
+            // Lists the user's `node_repl`, switched off: the configuration confirms it.
             "mcpServerStatus/list",
+            "config/read",
             "turn/start"
         ]
     );
+    // From the job's working directory, as the thread runs.
+    assert_eq!(received[5]["params"]["cwd"], received[3]["params"]["cwd"]);
     let thread_start = &received[3]["params"];
     assert_eq!(thread_start["approvalPolicy"], "never");
     assert_eq!(thread_start["sandbox"], "workspace-write");
     assert_eq!(thread_start["model"], "gpt-test");
     assert_eq!(thread_start["developerInstructions"], "Test the thing.");
-    let turn_start = &received[5]["params"];
+    let turn_start = &received[6]["params"];
     assert_eq!(turn_start["threadId"], "thr_fake");
     assert_eq!(turn_start["effort"], "low");
     assert_eq!(turn_start["input"][0]["text"], "Check the build.");

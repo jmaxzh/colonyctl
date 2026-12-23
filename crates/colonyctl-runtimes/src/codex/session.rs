@@ -159,7 +159,7 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
                 .notice(NoticeLevel::Warning, "unknown_cli_version", warning)
                 .await?;
         }
-        check_isolation(&client, &settings.mcp_servers).await?;
+        check_isolation(&client, &settings.mcp_servers, &settings.cwd).await?;
         Ok::<_, RuntimeError>(established)
     }
     .await;
@@ -338,8 +338,20 @@ pub(crate) fn check_sandbox(
 }
 
 /// Refuses the job when an MCP server other than the job's own is active.
-async fn check_isolation(client: &RpcClient, expected: &[String]) -> Result<(), RuntimeError> {
-    let mut active = Vec::new();
+///
+/// `mcpServerStatus/list` also lists servers that are switched off: Codex 0.180 lists
+/// every configured server, with a `runtimeStatus` of `disabled` for a thread's switched
+/// off ones and none at all without a thread. A listed server is therefore active unless
+/// its `runtimeStatus` is `disabled` or this Codex's effective configuration
+/// (`config/read` from the job's working directory, the `-c` overrides that switched the
+/// user's servers off included) says `enabled = false`; Codex starts no such server.
+/// When the configuration cannot be read, every listed server counts.
+async fn check_isolation(
+    client: &RpcClient,
+    expected: &[String],
+    cwd: &Path,
+) -> Result<(), RuntimeError> {
+    let mut listed = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_STATUS_PAGES {
         let params = match &cursor {
@@ -352,8 +364,9 @@ async fn check_isolation(client: &RpcClient, expected: &[String]) -> Result<(), 
         let data = page["data"].as_array().ok_or_else(|| {
             RuntimeError::Protocol("`mcpServerStatus/list` returned no `data`".to_owned())
         })?;
-        active.extend(
+        listed.extend(
             data.iter()
+                .filter(|server| server["runtimeStatus"] != "disabled")
                 .filter_map(|server| server["name"].as_str())
                 .map(str::to_owned),
         );
@@ -362,10 +375,14 @@ async fn check_isolation(client: &RpcClient, expected: &[String]) -> Result<(), 
             break;
         }
     }
-    let mut extra: Vec<String> = active
+    let mut extra: Vec<String> = listed
         .into_iter()
         .filter(|name| !expected.contains(name))
         .collect();
+    if !extra.is_empty() {
+        let switched_off = switched_off_servers(client, cwd).await;
+        extra.retain(|name| !switched_off.contains(name));
+    }
     extra.sort();
     extra.dedup();
     if extra.is_empty() {
@@ -373,6 +390,32 @@ async fn check_isolation(client: &RpcClient, expected: &[String]) -> Result<(), 
     } else {
         Err(RuntimeError::IsolationFailed { active: extra })
     }
+}
+
+/// The MCP servers that this Codex's effective configuration switches off (`enabled =
+/// false`), as `config/read` from `cwd` reports them; none when it cannot be read.
+async fn switched_off_servers(client: &RpcClient, cwd: &Path) -> HashSet<String> {
+    let cwd = colonyctl_platform::paths::plain(cwd);
+    let Ok(answer) = client
+        .request(
+            "config/read",
+            json!({ "cwd": cwd, "includeLayers": false }),
+            START_TIMEOUT,
+        )
+        .await
+    else {
+        return HashSet::new();
+    };
+    answer["config"]["mcp_servers"]
+        .as_object()
+        .map(|servers| {
+            servers
+                .iter()
+                .filter(|(_, server)| server.get("enabled") == Some(&Value::Bool(false)))
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[async_trait]

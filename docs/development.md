@@ -175,14 +175,15 @@ requests the runtime must answer), `until-interrupted`, `until-released` (a thin
 `long-message` (a 10,000-character message), `crash` (exits mid-turn), `extra-mcp` (an MCP server that is not the
 job's is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind), `config-error`
 (exits at once). `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
-start time in `grandchild.pid`). Like Codex it refuses quoted `-c` keys and reports as active the MCP servers of its
-`-c` overrides and of `CODEX_HOME/config.toml` that are not switched off. It logs its command line, its pid and start
-time, colonyctl's environment variables and every message it receives to `fake-codex.log` in `CODEX_HOME` (or
-`FAKE_CODEX_LOG`), so tests can check what colonyctl sent and how often an agent started. Tests check that a process
-is gone by pid and start time (`colonyctl_testkit::logged_process`, `grandchild_process`, `running_process`):
-operating systems reuse pids, Windows within seconds. Cargo exposes the binary's path only to the test kit's own
-integration tests, through the `fake_codex!()` macro; the `colonyctl` crate's tests find it next to the `colonyctl`
-binary (`colonyctl_testkit::workspace_binary`), so build it first with `cargo test --workspace` or
+start time in `grandchild.pid`). Like Codex it refuses quoted `-c` keys; like Codex 0.180 it lists every MCP server of
+its `-c` overrides and configuration files in `mcpServerStatus/list`, switched-off ones included, and reports the
+overrides in `config/read`. It logs its command line, its pid and start time, colonyctl's environment variables and
+every message it receives to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so tests can check what colonyctl
+sent and how often an agent started. Tests check that a process is gone by pid and start time
+(`colonyctl_testkit::logged_process`, `grandchild_process`, `running_process`): operating systems reuse pids, Windows
+within seconds. Cargo exposes the binary's path only to the test kit's own integration tests, through the
+`fake_codex!()` macro; the `colonyctl` crate's tests find it next to the `colonyctl` binary
+(`colonyctl_testkit::workspace_binary`), so build it first with `cargo test --workspace` or
 `cargo build -p colonyctl-testkit --bins`. `tests/codex_runtime.rs` drives the Codex runtime against it without a hub
 or node.
 

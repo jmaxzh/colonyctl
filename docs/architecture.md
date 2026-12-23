@@ -107,7 +107,9 @@ How a definition is applied per job (items marked *spike* are verified before im
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
   own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
-  including payment and deployment tools) into every job.
+  including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
+  app's `node_repl`, for example), so a listed server counts as active unless its `runtimeStatus` is `disabled` or
+  `config/read` in the job's Codex says `enabled = false`.
 - Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
   trailing positional prompt.
 - The Claude Code column is verified in part: spike S5 confirmed `--session-id`, `--mcp-config` with
