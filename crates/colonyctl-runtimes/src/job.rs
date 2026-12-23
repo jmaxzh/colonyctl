@@ -44,8 +44,9 @@ pub struct JobSpec {
     /// resolved plain form as the node passes it: the agent runs there and reports paths
     /// in that form, and the runtime shows paths inside it relative to it.
     pub working_dir: PathBuf,
-    /// Where the agent sends OpenTelemetry for this attempt; `None` keeps the agent's
-    /// exporters off.
+    /// Where the agent sends OpenTelemetry for this attempt. `None`: the runtime points the
+    /// agent at no endpoint of colonyctl's (Codex: its exporters off; Claude Code: no
+    /// OpenTelemetry variables of colonyctl's, so the user's own settings apply).
     pub telemetry: Option<TelemetryEndpoint>,
     /// The job's timeout, counted by the node from process start.
     pub timeout: Option<Duration>,

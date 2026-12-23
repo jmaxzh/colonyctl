@@ -213,7 +213,7 @@
           "minimum": 0
         },
         "telemetry": {
-          "description": "Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one\nrandom endpoint per attempt that the runtime points the agent at (Codex: its OTLP\nexporters). `false` leaves the agents' exporters off, as in M1a.",
+          "description": "Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one\nrandom endpoint per attempt that the runtime points the agent at (Codex: its OTLP\nexporters; Claude Code: its OpenTelemetry variables). `false`: no endpoint; Codex's\nexporters stay off, as in M1a, and Claude Code gets no OpenTelemetry variables of\ncolonyctl's, so its telemetry follows the user's own Claude Code settings.",
           "type": "boolean",
           "default": true
         },

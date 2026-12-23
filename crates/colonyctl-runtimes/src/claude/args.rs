@@ -823,6 +823,15 @@ mod tests {
             plan.env_remove,
             vec!["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"]
         );
+        // Without an endpoint (`[node] telemetry = false`) colonyctl sets no telemetry
+        // variable of its own: the user's Claude Code settings decide.
+        assert!(
+            plan.env
+                .keys()
+                .all(|k| !crate::plan::is_otel_var(k) && k != "CLAUDE_CODE_ENABLE_TELEMETRY"),
+            "{:?}",
+            plan.env
+        );
         assert!(plan.copies.is_empty());
         assert_eq!(session.permission_mode, "dontAsk");
         assert!(!session.verdict);

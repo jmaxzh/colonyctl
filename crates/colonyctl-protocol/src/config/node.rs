@@ -109,7 +109,9 @@ pub struct NodeSection {
     pub min_free_disk_bytes: u64,
     /// Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one
     /// random endpoint per attempt that the runtime points the agent at (Codex: its OTLP
-    /// exporters). `false` leaves the agents' exporters off, as in M1a.
+    /// exporters; Claude Code: its OpenTelemetry variables). `false`: no endpoint; Codex's
+    /// exporters stay off, as in M1a, and Claude Code gets no OpenTelemetry variables of
+    /// colonyctl's, so its telemetry follows the user's own Claude Code settings.
     pub telemetry: bool,
 }
 

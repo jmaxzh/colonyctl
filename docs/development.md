@@ -191,8 +191,11 @@ MOBILE_TOKEN = "..."
 Unless `[node] telemetry = false` in `node.toml` (the default is `true`), `Node::start` also starts the node's OTLP
 receiver on `127.0.0.1`, on a free port (architecture §9.1). Each attempt gets an endpoint of its own while it is
 prepared, which the runtime hands to the agent (`JobSpec.telemetry`); it closes 10 s after the attempt ended. With
-`telemetry = false`, or when the receiver cannot bind, agents get no endpoint and their exporters stay off, as in
-M1a. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to the hub.
+`telemetry = false`, or when the receiver cannot bind, agents get no endpoint: Codex's exporters are switched off, as
+in M1a; Claude Code gets no OpenTelemetry variables of colonyctl's own (the `OTEL_*` variables the node inherited are
+still removed), so its own telemetry follows the user's Claude Code settings, as ADR 0023 leaves it, and the job has
+only its usage totals. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to
+the hub.
 
 ## 5. Tests
 

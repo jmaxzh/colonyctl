@@ -337,9 +337,12 @@ Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.
 `-c otel.exporter={otlp-http={endpoint="<endpoint>/v1/logs",protocol="binary"}}`, the same for
 `otel.metrics_exporter` with `/v1/metrics`, `otel.trace_exporter="none"` and `otel.log_user_prompt=false`; analytics
 stay off. Spike S1 verified this shape with `protocol="json"`; `binary` (protobuf) is to be confirmed with a real
-Codex at the end of M1b. Without an endpoint all three exporters are `none`. Either way the `OTEL_*` variables the
-node inherited are removed from the agent's environment, so that a per-signal endpoint from the user's environment
-cannot send the job's data elsewhere.
+Codex at the end of M1b. Without an endpoint (`[node] telemetry = false`, or a receiver that could not start) all
+three Codex exporters are `none`, while a Claude Code job gets no OpenTelemetry variables of colonyctl's own: its
+telemetry follows the user's own Claude Code settings, which colonyctl leaves as configured
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Either way the `OTEL_*` variables the node inherited
+are removed from the agent's environment, so that a per-signal endpoint from the user's environment cannot send the
+job's data elsewhere.
 
 **Telemetry receiver.** The node serves OTLP over HTTP on `127.0.0.1` (any free port), unless `[node] telemetry =
 false` in `node.toml`. While it prepares an attempt it opens an endpoint for it, `http://127.0.0.1:<port>/otlp/<token>`
