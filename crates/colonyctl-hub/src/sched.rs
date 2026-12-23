@@ -13,7 +13,7 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::{JobId, Label, NodeName, ResourceName};
 use colonyctl_protocol::node::{NodeInfo, RejectHandling, RejectReason, ResourceState, StopReason};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::LOCAL_NODE_NAME;
 use crate::core::{Core, Effects, Fail};
@@ -299,6 +299,54 @@ pub(crate) fn awaiting_reconciliation<'a>(
                     .is_none_or(|state| excluded_by(r, state, now))
         })
         .map(|r| r.node.as_str())
+}
+
+/// Whether `node` rejected the job with `stale_epoch` after the hub last reconciled the
+/// attempts it reports (at `reconciled_at_ms`, hub clock): one of the signs that the hub
+/// lost state, without which it adopts no attempt it does not know (protocol §7.2). The
+/// same rejection keeps the job from every node until then ([`awaiting_reconciliation`]).
+pub(crate) fn stale_epoch_since(
+    rejections: &[PastRejection],
+    node: &str,
+    reconciled_at_ms: i64,
+) -> bool {
+    rejections.iter().any(|r| {
+        r.node == node
+            && r.reason.handling() == RejectHandling::Reconcile
+            && reconciled_at_ms <= r.at_ms
+    })
+}
+
+/// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
+/// requirements of `job` that do not change from moment to moment: the scheduler's
+/// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
+/// permissions, MCP commands, workspace roots) without free capacity, busy or leased
+/// resources, login state and past rejections. A node that never reported its
+/// information meets nothing here.
+pub(crate) fn meets_lasting_requirements(
+    core: &Core,
+    conn: &Connection,
+    node: &str,
+    job: &JobCore,
+) -> Result<bool, Fail> {
+    let row: Option<(bool, Option<String>)> = conn
+        .query_row(
+            "SELECT local, info_json FROM nodes WHERE name = ?1 AND enabled = 1",
+            [node],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((local, Some(info_json))) = row else {
+        return Ok(false);
+    };
+    let Ok(info) = serde_json::from_str::<NodeInfo>(&info_json) else {
+        return Ok(false);
+    };
+    let Some(needs) = job_needs(conn, job)? else {
+        return Ok(false);
+    };
+    let caps = node_caps(core, node.to_owned(), local, Some(info));
+    Ok(failed_requirements(&caps, &needs).is_empty())
 }
 
 /// Whether a lasting rejection keeps the node away from the job.

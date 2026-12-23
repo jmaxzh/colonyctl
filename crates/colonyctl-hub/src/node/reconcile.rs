@@ -11,6 +11,7 @@ use colonyctl_protocol::node::{AttemptPhase, RunningAttempt, StopReason};
 use rusqlite::{Connection, params};
 
 use crate::core::{Core, Effects, Fail};
+use crate::sched;
 use crate::store::{self, AttemptCore};
 use crate::util::{i64_of, now_ms};
 
@@ -24,6 +25,18 @@ pub(crate) fn reconcile(
 ) -> Result<(), Fail> {
     let now = now_ms();
     let grace = core.config.hub.stop_grace_s;
+    let facts = {
+        let live = core.live();
+        let entry = live.get(node);
+        let conn = entry
+            .and_then(|n| n.conn.as_ref())
+            .filter(|c| c.id == conn_id);
+        ConnFacts {
+            lost_state_sign: conn.is_some_and(|c| c.lost_state_sign),
+            highest_lease_epoch: conn.map_or(0, |c| c.highest_lease_epoch),
+            reconciled_at_ms: entry.map_or(0, |n| n.reconciled_at_ms),
+        }
+    };
     let already_revoked: HashSet<u64> = core
         .live()
         .get(node)
@@ -67,7 +80,7 @@ pub(crate) fn reconcile(
                 continue;
             }
             let known = store::attempt_by_epoch(tx, node, epoch)?;
-            let adopted = known.is_none() && adopt(tx, fx, node, r, now)?;
+            let adopted = known.is_none() && adopt(core, tx, fx, node, r, &facts, now)?;
             if !adopted && !already_revoked.contains(&epoch) {
                 fx.send(
                     node,
@@ -157,16 +170,44 @@ fn adopt_phase(
     Ok(())
 }
 
-/// Adopts an attempt the hub does not know when its job exists, is unfinished and has
-/// no other live attempt (after a restore in which the job was still queued).
+/// What reconciliation needs to know about the connection the reported attempts came
+/// from, and about the node, to decide whether it may adopt an attempt it does not know.
+#[derive(Debug, Clone, Copy)]
+struct ConnFacts {
+    /// This connection's `authenticate` showed lost state or a changed node instance.
+    lost_state_sign: bool,
+    /// The `highestLeaseEpoch` of this connection's `authenticate`.
+    highest_lease_epoch: u64,
+    /// When the hub last reconciled with the node before this pass (hub clock).
+    reconciled_at_ms: i64,
+}
+
+/// Adopts an attempt the hub does not know (after a restore in which its job was still
+/// queued) when all of these hold (protocol §7.2, ADRs 0019, 0022 and 0024):
+///
+/// - its job exists, is unfinished and has no other live attempt, and its number is
+///   free;
+/// - there is a sign that the hub lost state: this connection's `authenticate` showed
+///   lost state or a changed node instance, or the node rejected the job with
+///   `stale_epoch` and has not been reconciled since;
+/// - the node meets the job's lasting requirements, by the scheduler's own check;
+/// - the attempt's lease epoch is not above this connection's reported
+///   `highestLeaseEpoch`.
+///
+/// Otherwise a node, or an agent that reads its node's token, could take over any queued
+/// job by reporting it, also one whose requirements the node does not meet. The caller
+/// revokes an attempt that is not adopted.
 fn adopt(
+    core: &Core,
     tx: &Connection,
     fx: &mut Effects,
     node: &str,
     r: &RunningAttempt,
+    facts: &ConnFacts,
     now: i64,
 ) -> Result<bool, Fail> {
-    if r.lease_epoch.get() > store::MAX_COUNTER {
+    let epoch = r.lease_epoch.get();
+    if epoch > store::MAX_COUNTER || epoch > facts.highest_lease_epoch {
         return Ok(false);
     }
     let Some(job) = store::job(tx, r.job.get())? else {
@@ -178,13 +219,36 @@ fn adopt(
     {
         return Ok(false);
     }
+    if !facts.lost_state_sign
+        && !sched::stale_epoch_since(
+            &sched::rejections(tx, job.id)?,
+            node,
+            facts.reconciled_at_ms,
+        )
+    {
+        tracing::debug!(
+            node,
+            job = job.id,
+            epoch,
+            "no sign of lost state: not adopting"
+        );
+        return Ok(false);
+    }
+    if !sched::meets_lasting_requirements(core, tx, node, &job)? {
+        tracing::debug!(
+            node,
+            job = job.id,
+            epoch,
+            "the node does not meet the job's requirements: not adopting"
+        );
+        return Ok(false);
+    }
     let (phase, state, accepted) = match r.phase {
         AttemptPhase::Preparing => ("assigned", JobState::Assigned, None),
         AttemptPhase::Launching => ("launching", JobState::Assigned, Some(now)),
         AttemptPhase::Stopping => ("stopping", JobState::Stopping, Some(now)),
         _ => ("running", JobState::Running, Some(now)),
     };
-    let epoch = r.lease_epoch.get();
     tx.execute(
         "INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms, accepted_at_ms, stop_requested)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

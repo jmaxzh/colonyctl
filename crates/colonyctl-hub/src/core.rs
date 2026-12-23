@@ -154,6 +154,13 @@ pub(crate) struct ConnInfo {
     pub online_since_ms: i64,
     /// Lease epochs this connection was already sent `stop_job (lease_revoked)` for.
     pub revoked_sent: HashSet<u64>,
+    /// Whether this connection's `authenticate` showed that the hub lost state or that
+    /// the node's instance changed: one of the signs without which the hub adopts no
+    /// attempt it does not know (protocol §7.2).
+    pub lost_state_sign: bool,
+    /// The `highestLeaseEpoch` of this connection's `authenticate` (0 when none): the hub
+    /// adopts no attempt with a higher epoch (protocol §7.2).
+    pub highest_lease_epoch: u64,
 }
 
 /// What the hub knows about a node beyond the database.

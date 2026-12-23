@@ -312,8 +312,22 @@ backlog are applied first).
 | any live phase | the node stays offline beyond `lost_after_s` | the attempt is `lost`, also when stopping and never accepted: the node may have accepted it while it was unreachable |
 | stopping | the attempt, `stopRequested: false` | re-send `stop_job` |
 | finished, or the attempt was superseded | the attempt | send `stop_job` with reason `lease_revoked`; the end is recorded but changes no state |
-| nothing | an attempt of a job that exists, is unfinished and has no other live attempt | adopt it: record the attempt (its number and epoch as reported), raise the job's attempt count and the counters above them; the job takes the reported phase. This happens after a restore from a backup in which the job was still queued. From M1b on, also only with a sign that the hub lost state (lost state or a changed node instance at this connection's `authenticate`, or a `stale_epoch` rejection of the job by this node not yet reconciled), when the job's requirements match the node, and when the epoch is not above the node's reported `highestLeaseEpoch` ([ADR 0022](adr/0022-m1a-review-decisions.md)). |
+| nothing | an attempt of a job that exists, is unfinished and has no other live attempt, with all of the conditions below | adopt it: record the attempt (its number and epoch as reported), raise the job's attempt count and the counters above them; the job takes the reported phase. This happens after a restore from a backup in which the job was still queued. |
 | nothing | any other attempt the hub does not know | send `stop_job` (`lease_revoked`) |
+
+Besides the row above, the hub adopts an attempt it does not know only when all of these hold; otherwise it revokes it
+([ADR 0022](adr/0022-m1a-review-decisions.md), [ADR 0024](adr/0024-m1b-hub-hardening.md)):
+
+- **A sign that the hub lost state at this connection**: this connection's `authenticate` showed lost state or a changed
+  node instance (§7.1), or this node rejected the job with `stale_epoch` (§7.3) and the hub has not reconciled with it
+  since.
+- **The node meets the job's lasting requirements**, by the check the scheduler uses to choose nodes for the job
+  (runtime, resources present, platform, labels, permissions, MCP commands, workspace roots, from the node's latest
+  `node_info`), without what changes from moment to moment (free capacity, busy or leased resources).
+- **The attempt's lease epoch is not above the `highestLeaseEpoch`** of this connection's `authenticate`.
+
+Without them a node, or an agent that reads its node's token (architecture §10), could take over any queued job by
+reporting it in a heartbeat, also one whose requirements that node does not meet, and then report events for it.
 
 ### 7.3 Commands, phases and rejections
 
@@ -341,7 +355,7 @@ backlog are applied first).
   |---|---|
   | `resource_busy`, `capacity`, `draining`, `disk_full` | temporary: back to the queue (`waitingFor.reason = rejected`); not offered to this node again until its next heartbeat or probe result. From the second such rejection of the job by this node in a row, the job also waits before it is offered to this node again: 15 s after the second, doubling with each further one, at most 10 minutes, counted from the latest rejection; heartbeats during the wait do not end it. A rejection by this node for another reason, or an attempt it accepts, starts the count again; rejections by other nodes do not count. Otherwise a node whose disk stays above its watermark, or whose device its owner keeps using, would get the job back and reject it at every heartbeat |
   | `resource_missing`, `runtime_unavailable`, `runtime_not_logged_in`, `policy_denied`, `unsupported_option`, `workspace_unavailable`, `invalid_request`, and reasons it does not know | lasting for this node: back to the queue, but not offered to this node again until its `node_info` changes; when no eligible node remains, the job finishes as `infra_error` with the error `<reason>: <detail>` |
-  | `stale_epoch` | the hub's view is older than the node's (the node ran a later attempt of the job, which the hub lost, for example after a restore): no requeue. The job waits (`waitingFor.reason = rejected`) and is offered to no node, not even another one, until the hub has reconciled with the rejecting node (§7.2, at its next heartbeat or connection). A later attempt the node still runs is then adopted; otherwise the job is assigned again with a new attempt and epoch |
+  | `stale_epoch` | the hub's view is older than the node's (the node ran a later attempt of the job, which the hub lost, for example after a restore): no requeue. The job waits (`waitingFor.reason = rejected`) and is offered to no node, not even another one, until the hub has reconciled with the rejecting node (§7.2, at its next heartbeat or connection). A later attempt the node still runs is then adopted (under the conditions of §7.2); otherwise the job is assigned again with a new attempt and epoch |
 
 - **Ending a process tree.** `job_finished` is sent once the process tree is confirmed gone. If the node cannot end it
   by its deadline (a process stuck in the kernel, a group member it may not signal), it still sends `job_finished`,

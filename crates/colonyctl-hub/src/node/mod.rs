@@ -350,6 +350,8 @@ async fn handshake(
             ready: false,
             online_since_ms: now_ms(),
             revoked_sent: Default::default(),
+            lost_state_sign: welcome_state.lost_state || welcome_state.instance_changed,
+            highest_lease_epoch: auth.highest_lease_epoch.map_or(0, |e| e.get()),
         });
     }
     let welcome = HubFrame::Welcome(Welcome {
@@ -407,6 +409,10 @@ pub(crate) fn hub_instance(conn: &Connection) -> Result<InstanceId, Fail> {
 struct WelcomeState {
     last_acked: u64,
     paused: Option<PauseReason>,
+    /// The node reported more than the hub knows (protocol §7.1).
+    lost_state: bool,
+    /// The node's instance differs from the one the hub knew.
+    instance_changed: bool,
 }
 
 enum AuthOutcome {
@@ -564,6 +570,8 @@ fn authenticated(
         Ok(AuthOutcome::Welcome(WelcomeState {
             last_acked: acked,
             paused,
+            lost_state,
+            instance_changed,
         }))
     })
 }
