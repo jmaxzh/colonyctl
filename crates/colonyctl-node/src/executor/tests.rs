@@ -1,4 +1,5 @@
-//! The executor driven with a fake runtime: no processes are started.
+//! The executor driven with a fake runtime: no agent is started (one test starts a
+//! stand-in process tree).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -770,13 +771,26 @@ async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
         Some((colonyctl_protocol::node::ResourceState::Free, None))
     );
 
-    // A tree whose root is still running (this test process stands in for it).
-    let me = colonyctl_platform::process_identity(std::process::id())
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| panic!("no identity of this process"));
+    // A tree whose root is still running, started the way the node starts agents. This
+    // test process cannot stand in for it: on Unix a tree runs while the process group
+    // its root leads has members, and this process leads no group.
+    let mut command = if cfg!(windows) {
+        let mut command = tokio::process::Command::new("ping");
+        command.args(["-n", "120", "127.0.0.1"]);
+        command
+    } else {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("120");
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let tree = colonyctl_platform::ProcessTree::spawn(command)
+        .unwrap_or_else(|e| panic!("cannot start a stand-in tree: {e}"));
     let recorded = RecordedLaunch {
-        root: Some(me),
+        root: Some(tree.identity()),
         boot_id: "boot-1".into(),
         marker: AttemptMarker::new("node", 7),
     };
@@ -796,6 +810,7 @@ async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
         ))
     );
     assert!(h.executor.held_resources(None).contains(&phone));
+    drop(tree);
 
     // Gone (launched in another boot): the resource is free again.
     h.executor.lingering().insert(
