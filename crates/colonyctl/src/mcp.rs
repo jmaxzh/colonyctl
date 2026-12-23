@@ -13,6 +13,7 @@ use colonyctl_protocol::api::mcp::{
     MAX_STEP_TEXT_BYTES, StopJobParams, WaitJobsParams, tools,
 };
 use colonyctl_protocol::api::{ListJobsQuery, StepsQuery, WaitRequest, WaitRequestError};
+use colonyctl_protocol::domain::WorkspaceSpec;
 use colonyctl_protocol::steps::truncate_text;
 use rmcp::handler::server::common::{schema_for_empty_input, schema_for_input};
 use rmcp::model::{
@@ -99,8 +100,11 @@ impl ColonyMcp {
             }
             tools::DISPATCH_JOB => {
                 let params: DispatchJobParams = parse(name, arguments)?;
-                let request = params.into_request(self.env.mcp_dispatcher(meta));
+                let mut request = params.into_request(self.env.mcp_dispatcher(meta));
                 crate::client::check_prompt(&request.prompt)?;
+                if let WorkspaceSpec::Directory { path } = &mut request.workspace {
+                    *path = crate::client::local_workspace_form(path);
+                }
                 client
                     .post(&["api", "v1", "jobs"], &request, REQUEST_TIMEOUT)
                     .await

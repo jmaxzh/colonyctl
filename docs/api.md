@@ -98,7 +98,7 @@ the same token ([ADR 0022](adr/0022-m1a-review-decisions.md)).
 | `task` | the task to join; see §6 for the default |
 | `dispatcher` | `{kind, sessionId, turnId}`, see §6 |
 | `clientRequestId` | idempotency key, best a UUID (keys are global): a repeated dispatch with the same key and the same request returns the first job (`200`, `deduplicated: true`); the same key with a different request is `409 conflict` |
-| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "...", "ref": "...", "branch": null}` (M1a implements `directory` only) |
+| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "...", "ref": "...", "branch": null}` (M1a implements `directory` only). The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root (M2 revisits this) |
 | `requires` | additive overrides: resources and labels are united with the definition's; platforms must agree |
 | `timeoutS` | seconds; `null` uses `[hub] default_timeout_s` |
 
@@ -317,7 +317,7 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
   and `hub_unreachable` (a restarting hub) until the timeout; a hub that cannot be reached at all on the first call
   fails at once (`colonyctl up` is not running).
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
-  current directory.
+  current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1).
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
 - Commands that later milestones add (`down`, `node install|drain|forget`, `up --install`, `label`, `exp`, `reprocess`,
   `purge`, `self-update`) fail with `invalid_request` (exit 2). `up`, `node run`, `init` and `doctor` have no API

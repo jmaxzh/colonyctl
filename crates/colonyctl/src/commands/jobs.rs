@@ -211,7 +211,7 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         dispatcher: env.cli_dispatcher(),
         client_request_id: args.client_request_id,
         workspace: WorkspaceSpec::Directory {
-            path: path.to_owned(),
+            path: crate::client::local_workspace_form(path),
         },
         requires: Requirements {
             resources: args.resources,

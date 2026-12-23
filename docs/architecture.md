@@ -440,7 +440,7 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 |---|---|
 | M1a | One machine, Codex only: hub, node, outbox, execution semantics, raw archive, CLI and MCP, read-only live board |
 | M1b | Claude Code (tested with fixtures and a test double), telemetry and transcripts, three-source usage reconciliation, per-job MCP and skills, fingerprints; before more machines: preconditions for adopting unknown attempts, lost state pauses every node, API clients check the hub ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
-| M2 | Multiple machines: autostart, tunnels, leases and probes, quotas, drain and self-update |
+| M2 | Multiple machines: autostart, tunnels, leases and probes, quotas, drain and self-update; matching a workspace on another machine with the node's roots when the dispatcher cannot resolve its path (`docs/api.md` §3.1) |
 | M3 | ACP runtime (after spike S7), experiments, evaluations, metrics catalogue, analysis guide |
 | v0.1.0 | Docs site, third-party notices, release pipeline, quickstart verified on Windows, macOS and Linux |
 

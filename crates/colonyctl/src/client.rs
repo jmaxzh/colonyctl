@@ -197,6 +197,25 @@ pub fn check_prompt(prompt: &str) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The form in which to send a workspace directory: for a directory on this machine, its
+/// resolved plain form, the form in which nodes report their workspace roots, so that the
+/// hub's lexical match holds whatever spelling was given (Windows 8.3 short names such as
+/// `C:\Users\RUNNER~1`, symbolic links such as macOS's `/var` for `/private/var`, letter
+/// case). A path that is not an existing directory here, for example a directory on
+/// another machine, is sent as given.
+pub fn local_workspace_form(path: &str) -> String {
+    let given = std::path::Path::new(path);
+    if !given.is_absolute() {
+        return path.to_owned();
+    }
+    match std::fs::canonicalize(given) {
+        Ok(resolved) if resolved.is_dir() => colonyctl_platform::paths::plain(&resolved)
+            .to_str()
+            .map_or_else(|| path.to_owned(), str::to_owned),
+        _ => path.to_owned(),
+    }
+}
+
 /// Decodes a response into an API type.
 pub fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Failure> {
     serde_json::from_value(value)
@@ -293,5 +312,25 @@ mod tests {
         assert_eq!(failure.exit_code(), 7);
         let failure = error_from_response(502, b"bad gateway");
         assert_eq!(failure.exit_code(), 1);
+    }
+
+    #[test]
+    fn local_workspaces_go_out_in_the_form_nodes_report_roots_in() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir(dir.path().join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        let resolved = std::fs::canonicalize(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        let expected = colonyctl_platform::paths::plain(&resolved)
+            .to_string_lossy()
+            .into_owned();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // The temporary directory as the system names it, which may use 8.3 short names
+        // (Windows) or a symbolic link (macOS's /var), and a spelling through `..`.
+        assert_eq!(local_workspace_form(&text(dir.path())), expected);
+        let roundabout = dir.path().join("sub").join("..");
+        assert_eq!(local_workspace_form(&text(&roundabout)), expected);
+        // Not a directory here (on another machine, say), or relative: sent as given.
+        let elsewhere = text(&dir.path().join("missing"));
+        assert_eq!(local_workspace_form(&elsewhere), elsewhere);
+        assert_eq!(local_workspace_form("relative/dir"), "relative/dir");
     }
 }
