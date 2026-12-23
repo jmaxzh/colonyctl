@@ -89,6 +89,29 @@
     }
   ],
   "$defs": {
+    "AccountHmac": {
+      "description": "A account HMAC: 32 bytes as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ActiveMcpServer": {
+      "description": "An MCP server as the agent reports it in its session.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The server's name.",
+          "type": "string"
+        },
+        "status": {
+          "description": "Its status as the agent reports it (for example `connected` or `failed`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "status"
+      ]
+    },
     "ArtifactEvent": {
       "description": "A blob uploaded for an attempt.",
       "type": "object",
@@ -288,6 +311,21 @@
         "nodeProof",
         "info",
         "running"
+      ]
+    },
+    "BillingMode": {
+      "description": "How an agent account is billed. Receivers treat values they do not know as unknown.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "subscription",
+            "api"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
       ]
     },
     "BootId": {
@@ -717,6 +755,17 @@
           "description": "How the node saw the attempt end. The hub decides the job's outcome from it, its\nown deadlines and stop requests; when a stop and a finish race, this report wins\nand the stop request is recorded separately.",
           "$ref": "#/$defs/Outcome"
         },
+        "quotaEnd": {
+          "description": "The account's quota when the attempt ended: the latest snapshot the node holds of\neach window of the runtime's account (protocol 1.1), if it holds any.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/RateLimitSnapshot"
+          }
+        },
         "stopRequested": {
           "description": "Whether a stop had been requested before the end.",
           "type": "boolean"
@@ -824,6 +873,17 @@
         "process": {
           "description": "The agent's root process.",
           "$ref": "#/$defs/ProcessIdentity"
+        },
+        "quotaStart": {
+          "description": "The account's quota when the attempt started: the latest snapshot the node holds of\neach window of the runtime's account (protocol 1.1), if it holds any.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/RateLimitSnapshot"
+          }
         },
         "runtimeVersion": {
           "description": "The runtime CLI's version.",
@@ -966,7 +1026,7 @@
           ]
         },
         {
-          "description": "OpenTelemetry data (opaque until M1b).",
+          "description": "OpenTelemetry records (protocol 1.1 defines their content).",
           "type": "object",
           "properties": {
             "kind": {
@@ -1048,6 +1108,34 @@
           "required": [
             "kind"
           ]
+        },
+        {
+          "description": "What the node learnt about the agent session (protocol 1.1).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_info"
+            }
+          },
+          "$ref": "#/$defs/SessionInfoEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A usage source is complete for an attempt (protocol 1.1).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "usage_summary"
+            }
+          },
+          "$ref": "#/$defs/UsageSummaryEvent",
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
@@ -1061,6 +1149,22 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "McpCommandRule": {
+      "description": "An entry of `[policy] mcp_commands` (and of `node_info.mcpCommands`).\n\n```toml\nmcp_commands = [\"uvx\", [\"npx\", \"-y\", \"some-mcp\"]]\n```",
+      "anyOf": [
+        {
+          "description": "A command, allowed with any arguments.",
+          "type": "string"
+        },
+        {
+          "description": "A command followed by the arguments every allowed invocation starts with.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
     },
     "NodeEvent": {
       "description": "A node event. Receivers keep events of unknown kinds as raw JSON.",
@@ -1088,7 +1192,9 @@
                   "job_finished",
                   "notice",
                   "dropped",
-                  "turn_ended"
+                  "turn_ended",
+                  "session_info",
+                  "usage_summary"
                 ]
               }
             }
@@ -1139,8 +1245,24 @@
           "$ref": "#/$defs/Permissions"
         },
         "mcpCommands": {
-          "description": "MCP server commands the node allows (`[policy] mcp_commands`), so the hub can\nrefuse a dispatch no node can run (`unsatisfiable_requirements`, `mcp_command`).",
+          "description": "MCP server commands the node allows (`[policy] mcp_commands`), so the hub can\nrefuse a dispatch no node can run (`unsatisfiable_requirements`, `mcp_command`).\nAn entry is a command (any arguments) or, from protocol 1.1, an array of a command\nand a required argument prefix. `authenticate` reaches the hub before the version\nis negotiated, so a node sends array entries only when the hub's version in\n`challenge` is 1.1 or later.",
           "type": "array",
+          "items": {
+            "$ref": "#/$defs/McpCommandRule"
+          }
+        },
+        "mcpSecrets": {
+          "description": "Names of the `${node:NAME}` secrets MCP server definitions may refer to (`[policy]\nmcp_secrets`, protocol 1.1).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "mcpUrls": {
+          "description": "URL prefixes of MCP servers the node allows (`[policy] mcp_urls`, protocol 1.1).",
+          "type": "array",
+          "default": [],
           "items": {
             "type": "string"
           }
@@ -1312,7 +1434,7 @@
       ]
     },
     "OtelEvent": {
-      "description": "OpenTelemetry data from an agent. A placeholder until M1b defines the content. The\nnode filters attributes against its allow-list before the event leaves it (account\nids, e-mail addresses and the like never do); the hub stores what it receives. An\nevent larger than [`super::limits::MAX_EVENT_BYTES`] becomes `dropped`; large data\ngoes through the blob endpoint as an `otel` artifact.",
+      "description": "OpenTelemetry records from an agent, of one signal (protocol 1.1; a placeholder in\n1.0). The node's receiver attributes them to an attempt by its per-attempt endpoint and\nkeeps only allow-listed attributes: account ids, e-mail addresses and the like never\nleave the node. One event carries some records of one export request; the node splits\nlarger requests so that every event stays below [`super::limits::MAX_EVENT_BYTES`].\nThe raw requests are archived on the node and uploaded as an `otel` artifact.",
       "type": "object",
       "properties": {
         "attempt": {
@@ -1324,10 +1446,8 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "body": {
-          "description": "The data."
+          ],
+          "default": null
         },
         "job": {
           "description": "The job, if attributed.",
@@ -1338,7 +1458,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "leaseEpoch": {
           "description": "The lease epoch of the attempt, if attributed.",
@@ -1352,14 +1473,89 @@
           ],
           "default": null
         },
+        "records": {
+          "description": "The records.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OtelRecord"
+          }
+        },
         "signal": {
-          "description": "`logs`, `metrics` or `traces`.",
-          "type": "string"
+          "description": "The signal the records belong to.",
+          "$ref": "#/$defs/OtelSignal"
+        },
+        "truncated": {
+          "description": "Whether the node left out records or record bodies to stay within the event limit.",
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [
         "signal",
-        "body"
+        "records"
+      ]
+    },
+    "OtelRecord": {
+      "description": "One OpenTelemetry log record, metric data point or span.",
+      "type": "object",
+      "properties": {
+        "attributes": {
+          "description": "The record's attributes, already filtered against the node's allow-list.",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        },
+        "body": {
+          "description": "A small body (a log record's body), if any.",
+          "default": null
+        },
+        "name": {
+          "description": "The event name of a log record (for example `claude_code.api_request`), the metric's\nname, or the span's name.",
+          "type": "string"
+        },
+        "time": {
+          "description": "The record's own timestamp (the agent's clock on the node), if it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "value": {
+          "description": "The value of a metric data point.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "OtelSignal": {
+      "description": "An OpenTelemetry signal.",
+      "oneOf": [
+        {
+          "description": "Log records (Claude Code's and Codex's events).",
+          "type": "string",
+          "const": "logs"
+        },
+        {
+          "description": "Metric data points.",
+          "type": "string",
+          "const": "metrics"
+        },
+        {
+          "description": "Spans.",
+          "type": "string",
+          "const": "traces"
+        }
       ]
     },
     "OutboxStats": {
@@ -1717,6 +1913,18 @@
           "description": "The runtime whose account this is.",
           "$ref": "#/$defs/RuntimeId"
         },
+        "status": {
+          "description": "Whether the vendor still allows requests in this window, if it says so (Claude\nCode's `rate_limit_event`; protocol 1.1).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "used": {
           "description": "Units used in the window, if reported as a count.",
           "type": [
@@ -1748,6 +1956,22 @@
         "runtime",
         "limitId",
         "observedAt"
+      ]
+    },
+    "RateLimitStatus": {
+      "description": "Whether an account's quota window still allows requests. Receivers treat values they do not know as unknown.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "allowed",
+            "allowed_warning",
+            "rejected"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
       ]
     },
     "RawSpan": {
@@ -1948,6 +2172,27 @@
         "stopRequested"
       ]
     },
+    "RuntimeCapabilities": {
+      "description": "What a node can do with a runtime (protocol 1.1). A capability that is `false` or\nmissing is not supported; the hub gives such a node no job that needs it.",
+      "type": "object",
+      "properties": {
+        "skills": {
+          "description": "The node runs the definition's skills (bundles from `start_job.bundles`).",
+          "type": "boolean",
+          "default": false
+        },
+        "structuredVerdict": {
+          "description": "The runtime reports a structured verdict (`verdict = \"structured\"`).",
+          "type": "boolean",
+          "default": false
+        },
+        "telemetry": {
+          "description": "The node receives the agent's telemetry (per-request usage).",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
     "RuntimeId": {
       "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
       "type": "string",
@@ -1963,6 +2208,18 @@
             "string",
             "null"
           ]
+        },
+        "capabilities": {
+          "description": "What the node can do with this runtime (protocol 1.1). `None` (a node of 1.0)\nmeans none of it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "installed": {
           "description": "Whether its CLI was found.",
@@ -2010,6 +2267,118 @@
       "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
       "type": "string"
     },
+    "SessionInfoEvent": {
+      "description": "What the node learnt about the agent session of an attempt (protocol 1.1). Sent when\nthe node learns something new, possibly more than once per attempt: Claude Code's\n`system/init` can arrive after the first prompt and its account id only with\ntelemetry, while `job_started` is sent when the process starts. Later non-null fields\nreplace earlier ones; `null` fields change nothing.",
+      "type": "object",
+      "properties": {
+        "accountHmac": {
+          "description": "`HMAC-SHA256(welcome.accountHmacKey, account id)`: the only form in which the agent\naccount leaves the node.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountHmac"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "activeMcp": {
+          "description": "The MCP servers the agent reports active, with their status.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/ActiveMcpServer"
+          }
+        },
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "billingMode": {
+          "description": "How the agent account is billed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BillingMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cliVersion": {
+          "description": "The agent CLI's version.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "envFingerprint": {
+          "description": "The environment fingerprint: a SHA-256 digest the node computes over the\nfingerprint's parts (`envFingerprintJson`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sha256Digest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "envFingerprintJson": {
+          "description": "The parts of the environment fingerprint (hashes and names, never file contents),\nat most [`super::limits::MAX_ENV_FINGERPRINT_JSON_BYTES`] serialised; a larger\nobject is left out and the event marked `truncated`\n([`SessionInfoEvent::limit_fingerprint_json`]).",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true,
+          "default": null
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "model": {
+          "description": "The model that serves the session, as the runtime reported it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sessionId": {
+          "description": "The agent session.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "truncated": {
+          "description": "Whether something was left out to stay within the limits.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch"
+      ]
+    },
     "Sha256Digest": {
       "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
       "type": "string",
@@ -2044,6 +2413,14 @@
         "nodeTime": {
           "description": "When the node received the underlying output (node clock).",
           "$ref": "#/$defs/Timestamp"
+        },
+        "parentCallId": {
+          "description": "The tool call that started the subagent this step belongs to, if it belongs to one\n(the `callId` of that `tool_call` step; protocol 1.1). `None` for the main agent's\nsteps.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "parserVersion": {
           "description": "The parser that produced the step, for example `codex-app-server/1`.",
@@ -2702,6 +3079,10 @@
           "description": "The vendor's request or response id; with `source` the deduplication key.",
           "type": "string"
         },
+        "requestIdDerived": {
+          "description": "Whether the node built `requestId` itself because the vendor gave none (for example\nfrom the session and the record's position). Such a record is never the usage of\nrecord (protocol 1.1). Left out when `false`.",
+          "type": "boolean"
+        },
         "sessionId": {
           "description": "The agent session.",
           "anyOf": [
@@ -2758,7 +3139,7 @@
           "const": "claude_transcript"
         },
         {
-          "description": "The agent's OpenTelemetry (cross-checking and latency only).",
+          "description": "The agent's OpenTelemetry. Authoritative for Claude Code (its\n`claude_code.api_request` events, keyed by the API request id, ADR 0023);\ncross-checking and latency only for Codex.",
           "type": "string",
           "const": "otel"
         },
@@ -2767,6 +3148,48 @@
           "type": "string",
           "const": "acp"
         }
+      ]
+    },
+    "UsageSummaryEvent": {
+      "description": "A usage source is complete for an attempt (protocol 1.1): the node sent `records`\n`usage` records of `source` for the attempt and had to drop `dropped` more (backlog\npressure). Sent once per source and attempt, for example when the node finished\nreading the Codex rollout file or closed the attempt's telemetry endpoint. Lifecycle\nevents overtake telemetry, so the records may arrive after it.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "dropped": {
+          "description": "How many it had to drop.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "records": {
+          "description": "How many `usage` records of the source the node sent for the attempt.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source": {
+          "description": "The source that is complete.",
+          "$ref": "#/$defs/UsageSource"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "source",
+        "records",
+        "dropped"
       ]
     },
     "UsageTotalsEvent": {

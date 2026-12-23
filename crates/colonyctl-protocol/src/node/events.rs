@@ -15,16 +15,18 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ts_rs::TS;
 
+use super::ProtocolVersion;
+use super::auth::AccountHmac;
 use super::blob::BlobRef;
 use super::heartbeat::ProcessIdentity;
-use crate::Timestamp;
 use crate::domain::{Outcome, VerdictReport};
 use crate::ids::{
     ArtifactName, AttemptNo, BootId, Generation, JobId, LeaseEpoch, Seq, SessionId, StreamId,
     TurnId,
 };
 use crate::steps::Step;
-use crate::usage::{CumulativeUsage, RateLimitSnapshot, UsageRecord};
+use crate::usage::{BillingMode, CumulativeUsage, RateLimitSnapshot, UsageRecord, UsageSource};
+use crate::{Sha256Digest, Timestamp};
 
 /// Events from the outbox. Within a batch, events may be in any sequence order (lifecycle
 /// events are sent before older telemetry and output). A batch holds at most
@@ -243,7 +245,7 @@ pub enum KnownEvent {
     UsageTotals(UsageTotalsEvent),
     /// A quota snapshot.
     RateLimit(RateLimitEvent),
-    /// OpenTelemetry data (opaque until M1b).
+    /// OpenTelemetry records (protocol 1.1 defines their content).
     Otel(OtelEvent),
     /// A blob was uploaded for an attempt.
     Artifact(ArtifactEvent),
@@ -255,6 +257,10 @@ pub enum KnownEvent {
     Dropped(DroppedEvent),
     /// A turn of the agent session ended.
     TurnEnded(TurnEndedEvent),
+    /// What the node learnt about the agent session (protocol 1.1).
+    SessionInfo(SessionInfoEvent),
+    /// A usage source is complete for an attempt (protocol 1.1).
+    UsageSummary(UsageSummaryEvent),
 }
 
 impl KnownEvent {
@@ -273,6 +279,8 @@ impl KnownEvent {
         "notice",
         "dropped",
         "turn_ended",
+        "session_info",
+        "usage_summary",
     ];
 
     /// The event's `kind`.
@@ -291,6 +299,8 @@ impl KnownEvent {
             Self::Notice(_) => "notice",
             Self::Dropped(_) => "dropped",
             Self::TurnEnded(_) => "turn_ended",
+            Self::SessionInfo(_) => "session_info",
+            Self::UsageSummary(_) => "usage_summary",
         }
     }
 
@@ -302,7 +312,9 @@ impl KnownEvent {
             | Self::JobStarted(_)
             | Self::Artifact(_)
             | Self::JobFinished(_)
-            | Self::Dropped(_) => EventClass::Lifecycle,
+            | Self::Dropped(_)
+            | Self::SessionInfo(_)
+            | Self::UsageSummary(_) => EventClass::Lifecycle,
             Self::Usage(_)
             | Self::UsageTotals(_)
             | Self::RateLimit(_)
@@ -316,11 +328,24 @@ impl KnownEvent {
     pub fn class_of(kind: &str) -> Option<EventClass> {
         Some(match kind {
             "job_accepted" | "job_rejected" | "job_started" | "artifact" | "job_finished"
-            | "dropped" => EventClass::Lifecycle,
+            | "dropped" | "session_info" | "usage_summary" => EventClass::Lifecycle,
             "usage" | "usage_totals" | "rate_limit" | "otel" | "notice" => EventClass::Telemetry,
             "step" | "turn_ended" => EventClass::Output,
             _ => return None,
         })
+    }
+
+    /// The lowest protocol version that defines `kind` in the form this crate writes, or
+    /// `None` for a kind this version does not know: 1.1 for `session_info`,
+    /// `usage_summary` and `otel` (whose 1.0 form was a placeholder), 1.0 for the others.
+    /// A node commits an event only when the version it negotiated last defines its kind
+    /// (`docs/protocol.md` §5); events already in the outbox are sent as they are.
+    pub fn version_of(kind: &str) -> Option<ProtocolVersion> {
+        match kind {
+            "session_info" | "usage_summary" | "otel" => Some(ProtocolVersion::new(1, 1)),
+            _ if Self::KINDS.contains(&kind) => Some(ProtocolVersion::new(1, 0)),
+            _ => None,
+        }
     }
 }
 
@@ -462,7 +487,7 @@ impl RejectReason {
 }
 
 /// The agent process started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct JobStarted {
     /// The job.
@@ -489,6 +514,10 @@ pub struct JobStarted {
     /// The model the session runs with, as the runtime reported it, if known.
     #[serde(default)]
     pub model: Option<String>,
+    /// The account's quota when the attempt started: the latest snapshot the node holds of
+    /// each window of the runtime's account (protocol 1.1), if it holds any.
+    #[serde(default)]
+    pub quota_start: Option<Vec<RateLimitSnapshot>>,
 }
 
 /// A step of an attempt.
@@ -546,25 +575,65 @@ pub struct RateLimitEvent {
     pub snapshot: RateLimitSnapshot,
 }
 
-/// OpenTelemetry data from an agent. A placeholder until M1b defines the content. The
-/// node filters attributes against its allow-list before the event leaves it (account
-/// ids, e-mail addresses and the like never do); the hub stores what it receives. An
-/// event larger than [`super::limits::MAX_EVENT_BYTES`] becomes `dropped`; large data
-/// goes through the blob endpoint as an `otel` artifact.
+/// OpenTelemetry records from an agent, of one signal (protocol 1.1; a placeholder in
+/// 1.0). The node's receiver attributes them to an attempt by its per-attempt endpoint and
+/// keeps only allow-listed attributes: account ids, e-mail addresses and the like never
+/// leave the node. One event carries some records of one export request; the node splits
+/// larger requests so that every event stays below [`super::limits::MAX_EVENT_BYTES`].
+/// The raw requests are archived on the node and uploaded as an `otel` artifact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OtelEvent {
     /// The job, if attributed.
+    #[serde(default)]
     pub job: Option<JobId>,
     /// The attempt, if attributed.
+    #[serde(default)]
     pub attempt: Option<AttemptNo>,
     /// The lease epoch of the attempt, if attributed.
     #[serde(default)]
     pub lease_epoch: Option<LeaseEpoch>,
-    /// `logs`, `metrics` or `traces`.
-    pub signal: String,
-    /// The data.
-    pub body: serde_json::Value,
+    /// The signal the records belong to.
+    pub signal: OtelSignal,
+    /// The records.
+    pub records: Vec<OtelRecord>,
+    /// Whether the node left out records or record bodies to stay within the event limit.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// An OpenTelemetry signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OtelSignal {
+    /// Log records (Claude Code's and Codex's events).
+    Logs,
+    /// Metric data points.
+    Metrics,
+    /// Spans.
+    Traces,
+}
+
+/// One OpenTelemetry log record, metric data point or span.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OtelRecord {
+    /// The event name of a log record (for example `claude_code.api_request`), the metric's
+    /// name, or the span's name.
+    pub name: String,
+    /// The record's own timestamp (the agent's clock on the node), if it has one.
+    #[serde(default)]
+    pub time: Option<Timestamp>,
+    /// The record's attributes, already filtered against the node's allow-list.
+    #[serde(default)]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
+    /// The value of a metric data point.
+    #[serde(default)]
+    pub value: Option<serde_json::Number>,
+    /// A small body (a log record's body), if any.
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
 }
 
 /// A blob uploaded for an attempt.
@@ -644,6 +713,10 @@ pub struct JobFinished {
     /// Whether the verdict summary or `error` was cut.
     #[serde(default)]
     pub truncated: bool,
+    /// The account's quota when the attempt ended: the latest snapshot the node holds of
+    /// each window of the runtime's account (protocol 1.1), if it holds any.
+    #[serde(default)]
+    pub quota_end: Option<Vec<RateLimitSnapshot>>,
 }
 
 /// How an agent process ended.
@@ -765,6 +838,102 @@ pub enum TurnStatus {
     Failed,
     /// The account ran out of quota.
     QuotaExhausted,
+}
+
+/// What the node learnt about the agent session of an attempt (protocol 1.1). Sent when
+/// the node learns something new, possibly more than once per attempt: Claude Code's
+/// `system/init` can arrive after the first prompt and its account id only with
+/// telemetry, while `job_started` is sent when the process starts. Later non-null fields
+/// replace earlier ones; `null` fields change nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoEvent {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch of the attempt.
+    pub lease_epoch: LeaseEpoch,
+    /// The agent session.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// The agent CLI's version.
+    #[serde(default)]
+    pub cli_version: Option<String>,
+    /// The model that serves the session, as the runtime reported it.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// How the agent account is billed.
+    #[serde(default)]
+    pub billing_mode: Option<BillingMode>,
+    /// `HMAC-SHA256(welcome.accountHmacKey, account id)`: the only form in which the agent
+    /// account leaves the node.
+    #[serde(default)]
+    pub account_hmac: Option<AccountHmac>,
+    /// The environment fingerprint: a SHA-256 digest the node computes over the
+    /// fingerprint's parts (`envFingerprintJson`).
+    #[serde(default)]
+    pub env_fingerprint: Option<Sha256Digest>,
+    /// The parts of the environment fingerprint (hashes and names, never file contents),
+    /// at most [`super::limits::MAX_ENV_FINGERPRINT_JSON_BYTES`] serialised; a larger
+    /// object is left out and the event marked `truncated`
+    /// ([`SessionInfoEvent::limit_fingerprint_json`]).
+    #[serde(default)]
+    pub env_fingerprint_json: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The MCP servers the agent reports active, with their status.
+    #[serde(default)]
+    pub active_mcp: Option<Vec<ActiveMcpServer>>,
+    /// Whether something was left out to stay within the limits.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl SessionInfoEvent {
+    /// Leaves out `envFingerprintJson` and marks the event `truncated` when its serialised
+    /// form exceeds [`super::limits::MAX_ENV_FINGERPRINT_JSON_BYTES`].
+    pub fn limit_fingerprint_json(&mut self) {
+        let too_large = self.env_fingerprint_json.as_ref().is_some_and(|json| {
+            serde_json::to_string(json).map_or(true, |text| {
+                text.len() > super::limits::MAX_ENV_FINGERPRINT_JSON_BYTES
+            })
+        });
+        if too_large {
+            self.env_fingerprint_json = None;
+            self.truncated = true;
+        }
+    }
+}
+
+/// An MCP server as the agent reports it in its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMcpServer {
+    /// The server's name.
+    pub name: String,
+    /// Its status as the agent reports it (for example `connected` or `failed`).
+    pub status: String,
+}
+
+/// A usage source is complete for an attempt (protocol 1.1): the node sent `records`
+/// `usage` records of `source` for the attempt and had to drop `dropped` more (backlog
+/// pressure). Sent once per source and attempt, for example when the node finished
+/// reading the Codex rollout file or closed the attempt's telemetry endpoint. Lifecycle
+/// events overtake telemetry, so the records may arrive after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummaryEvent {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch of the attempt.
+    pub lease_epoch: LeaseEpoch,
+    /// The source that is complete.
+    pub source: UsageSource,
+    /// How many `usage` records of the source the node sent for the attempt.
+    pub records: u64,
+    /// How many it had to drop.
+    pub dropped: u64,
 }
 
 #[cfg(test)]

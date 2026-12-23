@@ -37,15 +37,15 @@ use serde::{Deserialize, Serialize};
 
 pub use commands::{Collect, CollectItem, NodeSettings, Probe, StartJob, StopJob, StopReason};
 pub use events::{
-    Ack, ArtifactEvent, ArtifactKind, DroppedEvent, EventBatch, EventClass, EventEnvelope,
-    ExitInfo, InvalidEvent, JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent,
-    NodeEvent, NoticeEvent, NoticeLevel, OtelEvent, ProcessEnd, RateLimitEvent, RejectHandling,
-    RejectReason, StepEvent, StreamPosition, TurnEndedEvent, TurnStatus, UnknownEvent, UsageEvent,
-    UsageTotalsEvent,
+    Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, DroppedEvent, EventBatch, EventClass,
+    EventEnvelope, ExitInfo, InvalidEvent, JobAccepted, JobFinished, JobRejected, JobStarted,
+    KnownEvent, NodeEvent, NoticeEvent, NoticeLevel, OtelEvent, OtelRecord, OtelSignal, ProcessEnd,
+    RateLimitEvent, RejectHandling, RejectReason, SessionInfoEvent, StepEvent, StreamPosition,
+    TurnEndedEvent, TurnStatus, UnknownEvent, UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
 pub use handshake::{
     Authenticate, Challenge, Hello, NodeInfo, OsInfo, PauseReason, RejectCode, Rejected,
-    ResourceInfo, RuntimeInfo, Software, Welcome,
+    ResourceInfo, RuntimeCapabilities, RuntimeInfo, Software, Welcome,
 };
 pub use heartbeat::{
     AttemptPhase, Heartbeat, OutboxStats, ProbeResult, ProcessIdentity, ResourceState,
@@ -60,7 +60,7 @@ pub const NODE_WS_PATH: &str = "/v1/node";
 pub const DEFAULT_NODE_PORT: u16 = 7601;
 
 /// The protocol version this crate implements.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 0);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 1);
 
 /// Byte and count limits of the node protocol (`docs/protocol.md` §10).
 pub mod limits {
@@ -90,6 +90,9 @@ pub mod limits {
     /// The largest `rawUsageJson` of a usage record, serialised. A larger object is
     /// replaced by `{"truncatedBytes": <size>}`; the raw archive keeps the original.
     pub const MAX_RAW_USAGE_BYTES: usize = 16 * 1024;
+    /// The largest `session_info.envFingerprintJson`, serialised. A larger object is left
+    /// out and the event marked `truncated`.
+    pub const MAX_ENV_FINGERPRINT_JSON_BYTES: usize = 64 * 1024;
     /// The largest prompt carried inline in `start_job`. The hub refuses larger prompts at
     /// dispatch.
     pub const MAX_PROMPT_BYTES: usize = 512 * 1024;

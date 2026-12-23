@@ -3,6 +3,7 @@ import type { AgentName } from "./AgentName";
 import type { JobId } from "./JobId";
 import type { JobState } from "./JobState";
 import type { JobUntrusted } from "./JobUntrusted";
+import type { JobUsage } from "./JobUsage";
 import type { NodeName } from "./NodeName";
 import type { Outcome } from "./Outcome";
 import type { Rejection } from "./Rejection";
@@ -105,6 +106,10 @@ quietSince: string | null,
  * (`usage_totals`); in M1a Codex jobs only have the latter.
  */
 tokens: TokenCounts | null, 
+/**
+ * Where the latest attempt's usage comes from and whether it was reconciled.
+ */
+usage: JobUsage, 
 /**
  * Why a queued job is waiting, if known.
  */

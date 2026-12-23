@@ -46,6 +46,7 @@ fn started(start: &StartJob) -> KnownEvent {
         working_directory: "/work/repo".into(),
         transcript_path: None,
         model: Some("gpt-6.2-sol".into()),
+        quota_start: None,
     })
 }
 
@@ -66,6 +67,7 @@ fn finished(start: &StartJob, outcome: Outcome, end: ProcessEnd) -> KnownEvent {
         error: None,
         tree_gone: true,
         truncated: false,
+        quota_end: None,
     })
 }
 
@@ -255,7 +257,11 @@ async fn unknown_and_invalid_events_are_stored_and_acknowledged() -> TestResult 
         .send_raw_events(vec![
             (1, json!({"kind": "gpu_temperature", "celsius": 71})),
             (2, json!({"kind": "job_finished", "job": "not a number"})),
-            (3, json!({"kind": "otel", "job": null, "attempt": null, "signal": "profiles", "body": {}})),
+            // A window of 0 minutes violates `rate_limits`' CHECK.
+            (3, json!({"kind": "rate_limit", "job": null, "attempt": null, "snapshot": {
+                "runtime": "codex", "limitId": "primary", "plan": null, "windowMinutes": 0, "used": null,
+                "limit": null, "usedPercent": null, "resetsAt": null, "observedAt": "2026-12-22T15:00:00Z"
+            }})),
             (4, notice("after")),
         ])
         .await?;
@@ -311,6 +317,7 @@ async fn a_job_runs_to_completion() -> TestResult {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: Some(colonyctl_protocol::ids::TurnId::new("turn-1")),
+            parent_call_id: None,
             payload: StepPayload::Message {
                 markdown: "All checks passed.".into(),
             },
@@ -1111,6 +1118,7 @@ async fn the_hub_decides_when_a_running_job_is_quiet() -> TestResult {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: None,
+            parent_call_id: None,
             payload: StepPayload::Lifecycle {
                 event: "turn_started".into(),
                 text: None,

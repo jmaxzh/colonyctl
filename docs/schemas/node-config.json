@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "NodeConfig",
-  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n```",
+  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\", [\"npx\", \"-y\", \"some-mcp\"]]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n```",
   "type": "object",
   "properties": {
     "node": {
@@ -26,6 +26,8 @@
         "allowed_runtimes": [],
         "max_permissions": "read-only",
         "mcp_commands": [],
+        "mcp_secrets": [],
+        "mcp_urls": [],
         "workspace_roots": []
       }
     },
@@ -72,6 +74,22 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
     },
+    "McpCommandRule": {
+      "description": "An entry of `[policy] mcp_commands` (and of `node_info.mcpCommands`).\n\n```toml\nmcp_commands = [\"uvx\", [\"npx\", \"-y\", \"some-mcp\"]]\n```",
+      "anyOf": [
+        {
+          "description": "A command, allowed with any arguments.",
+          "type": "string"
+        },
+        {
+          "description": "A command followed by the arguments every allowed invocation starts with.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
     "NodePolicy": {
       "description": "`[policy]`. Everything defaults to the most restrictive value: no runtimes, read-only,\nno directory workspaces, no MCP commands, no inline definitions. `colonyctl init`\nwrites a starting file.\n\nThe node checks every `start_job` against this policy using the definition's content\nonly. A hub that holds the node's key can send any definition, so the policy is what\nbounds such a hub; `accept_inline_definitions` only matters for an honest hub, which\nmarks inline definitions as such.",
       "type": "object",
@@ -95,7 +113,23 @@
           "default": "read-only"
         },
         "mcp_commands": {
-          "description": "MCP server commands jobs may start, compared with the definition's `command` as\nwritten. MCP servers run outside the agent's sandbox: allowing a launcher such as\n`npx`, `uvx`, `node`, `python` or a shell allows any code it can start, whatever\n`max_permissions` says. Prefer absolute paths of specific servers. (M1b, together\nwith per-job MCP servers, adds entries with an argument prefix and allow-lists for\nMCP server URLs and secret names, all empty by default.)",
+          "description": "MCP server commands jobs may start, compared with the definition's `command` (and\n`args`) as written: a string allows the command with any arguments, an array\nallows its first element as the command when the arguments start with the rest\n([`McpCommandRule`]). MCP servers run outside the agent's sandbox: allowing a\nlauncher such as `npx`, `uvx`, `node`, `python` or a shell with any arguments\nallows any code it can start, whatever `max_permissions` says. Prefer absolute\npaths of specific servers, or a launcher with the arguments that name the server\n(`[\"npx\", \"-y\", \"some-mcp\"]`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/McpCommandRule"
+          }
+        },
+        "mcp_secrets": {
+          "description": "Names of the `${node:NAME}` secrets MCP server definitions may refer to. Empty (the\ndefault) allows none.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "mcp_urls": {
+          "description": "URL prefixes of the MCP servers (streamable HTTP) jobs may use. Empty (the default)\nallows none.",
           "type": "array",
           "default": [],
           "items": {

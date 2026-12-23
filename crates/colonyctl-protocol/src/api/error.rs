@@ -183,4 +183,11 @@ pub enum RequirementKind {
     McpCommand,
     /// The workspace (no node allows the directory in its `workspace_roots`).
     Workspace,
+    /// The definition's skills (no node runs skills for its runtime; protocol 1.1).
+    Skills,
+    /// The URL of one of the definition's MCP servers (not under any node's `mcp_urls`).
+    McpUrl,
+    /// A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any
+    /// node's `mcp_secrets`).
+    McpSecret,
 }

@@ -633,25 +633,43 @@ fn apply(
             Ok(true)
         }
         KnownEvent::Otel(e) => {
+            // Records that name an attempt belong to it; an attempt this node does not run
+            // changes nothing. Records without one are the node's own (unattributed).
             let attempt = match (e.job, e.attempt, e.lease_epoch) {
                 (Some(job), Some(attempt), Some(epoch)) => {
-                    owned(tx, node, job.get(), attempt.get(), epoch.get())?
+                    match owned(tx, node, job.get(), attempt.get(), epoch.get())? {
+                        Some(a) => Some(a),
+                        None => return Ok(false),
+                    }
                 }
                 _ => None,
             };
-            tx.execute(
-                "INSERT INTO otel_events (job, attempt, node, signal, node_at_ms, attributes_json, body_json, received_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6, ?7)",
-                params![
-                    attempt.as_ref().map(|a| i64_of(a.job)),
-                    attempt.as_ref().map(|a| a.attempt),
-                    node,
-                    e.signal,
-                    node_time,
-                    e.body.to_string(),
-                    now
-                ],
-            )?;
+            let signal = enum_str(&e.signal);
+            for record in &e.records {
+                let mut body = serde_json::Map::new();
+                if let Some(value) = &record.value {
+                    body.insert("value".to_owned(), serde_json::Value::Number(value.clone()));
+                }
+                if let Some(content) = &record.body {
+                    body.insert("body".to_owned(), content.clone());
+                }
+                tx.execute(
+                    "INSERT INTO otel_events (job, attempt, node, signal, name, node_at_ms, attributes_json, body_json,
+                                              received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        attempt.as_ref().map(|a| i64_of(a.job)),
+                        attempt.as_ref().map(|a| a.attempt),
+                        node,
+                        signal,
+                        record.name,
+                        record.time.as_ref().map_or(node_time, ms_of),
+                        serde_json::Value::Object(record.attributes.clone()).to_string(),
+                        (!body.is_empty()).then(|| serde_json::Value::Object(body).to_string()),
+                        now
+                    ],
+                )?;
+            }
             Ok(true)
         }
         KnownEvent::Artifact(e) => {

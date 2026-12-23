@@ -112,6 +112,7 @@ impl StepDraft {
             parser_version: self.parser_version,
             truncated,
             turn_id: self.turn_id,
+            parent_call_id: None,
             payload,
         }
     }

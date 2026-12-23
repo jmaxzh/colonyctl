@@ -49,6 +49,8 @@ pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
         max_permissions: config.policy.max_permissions,
         accepts_inline_definitions: config.policy.accept_inline_definitions,
         mcp_commands: config.policy.mcp_commands.clone(),
+        mcp_urls: config.policy.mcp_urls.clone(),
+        mcp_secrets: config.policy.mcp_secrets.clone(),
         workspace_roots: config
             .policy
             .workspace_roots

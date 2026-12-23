@@ -112,8 +112,11 @@ The hub snapshots the definition at dispatch (full instructions text, skill bund
 stay `${node:NAME}` references; the definition's own requirements, without the dispatch's overrides) and returns once
 the job is queued. Requirements that no node can ever satisfy fail immediately with `unsatisfiable_requirements`,
 listing for each missing requirement the nodes that do have it: runtime, resource, platform, label, permission level,
-MCP command (against the nodes' `mcpCommands`) and workspace (a directory under no node's `workspaceRoots`). A
-dispatch whose `start_job` frame would exceed 1 MiB (long instructions or prompt) fails with `payload_too_large`.
+MCP command (against the nodes' `mcpCommands`: an entry that is a command allows it with any arguments, an array entry
+only with its argument prefix) and workspace (a directory under no node's `workspaceRoots`). Three more kinds are
+defined for M1b and not produced by the hub yet: `skills` (no node runs skills for the runtime), `mcp_url` and
+`mcp_secret` (against the nodes' `mcpUrls` and `mcpSecrets`). A dispatch whose `start_job` frame would exceed 1 MiB
+(long instructions or prompt) fails with `payload_too_large`.
 
 **Skills before M1b.** The hub packs an agent's `skills` into bundles, but nodes of M1a do not run skills yet (that is
 M1b work): they reject such an attempt with `unsupported_option` ("skills are not supported by colonyctl M1a nodes
@@ -160,6 +163,12 @@ sends a `job` event when it changes. `waitingFor` explains why a queued job wait
 its latest cumulative totals; summed over the attempts. In M1a, Codex jobs only have cumulative totals (per-request
 records from the Codex rollout file come with M1b, also for earlier jobs whose rollout path was recorded).
 
+`usage` says what the latest attempt's counts are made of: `source` is `per_request` when it has authoritative
+per-request records, `totals_only` when it has only cumulative totals, `none` when no usage arrived (yet);
+`reconciled` is `true` when the per-request records add up to the cumulative totals exactly, class by class, `false`
+when they do not, and `null` while that was not checked
+([data model §4](data-model.md#4-usage-one-row-per-api-request)).
+
 ### 3.3 Stop and cancel
 
 `stop` asks the node to interrupt the agent and end its process tree after the grace period; the job goes to
@@ -196,7 +205,7 @@ Every error has the body `ApiError`: `{"code": "...", "message": "...", ...detai
 | `unknown_agent` | 404 | `agent`, `known` |
 | `conflict` | 409 | `job` |
 | `payload_too_large` | 413 | `limit` |
-| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace, value, nodesWithIt}]` |
+| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace \| skills \| mcp_url \| mcp_secret, value, nodesWithIt}]` (the last three from M1b) |
 | `task_job_limit` | 429 | `task`, `limit` (`[hub] max_unfinished_jobs_per_task`) |
 | `job_limit` | 429 | `limit` (`[hub] max_unfinished_jobs`, all tasks together) |
 | `unavailable` | 503 | |

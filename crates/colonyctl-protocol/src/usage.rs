@@ -4,9 +4,10 @@
 //! `(source, requestId)`, with normalised token classes. Cumulative totals reported by a
 //! runtime are kept separately and used for reconciliation only.
 
+use std::borrow::Cow;
 use std::ops::Add;
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -75,7 +76,9 @@ pub enum UsageSource {
     ClaudeStream,
     /// A Claude Code transcript entry (the id is `requestId`).
     ClaudeTranscript,
-    /// The agent's OpenTelemetry (cross-checking and latency only).
+    /// The agent's OpenTelemetry. Authoritative for Claude Code (its
+    /// `claude_code.api_request` events, keyed by the API request id, ADR 0023);
+    /// cross-checking and latency only for Codex.
     Otel,
     /// An ACP agent's own report.
     Acp,
@@ -104,6 +107,11 @@ pub struct UsageRecord {
     pub tokens: TokenCounts,
     /// The vendor's usage object exactly as received.
     pub raw_usage_json: serde_json::Value,
+    /// Whether the node built `requestId` itself because the vendor gave none (for example
+    /// from the session and the record's position). Such a record is never the usage of
+    /// record (protocol 1.1). Left out when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_id_derived: bool,
 }
 
 /// Cumulative totals reported by a runtime (for example Codex protocol totals). Kept for
@@ -142,6 +150,67 @@ pub struct RateLimitSnapshot {
     pub resets_at: Option<Timestamp>,
     /// When the node observed this snapshot (node clock).
     pub observed_at: Timestamp,
+    /// Whether the vendor still allows requests in this window, if it says so (Claude
+    /// Code's `rate_limit_event`; protocol 1.1).
+    #[serde(default)]
+    pub status: Option<RateLimitStatus>,
+}
+
+/// Whether an account's quota window still allows requests. Receivers read values of
+/// later versions as `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RateLimitStatus {
+    /// Requests are allowed.
+    Allowed,
+    /// Requests are allowed, but the window is close to its limit.
+    AllowedWarning,
+    /// Requests are refused until the window resets.
+    Rejected,
+    /// A value of a later version. Only received, never sent.
+    #[serde(other)]
+    Unknown,
+}
+
+impl JsonSchema for RateLimitStatus {
+    fn schema_name() -> Cow<'static, str> {
+        "RateLimitStatus".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        crate::node::open_enum_schema(
+            "Whether an account's quota window still allows requests. Receivers treat values they do not know as unknown.",
+            &["allowed", "allowed_warning", "rejected"],
+        )
+    }
+}
+
+/// How an agent account is billed. Receivers read values of later versions as `unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BillingMode {
+    /// A subscription plan (for example a ChatGPT or Claude plan): the real cost is quota.
+    Subscription,
+    /// Pay per use with an API key.
+    Api,
+    /// A value of a later version. Only received, never sent.
+    #[serde(other)]
+    Unknown,
+}
+
+impl JsonSchema for BillingMode {
+    fn schema_name() -> Cow<'static, str> {
+        "BillingMode".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        crate::node::open_enum_schema(
+            "How an agent account is billed. Receivers treat values they do not know as unknown.",
+            &["subscription", "api"],
+        )
+    }
 }
 
 #[cfg(test)]

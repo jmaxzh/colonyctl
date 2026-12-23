@@ -23,8 +23,9 @@ pub use dispatch::{
 };
 pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
 pub use views::{
-    AgentView, JobUntrusted, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView,
-    RuntimeView, StepView, StopInfo, TaskCounts, TaskView, WaitReason, WaitingFor,
+    AgentView, JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView,
+    Rejection, ResourceView, RuntimeView, StepView, StopInfo, TaskCounts, TaskView, WaitReason,
+    WaitingFor,
 };
 pub use wait::{MAX_WAIT_TIMEOUT_S, WaitMode, WaitRequest, WaitRequestError, WaitResponse};
 

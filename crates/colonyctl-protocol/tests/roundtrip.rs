@@ -6,11 +6,13 @@ use std::fmt::Debug;
 
 use colonyctl_protocol::api::{
     AgentView, ApiError, BoardCounts, BoardEvent, BoardSnapshot, DispatchRequest, DispatchResponse,
-    ErrorDetail, JobActionResponse, JobList, JobUntrusted, JobView, ListJobsQuery, ListTasksQuery,
-    MissingRequirement, NodeView, Rejection, RequirementKind, ResourceView, RuntimeView,
-    StepKindList, StepList, StepView, StepsQuery, StopInfo, StopRequest, TaskCounts, TaskList,
-    TaskView, WaitMode, WaitReason, WaitRequest, WaitResponse, WaitingFor, mcp,
+    ErrorDetail, JobActionResponse, JobList, JobUntrusted, JobUsage, JobUsageSource, JobView,
+    ListJobsQuery, ListTasksQuery, MissingRequirement, NodeView, Rejection, RequirementKind,
+    ResourceView, RuntimeView, StepKindList, StepList, StepView, StepsQuery, StopInfo, StopRequest,
+    TaskCounts, TaskList, TaskView, WaitMode, WaitReason, WaitRequest, WaitResponse, WaitingFor,
+    mcp,
 };
+use colonyctl_protocol::config::McpCommandRule;
 use colonyctl_protocol::domain::{
     AgentDefSnapshot, Dispatcher, DispatcherKind, Effort, JobState, Outcome, ParseRuntimeIdError,
     Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer,
@@ -20,26 +22,31 @@ use colonyctl_protocol::ids::{
     AgentName, ArtifactName, AttemptNo, BootId, ClientRequestId, Generation, InstanceId, JobId,
     Label, LeaseEpoch, NodeName, ResourceName, Seq, SessionId, StreamId, TaskId, TurnId,
 };
-use colonyctl_protocol::node::auth::{AccountHmacKey, AuthProof, BlobToken, Nonce, TokenId};
+use colonyctl_protocol::node::auth::{
+    AccountHmac, AccountHmacKey, AuthProof, BlobToken, Nonce, TokenId,
+};
 use colonyctl_protocol::node::blob::{
     BlobError, BlobErrorCode, BlobRef, BlobState, BlobStatus, BlobUploadQuery,
 };
 use colonyctl_protocol::node::{
-    Ack, ArtifactEvent, ArtifactKind, AttemptPhase, Authenticate, Challenge, Collect, CollectItem,
-    DroppedEvent, EventBatch, EventClass, EventEnvelope, ExitInfo, Heartbeat, Hello, HubFrame,
-    JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent, NodeFrame, NodeInfo,
-    NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent, OutboxStats, PROTOCOL_VERSION,
-    PauseReason, Probe, ProbeResult, ProcessEnd, ProcessIdentity, RateLimitEvent, RejectCode,
-    RejectReason, Rejected, ResourceInfo, ResourceState, ResourceStatus, RunningAttempt,
-    RuntimeInfo, Software, StartJob, StepEvent, StopJob, StopReason, StreamPosition,
-    TurnEndedEvent, TurnStatus, UsageEvent, UsageTotalsEvent, Welcome, decode_frame, encode_frame,
+    Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, AttemptPhase, Authenticate, Challenge,
+    Collect, CollectItem, DroppedEvent, EventBatch, EventClass, EventEnvelope, ExitInfo, Heartbeat,
+    Hello, HubFrame, JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent,
+    NodeFrame, NodeInfo, NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent, OtelRecord,
+    OtelSignal, OutboxStats, PROTOCOL_VERSION, PauseReason, Probe, ProbeResult, ProcessEnd,
+    ProcessIdentity, ProtocolVersion, RateLimitEvent, RejectCode, RejectReason, Rejected,
+    ResourceInfo, ResourceState, ResourceStatus, RunningAttempt, RuntimeCapabilities, RuntimeInfo,
+    SessionInfoEvent, Software, StartJob, StepEvent, StopJob, StopReason, StreamPosition,
+    TurnEndedEvent, TurnStatus, UsageEvent, UsageSummaryEvent, UsageTotalsEvent, Welcome,
+    decode_frame, encode_frame, limits,
 };
 use colonyctl_protocol::steps::{
     FileChangeKind, PlanEntry, PlanEntryStatus, RawSpan, Step, StepKind, StepPayload, ToolKind,
     ToolStatus,
 };
 use colonyctl_protocol::usage::{
-    CumulativeUsage, RateLimitSnapshot, TokenCounts, UsageRecord, UsageSource,
+    BillingMode, CumulativeUsage, RateLimitSnapshot, RateLimitStatus, TokenCounts, UsageRecord,
+    UsageSource,
 };
 use colonyctl_protocol::{Sha256Digest, Timestamp};
 use serde::Serialize;
@@ -91,6 +98,7 @@ fn rate_limit() -> RateLimitSnapshot {
         used_percent: Some(62.5),
         resets_at: Some(ts("2026-12-22T21:40:00Z")),
         observed_at: ts("2026-12-22T15:00:00Z"),
+        status: Some(RateLimitStatus::AllowedWarning),
     }
 }
 
@@ -159,6 +167,11 @@ fn runtime_info() -> RuntimeInfo {
         logged_in: Some(true),
         billing_mode: Some("subscription".into()),
         warnings: vec![],
+        capabilities: Some(RuntimeCapabilities {
+            skills: true,
+            telemetry: false,
+            structured_verdict: true,
+        }),
     }
 }
 
@@ -185,7 +198,12 @@ fn node_info() -> NodeInfo {
         allowed_runtimes: vec![RuntimeId::Codex],
         max_permissions: Permissions::WorkspaceWrite,
         accepts_inline_definitions: false,
-        mcp_commands: vec!["C:/tools/mobile-mcp.exe".into()],
+        mcp_commands: vec![
+            "C:/tools/mobile-mcp.exe".into(),
+            McpCommandRule::Prefix(vec!["npx".into(), "-y".into(), "some-mcp".into()]),
+        ],
+        mcp_urls: vec!["https://mcp.example.com/".into()],
+        mcp_secrets: vec!["MOBILE_TOKEN".into()],
         workspace_roots: vec!["C:/work".into()],
     }
 }
@@ -202,6 +220,7 @@ fn step() -> Step {
         parser_version: "codex-app-server/1".into(),
         truncated: false,
         turn_id: Some(TurnId::new("turn-1")),
+        parent_call_id: Some("call-0".into()),
         payload: StepPayload::ToolCall {
             call_id: "call-1".into(),
             tool_kind: ToolKind::Command,
@@ -288,6 +307,7 @@ fn every_known_event() -> Vec<KnownEvent> {
             working_directory: "C:/work/app".into(),
             transcript_path: Some("C:/Users/me/.codex/sessions/rollout-1.jsonl".into()),
             model: Some("gpt-6.2-sol".into()),
+            quota_start: Some(vec![rate_limit()]),
         }),
         KnownEvent::Step(StepEvent {
             job,
@@ -308,6 +328,7 @@ fn every_known_event() -> Vec<KnownEvent> {
                 model_served: None,
                 tokens: tokens(),
                 raw_usage_json: json!({ "input_tokens": 27192, "cached_input_tokens": 13432 }),
+                request_id_derived: false,
             },
         }),
         KnownEvent::UsageTotals(UsageTotalsEvent {
@@ -326,13 +347,7 @@ fn every_known_event() -> Vec<KnownEvent> {
             lease_epoch: Some(lease_epoch),
             snapshot: rate_limit(),
         }),
-        KnownEvent::Otel(OtelEvent {
-            job: Some(job),
-            attempt: None,
-            lease_epoch: None,
-            signal: "metrics".into(),
-            body: json!({ "opaque": true }),
-        }),
+        KnownEvent::Otel(otel()),
         KnownEvent::Artifact(ArtifactEvent {
             job,
             attempt,
@@ -364,6 +379,7 @@ fn every_known_event() -> Vec<KnownEvent> {
             error: None,
             tree_gone: true,
             truncated: false,
+            quota_end: Some(vec![rate_limit()]),
         }),
         KnownEvent::Notice(NoticeEvent {
             level: NoticeLevel::Warning,
@@ -390,7 +406,68 @@ fn every_known_event() -> Vec<KnownEvent> {
             error: None,
             truncated: false,
         }),
+        KnownEvent::SessionInfo(session_info()),
+        KnownEvent::UsageSummary(UsageSummaryEvent {
+            job,
+            attempt,
+            lease_epoch,
+            source: UsageSource::Otel,
+            records: 12,
+            dropped: 1,
+        }),
     ]
+}
+
+fn otel() -> OtelEvent {
+    OtelEvent {
+        job: Some(JobId::new(1042)),
+        attempt: Some(AttemptNo::FIRST),
+        lease_epoch: Some(LeaseEpoch::new(3)),
+        signal: OtelSignal::Logs,
+        records: vec![
+            OtelRecord {
+                name: "claude_code.api_request".into(),
+                time: Some(ts("2026-12-22T15:01:00.125Z")),
+                attributes:
+                    json!({ "model": "claude-x", "input_tokens": 120, "request_id": "req_1" })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                value: None,
+                body: Some(json!("claude_code.api_request")),
+            },
+            OtelRecord {
+                name: "claude_code.token.usage".into(),
+                time: None,
+                attributes: serde_json::Map::new(),
+                value: Some(serde_json::Number::from(1500)),
+                body: None,
+            },
+        ],
+        truncated: false,
+    }
+}
+
+fn session_info() -> SessionInfoEvent {
+    SessionInfoEvent {
+        job: JobId::new(1042),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(3),
+        session_id: Some(SessionId::new("0b3f6e2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b")),
+        cli_version: Some("2.3.4".into()),
+        model: Some("claude-x".into()),
+        billing_mode: Some(BillingMode::Subscription),
+        account_hmac: Some(AccountHmac::from_bytes([7; 32])),
+        env_fingerprint: Some(Sha256Digest::of(b"fingerprint")),
+        env_fingerprint_json: json!({ "cliVersion": "2.3.4", "userSettings": "ab12" })
+            .as_object()
+            .cloned(),
+        active_mcp: Some(vec![ActiveMcpServer {
+            name: "mobile".into(),
+            status: "connected".into(),
+        }]),
+        truncated: false,
+    }
 }
 
 #[test]
@@ -558,7 +635,7 @@ fn hub_frames_round_trip() {
             job,
             attempt: AttemptNo::FIRST,
             lease_epoch: LeaseEpoch::new(3),
-            items: vec![CollectItem::RawOutput, CollectItem::Transcript],
+            items: CollectItem::ALL.to_vec(),
         }),
         HubFrame::Probe(Probe {
             probe_id: 5,
@@ -693,6 +770,160 @@ fn stable_core_enums_tolerate_values_of_later_versions() {
 }
 
 #[test]
+fn protocol_1_1_enums_tolerate_values_of_later_versions() {
+    let mut info = serde_json::to_value(session_info()).unwrap_or_default();
+    info["billingMode"] = json!("enterprise_pool");
+    let parsed: SessionInfoEvent = serde_json::from_value(info).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(parsed.billing_mode, Some(BillingMode::Unknown));
+    let mut snapshot = serde_json::to_value(rate_limit()).unwrap_or_default();
+    snapshot["status"] = json!("throttled");
+    let parsed: RateLimitSnapshot =
+        serde_json::from_value(snapshot).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(parsed.status, Some(RateLimitStatus::Unknown));
+    assert_eq!(
+        serde_json::to_value(RateLimitStatus::AllowedWarning).unwrap_or_default(),
+        "allowed_warning"
+    );
+    assert_eq!(
+        serde_json::to_value(BillingMode::Subscription).unwrap_or_default(),
+        "subscription"
+    );
+}
+
+/// Values of protocol 1.0 still parse, and 1.1's additions do not change the content hash
+/// of a 1.0 event resent to a newer hub (canonical JSON leaves out `null`, `[]`, `{}`, and
+/// `requestIdDerived` is left out while `false`).
+#[test]
+fn protocol_1_0_values_still_parse() {
+    let usage = json!({
+        "kind": "usage", "job": 5, "attempt": 1, "leaseEpoch": 2,
+        "record": {
+            "source": "codex_rollout", "requestId": "resp_1", "sessionId": null, "turnId": null,
+            "at": null, "modelRequested": null, "modelServed": null, "inputUncached": 1,
+            "cacheRead": 2, "cacheWrite": 0, "output": 3, "reasoning": null, "rawUsageJson": {}
+        }
+    });
+    let event: NodeEvent = serde_json::from_value(usage.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let NodeEvent::Known(KnownEvent::Usage(parsed)) = &event else {
+        panic!("not a usage event: {event:?}");
+    };
+    assert!(!parsed.record.request_id_derived);
+    let back = serde_json::to_value(&event).unwrap_or_default();
+    assert_eq!(
+        colonyctl_protocol::canonical_json(&back),
+        colonyctl_protocol::canonical_json(&usage)
+    );
+    let mut derived = parsed.record.clone();
+    derived.request_id_derived = true;
+    assert_eq!(
+        serde_json::to_value(&derived).unwrap_or_default()["requestIdDerived"],
+        true
+    );
+
+    let mut info = serde_json::to_value(node_info()).unwrap_or_default();
+    if let Some(map) = info.as_object_mut() {
+        map.remove("mcpUrls");
+        map.remove("mcpSecrets");
+        map.insert("mcpCommands".into(), json!(["mobile-mcp"]));
+    }
+    if let Some(runtime) = info["runtimes"][0].as_object_mut() {
+        runtime.remove("capabilities");
+    }
+    let parsed: NodeInfo = serde_json::from_value(info).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        parsed.mcp_commands,
+        vec![McpCommandRule::from("mobile-mcp")]
+    );
+    assert!(parsed.mcp_urls.is_empty() && parsed.mcp_secrets.is_empty());
+    assert_eq!(parsed.runtimes[0].capabilities, None);
+    let value = serde_json::to_value(node_info()).unwrap_or_default();
+    assert_eq!(
+        value["mcpCommands"],
+        json!(["C:/tools/mobile-mcp.exe", ["npx", "-y", "some-mcp"]])
+    );
+    assert_eq!(
+        value["runtimes"][0]["capabilities"]["structuredVerdict"],
+        true
+    );
+}
+
+#[test]
+fn mcp_command_entries_match_commands_and_argument_prefixes() {
+    let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    let command = McpCommandRule::from("uvx");
+    assert!(command.allows("uvx", &[]));
+    assert!(command.allows("uvx", &args(&["anything"])));
+    assert!(!command.allows("npx", &[]));
+    let prefix = McpCommandRule::Prefix(args(&["npx", "-y", "some-mcp"]));
+    assert!(prefix.allows("npx", &args(&["-y", "some-mcp"])));
+    assert!(prefix.allows("npx", &args(&["-y", "some-mcp", "--port", "1"])));
+    assert!(!prefix.allows("npx", &args(&["-y"])));
+    assert!(!prefix.allows("npx", &args(&["-y", "other-mcp"])));
+    assert!(!prefix.allows("uvx", &args(&["-y", "some-mcp"])));
+    assert!(!McpCommandRule::Prefix(vec![]).allows("npx", &[]));
+    assert_eq!(prefix.command(), Some("npx"));
+}
+
+#[test]
+fn version_gating() {
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 1));
+    let v1_0 = ProtocolVersion::new(1, 0);
+    let v1_1 = ProtocolVersion::new(1, 1);
+    for kind in ["session_info", "usage_summary", "otel"] {
+        assert_eq!(KnownEvent::version_of(kind), Some(v1_1), "{kind}");
+    }
+    for kind in KnownEvent::KINDS
+        .iter()
+        .filter(|k| !matches!(**k, "session_info" | "usage_summary" | "otel"))
+    {
+        assert_eq!(KnownEvent::version_of(kind), Some(v1_0), "{kind}");
+    }
+    assert_eq!(KnownEvent::version_of("transcript_chunk"), None);
+    assert_eq!(CollectItem::RawOutput.introduced_in(), v1_0);
+    assert_eq!(CollectItem::Transcript.introduced_in(), v1_0);
+    assert_eq!(CollectItem::Otel.introduced_in(), v1_1);
+    assert_eq!(CollectItem::Otel.artifact_kind(), ArtifactKind::Otel);
+    assert_eq!(
+        serde_json::to_value(CollectItem::Otel).unwrap_or_default(),
+        "otel"
+    );
+}
+
+#[test]
+fn session_info_drops_an_oversized_fingerprint() {
+    let mut info = session_info();
+    info.limit_fingerprint_json();
+    assert!(info.env_fingerprint_json.is_some() && !info.truncated);
+    let big = "x".repeat(limits::MAX_ENV_FINGERPRINT_JSON_BYTES);
+    info.env_fingerprint_json = json!({ "big": big }).as_object().cloned();
+    info.limit_fingerprint_json();
+    assert_eq!(info.env_fingerprint_json, None);
+    assert!(info.truncated);
+    assert!(info.env_fingerprint.is_some());
+}
+
+#[test]
+fn otel_records_keep_their_numbers() {
+    let value = round_trip(&otel());
+    assert_eq!(value["signal"], "logs");
+    assert_eq!(value["records"][1]["value"], json!(1500));
+    assert_eq!(value["records"][0]["attributes"]["request_id"], "req_1");
+    let fractional: OtelRecord = serde_json::from_value(json!({
+        "name": "claude_code.cost.usage", "value": 0.0125
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        serde_json::to_value(&fractional).unwrap_or_default()["value"],
+        json!(0.0125)
+    );
+    // The placeholder form of 1.0 (`body`, no `records`) is not 1.1's `otel`.
+    let placeholder: NodeEvent =
+        serde_json::from_value(json!({"kind": "otel", "signal": "logs", "body": {}}))
+            .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(placeholder, NodeEvent::Invalid(_)));
+}
+
+#[test]
 fn event_classes() {
     let classes: Vec<EventClass> = every_known_event().iter().map(KnownEvent::class).collect();
     assert_eq!(classes[0], EventClass::Lifecycle);
@@ -798,6 +1029,10 @@ fn job_view() -> JobView {
         last_activity_at: Some(ts("2026-12-22T15:12:40Z")),
         quiet_since: None,
         tokens: Some(tokens()),
+        usage: JobUsage {
+            source: JobUsageSource::PerRequest,
+            reconciled: Some(true),
+        },
         waiting_for: None,
         last_rejection: None,
         stop: None,

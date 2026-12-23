@@ -8,6 +8,7 @@ use super::auth::{AccountHmacKey, AuthProof, BlobToken, Nonce, TokenId};
 use super::heartbeat::RunningAttempt;
 use super::open_enum_schema;
 use crate::Timestamp;
+use crate::config::McpCommandRule;
 use crate::domain::{Permissions, Platform, RuntimeId};
 use crate::ids::{
     BootId, Generation, InstanceId, JobId, Label, LeaseEpoch, NodeName, ResourceName, Seq, StreamId,
@@ -115,9 +116,9 @@ pub struct Welcome {
     /// A bearer token for the blob endpoint, bound to this node and valid while this
     /// connection is open.
     pub blob_token: BlobToken,
-    /// The installation's key for account HMACs, when the negotiated version uses it
-    /// (M1b): the node turns agent account ids into `HMAC-SHA256(key, id)` before they
-    /// leave it. `None` when the hub does not send it.
+    /// The installation's key for account HMACs, sent from protocol 1.1 on: the node
+    /// turns agent account ids into `HMAC-SHA256(key, id)` before they leave it. `None`
+    /// when the negotiated version is 1.0 (or the majors differ).
     #[serde(default)]
     pub account_hmac_key: Option<AccountHmacKey>,
 }
@@ -281,6 +282,26 @@ pub struct RuntimeInfo {
     /// Problems found (unknown version, duplicate installations, API key in the
     /// environment).
     pub warnings: Vec<String>,
+    /// What the node can do with this runtime (protocol 1.1). `None` (a node of 1.0)
+    /// means none of it.
+    #[serde(default)]
+    pub capabilities: Option<RuntimeCapabilities>,
+}
+
+/// What a node can do with a runtime (protocol 1.1). A capability that is `false` or
+/// missing is not supported; the hub gives such a node no job that needs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCapabilities {
+    /// The node runs the definition's skills (bundles from `start_job.bundles`).
+    #[serde(default)]
+    pub skills: bool,
+    /// The node receives the agent's telemetry (per-request usage).
+    #[serde(default)]
+    pub telemetry: bool,
+    /// The runtime reports a structured verdict (`verdict = "structured"`).
+    #[serde(default)]
+    pub structured_verdict: bool,
 }
 
 /// An exclusive resource declared on a node.
@@ -320,7 +341,18 @@ pub struct NodeInfo {
     pub accepts_inline_definitions: bool,
     /// MCP server commands the node allows (`[policy] mcp_commands`), so the hub can
     /// refuse a dispatch no node can run (`unsatisfiable_requirements`, `mcp_command`).
-    pub mcp_commands: Vec<String>,
+    /// An entry is a command (any arguments) or, from protocol 1.1, an array of a command
+    /// and a required argument prefix. `authenticate` reaches the hub before the version
+    /// is negotiated, so a node sends array entries only when the hub's version in
+    /// `challenge` is 1.1 or later.
+    pub mcp_commands: Vec<McpCommandRule>,
+    /// URL prefixes of MCP servers the node allows (`[policy] mcp_urls`, protocol 1.1).
+    #[serde(default)]
+    pub mcp_urls: Vec<String>,
+    /// Names of the `${node:NAME}` secrets MCP server definitions may refer to (`[policy]
+    /// mcp_secrets`, protocol 1.1).
+    #[serde(default)]
+    pub mcp_secrets: Vec<String>,
     /// Directories under which directory workspaces are allowed (`[policy]
     /// workspace_roots`, resolved), so the hub can refuse a dispatch no node can run
     /// (`unsatisfiable_requirements`, `workspace`). The node checks again on `start_job`.

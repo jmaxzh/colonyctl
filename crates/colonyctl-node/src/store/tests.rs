@@ -51,6 +51,7 @@ fn output(text: &str) -> NewEvent {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: None,
+            parent_call_id: None,
             payload: StepPayload::Message {
                 markdown: text.to_owned(),
             },
@@ -72,6 +73,7 @@ fn finished(error: &str) -> NewEvent {
         error: Some(error.to_owned()),
         tree_gone: true,
         truncated: false,
+        quota_end: None,
     })
     .into()
 }
@@ -174,6 +176,7 @@ fn job_finished_waits_for_the_jobs_earlier_events() {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: None,
+            parent_call_id: None,
             payload: StepPayload::Message {
                 markdown: "other".to_owned(),
             },
@@ -397,8 +400,18 @@ fn secrets_are_masked_in_strings_and_keys() {
         job: None,
         attempt: None,
         lease_epoch: None,
-        signal: "logs".into(),
-        body: serde_json::json!({ "s3cr3t-token": 1 }),
+        signal: colonyctl_protocol::node::OtelSignal::Logs,
+        records: vec![colonyctl_protocol::node::OtelRecord {
+            name: "event".into(),
+            time: None,
+            attributes: serde_json::json!({ "s3cr3t-token": 1 })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            value: None,
+            body: None,
+        }],
+        truncated: false,
     });
     store.append(vec![event.into()]).unwrap_or_default();
     assert!(!stored(&store, 1).to_string().contains("s3cr3t"));

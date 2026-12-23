@@ -1,6 +1,6 @@
 # Node protocol
 
-> Version 1.0. The protocol between the hub and the node programs
+> Version 1.1. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md)). It is public so that alternative
@@ -130,8 +130,10 @@ node                                                     hub
   `retryAfterS`.
 - `blobToken` (32 bytes from a CSPRNG, compared in constant time) authorises the blob endpoint (§9) for this node and
   the lifetime of this connection; it stops working when the connection closes or the token is revoked.
-- `accountHmacKey` is the installation's key for account HMACs (M1b; `null` until then): the node turns agent account
-  ids into `HMAC-SHA256(key, id)` before anything leaves it, so every node computes the same value for one account.
+- `accountHmacKey` is the installation's key for account HMACs: the node turns agent account ids into
+  `HMAC-SHA256(key, id)` before anything leaves it, so every node computes the same value for one account. The hub
+  keeps it in the user-only file `<data dir>/secrets/account-hmac-key` (created on its first start) and sends it from
+  protocol 1.1 on; with a negotiated version of 1.0 it is `null`.
 
 ### 4.1 Authentication transcript
 
@@ -196,6 +198,28 @@ Why it cannot be replayed or reflected:
   no commands. The hub stores all its events as raw JSON without applying them (§6.4). A node treats any pause
   reason it does not know as "paused" and keeps uploading.
 
+### 5.1 What 1.1 adds
+
+Version 1.1 (M1b) adds, all optional for receivers of 1.0:
+
+| Where | Addition |
+|---|---|
+| `welcome` | `accountHmacKey` is sent (§4) |
+| `node_info` | per runtime `capabilities {skills, telemetry, structuredVerdict}`; in the policy, `mcpCommands` entries may be arrays (a command and a required argument prefix), and `mcpUrls`, `mcpSecrets` (§8.1) |
+| `collect` | the item `otel` (§8.2) |
+| events | `session_info` and `usage_summary` (lifecycle); the `otel` event's content (`signal`, `records`, `truncated`; a placeholder in 1.0); `job_started.quotaStart`, `job_finished.quotaEnd`, `step.parentCallId`, `usage.record.requestIdDerived`, `rate_limit.snapshot.status` (§8.3) |
+
+Each side keeps the other from seeing what the negotiated version does not define:
+
+- The hub sends `accountHmacKey` and the `otel` collect item only when the negotiated version is 1.1 or later.
+- The node commits `session_info`, `usage_summary` and `otel` events only while the version it negotiated last is 1.1
+  or later (before its first connection it commits them). Events already in the outbox are sent as they were
+  committed (§6.4): a hub of 1.0 stores the new kinds as raw JSON.
+- `authenticate` reaches the hub before the version is negotiated, but after `challenge` told the node the hub's
+  version: the node sends `mcpCommands` array entries only when the version it negotiates with that hub is 1.1 or
+  later, and leaves them out otherwise (such a hub then believes the commands are not allowed, which is the safe
+  side). Optional fields need no such care: receivers ignore unknown fields.
+
 ## 6. Node → hub: the outbox
 
 ### 6.1 Streams, generations, sequence numbers
@@ -238,7 +262,7 @@ Why it cannot be replayed or reflected:
 
 | Class | Event kinds | Send order | Under backlog pressure |
 |---|---|---|---|
-| lifecycle | `job_accepted`, `job_rejected`, `job_started`, `artifact`, `job_finished`, `dropped` | first | never dropped |
+| lifecycle | `job_accepted`, `job_rejected`, `job_started`, `artifact`, `job_finished`, `dropped`, `session_info`, `usage_summary` | first | never dropped |
 | telemetry | `usage`, `usage_totals`, `rate_limit`, `otel`, `notice` | second | replaced by `dropped` markers first |
 | output | `step`, `turn_ended` (and unknown kinds) | last | text cut to a summary next (`truncated: true`) |
 
@@ -251,7 +275,8 @@ limit and the disk watermark are `[node] max_outbox_bytes` and `min_free_disk_by
 No event is larger than 256 KiB serialised (§10). The node enforces it when it writes the outbox: output text is cut;
 a telemetry event that is still too large is written as `dropped`; lifecycle events cannot exceed it, because their
 free text (verdict summary, `error`, `detail`, `message`) is cut to 8 KiB per field and the event marked
-`truncated`. Before writing, the node masks known secret values in every string and key of the event.
+`truncated`; `session_info.envFingerprintJson` is left out above 64 KiB (the event is then marked `truncated`).
+Before writing, the node masks known secret values in every string and key of the event.
 
 ### 6.4 Events the hub cannot read or apply
 
@@ -359,7 +384,7 @@ backlog are applied first).
 | `hello` | no | §4 |
 | `authenticate` | no | §4 |
 | `heartbeat` | latest only | `nodeTime`, `bootId`, `running`, `resources` (state `free`/`held`/`busy`/`missing`/`unknown`, `heldBy`), `freeDiskBytes`, `rateLimits`, `outbox` statistics, `draining`. Sent every `heartbeatIntervalS`; the hub estimates clock skew from it. Heartbeats run no probe commands: a resource that has a probe is `unknown` unless an attempt holds it (`held`) or processes of an ended attempt still run (`busy`). |
-| `node_info` | latest only | OS, interactive session, detected runtimes, resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`) |
+| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`). An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1) |
 | `event_batch` | from the outbox | §6 |
 | `probe_result` | latest only | the answer to `probe`, which the M1a hub does not send yet (probes come with M2). The hub keeps a `free`, `busy` or `missing` without `heldBy` from it until the node's second heartbeat after it: the first one's `unknown` for that resource does not replace it, since heartbeats run no probe commands. Any other state a heartbeat reports replaces it at once. |
 
@@ -371,7 +396,7 @@ backlog are applied first).
 | `ack` | §6.2 | |
 | `start_job` | `job`, `task`, `attempt`, `leaseEpoch`, `agent` (the immutable definition snapshot with its hash, §1.1; secrets stay `${node:NAME}`), `workspace` (`directory` or `git_worktree`), `prompt` (≤ 512 KiB, passed on stdin), `bundles` (blob refs to fetch first), `resources`, `timeoutS`. The encoded frame is at most 1 MiB; the hub refuses a dispatch that would exceed it. | `job_accepted` or `job_rejected`, then `job_started`, steps, `job_finished` |
 | `stop_job` | `job`, `attempt`, `leaseEpoch`, `reason` (`requested`, `timeout`, `lease_revoked`), `graceS` | `job_finished` |
-| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`). The hub sends `collect {raw_output}` when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days without a `raw_output` artifact. The node ignores a `collect` for an attempt whose collection is in progress. Transcripts are collected from M1b. | uploads, then `artifact` events |
+| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`, and from 1.1 `otel`: the raw requests the node's telemetry receiver archived). The hub sends `collect {raw_output, transcript, otel}` (the items the negotiated version defines) when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days, with the items whose artifact has not arrived (at most 100 attempts per item). The node ignores a `collect` for an attempt whose collection is in progress, and uploads nothing for an item it has nothing for. | uploads, then `artifact` events |
 | `probe` | `probeId`, `resources` (empty = all), `runtimes` | `probe_result` |
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 
@@ -382,23 +407,25 @@ bounds it; the snapshot's `inline` flag only matters for an honest hub.
 ### 8.3 Events (`event_batch` envelopes, tagged by `kind`)
 
 Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional on `rate_limit`, `otel`, `notice` and
-`dropped`, which may not belong to one).
+`dropped`, which may not belong to one). Fields marked 1.1 are optional; receivers of 1.0 ignore them.
 
 | `kind` | Class | Content |
 |---|---|---|
 | `job_accepted` | lifecycle | `job`, `attempt`, `leaseEpoch`; `launching` is committed |
 | `job_rejected` | lifecycle | `reason`: `resource_busy`, `resource_missing`, `runtime_unavailable`, `runtime_not_logged_in`, `policy_denied`, `unsupported_option`, `stale_epoch`, `capacity`, `draining`, `workspace_unavailable`, `disk_full`, `invalid_request` (§7.3); `detail` (≤ 8 KiB), `truncated` |
-| `job_started` | lifecycle | `sessionId`, `process {pid, startTime}`, `runtimeVersion`, `workingDirectory`, `transcriptPath`, `model` |
-| `step` | output | `job`, `leaseEpoch`, `step {attempt, seq, nodeTime, source {offset, length} in protocol.ndjson, parserVersion, truncated, turnId, payload}`; payload kinds `thinking`, `message`, `tool_call`, `tool_result`, `file_change`, `plan`, `usage`, `error`, `lifecycle` |
+| `job_started` | lifecycle | `sessionId`, `process {pid, startTime}`, `runtimeVersion`, `workingDirectory`, `transcriptPath`, `model`; 1.1: `quotaStart` (the latest `RateLimitSnapshot` the node holds of each window of the runtime's account) |
+| `step` | output | `job`, `leaseEpoch`, `step {attempt, seq, nodeTime, source {offset, length} in protocol.ndjson, parserVersion, truncated, turnId, payload}`; payload kinds `thinking`, `message`, `tool_call`, `tool_result`, `file_change`, `plan`, `usage`, `error`, `lifecycle`; 1.1: `step.parentCallId` (the `callId` of the tool call that started the subagent the step belongs to) |
 | `turn_ended` | output | `turnId`, `status` (`completed`, `interrupted`, `failed`, `quota_exhausted`), `error` (≤ 8 KiB), `truncated` |
-| `usage` | telemetry | one record per API request: `source`, `requestId` (deduplication key with `source`), `modelRequested`, `modelServed`, `inputUncached`, `cacheRead`, `cacheWrite`, `output`, `reasoning`, `rawUsageJson` (≤ 16 KiB, otherwise `{"truncatedBytes": N}`) |
+| `usage` | telemetry | one record per API request: `source`, `requestId` (deduplication key with `source`), `modelRequested`, `modelServed`, `inputUncached`, `cacheRead`, `cacheWrite`, `output`, `reasoning`, `rawUsageJson` (≤ 16 KiB, otherwise `{"truncatedBytes": N}`); 1.1: `requestIdDerived` (`true` when the node built the id itself because the vendor gave none; left out when `false`) |
 | `usage_totals` | telemetry | cumulative totals, for reconciliation only |
-| `rate_limit` | telemetry | `limitId`, `plan`, `windowMinutes`, `used`/`limit` or `usedPercent`, `resetsAt` |
-| `otel` | telemetry | placeholder until M1b: `signal`, opaque `body`; attributes filtered against the node's allow-list before they leave the node (account ids and e-mail addresses never do) |
+| `rate_limit` | telemetry | `limitId`, `plan`, `windowMinutes`, `used`/`limit` or `usedPercent`, `resetsAt`; 1.1: `status` (`allowed`, `allowed_warning`, `rejected`; values of later versions read as `unknown`) |
+| `otel` | telemetry | 1.1: `signal` (`logs`, `metrics`, `traces`), `records [{name, time, attributes, value, body}]` (`time` the record's own timestamp, `attributes` already filtered against the node's allow-list: account ids and e-mail addresses never leave the node, `value` a metric data point's number, `body` a small JSON value), `truncated`. One event holds some records of one export request; the node splits larger ones. In 1.0 a placeholder (`signal`, opaque `body`) that no node sent |
 | `artifact` | lifecycle | `artifactKind` (`raw_output`, `transcript`, `otel`, `file`), `name` (a display name: one path component, never used as a file name), `sha256`, `size`, `mediaType` |
-| `job_finished` | lifecycle | `outcome` as the node saw it, `verdict` report (summary ≤ 8 KiB), `exit {code, signal, end}`, `stopRequested`, `durationMs`, `error` (≤ 8 KiB), `treeGone`, `truncated`. Releases the lease and wakes waiters. The hub decides the job's outcome; when a stop and a finish race, this report wins and the stop is recorded separately. |
+| `job_finished` | lifecycle | `outcome` as the node saw it, `verdict` report (summary ≤ 8 KiB), `exit {code, signal, end}`, `stopRequested`, `durationMs`, `error` (≤ 8 KiB), `treeGone`, `truncated`; 1.1: `quotaEnd` (as `quotaStart`, at the end). Releases the lease and wakes waiters. The hub decides the job's outcome; when a stop and a finish race, this report wins and the stop is recorded separately. |
 | `notice` | telemetry | `level`, `code`, `message` (≤ 8 KiB), `job`, `attempt`, `leaseEpoch` (for example an unknown CLI version) |
 | `dropped` | lifecycle | §6.3 |
+| `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
+| `usage_summary` | lifecycle | 1.1. `source` (a usage source), `records` (how many `usage` records of that source the node sent for the attempt), `dropped` (how many it had to drop): the source is complete for the attempt. Sent once per source and attempt, for example when the rollout file is read or the telemetry endpoint is closed. It overtakes the records (lifecycle before telemetry), so the hub waits until it holds `records` rows before it reconciles |
 
 ### 8.4 Where the hub's columns come from
 
@@ -410,12 +437,17 @@ Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional
 | `attempts.node_outcome`, `verdict`, `verdict_summary`, `exit_*`, `process_end`, `error`, `stop_requested`, `duration_ms`, `tree_gone` | `job_finished` | 1.0 |
 | `steps.*` | `step` | 1.0 |
 | `turns.*`, `steps.turn` | `turn_ended`, `step.turnId` | 1.0 |
-| `usage_requests.*`, `usage_totals.*` | `usage`, `usage_totals` (Codex rollout records from M1b) | 1.0 |
+| `usage_requests.*`, `usage_totals.*` | `usage`, `usage_totals` (Codex rollout records from M1b); `role` from the record's source, the job's runtime and (1.1) `requestIdDerived` ([data model §4](data-model.md#4-usage-one-row-per-api-request)) | 1.0 |
 | `rate_limits.*` | `rate_limit` | 1.0 |
+| `rate_limits.status` | `rate_limit.snapshot.status` | 1.1 |
 | `artifacts.*` | `artifact` | 1.0 |
-| `otel_events.*` | `otel` | 1.1 (M1b) |
-| `sessions.billing_mode`, `sessions.account_hmac`, `rate_limits.account_hmac` | new optional fields, account HMAC computed on the node with `welcome.accountHmacKey` | 1.1 (M1b) |
-| `attempts.env_fingerprint`, `env_fingerprint_json`, `quota_start_json`, `quota_end_json`, `concurrent_jobs` | new optional fields of `job_started` and `job_finished` | 1.1 (M1b) |
+| `steps.parent_call_id` | `step.parentCallId` | 1.1 |
+| `otel_events.*` | `otel`, one row per record | 1.1 |
+| `usage_sources.*` | `usage_summary` | 1.1 |
+| `sessions.cli_version`, `sessions.model`, `sessions.billing_mode`, `sessions.account_hmac`; `attempts.env_fingerprint`, `attempts.env_fingerprint_json` | `session_info` (later non-null fields replace earlier ones; the session row is created if `job_started` did not) | 1.1 |
+| `rate_limits.account_hmac` | not filled yet: no field of 1.1 carries it | — |
+| `attempts.quota_start_json`, `attempts.quota_end_json` | `job_started.quotaStart`, `job_finished.quotaEnd` | 1.1 |
+| `attempts.concurrent_jobs` | computed by the hub when the attempt ends: attempts on the same `account_hmac` that overlapped it, on any node (only the hub sees every node) | 1.1 |
 
 ## 9. Blob endpoint
 
@@ -460,6 +492,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Path in an event | 4 KiB |
 | Plan step | 100 entries of 1 KiB |
 | `rawUsageJson` | 16 KiB (then `{"truncatedBytes": N}`) |
+| `session_info.envFingerprintJson` | 64 KiB serialised (then left out, `truncated: true`) |
 | Inline prompt | 512 KiB |
 | Blob | 4 GiB |
 | Blob chunk | 8 MiB |

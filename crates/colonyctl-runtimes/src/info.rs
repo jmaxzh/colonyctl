@@ -61,6 +61,7 @@ impl RuntimeInfo {
             },
             billing_mode: self.billing.as_wire().map(str::to_owned),
             warnings: self.warnings.clone(),
+            capabilities: None,
         }
     }
 }
@@ -160,6 +161,7 @@ mod tests {
             used_percent,
             resets_at: None,
             observed_at: Timestamp::now(),
+            status: None,
         }
     }
 
