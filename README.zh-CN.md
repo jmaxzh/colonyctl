@@ -73,7 +73,7 @@ colonyctl init --workspace-root C:\src
   executable = 'C:\path\to\codex.exe'
   ```
 
-**4. 启动调度端和本机节点。** Windows 上要在桌面会话里运行（不要通过 SSH）：Codex 的沙箱在桌面会话之外不能工作。
+**4. 启动调度端和本机节点。** Windows 上要在桌面会话里运行（不要通过 SSH）：Codex 的沙箱在桌面会话之外不能工作，通过 SSH 启动的节点会拒绝 `read-only` 和 `workspace-write` 任务。
 
 ```powershell
 colonyctl up
