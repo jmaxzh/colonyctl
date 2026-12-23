@@ -1,29 +1,24 @@
-//! Delivery and execution guarantees across failures (M1a acceptance): hub restarts and
-//! a dropped connection during a job lose and duplicate no event and never run the job
-//! twice; a hard-killed node takes its agent's process tree with it and reports the
-//! attempt lost after it restarts, without running it again.
+//! Delivery and execution guarantees across failures (M1a acceptance): a hub process killed
+//! hard twice while it applies events and a dropped connection during a job lose and
+//! duplicate no event and never run the job twice; a hard-killed node takes its agent's
+//! process tree with it and reports the attempt lost after it restarts, without running it
+//! again.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use colonyctl_testkit::{
     TEST_AGENT, TestCluster, TestResult, eventually, fake_codex, hub_config, process_alive,
-    test_node,
+    test_hub, test_node,
 };
 use serde_json::{Value, json};
 
-/// Waits until the job has more than `count` steps and returns how many it has.
-async fn steps_beyond(cluster: &TestCluster, job: u64, count: usize) -> TestResult<usize> {
-    let api = cluster.api()?;
-    eventually(Duration::from_secs(30), || {
-        let api = api.clone();
-        async move {
-            let steps = api.steps(job).await.ok()?.len();
-            (steps > count).then_some(steps)
-        }
-    })
-    .await
-}
+/// How many thinking steps fake-codex reports every 100 ms: a steady stream of events.
+const STEPS_PER_TICK: u32 = 50;
+
+/// How many events the node holds back while the hub is down: several event batches
+/// (128 events each), so that the hub is still applying them when it is killed.
+const BACKLOG: i64 = 2000;
 
 /// The fake-codex processes started for `job`, from fake-codex's log.
 fn agent_starts(cluster: &TestCluster, job: u64) -> Vec<Value> {
@@ -44,14 +39,72 @@ fn turn_starts(cluster: &TestCluster) -> usize {
         .count()
 }
 
-#[tokio::test]
-async fn hub_restarts_and_a_dropped_connection_lose_and_repeat_nothing() -> TestResult {
-    let mut cluster = TestCluster::start(&fake_codex!()).await?;
+/// The highest `seq` of the node's events stored in `colonyctl.db` (0 for none). Works
+/// while the hub runs and after it was killed.
+fn hub_stored_seq(db: &rusqlite::Connection) -> TestResult<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(seq), 0) FROM node_events WHERE node = 'local'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The last `seq` the node committed to its outbox.
+fn node_committed_seq(cluster: &TestCluster) -> TestResult<i64> {
+    Ok(cluster
+        .node_db()?
+        .query_row("SELECT next_seq - 1 FROM node_identity", [], |r| r.get(0))?)
+}
+
+/// While the hub is down: waits until the node has committed [`BACKLOG`] events more than
+/// the hub stored, and returns what the hub stored and the last `seq` of the backlog.
+async fn wait_for_backlog(cluster: &TestCluster) -> TestResult<(i64, i64)> {
+    let stored = hub_stored_seq(&cluster.hub_db()?)?;
+    let committed = eventually(Duration::from_secs(60), || async {
+        let committed = node_committed_seq(cluster).ok()?;
+        (committed - stored >= BACKLOG).then_some(committed)
+    })
+    .await
+    .map_err(|e| format!("no backlog of {BACKLOG} events: {e}"))?;
+    Ok((stored, committed))
+}
+
+/// Starts the hub again and returns once it has stored more of the node's events than
+/// `stored`: it is applying the backlog.
+async fn start_hub_and_wait_until_applying(
+    cluster: &mut TestCluster,
+    stored: i64,
+) -> TestResult<rusqlite::Connection> {
+    cluster.start_hub_again().await?;
+    let db = cluster.hub_db()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while hub_stored_seq(&db)? <= stored {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the hub did not start applying the backlog".into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Ok(db)
+}
+
+/// During one job, the hub (`test-hub`, a process of its own) stops cleanly once, is killed
+/// hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each
+/// time while it applies a backlog of events that piled up while it was down: every event
+/// the node committed is stored exactly once and the job runs once. The hub applies the
+/// backlog in transactions of up to 128 events, back to back, so a kill almost always cuts
+/// one off, which [`colonyctl_hub::HubHandle::crash`] in the test process cannot do: a hub
+/// that stored a batch in one transaction and applied it in a second one fails this test,
+/// but not a test that crashes the hub in-process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_kills_and_a_dropped_connection_lose_and_repeat_nothing() -> TestResult {
+    let mut cluster =
+        TestCluster::start_with_hub_process(&fake_codex!(), &test_hub!(), hub_config()?).await?;
     std::fs::write(
         cluster.fake_codex_scenario(),
-        json!({"scenario": "until-released"}).to_string(),
+        json!({"scenario": "until-released", "stepsPerTick": STEPS_PER_TICK}).to_string(),
     )?;
     cluster.node_online().await?;
+    let mut hub_pids = vec![cluster.hub_pid()?];
     let repo = cluster.workspace().join("repo");
     std::fs::create_dir_all(&repo)?;
     let job = cluster
@@ -62,22 +115,33 @@ async fn hub_restarts_and_a_dropped_connection_lose_and_repeat_nothing() -> Test
         .api()?
         .job_until(job, |v| v["state"] == "running")
         .await?;
-    let mut steps = steps_beyond(&cluster, job, 2).await?;
 
-    // The hub crashes (in-process: `HubHandle::crash`) and comes back on the same data
-    // directory.
-    cluster.restart_hub(false).await?;
-    cluster.node_online().await?;
-    steps = steps_beyond(&cluster, job, steps).await?;
-
-    // The hub stops cleanly and comes back.
-    cluster.restart_hub(true).await?;
-    cluster.node_online().await?;
-    steps = steps_beyond(&cluster, job, steps).await?;
-
-    // The connection drops; the node reconnects.
+    // The hub stops cleanly while the job runs; events pile up in the node's outbox.
+    cluster.stop_hub(true).await?;
+    // Twice: the hub comes back and is killed hard while it applies the backlog.
+    for kill in 1..=2 {
+        let (stored, backlog_end) = wait_for_backlog(&cluster).await?;
+        let db = start_hub_and_wait_until_applying(&mut cluster, stored).await?;
+        hub_pids.push(cluster.hub_pid()?);
+        cluster.stop_hub(false).await?;
+        let at_kill = hub_stored_seq(&db)?;
+        assert!(
+            stored < at_kill && at_kill < backlog_end,
+            "kill {kill}: the hub had stored up to seq {at_kill}, not between {stored} and {backlog_end}"
+        );
+    }
+    // The hub comes back; the connection drops while it applies the backlog.
+    let (stored, backlog_end) = wait_for_backlog(&cluster).await?;
+    let db = start_hub_and_wait_until_applying(&mut cluster, stored).await?;
+    hub_pids.push(cluster.hub_pid()?);
     cluster.drop_node_connection();
-    steps_beyond(&cluster, job, steps).await?;
+    let at_drop = hub_stored_seq(&db)?;
+    assert!(
+        at_drop < backlog_end,
+        "the hub had stored up to seq {at_drop} of {backlog_end} when the connection dropped"
+    );
+    drop(db);
+    cluster.node_online().await?;
 
     std::fs::write(cluster.codex_home().join("release"), "")?;
     let api = cluster.api()?;
@@ -86,7 +150,7 @@ async fn hub_restarts_and_a_dropped_connection_lose_and_repeat_nothing() -> Test
     assert_eq!(view["attempts"], 1, "{view}");
 
     // Every event the node committed reaches the hub exactly once.
-    let (stream, last_seq) = eventually(Duration::from_secs(30), || async {
+    let (stream, last_seq) = eventually(Duration::from_secs(60), || async {
         let node = cluster.node_db().ok()?;
         let (stream, next, acked): (String, i64, i64) = node
             .query_row(
@@ -136,14 +200,27 @@ async fn hub_restarts_and_a_dropped_connection_lose_and_repeat_nothing() -> Test
         [job as i64],
         |r| r.get(0),
     )?;
-    assert_eq!(steps_stored, step_events);
+    assert_eq!(
+        steps_stored, step_events,
+        "every step event stored was applied"
+    );
     drop(hub);
 
     // The job ran exactly once.
-    assert_eq!(agent_starts(&cluster, job).len(), 1);
+    let starts = agent_starts(&cluster, job);
+    assert_eq!(starts.len(), 1);
     assert_eq!(turn_starts(&cluster), 1);
+    let agent = starts[0]["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or("fake-codex logged no pid")?;
 
-    cluster.shutdown().await
+    cluster.shutdown().await?;
+    // Nothing is left behind: every hub process and the agent are gone.
+    for pid in hub_pids.into_iter().chain([agent]) {
+        assert!(!process_alive(pid), "process {pid} is still running");
+    }
+    Ok(())
 }
 
 #[tokio::test]
