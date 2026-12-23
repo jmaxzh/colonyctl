@@ -525,16 +525,25 @@ mod tests {
     fn the_desktop_apps_copy_is_left_out() {
         for path in [
             "/Applications/Claude.app/Contents/Resources/claude",
-            r"C:\Users\me\AppData\Local\AnthropicClaude\app-1.0\claude.exe",
+            "C:/Users/me/AppData/Local/AnthropicClaude/app-1.0/claude.exe",
             "/home/me/Library/Application Support/Claude/claude-code/2.1.0/claude",
         ] {
             assert!(is_desktop_app_copy(Path::new(path)), "{path}");
         }
         for path in [
             "/home/me/.local/bin/claude",
-            r"C:\Users\me\AppData\Roaming\npm\claude.cmd",
+            "C:/Users/me/AppData/Roaming/npm/claude.cmd",
         ] {
             assert!(!is_desktop_app_copy(Path::new(path)), "{path}");
+        }
+        // Only Windows separates path components with backslashes.
+        if cfg!(windows) {
+            assert!(is_desktop_app_copy(Path::new(
+                r"C:\Users\me\AppData\Local\AnthropicClaude\app-1.0\claude.exe"
+            )));
+            assert!(!is_desktop_app_copy(Path::new(
+                r"C:\Users\me\AppData\Roaming\npm\claude.cmd"
+            )));
         }
     }
 
