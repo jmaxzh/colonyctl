@@ -368,7 +368,9 @@ Windows sandbox readiness, `ANTHROPIC_API_KEY`, free disk space and data-directo
 interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's
 sandbox (`read-only`, `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail
 that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox
-and are accepted. `colonyctl up` runs in the
+and are not refused for this, but only a node whose `max_permissions` allows them gets them; `colonyctl init` writes
+`workspace-write`, and `full-access` agents on the hub's machine are advised against (§10), so such a node with the
+`node.toml` that `init` writes runs no Codex job. `colonyctl up` runs in the
 foreground with a built-in local node; `up --install` registers autostart. `COLONYCTL_HOME` overrides the data directory; colonyctl makes it private (user-only), so it must be new, empty or
 already colonyctl's: an existing directory of other files is refused rather than having their permissions changed.
 

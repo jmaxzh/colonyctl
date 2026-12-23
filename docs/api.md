@@ -123,10 +123,13 @@ for every agent that names skills.
 **Nodes outside the desktop session.** In Windows session 0 (a node started over SSH or as a service) Codex's
 sandboxed commands time out, so such a node rejects Codex jobs with `read-only` or `workspace-write` permissions with
 `runtime_unavailable` and a detail that says so ("... the node runs in Windows session 0 ...; start the node in the
-desktop session, or use `full-access` permissions (no sandbox) deliberately"). The hub does not offer the job to that
-node again until its `node_info` changes (for example after it was started in the desktop session); with no other
-node the job finishes as `infra_error` with that error. `full-access` jobs run without the sandbox and are accepted.
-The node's Codex runtime also reports the problem as a warning in `node_info`, and `colonyctl doctor` shows it.
+desktop session"). The hub does not offer the job to that node again until its `node_info` changes (for example after
+it was started in the desktop session); with no other node the job finishes as `infra_error` with that error.
+`full-access` jobs run without the sandbox and are not refused for this, but the hub gives them only to a node whose
+`max_permissions` allows `full-access`: `colonyctl init` writes `workspace-write`, and `full-access` agents are
+advised against on the hub's machine, where they can read the API token (architecture §10). So with the `node.toml`
+that `init` writes, a node in session 0 runs no Codex job. The node's Codex runtime also reports the problem as a
+warning in `node_info`, and `colonyctl doctor` shows it.
 
 ### 3.2 Jobs and outcomes
 

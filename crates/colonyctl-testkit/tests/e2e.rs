@@ -259,7 +259,8 @@ fn job_runs(cluster: &TestCluster) -> usize {
 /// A node in Windows session 0 (acted out: its Codex runtime is told so), where Codex's
 /// sandboxed commands time out, refuses `read-only` and `workspace-write` jobs with
 /// `runtime_unavailable` and says why; with no other node they end as `infra_error`
-/// without running. A `full-access` job runs without the sandbox and completes. The
+/// without running. A `full-access` job runs without the sandbox and completes (this
+/// node's `max_permissions` allows it; the `node.toml` of `colonyctl init` does not). The
 /// warning of the node's Codex runtime reaches the hub in `node_info`.
 #[tokio::test]
 async fn a_node_in_session_0_refuses_jobs_that_need_codexs_sandbox() -> TestResult {

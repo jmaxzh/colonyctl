@@ -51,13 +51,15 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
 - **A Windows node in session 0 refuses Codex jobs that need the sandbox** (architecture §11). The Codex runtime
   decides which permissions use Codex's sandbox, so it also checks the session: before it starts anything it refuses
   `read-only` and `workspace-write` jobs, and the node rejects them with `runtime_unavailable` and a detail that says
-  why and what to do (start the node in the desktop session, or use `full-access`). The hub keeps that node away from
-  the job until its `node_info` changes; with no other node the job ends as `infra_error` with that text.
-  `full-access` jobs run without the sandbox and are not blocked. The runtime also reports a warning, which reaches
-  `node_info` and `doctor`. Outside Windows the session is always interactive and nothing is refused. The answer comes
-  from the operating system unless the runtime's options set it: the test kit sets it to interactive, so tests behave
-  the same over SSH, and one node-level test acts as a node in session 0. The quickstart test of the real binary,
-  run in session 0, checks the refusal instead of running jobs.
+  why and what to do (start the node in the desktop session). The hub keeps that node away from the job until its
+  `node_info` changes; with no other node the job ends as `infra_error` with that text. `full-access` jobs run
+  without the sandbox and are not blocked by this check, but the detail does not suggest them: a node takes them only
+  when its `max_permissions` allows `full-access`, which `colonyctl init` does not write (`workspace-write`), and
+  `full-access` agents on the hub's machine can read the API token (architecture §10). The runtime also reports a
+  warning, which reaches `node_info` and `doctor`. Outside Windows the session is always interactive and nothing is
+  refused. The answer comes from the operating system unless the runtime's options set it: the test kit sets it to
+  interactive, so tests behave the same over SSH, and one node-level test acts as a node in session 0. The quickstart
+  test of the real binary, run in session 0, checks the refusal instead of running jobs.
 - **Durability tests kill a hub that runs in a process of its own** (development.md §5.2). The test kit's `test-hub`
   program runs the hub in a process of its own, like `test-node` for the node. `TestCluster::start_with_hub_process`
   starts it, and `stop_hub(false)` and `restart_hub(false)` kill it hard (`TerminateProcess`, `SIGKILL`) and start it
@@ -108,8 +110,9 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
 
 - A node that stays busy or short of disk space rejects a job at most once every 10 minutes once the wait has grown;
   the job can reach that node up to 10 minutes after the cause is gone, while other nodes can take it at once.
-- On Windows a node started over SSH or as a service runs only `full-access` Codex jobs; the others end as
-  `infra_error` with `runtime_unavailable` and the reason, instead of `agent_error` after timeouts.
+- On Windows a node started over SSH or as a service runs only `full-access` Codex jobs, and with the `node.toml` that
+  `colonyctl init` writes (`max_permissions = "workspace-write"`) none at all; the others end as `infra_error` with
+  `runtime_unavailable` and the reason, instead of `agent_error` after timeouts.
 - The durability tests need the `test-hub` binary (`cargo build -p colonyctl-testkit --bins`; `cargo test --workspace`
   builds it).
 - Until M1b, a node, or an agent that reads its node's token, can take over a queued job by reporting it in a

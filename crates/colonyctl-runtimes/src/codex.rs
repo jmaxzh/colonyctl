@@ -232,6 +232,11 @@ const SESSION_0_WARNING: &str = "not running in the desktop session (Windows ses
 /// `workspace-write` run in Codex's sandbox, whose commands time out there (spike S1);
 /// `full-access` runs without it ([`args::sandbox_mode`]). Nothing is refused when the
 /// session cannot be told.
+///
+/// The detail names only the desktop session as the way out. `full-access` is not offered
+/// as one: a node allows it only when its `max_permissions` says so, which `colonyctl
+/// init` does not write, and it is advised against on the hub's machine, where agents can
+/// read the API token (architecture §10).
 fn sandbox_refusal(interactive: Option<bool>, permissions: Permissions) -> Option<RuntimeError> {
     let name = match permissions {
         Permissions::ReadOnly => "read-only",
@@ -243,8 +248,7 @@ fn sandbox_refusal(interactive: Option<bool>, permissions: Permissions) -> Optio
         detail: format!(
             "`{name}` permissions need Codex's sandbox, and the node runs in Windows session 0 \
              (for example started over SSH or as a service), where sandboxed commands time \
-             out; start the node in the desktop session, or use `full-access` permissions \
-             (no sandbox) deliberately"
+             out; start the node in the desktop session"
         ),
     })
 }
@@ -513,7 +517,10 @@ mod tests {
             assert_eq!(reason, Some(RejectReason::RuntimeUnavailable));
             assert!(text.contains("session 0"), "{text}");
             assert!(text.contains("desktop session"), "{text}");
-            assert!(text.contains("full-access"), "{text}");
+            // Not a way out: nodes allow it only when `max_permissions` says so, which
+            // `colonyctl init` does not write, and it is advised against on the hub's
+            // machine (architecture §10).
+            assert!(!text.contains("full-access"), "{text}");
             // In the desktop session, and when the session cannot be told, it runs.
             assert!(refused(Some(true), permissions).is_none());
             assert!(refused(None, permissions).is_none());
