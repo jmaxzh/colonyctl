@@ -174,7 +174,7 @@ Checked on 2026-12-22 against each project's documentation.
 |---|---|
 | Spikes | Validate the riskiest assumptions first (Codex per-job MCP and skills, slow-disk throughput, Windows autostart, telemetry egress, Claude flags, tunnels) |
 | M1a | One machine, Codex: hub, node, reliable delivery, CLI, MCP, live board |
-| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills |
+| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills; stricter rules for taking back running jobs after a hub restore, clients that verify the hub before sending the token ([ADR 0022](docs/adr/0022-m1a-review-decisions.md)) |
 | M2 | Multiple machines: autostart on Windows/macOS/Linux, device leases, probes, quotas, upgrades |
 | M3 | ACP agents, experiments, evaluations, metrics catalogue |
 | v0.1.0 | Docs site, release pipeline, quickstart verified on Windows, macOS and Linux |

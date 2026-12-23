@@ -28,7 +28,7 @@
 | Client | Credential |
 |---|---|
 | CLI, MCP server, scripts | `Authorization: Bearer <token>`. `colonyctl up` creates the token (32 bytes from a CSPRNG, 64 hex characters, compared in constant time) in `<data dir>/api-token`, readable only by the user (on Windows: an ACL for the user alone); the data directory itself is user-only too. Clients read it from there. |
-| Board | the `colonyctl_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link; the session expires 24 hours after login |
+| Board | the `colonyctl_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link; the session expires 24 hours after login, and when the hub restarts (sessions are kept in memory only) |
 
 - **Board login.** `colonyctl up` prints `http://127.0.0.1:7600/board/login?code=<one-time code>`; `colonyctl board`
   (`POST /api/v1/board/login-links`, API token only) prints a new one at any time. The code is random,
@@ -52,14 +52,18 @@ sandboxed for writing only. Likewise, browsers send the `colonyctl_board` cookie
 `localhost` (cookies are not separated by port), so a server a job starts on the machine receives it; such a process
 could read the token anyway, so for processes of the same user the cookie adds no new exposure. A server of **another
 system user** on `127.0.0.1` receives the cookie too, when your browser opens one of its pages: on shared machines it
-can then read jobs and stop them until the session expires (24 hours after login). To keep agents away from the API, do not give agents
-on the hub's machine `full-access`, or run the hub as a separate system user (architecture §10, §16).
+can then read jobs and stop or cancel them until the session ends (24 hours after login, or when the hub restarts). This
+is a known gap; the cookie is kept as it is ([ADR 0022](adr/0022-m1a-review-decisions.md)). To keep agents away from
+the API, do not give agents on the hub's machine `full-access`, or run the hub as a separate system user
+(architecture §10, §16).
 
 On a machine shared with other system users there is one more gap: clients do not check that what listens on
 `127.0.0.1:<api_port>` is the hub. While the hub is not running (before `up`, after it stopped), another user can
 listen on that port, and the CLI, the MCP server and `doctor` then send it the token; the token stays valid when the
 hub starts again. On such machines run the hub as a separate system user. If the token may have leaked, stop the hub
-and delete `api-token` in the data directory; `colonyctl up` creates a new one.
+and delete `api-token` in the data directory; `colonyctl up` creates a new one. M1b closes this gap: before they
+send the token, clients send a random challenge to the health endpoint and check that the answer proves the hub holds
+the same token ([ADR 0022](adr/0022-m1a-review-decisions.md)).
 
 ## 3. Routes
 

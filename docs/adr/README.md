@@ -23,6 +23,7 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0016](0016-data-model.md) | Data model for analysis: request-grain usage, raw archive, experiments | Accepted |
 | [0017](0017-adapter-points.md) | Adapter points: the node protocol and ACP | Accepted |
 | [0018](0018-claude-code-without-real-cli.md) | Cover the Claude Code runtime without running the `claude` CLI | Accepted |
-| [0019](0019-m1a-interface-review.md) | Interface review before M1a: restores, idempotent starts, bounded events, same-user trust | Accepted |
+| [0019](0019-m1a-interface-review.md) | Interface review before M1a: restores, idempotent starts, bounded events, same-user trust | Amended by 0022 |
 | [0020](0020-m1a-integration-contract.md) | M1a integration contract: entry points, data directory layout, secrets file, testkit | Amended by 0021 |
 | [0021](0021-m1a-integration-findings.md) | M1a integration findings: stale epochs, skills, raw output collection, stopping `up` | Accepted |
+| [0022](0022-m1a-review-decisions.md) | M1a review decisions: rejection backoff, Windows session 0, killing the hub; adoption and hub checks in M1b | Accepted |
