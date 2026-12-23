@@ -268,7 +268,9 @@ CREATE TABLE client_requests (
 -- still report an epoch the hub has given out again elsewhere).
 --
 -- A rejected attempt keeps the node away from the job: for temporary reasons (resource_busy, capacity, draining,
--- disk_full) until the node's next heartbeat or probe result, for the others until the node's next node_snapshots row.
+-- disk_full) until the node's next heartbeat or probe result and, from the second such rejection by the same node in
+-- a row, a wait of 15 s doubling up to 10 minutes (protocol §7.3); for the others until the node's next
+-- node_snapshots row.
 CREATE TABLE attempts (
     job                   INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
     attempt               INTEGER NOT NULL CHECK (attempt >= 1),
