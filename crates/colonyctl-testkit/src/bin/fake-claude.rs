@@ -32,7 +32,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use colonyctl_testkit::{
-    FAKE_CLAUDE_LOG_FILE_NAME, FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION,
+    FAKE_CLAUDE_ACCOUNT_UUID, FAKE_CLAUDE_EMAIL, FAKE_CLAUDE_LOG_FILE_NAME,
+    FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION,
 };
 use serde_json::{Map, Value, json};
 
@@ -46,8 +47,6 @@ const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
 const DEFAULT_MODEL: &str = "claude-fake-5";
 /// The model of the `tools` scenario's subagent.
 const SUBAGENT_MODEL: &str = "claude-fake-haiku-5";
-/// The account id in telemetry (fictional).
-const ACCOUNT_UUID: &str = "0f0e0d0c-0b0a-4909-8807-060504030201";
 
 /// Environment variables whose values are logged: none of them holds a secret.
 const LOGGED_VALUES: &[&str] = &[
@@ -1166,8 +1165,11 @@ impl Run {
                 ("event.name", Attr::Str("api_request".to_owned())),
                 ("event.sequence", Attr::Int(n as i64)),
                 ("session.id", Attr::Str(self.session_id.clone())),
-                ("user.account_uuid", Attr::Str(ACCOUNT_UUID.to_owned())),
-                ("user.email", Attr::Str("user@example.test".to_owned())),
+                (
+                    "user.account_uuid",
+                    Attr::Str(FAKE_CLAUDE_ACCOUNT_UUID.to_owned()),
+                ),
+                ("user.email", Attr::Str(FAKE_CLAUDE_EMAIL.to_owned())),
                 ("organization.id", Attr::Str("org-fake".to_owned())),
                 ("model", Attr::Str(model)),
                 ("input_tokens", Attr::Int(input as i64)),

@@ -139,6 +139,13 @@ macro_rules! fake_claude {
 /// version whose documentation the runtime follows.
 pub const FAKE_CLAUDE_VERSION: &str = colonyctl_runtimes::claude::FOLLOWED_CLI_VERSION;
 
+/// The account UUID `fake-claude` sends in its telemetry (`user.account_uuid`;
+/// fictional).
+pub const FAKE_CLAUDE_ACCOUNT_UUID: &str = "0f0e0d0c-0b0a-4909-8807-060504030201";
+
+/// The e-mail address `fake-claude` sends in its telemetry (`user.email`; fictional).
+pub const FAKE_CLAUDE_EMAIL: &str = "user@example.test";
+
 /// The file in `CLAUDE_CONFIG_DIR` from which `fake-claude` reads its scenario.
 pub const FAKE_CLAUDE_SCENARIO_FILE_NAME: &str = "fake-claude.json";
 
@@ -371,12 +378,25 @@ impl TestCluster {
     /// cluster's `claude/` directory as `CLAUDE_CONFIG_DIR` ([`TestCluster::claude_config_dir`];
     /// write the scenario there with [`write_fake_claude_scenario`]).
     pub async fn start_with_claude(fake_codex: &Path, fake_claude: &Path) -> TestResult<Self> {
+        Self::start_with_claude_prepared(fake_codex, fake_claude, claude_hub_config()?, |_| Ok(()))
+            .await
+    }
+
+    /// Like [`TestCluster::start_with_claude`], with another hub configuration; `prepare`
+    /// gets the data directory before the hub starts, to create files the configuration
+    /// names (skill directories, instructions).
+    pub async fn start_with_claude_prepared(
+        fake_codex: &Path,
+        fake_claude: &Path,
+        config: HubConfig,
+        prepare: impl FnOnce(&Path) -> TestResult,
+    ) -> TestResult<Self> {
         let fake_claude = fake_claude.to_path_buf();
         Self::start_customized(
             fake_codex,
             None,
-            claude_hub_config()?,
-            |_| Ok(()),
+            config,
+            prepare,
             move |options, codex_home| {
                 let config_dir = codex_home.with_file_name(CLAUDE_DIR_NAME);
                 options
