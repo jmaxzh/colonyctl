@@ -52,7 +52,7 @@ colonyctl 的测试从不运行真的 `claude` 命令行（[ADR 0018](docs/adr/0
 
 ## 快速上手（M1b，预发布）
 
-> **M1b 是预发布版本。** 它在一台机器上运行 Codex 和 Claude Code 任务。端到端测试驱动的是真实的调度端、节点程序和运行时，但 agent 本身换成了替身程序：讲 Codex `app-server` 协议的 `fake-codex`，和 `fake-claude`。M1a 时用真的 Codex 手工验证过快速上手的步骤（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复。M1b 给 Codex 新加的部分（技能、遥测、每次请求的用量）还没有用真的 Codex 验证，Linux 上则都还没有验证。可能有不少毛糙的地方，数据目录请和重要的东西分开。
+> **M1b 是预发布版本。** 它在一台机器上运行 Codex 和 Claude Code 任务。端到端测试驱动的是真实的调度端、节点程序和运行时，但 agent 本身换成了替身程序：讲 Codex `app-server` 协议的 `fake-codex`，和 `fake-claude`。M1a 时用真的 Codex 手工验证过快速上手的步骤（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复。M1b 给 Codex 新加的部分（技能、遥测、每次请求的用量）用同一个版本验证过：macOS 上用真的模型，Windows 上模型接口换成了替身（[验证记录](docs/validation.md)）。Linux 上还没有用真的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
 
 需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)；要跑 Claude Code 任务，还需要装好并已登录的 [Claude Code](https://code.claude.com/docs)（见[下文](#运行-claude-code-任务)）。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
 

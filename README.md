@@ -76,8 +76,9 @@ checks. If a job misbehaves, its raw output archive shows exactly what Claude Co
 > node and the runtimes with test doubles: `fake-codex`, which speaks Codex's `app-server` protocol, and
 > `fake-claude`. With a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS)
 > the quickstart was checked by hand for M1a: read-only and writing jobs, the sandbox, stopping a job and recovery
-> after `up` was killed. What M1b added for Codex (skills, telemetry, per-request usage) has not been checked with a
-> real Codex yet, and nothing has on Linux. Expect rough edges, and keep the data directory separate from anything you care about.
+> after `up` was killed. What M1b added for Codex (skills, telemetry, per-request usage) was checked with
+> the same version: on macOS with a real model, on Windows with a stand-in for the model API
+> ([validation log](docs/validation.md)). Nothing has been checked with a real Codex on Linux. Expect rough edges, and keep the data directory separate from anything you care about.
 
 You need [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 22 or later with
 [pnpm](https://pnpm.io) 10 (for the board), and the [Codex CLI](https://github.com/openai/codex), installed and logged

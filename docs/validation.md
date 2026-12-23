@@ -99,6 +99,34 @@ reported), and the units of `rate_limit_event`'s `resetsAt` (read as seconds or 
 workspace), and whether Claude Code expands `${VAR}` once (values with `$` reach it through a variable of their own;
 were it expanded again, the text would come from colonyctl's own variables, never from a secret it did not list).
 
+## M1b with a real Codex (2026-12-23): passed on macOS and Windows, Linux open
+
+Codex 0.180.0-alpha.5, a demo repository, `colonyctl up` with a data directory of its own. On macOS (ChatGPT.app's
+Codex) five small jobs used a real model. On Windows 11 (the Codex app's Codex, `up` started in the desktop session) four
+jobs used a stand-in for the model API that answered from a script, through a `CODEX_HOME` of its own: Codex, its
+sandbox, telemetry and rollout files were real, the model was not.
+
+| Check | macOS | Windows |
+|---|---|---|
+| Skill bundle | the model read the skill and its asset and wrote the file they describe | Codex put the skill into the model's input |
+| Telemetry (`protocol = "binary"`) | logs and metrics arrive at the attempt's endpoint; every request's token counts are read | the same |
+| Usage | the rollout's records equal the protocol's totals in every class for all five jobs (2, 4, 5, 1 and 1 requests), and each request is matched by one telemetry request | the same (2, 4, 4 and 4 requests) |
+| Quota snapshots | at the end of every job; at the start only once the node holds one from an earlier job | none: the stand-in has no account |
+| Jobs on the same account at once | counted once each job's telemetry had named the account | not applicable |
+| Sandbox | not repeated (M1a) | a write in the workspace works, one outside it is refused |
+| Connections (sampled during the jobs) | colonyctl: loopback only; Codex: loopback and one address of `chatgpt.com` | both loopback only |
+| The same job at two efforts | low: 4 requests, 57,364 tokens, 16 s; medium: 5 requests, 73,326 tokens, 25 s; the same report | not run |
+
+What it found:
+
+- **Fixed: the account's e-mail address was in the raw archive.** A session asks Codex for the account to learn the
+  billing mode, and Codex's answer, which names the address, was archived as it came and uploaded to the hub. It is
+  masked now; a job run with the fix confirmed it. Neither the telemetry nor the rollout files contained the address.
+- With `analytics.enabled = false`, Codex still posts `analytics/codex/turn-costs` to its model provider. The one
+  request looked at held a turn id and nothing else.
+- On Windows, a workspace that the desktop user does not own (created by an administrator over SSH) cannot be written
+  to in Codex's unelevated sandbox. Commands fail with "access denied"; the job itself does not.
+
 ## S4 — Telemetry egress and token reconciliation (2026-12-22): passed, one limitation
 
 | Check | Result |
