@@ -153,7 +153,10 @@ struct Session {
     compatible: bool,
     backlog_upto: u64,
     auth_running: Vec<RunningAttempt>,
+    /// The backlog from before the connection is applied, so the hub may reconcile.
     reconciled: bool,
+    /// The first reconciliation after that succeeded and its end is recorded.
+    settled: bool,
     unpause_after_reconcile: bool,
 }
 
@@ -385,6 +388,7 @@ async fn handshake(
         backlog_upto: auth.highest_seq.map_or(0, Seq::get),
         auth_running: auth.running,
         reconciled: false,
+        settled: false,
         unpause_after_reconcile: welcome_state.paused == Some(PauseReason::Reconciling),
     })
 }
@@ -744,25 +748,20 @@ fn finish_backlog(core: &Arc<Core>, session: &mut Session) {
         return;
     }
     let running = std::mem::take(&mut session.auth_running);
-    let reconciled =
-        match reconcile::reconcile(core, &session.node, session.conn_id, &running, true) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(node = %session.node, error = %e, "reconciliation failed");
-                false
-            }
-        };
-    {
-        let mut live = core.live();
-        if let Some(conn) = live
-            .get_mut(&session.node)
-            .and_then(|n| n.conn.as_mut())
-            .filter(|c| c.id == session.conn_id)
-        {
-            conn.ready = true;
-        }
+    settle(core, session, &running);
+}
+
+/// The first reconciliation of a connection, with the attempts `running` the node
+/// reports; when it succeeded, the node takes new work and no longer holds up the others'
+/// (protocol §7.1). If the database fails meanwhile (a full disk), nothing is settled and
+/// the next heartbeat tries again, with what it reports: otherwise every node would wait
+/// until this one reconnects.
+fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
+    if let Err(e) = reconcile::reconcile(core, &session.node, session.conn_id, running, true) {
+        tracing::warn!(node = %session.node, error = %e, "reconciliation failed; trying again at the next heartbeat");
+        return;
     }
-    let unpause = std::mem::take(&mut session.unpause_after_reconcile);
+    let unpause = session.unpause_after_reconcile;
     let node = session.node.clone();
     let result = core.write(|tx, fx| {
         if unpause {
@@ -782,19 +781,31 @@ fn finish_backlog(core: &Arc<Core>, session: &mut Session) {
         }
         // The hub has reconciled with a node that showed it lost state: new work may go
         // to every node again once no other such node is pending (protocol §7.1).
-        if reconciled && store::remove_reconcile_pending(tx, &node)? {
+        if store::remove_reconcile_pending(tx, &node)? {
             tracing::info!(node = %node, "reconciled with a node that showed lost state");
             fx.hub_paused = true;
         }
         Ok(())
     });
     if let Err(e) = result {
-        tracing::warn!(node = %node, error = %e, "cannot record the end of reconciliation");
+        tracing::warn!(node = %node, error = %e, "cannot record the end of reconciliation; trying again at the next heartbeat");
+        return;
+    }
+    session.settled = true;
+    {
+        let mut live = core.live();
+        if let Some(conn) = live
+            .get_mut(&session.node)
+            .and_then(|n| n.conn.as_mut())
+            .filter(|c| c.id == session.conn_id)
+        {
+            conn.ready = true;
+        }
     }
     core.kick.notify_one();
 }
 
-fn on_heartbeat(core: &Arc<Core>, session: &Session, heartbeat: Heartbeat) {
+fn on_heartbeat(core: &Arc<Core>, session: &mut Session, heartbeat: Heartbeat) {
     let now = now_ms();
     let resources_changed = {
         let mut live = core.live();
@@ -819,16 +830,18 @@ fn on_heartbeat(core: &Arc<Core>, session: &Session, heartbeat: Heartbeat) {
         fx.kick = true;
         Ok(())
     });
-    if session.reconciled
-        && session.compatible
-        && let Err(e) = reconcile::reconcile(
-            core,
-            &session.node,
-            session.conn_id,
-            &heartbeat.running,
-            false,
-        )
-    {
+    if !session.reconciled || !session.compatible {
+        return;
+    }
+    if !session.settled {
+        settle(core, session, &heartbeat.running);
+    } else if let Err(e) = reconcile::reconcile(
+        core,
+        &session.node,
+        session.conn_id,
+        &heartbeat.running,
+        false,
+    ) {
         tracing::warn!(node = %session.node, error = %e, "reconciliation failed");
     }
 }

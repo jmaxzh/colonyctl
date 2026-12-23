@@ -1254,6 +1254,36 @@ async fn lost_state_pauses_new_work_on_every_node_until_reconciled() -> TestResu
     hub.shutdown().await
 }
 
+/// When the database fails at the moment the hub has reconciled with the node that showed
+/// the loss, the pause does not outlast the failure: the node's next heartbeat reconciles
+/// again and ends it, without a reconnect.
+#[tokio::test]
+async fn a_failed_end_of_reconciliation_is_repeated_at_the_next_heartbeat() -> TestResult {
+    let hub = TestHub::start_with(&two_nodes_config("")).await?;
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    let token = hub.provision("node-a").await?;
+    let mut a_spec = NodeSpec::new(token, node_info(&[]));
+    a_spec.highest_seq = Some(1);
+    a_spec.highest_lease_epoch = Some(100);
+    let mut a = connect(&hub, a_spec).await?;
+    assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    hub.write_db(
+        "CREATE TRIGGER full_disk BEFORE DELETE ON hub_meta
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    )?;
+    a.send_raw_events(vec![(1, notice("k"))]).await?;
+    a.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(500)).await?;
+    assert_eq!(hub_paused(&hub).await?["nodes"], json!(["node-a"]));
+
+    hub.write_db("DROP TRIGGER full_disk")?;
+    a.heartbeat(vec![]).await?;
+    assert_eq!(start_job(&mut b).await?.job.get(), job);
+    assert!(hub_paused(&hub).await?.is_null());
+    hub.shutdown().await
+}
+
 /// A node that showed the loss and reconnects before its backlog was in still counts as
 /// having shown it, though its new `authenticate` shows nothing new: the hub adopts the
 /// attempt it reports for a job queued in the restored records instead of revoking it, and

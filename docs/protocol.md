@@ -338,7 +338,8 @@ snapshot's `hubPaused` names the nodes the hub waits for (api.md §5). `welcome`
 node's own pause; the hub simply sends no `start_job`. A node leaves the set when:
 
 - the hub has reconciled with it: its backlog is applied and the attempts it reports are compared (§7.2), on this or a
-  later connection. A node of an incompatible version is not reconciled (§5), so it leaves the set only as below;
+  later connection. If the database fails meanwhile, the hub tries again at the node's next heartbeat. A node of an
+  incompatible version is not reconciled (§5), so it leaves the set only as below;
 - it stayed offline beyond `[hub] lost_after_s` and its live attempts ended as `lost`. These include the attempts it
   reported in the `authenticate` that showed the loss: the set keeps them with the node's `highestLeaseEpoch`, and the
   hub records them under the adoption rules (§7.2) before it ends the node's attempts, so their jobs, queued in the
