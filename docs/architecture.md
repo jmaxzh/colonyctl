@@ -240,6 +240,7 @@ pub trait Runtime: Send + Sync {
         -> Result<Box<dyn AgentSession>>;                         // a new attempt continuing a session (M3)
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>;
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> { None } // reads the agent's OTel (§9.1)
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> { vec![] } // hashed files (§9.6)
 }
 
 #[async_trait]
@@ -255,6 +256,18 @@ pub trait AgentSession: Send {
 `capabilities` says what the node can do with the runtime; the node reports it per runtime in `node_info` (protocol
 §8.1), and the hub offers a job whose agent has skills only to a node whose runtime reports skills (§5). Codex reports
 skills and a structured verdict.
+
+Once a session knows its details, it sends `SessionEvent::SessionInfo`: the CLI version, the model that serves it, the
+billing mode, the account id (which the node turns into an HMAC and never sends) and a report of what the agent says it
+loaded. Codex sends it after `mcpServerStatus/list` while starting: every listed MCP server with its status and tool
+names, and a digest of the effective configuration `config/read` returned while preparing, secrets masked. Claude
+Code's comes from its `system/init` message (tools, MCP servers with status, plugins, skills, subagents, model,
+permission mode, output style, API key source, version). `fingerprint_inputs` names the agent's configuration files
+for the environment fingerprint (§9.6), each with a label instead of its path and the format it is masked in: for
+Codex `CODEX_HOME`'s `config.toml`, `AGENTS.md` and `skills/`; for Claude Code its configuration directory's
+`settings.json`, `CLAUDE.md`, `rules/`, `skills/` and `agents/`, the platform's managed settings
+(`managed-settings.json`, `managed-settings.d/`, `managed-mcp.json`) and the workspace's `.claude/settings.json`,
+`.claude/settings.local.json`, `CLAUDE.md` and `.mcp.json`. Never credential files.
 
 Every runtime does two things:
 

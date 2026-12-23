@@ -94,6 +94,10 @@ pub(crate) struct SessionPlan {
     /// The job's MCP servers: the only ones that may be active.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+    /// The digest of the user's effective configuration the plan was made from
+    /// ([`UserConfig::effective_digest`]), hex; reported for the environment fingerprint.
+    #[serde(default)]
+    pub effective_config_sha256: Option<String>,
 }
 
 /// A `skill` input item.
@@ -164,6 +168,10 @@ pub(crate) struct UserConfig {
     /// Whether the user's configuration sets `shell_environment_policy.filters`, which
     /// Codex does not allow together with `exclude`.
     pub shell_filters: bool,
+    /// The digest of Codex's effective configuration with secrets masked
+    /// ([`crate::fingerprint::json_digest`]), when `config/read` answered; the session
+    /// reports it for the environment fingerprint.
+    pub effective_digest: Option<colonyctl_protocol::Sha256Digest>,
 }
 
 impl UserConfig {
@@ -171,7 +179,13 @@ impl UserConfig {
     /// merged as Codex sees it from the job's working directory) says: the MCP servers
     /// that are enabled, and the shell environment policy.
     pub(crate) fn from_effective(config: &Value) -> Self {
-        let mut user = Self::default();
+        let mut user = Self {
+            effective_digest: Some(crate::fingerprint::json_digest(
+                config,
+                &crate::Redactor::default(),
+            )),
+            ..Self::default()
+        };
         if let Some(servers) = config.get("mcp_servers").and_then(Value::as_object) {
             user.mcp_servers.extend(
                 servers
@@ -428,6 +442,7 @@ pub(crate) fn build_plan(
         skills,
         skill_roots,
         mcp_servers: definition.mcp.keys().cloned().collect(),
+        effective_config_sha256: user.effective_digest.map(|d| d.to_hex()),
     };
     let plan = LaunchPlan {
         runtime: RuntimeId::Codex,
