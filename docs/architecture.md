@@ -233,6 +233,8 @@ pub trait Runtime: Send + Sync {
     async fn resume(&self, plan: LaunchPlan, previous: &SessionRef, io: SessionIo)
         -> Result<Box<dyn AgentSession>>;                         // a new attempt continuing a session (M3)
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>;
+    fn transcript_usage(&self, session: &SessionRef, artifact: &Artifact, bytes: &[u8])
+        -> Option<TranscriptUsage> { None }                       // per-request usage in a collected file (§9.2)
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> { None } // reads the agent's OTel (§9.1)
 }
 

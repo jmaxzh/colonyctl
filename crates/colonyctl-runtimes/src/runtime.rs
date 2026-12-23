@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::{ArtifactName, AttemptNo, JobId, LeaseEpoch, SessionId};
 use colonyctl_protocol::node::ArtifactKind;
+use colonyctl_protocol::usage::{UsageRecord, UsageSource};
 use serde::{Deserialize, Serialize};
 
 use crate::RuntimeError;
@@ -85,6 +86,25 @@ pub trait Runtime: Send + Sync {
     /// (`~/.codex/auth.json`, `~/.claude/.credentials.json`) are returned; the node checks
     /// the resolved paths again before uploading.
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError>;
+
+    /// Reads the per-request usage in a file [`Runtime::collect`] returned for `session`
+    /// (Codex: the `token_usage_record` lines of the rollout file). `bytes` is the copy the
+    /// node uploaded, with known secrets masked. The node calls this after the upload, also
+    /// for attempts that ended before it ran a version that reads transcripts, and sends
+    /// the records as `usage` events followed by one `usage_summary` per source. Pure: no
+    /// I/O, so that `colonyctl reprocess` can call it on an uploaded artifact. A line it
+    /// cannot read is counted in [`TranscriptUsage::unreadable`] and never fails anything.
+    ///
+    /// `None` (the default): the runtime reads no usage from this file, and the node
+    /// reports no transcript source for it.
+    fn transcript_usage(
+        &self,
+        _session: &SessionRef,
+        _artifact: &Artifact,
+        _bytes: &[u8],
+    ) -> Option<TranscriptUsage> {
+        None
+    }
 
     /// How to read the agent's OpenTelemetry, if the runtime knows it: which attributes
     /// may leave the node, and which records are API requests or name the account
@@ -179,4 +199,39 @@ pub struct Artifact {
     pub path: PathBuf,
     /// The media type, if known.
     pub media_type: Option<String>,
+}
+
+/// The per-request usage a runtime read from one file of a session
+/// ([`Runtime::transcript_usage`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptUsage {
+    /// The source of every record (Codex: [`UsageSource::CodexRollout`]).
+    pub source: UsageSource,
+    /// One record per API request, in the file's order; a request id appears once.
+    pub records: Vec<UsageRecord>,
+    /// How many lines could not be read: not JSON, or a usage line without the fields a
+    /// record needs. Lines of other kinds are skipped without being counted.
+    pub unreadable: u64,
+    /// What was wrong with the first unreadable line, for a notice.
+    pub problem: Option<String>,
+}
+
+impl TranscriptUsage {
+    /// Nothing read yet from a file of `source`.
+    pub fn new(source: UsageSource) -> Self {
+        Self {
+            source,
+            records: Vec::new(),
+            unreadable: 0,
+            problem: None,
+        }
+    }
+
+    /// Counts an unreadable line; the first problem is kept.
+    pub fn skip(&mut self, problem: impl FnOnce() -> String) {
+        self.unreadable += 1;
+        if self.problem.is_none() {
+            self.problem = Some(problem());
+        }
+    }
 }
