@@ -3,6 +3,8 @@
 //! event that cannot be read or applied is stored unapplied with its error and the
 //! stream goes on. The cumulative ack covers every `seq` without a gap below it.
 
+use std::collections::BTreeSet;
+
 use colonyctl_protocol::domain::{JobState, Outcome, RuntimeId};
 use colonyctl_protocol::ids::StreamId;
 use colonyctl_protocol::node::{
@@ -51,6 +53,8 @@ pub(crate) fn ingest(
     core.write(|tx, fx| {
         let mut result = Ingested::default();
         let mut highest = 0u64;
+        // Attempts whose usage changed: reconciled once the batch is applied.
+        let mut usage_changed = BTreeSet::new();
         for envelope in &batch.events {
             let value = serde_json::to_value(&envelope.event)?;
             let sha = Sha256Digest::of(canonical_json(&value)).to_hex();
@@ -87,7 +91,16 @@ pub(crate) fn ingest(
             } else {
                 apply_in_savepoint(core, tx, fx, node, envelope, now)?
             };
+            if applied
+                && error.is_none()
+                && let Some(attempt) = usage_attempt(&envelope.event)
+            {
+                usage_changed.insert(attempt);
+            }
             insert_event(tx, node, batch, envelope, &value, &sha, applied, error, now)?;
+        }
+        for (job, attempt) in usage_changed {
+            reconcile_usage(tx, fx, node, job, attempt)?;
         }
         tx.execute(
             "UPDATE node_streams SET highest_seq = max(highest_seq, ?3), updated_at_ms = ?4
@@ -97,6 +110,50 @@ pub(crate) fn ingest(
         result.acked = advance_ack(tx, node, &stream)?;
         Ok(result)
     })
+}
+
+/// The attempt whose usage reconciliation an applied event may change
+/// ([`crate::usage`]): its `usage`, `usage_totals`, `usage_summary` and `job_finished`,
+/// and `dropped` markers of `usage` events.
+fn usage_attempt(event: &NodeEvent) -> Option<(u64, u32)> {
+    let NodeEvent::Known(event) = event else {
+        return None;
+    };
+    match event {
+        KnownEvent::Usage(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::UsageTotals(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::UsageSummary(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::JobFinished(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::Dropped(e) if e.original_kind == "usage" => {
+            Some((e.job?.get(), e.attempt?.get()))
+        }
+        _ => None,
+    }
+}
+
+/// Reconciles an attempt's usage in a savepoint: a failure is logged and leaves the
+/// attempt as it was, without holding back the batch.
+fn reconcile_usage(
+    tx: &Connection,
+    fx: &mut Effects,
+    node: &str,
+    job: u64,
+    attempt: u32,
+) -> Result<(), Fail> {
+    tx.execute_batch("SAVEPOINT usage")?;
+    match crate::usage::reconcile_attempt(tx, node, job, attempt) {
+        Ok(changed) => {
+            tx.execute_batch("RELEASE usage")?;
+            if changed {
+                fx.job(job);
+            }
+        }
+        Err(e) => {
+            tx.execute_batch("ROLLBACK TO usage; RELEASE usage")?;
+            tracing::warn!(node, job, attempt, error = %e, "cannot reconcile the attempt's usage");
+        }
+    }
+    Ok(())
 }
 
 /// Applies one event in a savepoint; a failure rolls back that event only.
@@ -827,9 +884,10 @@ fn job_runtime(tx: &Connection, job: u64) -> Result<String, Fail> {
     )?)
 }
 
-/// How a usage record counts (data model §4, ADR 0023): every source is the usage of
-/// record except telemetry, which is for Claude Code only, and only when the vendor gave
-/// the request id; Codex telemetry is `auxiliary` until it is matched to rollout records.
+/// How a usage record counts when it is stored (data model §4, ADR 0023): every source is
+/// the usage of record except telemetry, which is for Claude Code only, and only when the
+/// vendor gave the request id; Codex telemetry is `auxiliary` until reconciliation
+/// matches it to a rollout record ([`crate::usage`]).
 fn usage_role(source: UsageSource, request_id_derived: bool, runtime: &str) -> &'static str {
     match source {
         UsageSource::Otel

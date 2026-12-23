@@ -40,9 +40,12 @@ permission modes, settings, sandboxing, Agent SDK TypeScript reference; checked 
 - Codex is unchanged: rollout `token_usage_record` rows are authoritative, protocol totals are the cumulative total,
   telemetry requests are `cross_check` when matched and `auxiliary` otherwise.
 - The hub reconciles an attempt once it has ended and every source it needs reported completion (`usage_summary`,
-  protocol 1.1): authoritative rows must equal the cumulative total exactly, class by class. A mismatch is recorded
-  (`usage_reconciled = 0`, `usage_mismatch_json`), never corrected. Without telemetry, `JobView.tokens` falls back to
-  the cumulative total, as for M1a's Codex jobs.
+  protocol 1.1): authoritative rows must equal the cumulative total exactly, class by class. For Codex the cumulative
+  total is the rollout's own running total on its last record (`thread_token_usage`); the protocol's totals must equal
+  it or the sum of the records up to some point in order, because a turn stopped right after a request leaves them one
+  request behind (seen in rollouts of the real Codex 0.180), which is recorded as a lag, not a mismatch. A mismatch is
+  recorded (`usage_reconciled = 0`, `usage_mismatch_json`), never corrected. Without telemetry, `JobView.tokens` falls
+  back to the cumulative total, as for M1a's Codex jobs.
 
 **Telemetry receiver.** The node serves OTLP over HTTP on `127.0.0.1`, protobuf first and JSON tolerated, with one
 random path per attempt (`/otlp/<token>`), so records are attributed by endpoint. Raw requests are archived per attempt

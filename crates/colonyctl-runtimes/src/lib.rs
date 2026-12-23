@@ -40,6 +40,7 @@
 //! | `dispose` | close stdin and wait (the last telemetry batch is only sent on a graceful exit), then end the tree |
 //! | `resume` | a new attempt (M3): `thread/resume` of the earlier attempt's thread with the new attempt's plan; never after a node restart |
 //! | `collect` | the rollout file as a transcript |
+//! | `transcript_usage` | the rollout's `token_usage_record` lines as `codex_rollout` usage, keyed by `response_id` ([`codex::rollout_usage`]) |
 //! | `telemetry` | completed responses (`codex.sse_event`) as `otel` usage, the account id (`user.account_id`), an allow-list of attributes ([`codex::CodexTelemetry`]) |
 
 #![warn(missing_docs)]
@@ -72,5 +73,5 @@ pub use job::{JobDir, JobSpec, TelemetryEndpoint};
 pub use plan::{EnvValue, LaunchPlan, PlannedCopy, PlannedFile, SecretSource};
 pub use redact::Redactor;
 pub use registry::{RuntimeRegistry, claude_options, codex_options, default_registry};
-pub use runtime::{AgentSession, Artifact, Runtime, SessionRef};
+pub use runtime::{AgentSession, Artifact, Runtime, SessionRef, TranscriptUsage};
 pub use telemetry::{TelemetryMapper, TelemetryMapping, TelemetryRecord};

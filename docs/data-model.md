@@ -118,9 +118,9 @@ record that arrives twice (resent events, `reprocess`) is stored once.
 
 | `source` | `request_id` | Role |
 |---|---|---|
-| `codex_rollout` | `response_id` of a `token_usage_record` in the Codex rollout file | authoritative for Codex |
+| `codex_rollout` | `response_id` of a `token_usage_record` line in the Codex rollout file; `raw_usage_json` holds the line's `usage`, `turn_token_usage` and `thread_token_usage` objects | authoritative for Codex |
 | `otel`, Claude Code | the `request_id` of a `claude_code.api_request` event; without one, an id the node derives from the session and the record's position (`requestIdDerived`) | authoritative ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)); `auxiliary` when the id was derived |
-| `otel`, Codex | Codex telemetry has no request id; the node derives one from the conversation id and the record's position | `cross_check` when matched to a rollout record by conversation, order and token values (latency, checking); `auxiliary` otherwise (also until the matching is implemented) |
+| `otel`, Codex | Codex telemetry has no request id; the node derives one from the conversation id and the record's position (`<conversation id>:<n>`) | `cross_check` once reconciliation matched it to a rollout record by conversation, order and token values (`matches` names that row; for latency and checking); `auxiliary` otherwise, for example spike S4's 2-token background request, and until both sources are complete |
 | `claude_stream`, `claude_transcript` | the API `request_id` / `requestId` | defined, not written: Claude Code's transcripts are collected as artifacts, not parsed (ADR 0023) |
 | `acp` | as reported by the agent | ACP agents (M3); ACP itself reports only context use, so per-request usage comes from the agent's own telemetry or transcripts where it has them |
 
@@ -140,17 +140,47 @@ Token classes are normalised so that vendors' different definitions of "input" a
 costs. `cross_check` rows point to the authoritative row they matched (`matches`); `auxiliary` rows (for example a
 2-token background request seen only in telemetry) are not billed to the job.
 
-**Reconciliation** (measured in spike S4): for each attempt, the latest `usage_totals` row must equal the sum of the
-attempt's `authoritative` rows exactly, class by class; matched `cross_check` rows must equal their authoritative
-rows. It is checked once the attempt ended and every source its runtime needs is complete: a `usage_sources` row
-for the source, and as many `usage_requests` rows of it as the row's `records`. The result is stored on the attempt: `usage_reconciled` is 1 when they agree, 0 when they do not (the
-differences in `usage_mismatch_json`), NULL when not checked yet. A mismatch means a record was lost or
-double-counted and is reported, not corrected silently; filter on `usage_reconciled` to exclude such attempts.
+**Reconciliation** (measured in spike S4). The hub checks each attempt against the source of usage of record its
+runtime needs: Codex `codex_rollout`, Claude Code `otel`. It recomputes the result from what is stored whenever the
+attempt's `usage`, `usage_totals`, `usage_summary`, `job_finished` or a `dropped` marker of a `usage` event arrives,
+so the order of arrival does not matter, and it never corrects anything.
 
-**M1a.** Codex `authoritative` rows come from the rollout file, which is read from M1b on. Attempts of M1a therefore
-only have `usage_totals`; the API's `JobView.tokens` falls back to them ([api §3.2](api.md#32-jobs-and-outcomes)).
-The rollout path is recorded (`sessions.transcript_path`) and the node keeps `session.json`, so M1b can collect the
-rollout files of earlier attempts and `colonyctl reprocess` can add their `codex_rollout` rows.
+- **When.** The attempt has ended, it has `usage_totals`, and the needed source is complete: it has a `usage_sources`
+  row and as many `usage_requests` rows of the source as the row's `records`. The report overtakes the records
+  (lifecycle events go first), and under backlog pressure the node replaces unsent `usage` events with `dropped`
+  markers, also after it reported the source; markers beyond the reported `dropped` counts stand in for the missing
+  rows, so a dropped record ends the wait. Until then `usage_reconciled` is NULL. It stays NULL when the needed source
+  reported no record at all (Claude Code without telemetry, a rollout without usage lines): there is nothing per
+  request to check, and the job's tokens are its totals.
+- **Rule.** A record of the needed source that never became a row (dropped before or after the report) makes the
+  attempt a mismatch. Otherwise, class by class (`input_uncached`, `cache_read`, `cache_write`, `output`), the sum of
+  the attempt's `authoritative` rows must equal its latest `usage_totals` exactly. For Codex the rollout records must
+  add up exactly to the last record's `thread_token_usage` (the rollout's own running total), and the protocol totals
+  must equal either that sum or the sum of the first records in order: a turn that is stopped can leave the protocol
+  totals one request behind the rollout without anything being lost, so such a lag is recorded, not a mismatch.
+  `thread_token_usage` counts the whole thread: an attempt that resumes an earlier attempt's thread (M3) must have the
+  earlier attempts' records subtracted first.
+- **Result.** `usage_reconciled` is 1 when the rule holds and 0 otherwise. `usage_mismatch_json` holds the details
+  either way: `classes` (per class `authoritative`, `totals` and `difference`, authoritative minus totals), `sources`
+  (per needed source the `records` and `dropped` the node reported and the `rows` that arrived), `missingSources`
+  (needed sources without rows), `droppedRecords` (`usage` records dropped for the attempt, any source),
+  `auxiliaryRows` (rows not counted); for Codex also `rolloutTotals` (the last record's `thread_token_usage`,
+  normalised; `null` when it has none), `rolloutAddsUp` and `totalsLag` (how many records the protocol totals lag;
+  `null` when they match no prefix), and, once matched, `telemetry` (`matched` and `unmatched` telemetry requests).
+- **Codex telemetry.** Once `codex_rollout` and `otel` are both complete, each `otel` row of the attempt, in the order
+  of its position, is matched to the next rollout record of the same conversation with equal token values; matched
+  rows become `cross_check`, the others stay `auxiliary`. A rollout record without a telemetry request is no mismatch:
+  telemetry may be off.
+
+A mismatch means a record was lost or double-counted and is reported, not corrected silently; filter on
+`usage_reconciled = 1` to keep only attempts whose per-request rows are complete.
+
+**M1a.** Codex attempts of M1a only had their raw archive collected, so they have only `usage_totals`; the API's
+`JobView.tokens` falls back to them ([api §3.2](api.md#32-jobs-and-outcomes)). The node keeps `session.json`, which
+names the rollout file, and from M1b the hub asks a node on every new connection for the transcripts of its attempts
+that ended in the last 7 days and have none: the node uploads those rollouts and reads their `codex_rollout` rows,
+and the attempts are reconciled then. Older attempts, and rollouts Codex has meanwhile compressed (`.jsonl.zst`, after
+seven days; not read), keep only their totals until `colonyctl reprocess` adds their rows.
 
 ## 5. Querying with DuckDB
 

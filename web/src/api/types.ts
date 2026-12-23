@@ -14,6 +14,7 @@ export type { JobActionResponse } from '../generated/JobActionResponse';
 export type { JobId } from '../generated/JobId';
 export type { JobList } from '../generated/JobList';
 export type { JobState } from '../generated/JobState';
+export type { JobUsage } from '../generated/JobUsage';
 export type { JobView } from '../generated/JobView';
 export type { ListJobsQuery } from '../generated/ListJobsQuery';
 export type { ListTasksQuery } from '../generated/ListTasksQuery';

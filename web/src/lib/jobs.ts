@@ -1,4 +1,4 @@
-import type { JobView, Outcome, WaitingFor } from '../api/types';
+import type { JobUsage, JobView, Outcome, WaitingFor } from '../api/types';
 import { firstLine, formatClock } from './format';
 
 /**
@@ -177,4 +177,34 @@ export function currentActivity(job: JobView): Activity {
     return { text: job.outcome === null ? 'Errored' : OUTCOME_LABEL[job.outcome] ?? 'Errored', tone: 'danger' };
   }
   return { text: 'No conclusion reported', tone: 'muted' };
+}
+
+/** What the job drawer says about a job's token counts. */
+export interface UsageNote {
+  text: string;
+  /** The per-request records do not add up to the totals, or some were lost. */
+  mismatch: boolean;
+}
+
+/**
+ * Where the latest attempt's token counts come from and whether they were reconciled
+ * (api.md §3.2, data-model.md §4): per-request records or cumulative totals only, and
+ * whether the records add up to the totals. `null` when no usage arrived.
+ */
+export function usageNote(usage: JobUsage): UsageNote | null {
+  let source: string;
+  switch (usage.source) {
+    case 'per_request':
+      source = 'Per request';
+      break;
+    case 'totals_only':
+      source = 'Totals only';
+      break;
+    default:
+      // `none`, and sources of later hub versions this board does not know.
+      return null;
+  }
+  if (usage.reconciled === true) return { text: `${source} · reconciled`, mismatch: false };
+  if (usage.reconciled === false) return { text: `${source} · does not reconcile`, mismatch: true };
+  return { text: `${source} · not reconciled`, mismatch: false };
 }

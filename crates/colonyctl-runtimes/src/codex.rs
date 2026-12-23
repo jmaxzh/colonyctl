@@ -32,10 +32,12 @@
 mod args;
 mod discover;
 mod parse;
+mod rollout;
 mod rpc;
 mod session;
 mod telemetry;
 
+pub use rollout::{TOKEN_USAGE_RECORD, USAGE_OBJECTS, codex_token_counts, rollout_usage};
 pub use telemetry::CodexTelemetry;
 
 use std::path::{Path, PathBuf};
@@ -53,7 +55,7 @@ use crate::info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
 use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
-use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef, TranscriptUsage};
 use crate::telemetry::TelemetryMapper;
 
 /// The environment variable that names Codex's configuration directory (default
@@ -453,6 +455,18 @@ impl Runtime for CodexRuntime {
         }])
     }
 
+    /// The rollout's `token_usage_record` lines, Codex's usage of record
+    /// ([`rollout_usage`]).
+    fn transcript_usage(
+        &self,
+        session: &SessionRef,
+        artifact: &Artifact,
+        bytes: &[u8],
+    ) -> Option<TranscriptUsage> {
+        (artifact.kind == ArtifactKind::Transcript)
+            .then(|| rollout_usage(bytes, Some(&session.session_id)))
+    }
+
     /// Codex's completed responses as telemetry usage (cross-checking only; the rollout
     /// is authoritative) and its account id ([`CodexTelemetry`]).
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
@@ -504,6 +518,45 @@ mod tests {
         assert_eq!(quota.windows.len(), 2);
         assert!(quota.is_exhausted());
         assert!(quota_snapshot(json!({})).is_none());
+    }
+
+    /// Usage is read from the rollout transcript only, with the session as the fallback
+    /// thread.
+    #[test]
+    fn usage_comes_from_the_transcript() {
+        use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, SessionId};
+        use colonyctl_protocol::usage::UsageSource;
+
+        let runtime = CodexRuntime::new(CodexOptions::new());
+        let session = SessionRef {
+            runtime: RuntimeId::Codex,
+            job: JobId::new(7),
+            attempt: AttemptNo::FIRST,
+            lease_epoch: LeaseEpoch::new(9),
+            session_id: SessionId::new("thr_7"),
+            job_dir: PathBuf::from("jobs/7-1-9"),
+            working_dir: PathBuf::from("/home/me/project"),
+            transcript: None,
+            runtime_version: None,
+        };
+        let artifact = |kind| Artifact {
+            kind,
+            name: ArtifactName::new("rollout.jsonl"),
+            path: PathBuf::from("rollout.jsonl"),
+            media_type: None,
+        };
+        let line = br#"{"type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":5,"output_tokens":1}}}"#;
+        let usage = runtime
+            .transcript_usage(&session, &artifact(ArtifactKind::Transcript), line)
+            .unwrap_or_else(|| panic!("no usage"));
+        assert_eq!(usage.source, UsageSource::CodexRollout);
+        assert_eq!(usage.records.len(), 1);
+        assert_eq!(usage.records[0].session_id, Some(SessionId::new("thr_7")));
+        assert!(
+            runtime
+                .transcript_usage(&session, &artifact(ArtifactKind::File), line)
+                .is_none()
+        );
     }
 
     #[test]

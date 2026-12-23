@@ -30,6 +30,14 @@
 //! node. The resource gets `OTEL_RESOURCE_ATTRIBUTES`. When its input closes, it sends one
 //! metric data point (`fake_codex.turns`, a made-up name) to `-c otel.metrics_exporter`,
 //! as Codex sends its last metrics only on a graceful exit.
+//!
+//! `thread/start` creates a rollout file of its own under `CODEX_HOME/sessions` (a file
+//! name unique to the process, so jobs never share one) with a `session_meta` line, and
+//! every usage update appends a `token_usage_record` line, shaped like Codex 0.180's, for
+//! the response that added the difference: the same token counts as that response's
+//! telemetry record, with a `response_id` unique to the process. The records add up to
+//! the protocol totals, except in the `rollout-mismatch` scenario; the background request
+//! of `success` is in the telemetry only, as spike S4 saw.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
@@ -66,6 +74,8 @@ const RELEASE_FILE: &str = "release";
 const LONG_MESSAGE_CHARS: usize = 10_000;
 /// The thread id fake-codex reports.
 const THREAD_ID: &str = "thr_fake";
+/// How many output tokens the `rollout-mismatch` scenario's last rollout record leaves out.
+const ROLLOUT_MISMATCH_OUTPUT: u64 = 7;
 
 /// What fake-codex does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +106,10 @@ enum Scenario {
     /// A turn that hangs once `turn/interrupt` arrives: never answers it, never ends the
     /// turn and ignores its input closing.
     Hang,
+    /// Like `success`, but the rollout's last `token_usage_record` reports
+    /// [`ROLLOUT_MISMATCH_OUTPUT`] fewer output tokens than the response had, so the
+    /// rollout does not add up to the protocol totals.
+    RolloutMismatch,
 }
 
 impl Scenario {
@@ -112,6 +126,7 @@ impl Scenario {
             "until-released" => Self::UntilReleased,
             "long-message" => Self::LongMessage,
             "hang" => Self::Hang,
+            "rollout-mismatch" => Self::RolloutMismatch,
             _ => return None,
         })
     }
@@ -196,6 +211,9 @@ fn app_server(args: &[String]) -> ExitCode {
         turns: 0,
         totals: Tokens::default(),
         responses: Vec::new(),
+        run_id: run_id(),
+        rollout: None,
+        records: 0,
     };
     fake.log_start(args);
     if scenario == Scenario::ConfigError {
@@ -458,6 +476,17 @@ struct Fake {
     totals: Tokens,
     /// The responses of the current turn, sent as telemetry when it ends.
     responses: Vec<Tokens>,
+    /// Unique to this process: names its rollout file and its response ids.
+    run_id: String,
+    /// The thread's rollout file, once `thread/start` created it.
+    rollout: Option<PathBuf>,
+    /// How many `token_usage_record` lines the rollout has.
+    records: u32,
+}
+
+/// An id unique to this process: its start time in nanoseconds and its pid.
+fn run_id() -> String {
+    format!("{:x}{:x}", now_nanos(), std::process::id())
 }
 
 impl Fake {
@@ -648,7 +677,7 @@ impl Fake {
         None
     }
 
-    fn thread_start(&self, id: &Value, params: &Value) {
+    fn thread_start(&mut self, id: &Value, params: &Value) {
         let cwd = params["cwd"].as_str().unwrap_or(".").to_owned();
         let sessions = self
             .home
@@ -656,9 +685,18 @@ impl Fake {
             .join("2026")
             .join("12")
             .join("22");
-        let rollout = sessions.join(format!("rollout-2026-12-22T00-00-00-{THREAD_ID}.jsonl"));
+        let rollout = sessions.join(format!(
+            "rollout-2026-12-22T00-00-00-{THREAD_ID}-{}.jsonl",
+            self.run_id
+        ));
         let _ = std::fs::create_dir_all(&sessions);
-        let _ = std::fs::write(&rollout, "{\"type\":\"session_meta\"}\n");
+        let meta = json!({
+            "timestamp": "2026-12-22T00:00:00.000Z",
+            "type": "session_meta",
+            "payload": { "id": THREAD_ID, "session_id": THREAD_ID, "cwd": cwd, "cli_version": FAKE_CODEX_VERSION }
+        });
+        let _ = std::fs::write(&rollout, format!("{meta}\n"));
+        self.rollout = Some(rollout.clone());
         let thread = json!({
             "id": THREAD_ID,
             "sessionId": THREAD_ID,
@@ -845,7 +883,10 @@ impl Fake {
             );
         };
         match self.scenario {
-            Scenario::Success | Scenario::ExtraMcp | Scenario::IgnoreStdin => {
+            Scenario::Success
+            | Scenario::ExtraMcp
+            | Scenario::IgnoreStdin
+            | Scenario::RolloutMismatch => {
                 self.notify(
                     "item/completed",
                     item("item/completed", json!({ "type": "reasoning", "id": "rs_1", "summary": ["Thinking about the task."], "content": [] })),
@@ -1082,13 +1123,15 @@ impl Fake {
             output,
             reasoning,
         };
-        self.responses.push(Tokens {
+        let response = Tokens {
             input: input.saturating_sub(self.totals.input),
             cached: cached.saturating_sub(self.totals.cached),
             output: output.saturating_sub(self.totals.output),
             reasoning: reasoning.saturating_sub(self.totals.reasoning),
-        });
+        };
+        self.responses.push(response);
         self.totals = totals;
+        self.record_usage(turn, response);
         let total = json!({
             "inputTokens": input,
             "cachedInputTokens": cached,
@@ -1100,6 +1143,56 @@ impl Fake {
             "thread/tokenUsage/updated",
             json!({ "threadId": THREAD_ID, "turnId": turn, "tokenUsage": { "last": total, "total": total, "modelContextWindow": 272000 } }),
         );
+    }
+
+    /// Appends a response's `token_usage_record` to the rollout, as Codex 0.180 writes it,
+    /// with the thread's totals after it as the running totals. The `rollout-mismatch`
+    /// scenario's second record leaves some output tokens out of the response's usage
+    /// (not out of the running totals).
+    fn record_usage(&mut self, turn: &str, response: Tokens) {
+        let Some(rollout) = &self.rollout else {
+            return;
+        };
+        self.records += 1;
+        let mut output = response.output;
+        if self.scenario == Scenario::RolloutMismatch && self.records == 2 {
+            output = output.saturating_sub(ROLLOUT_MISMATCH_OUTPUT);
+        }
+        let usage = json!({
+            "input_tokens": response.input,
+            "cached_input_tokens": response.cached,
+            "cache_write_input_tokens": 0,
+            "output_tokens": output,
+            "reasoning_output_tokens": response.reasoning.min(output),
+            "total_tokens": response.input + output
+        });
+        // The thread's running totals after the response: what the protocol reports.
+        let thread = json!({
+            "input_tokens": self.totals.input,
+            "cached_input_tokens": self.totals.cached,
+            "cache_write_input_tokens": 0,
+            "output_tokens": self.totals.output,
+            "reasoning_output_tokens": self.totals.reasoning,
+            "total_tokens": self.totals.input + self.totals.output
+        });
+        let line = json!({
+            "timestamp": "2026-12-22T00:00:01.000Z",
+            "type": "token_usage_record",
+            "payload": {
+                "thread_id": THREAD_ID,
+                "turn_id": turn,
+                "session_id": THREAD_ID,
+                "root_turn_id": turn,
+                "response_id": format!("resp_{}_{}", self.run_id, self.records),
+                "model": "gpt-fake",
+                "usage": usage,
+                "turn_token_usage": thread,
+                "thread_token_usage": thread
+            }
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(rollout) {
+            let _ = writeln!(file, "{line}");
+        }
     }
 
     /// Codex's attributes on every log record: the session, the version, the model and the

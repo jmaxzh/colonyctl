@@ -248,6 +248,8 @@ pub trait Runtime: Send + Sync {
     async fn resume(&self, plan: LaunchPlan, previous: &SessionRef, io: SessionIo)
         -> Result<Box<dyn AgentSession>>;                         // a new attempt continuing a session (M3)
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>;
+    fn transcript_usage(&self, session: &SessionRef, artifact: &Artifact, bytes: &[u8])
+        -> Option<TranscriptUsage> { None }                       // per-request usage in a collected file (§9.2)
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> { None } // reads the agent's OTel (§9.1)
 }
 
@@ -327,15 +329,25 @@ its last metrics only when it exits gracefully). Then the node reports the sourc
 
 ### 9.2 Usage: one row per API request
 
-Deduplicated by `(source, request_id)` (Claude `request_id`/`requestId`; for Codex the rollout's `token_usage_record`, which
-carries `response_id`, is authoritative — Codex telemetry has no request id and is matched by conversation id, order and
-token values, for cross-checking and latency only). Normalised columns:
+Deduplicated by `(source, request_id)`. The usage of record is, for Codex, the rollout's `token_usage_record` lines,
+keyed by `response_id`, which the node reads after it uploaded the rollout (`Runtime::transcript_usage`); for Claude
+Code, its `claude_code.api_request` telemetry events, keyed by `request_id`
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Codex telemetry has no request id and is matched to
+rollout records by conversation id, order and token values, for cross-checking and latency only. Normalised columns:
 `input_uncached`, `cache_read`, `cache_write`, `output`, `reasoning` (nullable, part of output), `model_requested`,
-`model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Codex
-cumulative totals are stored separately for reconciliation only. Reconciliation (measured in spike S4): protocol
-totals must equal the sum of transcript records exactly; matched telemetry requests must equal too; unmatched small
-telemetry requests are auxiliary and not billed to the job. Codex `input_tokens` include cached tokens, so
-`input_uncached = input - cached`. ACP itself reports only `usage_update` (context used and size, optionally cost);
+`model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Cumulative
+totals (Codex protocol totals, Claude Code's `modelUsage`) are stored separately for reconciliation only. Codex
+`input_tokens` include cached tokens, so `input_uncached = input - cached`.
+
+Reconciliation (measured in spike S4; [data model §4](data-model.md#4-usage-one-row-per-api-request)) is a pure
+function of what the hub stored for an attempt, recomputed whenever its usage, totals, source reports
+(`usage_summary`), end or dropped usage markers arrive, so arrival order does not matter. Once the attempt ended and
+its source of record is complete, the authoritative rows must equal the cumulative totals exactly, class by class.
+For Codex, the rollout records must add up to the rollout's own running total (the last record's
+`thread_token_usage`), and the protocol totals must equal that sum or lag it by whole records, as a stopped turn
+leaves them. A dropped record is a mismatch. Matched telemetry requests become `cross_check`; unmatched ones, such as
+the small background request S4 found, stay auxiliary and are not billed to the job. A mismatch is recorded on the
+attempt (`usage_reconciled = 0` with the details), never corrected. ACP itself reports only `usage_update` (context used and size, optionally cost);
 per-request usage for an ACP agent comes from its own telemetry or transcripts where it has them.
 
 ### 9.3 Tables
