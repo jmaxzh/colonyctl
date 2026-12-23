@@ -463,9 +463,10 @@ pub(crate) fn build_plan(
 /// The OpenTelemetry variables a job with a telemetry endpoint sets, in its settings file
 /// and its process ([`telemetry_env`]). Settings merge `env` by key, and the OpenTelemetry
 /// exporters prefer a signal's own endpoint, protocol and headers to the generic ones, so
-/// every one of them is set: a per-signal variable in the user's, a project's or local
-/// settings would otherwise send the job's telemetry elsewhere. Only managed settings rank
-/// above the job's.
+/// every one of them is set: a per-signal variable in the user's settings would otherwise
+/// send the job's telemetry elsewhere (Claude Code ignores these variables in project and
+/// local settings, but older versions may not). Only managed settings rank above the
+/// job's.
 pub(crate) const TELEMETRY_ENV_NAMES: [&str; 17] = [
     "CLAUDE_CODE_ENABLE_TELEMETRY",
     "OTEL_LOGS_EXPORTER",

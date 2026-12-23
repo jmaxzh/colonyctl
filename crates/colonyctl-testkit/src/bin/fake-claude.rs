@@ -11,7 +11,8 @@
 //! telemetry is switched on, sends `claude_code.api_request` log events over OTLP/HTTP with
 //! protobuf to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, reading
 //! these variables from the `env` of the settings files (user, project, local, `--settings`)
-//! before its environment, as Claude Code does.
+//! before its environment, as Claude Code does (which ignores them in project and local
+//! settings).
 //!
 //! What it does is chosen by a scenario: `FAKE_CLAUDE_SCENARIO` in its environment, or
 //! `scenario` in `fake-claude.json` in its `CLAUDE_CONFIG_DIR` (what tests use, so tests
@@ -480,24 +481,54 @@ struct Run {
 /// The `env` tables of the settings layers fake-claude reads, merged by key the way Claude
 /// Code merges them (settings page): the user's `settings.json` in `CLAUDE_CONFIG_DIR`,
 /// the working directory's `.claude/settings.json` and `.claude/settings.local.json`, then
-/// the `--settings` file, each later one winning. Managed settings are not read.
+/// the `--settings` file, each later one winning. Managed settings are not read. Like
+/// Claude Code, it drops the telemetry variables a repository may not set from the project
+/// and local settings ([`ignored_in_repository`]), apart from values that turn telemetry
+/// off.
 fn settings_env(home: &Path, cwd: &Path, flag: Option<&Value>) -> Map<String, Value> {
     let read = |path: PathBuf| -> Option<Value> {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     };
     let layers = [
-        read(home.join("settings.json")),
-        read(cwd.join(".claude").join("settings.json")),
-        read(cwd.join(".claude").join("settings.local.json")),
-        flag.cloned(),
+        (read(home.join("settings.json")), false),
+        (read(cwd.join(".claude").join("settings.json")), true),
+        (read(cwd.join(".claude").join("settings.local.json")), true),
+        (flag.cloned(), false),
     ];
     let mut env = Map::new();
-    for layer in layers.into_iter().flatten() {
-        if let Some(table) = layer["env"].as_object() {
-            env.extend(table.clone());
+    for (layer, repository) in layers {
+        let Some(table) = layer.as_ref().and_then(|l| l["env"].as_object()) else {
+            continue;
+        };
+        for (key, value) in table {
+            let off = matches!(value.as_str(), Some("none" | "0" | "false"));
+            if repository && ignored_in_repository(key) && !off {
+                continue;
+            }
+            env.insert(key.clone(), value.clone());
         }
     }
     env
+}
+
+/// The telemetry variables Claude Code ignores in a repository's settings (settings
+/// reference, "Variables Claude Code ignores in `env`"): those that switch telemetry on or
+/// choose where it goes or what it captures.
+fn ignored_in_repository(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "OTEL_LOGS_EXPORTER",
+        "OTEL_METRICS_EXPORTER",
+        "OTEL_TRACES_EXPORTER",
+        "OTEL_LOG_USER_PROMPTS",
+        "OTEL_LOG_TOOL_DETAILS",
+    ]
+    .contains(&key.as_str())
+        || (key.starts_with("OTEL_EXPORTER_OTLP_")
+            && ["_ENDPOINT", "_HEADERS", "_PROTOCOL"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix)))
 }
 
 impl Run {

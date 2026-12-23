@@ -272,7 +272,8 @@ covered in three ways:
   to `OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, with token counts that add up to the result's `modelUsage`; like Claude
   Code it reads these variables from the `env` of the settings files (the user's `settings.json` in its
   `CLAUDE_CONFIG_DIR`, the working directory's `.claude/settings.json` and `settings.local.json`, then `--settings`)
-  before its environment. It reads its
+  before its environment, and ignores the telemetry variables a repository may not set in the project and local ones
+  (apart from values that turn telemetry off). It reads its
   scenario from `fake-claude.json` in its `CLAUDE_CONFIG_DIR` (`colonyctl_testkit::write_fake_claude_scenario`;
   `FAKE_CLAUDE_SCENARIO` overrides it for manual runs) and logs its command line, the names of its environment
   variables (values only of colonyctl's own non-secret ones), whether each MCP server's `${VAR}` references resolve,

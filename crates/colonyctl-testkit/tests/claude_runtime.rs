@@ -981,8 +981,9 @@ async fn run_with_telemetry_and_settings(
     Ok((totals, received, start, attempt.log_entries()))
 }
 
-/// A per-signal endpoint, protocol or headers variable in the user's or the project's
-/// settings does not send the job's telemetry elsewhere: the job's settings set them too.
+/// A per-signal endpoint, protocol or headers variable in the user's settings does not send
+/// the job's telemetry elsewhere: the job's settings set them too. (The project's settings
+/// hold them too; Claude Code, and fake-claude like it, ignores them there.)
 #[tokio::test]
 async fn settings_cannot_send_the_jobs_telemetry_elsewhere() -> TestResult {
     let elsewhere = "http://127.0.0.1:9/elsewhere/v1/logs";

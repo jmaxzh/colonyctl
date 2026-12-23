@@ -153,6 +153,45 @@ pub(crate) fn read(path: &Path) -> Read {
     }
 }
 
+/// The `OTLP` exporter variable suffixes Claude Code ignores in project and local settings.
+const REPOSITORY_IGNORED_OTLP_SUFFIXES: [&str; 6] = [
+    "_ENDPOINT",
+    "_HEADERS",
+    "_PROTOCOL",
+    "_CERTIFICATE",
+    "_CLIENT_KEY",
+    "_INSECURE",
+];
+
+/// Telemetry variables Claude Code ignores in project and local settings (settings
+/// reference, "Variables Claude Code ignores in `env`", checked 2026-12-23): those that
+/// turn telemetry on, choose where it goes or what content it captures. Only values that
+/// turn something off still apply from there, and a job's own settings override those.
+/// Compared without regard to case.
+pub(crate) fn ignored_in_repository(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CLAUDE_CODE_ENABLE_TELEMETRY"
+            | "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"
+            | "ENABLE_ENHANCED_TELEMETRY_BETA"
+            | "OTEL_LOGS_EXPORTER"
+            | "OTEL_METRICS_EXPORTER"
+            | "OTEL_TRACES_EXPORTER"
+            | "OTEL_LOG_USER_PROMPTS"
+            | "OTEL_LOG_ASSISTANT_RESPONSES"
+            | "OTEL_LOG_TOOL_CONTENT"
+            | "OTEL_LOG_TOOL_DETAILS"
+            | "OTEL_LOG_RAW_API_BODIES"
+            | "OTEL_EXPORTER_PROMETHEUS_HOST"
+            | "OTEL_EXPORTER_PROMETHEUS_PORT"
+            | "OTEL_RESOURCE_INCLUDE_HOST"
+    ) || (upper.starts_with("OTEL_EXPORTER_OTLP_")
+        && REPOSITORY_IGNORED_OTLP_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix)))
+}
+
 /// The telemetry variables a settings file sets in its `env`: `OTEL_*` (compared without
 /// regard to case) and `CLAUDE_CODE_ENABLE_TELEMETRY`, sorted.
 pub(crate) fn telemetry_env_keys(settings: &Value) -> Vec<String> {
@@ -486,5 +525,29 @@ mod tests {
             ["CLAUDE_CODE_ENABLE_TELEMETRY", "otel_logs_exporter"]
         );
         assert!(telemetry_env_keys(&json!({"env": []})).is_empty());
+    }
+
+    #[test]
+    fn telemetry_variables_a_repository_cannot_set() {
+        for key in [
+            "CLAUDE_CODE_ENABLE_TELEMETRY",
+            "OTEL_LOGS_EXPORTER",
+            "OTEL_LOG_USER_PROMPTS",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "otel_exporter_otlp_logs_endpoint",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+            "OTEL_RESOURCE_INCLUDE_HOST",
+        ] {
+            assert!(ignored_in_repository(key), "{key}");
+        }
+        for key in [
+            "OTEL_METRICS_INCLUDE_ACCOUNT_UUID",
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "OTEL_LOGS_EXPORT_INTERVAL",
+            "OTEL_EXPORTER_OTLP_TIMEOUT",
+        ] {
+            assert!(!ignored_in_repository(key), "{key}");
+        }
     }
 }

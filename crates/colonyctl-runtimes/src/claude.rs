@@ -319,8 +319,9 @@ pub enum SandboxSupport {
 /// What a settings file of `layer` sets that matters for jobs, if anything: telemetry
 /// variables (managed settings rank above a job's settings and decide its telemetry; in the
 /// other layers, the variables a job's settings do not set,
-/// [`args::TELEMETRY_ENV_NAMES`], still apply to it) and sandbox network domains (arrays
-/// merge into the job's settings).
+/// [`args::TELEMETRY_ENV_NAMES`], still apply to it, except those Claude Code ignores in
+/// project and local settings, [`settings::ignored_in_repository`]) and sandbox network
+/// domains (arrays merge into the job's settings).
 fn settings_findings(settings: &serde_json::Value, layer: settings::Layer) -> Option<String> {
     let keys = settings::telemetry_env_keys(settings);
     let mut notes = Vec::new();
@@ -334,6 +335,7 @@ fn settings_findings(settings: &serde_json::Value, layer: settings::Layer) -> Op
             ));
         }
     } else {
+        let repository = matches!(layer, settings::Layer::Project | settings::Layer::Local);
         let kept: Vec<&str> = keys
             .iter()
             .map(String::as_str)
@@ -342,6 +344,7 @@ fn settings_findings(settings: &serde_json::Value, layer: settings::Layer) -> Op
                     .iter()
                     .any(|set| set.eq_ignore_ascii_case(key))
                     && !key.eq_ignore_ascii_case("OTEL_RESOURCE_ATTRIBUTES")
+                    && !(repository && settings::ignored_in_repository(key))
             })
             .collect();
         if !kept.is_empty() {
@@ -743,18 +746,26 @@ mod tests {
         for layer in [Layer::User, Layer::Project, Layer::Local] {
             assert_eq!(settings_findings(&otel, layer), None, "{layer:?}");
         }
-        // ... but not the other variables.
+        // ... but not the other variables, apart from those Claude Code ignores in a
+        // repository's settings.
         let kept = json!({"env": {
             "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector",
             "OTEL_METRICS_INCLUDE_ACCOUNT_UUID": "false",
             "OTEL_LOG_USER_PROMPTS": "1"
         }});
-        let found = settings_findings(&kept, Layer::Project).unwrap_or_default();
+        let found = settings_findings(&kept, Layer::User).unwrap_or_default();
         assert!(
             found.starts_with("sets OTEL_LOG_USER_PROMPTS, OTEL_METRICS_INCLUDE_ACCOUNT_UUID in")
                 && !found.contains("OTEL_EXPORTER_OTLP_ENDPOINT"),
             "{found}"
         );
+        for layer in [Layer::Project, Layer::Local] {
+            let found = settings_findings(&kept, layer).unwrap_or_default();
+            assert!(
+                found.starts_with("sets OTEL_METRICS_INCLUDE_ACCOUNT_UUID in"),
+                "{layer:?}: {found}"
+            );
+        }
         let domains = settings_findings(
             &json!({"sandbox": {"network": {"allowedDomains": ["example.test"]}}}),
             Layer::Project,
@@ -773,7 +784,7 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(
             work.join(".claude").join("settings.json"),
-            r#"{"env":{"OTEL_LOG_TOOL_DETAILS":"1"}}"#,
+            r#"{"env":{"OTEL_LOG_TOOL_DETAILS":"1","OTEL_METRICS_INCLUDE_ACCOUNT_UUID":"false"}}"#,
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let runtime = ClaudeCodeRuntime::new(
@@ -787,8 +798,10 @@ mod tests {
             .diagnose_in(std::slice::from_ref(&work))
             .settings_warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Claude Code ignores `OTEL_LOG_TOOL_DETAILS` in a repository's settings.
         assert!(
-            warnings[0].contains("OTEL_LOG_TOOL_DETAILS"),
+            warnings[0].contains("OTEL_METRICS_INCLUDE_ACCOUNT_UUID")
+                && !warnings[0].contains("OTEL_LOG_TOOL_DETAILS"),
             "{warnings:?}"
         );
     }
