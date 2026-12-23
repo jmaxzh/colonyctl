@@ -1,7 +1,7 @@
 # 0019. Interface review before M1a: restores, idempotent starts, bounded events, same-user trust
 
-- Status: Accepted, amended by [0022](0022-m1a-review-decisions.md) (from M1b on, adopting an attempt the hub does
-  not know needs a sign that the hub lost state)
+- Status: Accepted, amended by [0022](0022-m1a-review-decisions.md) (repeated temporary rejections by one node
+  back off; from M1b on, adopting an attempt the hub does not know needs a sign that the hub lost state)
 - Date: 2026-12-22
 - Amends: [0013](0013-sqlite-outbox-and-reconciliation.md), [0014](0014-security-boundary.md),
   [0015](0015-execution-semantics.md)
