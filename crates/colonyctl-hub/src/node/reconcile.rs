@@ -50,6 +50,21 @@ pub(crate) fn reconcile(
         .filter(|item| protocol.is_some_and(|v| item.introduced_in() <= v))
         .collect();
     let revoked = core.write(|tx, fx| {
+        // A node the hub still waits to reconcile with showed lost state at an earlier
+        // connection: that stays a sign of lost state until the hub has reconciled with it,
+        // with the highest lease epoch that connection reported, also when it reconnected
+        // before its backlog was in and its new `authenticate` shows nothing new.
+        let facts = match store::reconcile_pending(tx)?
+            .into_iter()
+            .find(|p| p.node == node)
+        {
+            Some(pending) => ConnFacts {
+                lost_state_sign: true,
+                highest_lease_epoch: facts.highest_lease_epoch.max(pending.highest_lease_epoch),
+                ..facts
+            },
+            None => facts,
+        };
         let mut revoked = Vec::new();
         let reported: HashMap<u64, &RunningAttempt> =
             running.iter().map(|r| (r.lease_epoch.get(), r)).collect();
@@ -187,9 +202,11 @@ fn adopt_phase(
 /// from, and about the node, to decide whether it may adopt an attempt it does not know.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConnFacts {
-    /// This connection's `authenticate` showed lost state or a changed node instance.
+    /// This connection's `authenticate` showed lost state or a changed node instance, or
+    /// the node showed lost state earlier and the hub has not reconciled with it since.
     pub(crate) lost_state_sign: bool,
-    /// The `highestLeaseEpoch` of this connection's `authenticate`.
+    /// The `highestLeaseEpoch` of this connection's `authenticate` (at least the one
+    /// stored when the node showed lost state, while the hub waits to reconcile with it).
     pub(crate) highest_lease_epoch: u64,
     /// When the hub last reconciled with the node before this pass (hub clock).
     pub(crate) reconciled_at_ms: i64,

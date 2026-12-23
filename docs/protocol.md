@@ -373,13 +373,15 @@ backlog are applied first).
 Besides the row above, the hub adopts an attempt it does not know only when all of these hold; otherwise it revokes it
 ([ADR 0022](adr/0022-m1a-review-decisions.md), [ADR 0024](adr/0024-m1b-hub-hardening.md)):
 
-- **A sign that the hub lost state at this connection**: this connection's `authenticate` showed lost state or a changed
-  node instance (§7.1), or this node rejected the job with `stale_epoch` (§7.3) and the hub has not reconciled with it
-  since.
+- **A sign that the hub lost state**: this connection's `authenticate` showed lost state or a changed node instance
+  (§7.1); or the node showed lost state at an earlier connection and is still among the nodes the hub waits to
+  reconcile with (§7.1), as when it reconnects before its backlog was in and its new `authenticate` shows nothing new;
+  or this node rejected the job with `stale_epoch` (§7.3) and the hub has not reconciled with it since.
 - **The node meets the job's lasting requirements**, by the check the scheduler uses to choose nodes for the job
   (runtime, resources present, platform, labels, permissions, MCP commands, workspace roots, from the node's latest
   `node_info`), without what changes from moment to moment (free capacity, busy or leased resources).
-- **The attempt's lease epoch is not above the `highestLeaseEpoch`** of this connection's `authenticate`.
+- **The attempt's lease epoch is not above the `highestLeaseEpoch`** of this connection's `authenticate`, or of the
+  `authenticate` that showed the loss while the hub waits to reconcile with the node.
 
 Without them a node, or an agent that reads its node's token (architecture §10), could take over any queued job by
 reporting it in a heartbeat, also one whose requirements that node does not meet, and then report events for it.

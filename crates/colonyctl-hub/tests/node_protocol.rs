@@ -1254,6 +1254,52 @@ async fn lost_state_pauses_new_work_on_every_node_until_reconciled() -> TestResu
     hub.shutdown().await
 }
 
+/// A node that showed the loss and reconnects before its backlog was in still counts as
+/// having shown it, though its new `authenticate` shows nothing new: the hub adopts the
+/// attempt it reports for a job queued in the restored records instead of revoking it, and
+/// the job does not go to another node when the pause ends.
+#[tokio::test]
+async fn a_node_reconnecting_before_reconciliation_keeps_its_sign_of_lost_state() -> TestResult {
+    let config = two_nodes_config("");
+    let hub = TestHub::start_with(&config).await?;
+    // The hub knows node-a; then a job is queued while no node is online.
+    let a = hub.node("node-a", node_info(&[])).await?;
+    let mut a_spec = a.spec.clone();
+    a.close().await?;
+    let held = hub.api.dispatch_ok("tester", "held").await?;
+    let unknown = RunningAttempt {
+        job: JobId::new(held),
+        attempt: AttemptNo::new(1),
+        lease_epoch: LeaseEpoch::new(50),
+        phase: AttemptPhase::Running,
+        process: None,
+        session_id: None,
+        stop_requested: false,
+    };
+    // node-a shows that the hub lost state: it ran `held` under an epoch the hub never
+    // handed out, and has two events the hub has not received.
+    a_spec.highest_seq = Some(2);
+    a_spec.highest_lease_epoch = Some(100);
+    a_spec.running = vec![unknown];
+    let a = connect(&hub, a_spec.clone()).await?;
+    assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
+    // Gone before its backlog was in.
+    a.close().await?;
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    // It comes back: the hub raised its records at the first connection, so this
+    // `authenticate` shows no loss of its own.
+    let mut a = connect(&hub, a_spec).await?;
+    a.send_raw_events(vec![(1, notice("k")), (2, notice("l"))])
+        .await?;
+    a.no_command(Duration::from_millis(500)).await?;
+    b.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(500)).await?;
+    let view = hub.api.job(held).await?;
+    assert_eq!(view["state"], "running", "{view}");
+    assert!(hub_paused(&hub).await?.is_null());
+    hub.shutdown().await
+}
+
 /// A node that showed the loss and then stays offline beyond `lost_after_s` no longer
 /// holds up new work: its running attempts end as `lost` (never assigned again), also the
 /// one the hub did not know because it is queued in the restored records, and the pause

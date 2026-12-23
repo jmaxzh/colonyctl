@@ -15,11 +15,14 @@ form of the check.
 ## Decision
 
 **Adoption** follows ADR 0022 as written: besides ADR 0019's rule, the hub adopts an attempt a node reports only with a
-sign of lost state at that connection (lost state or a changed node instance at its `authenticate`, or a `stale_epoch`
-rejection of the job by that node not reconciled since), when the job's lasting requirements match the node (the
-scheduler's check, without what changes from moment to moment such as free capacity or a busy device), and when the
-attempt's lease epoch is not above the `highestLeaseEpoch` of that connection's `authenticate`. Otherwise it sends
-`stop_job` with reason `lease_revoked`.
+sign of lost state (lost state or a changed node instance at that connection's `authenticate`; the node still being
+among the nodes the hub waits to reconcile with, below, since it showed lost state at an earlier connection; or a
+`stale_epoch` rejection of the job by that node not reconciled since), when the job's lasting requirements match the
+node (the scheduler's check, without what changes from moment to moment such as free capacity or a busy device), and
+when the attempt's lease epoch is not above the `highestLeaseEpoch` of that connection's `authenticate`, or of the one
+that showed the loss. Otherwise it sends `stop_job` with reason `lease_revoked`. A sign kept only for one connection
+would let a node that reconnects before its backlog arrived have its running attempts revoked, and their jobs, queued
+in the restored records, assigned elsewhere once the pause ends.
 
 **Pausing every node.**
 
