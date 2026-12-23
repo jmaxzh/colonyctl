@@ -178,7 +178,7 @@ A mismatch means a record was lost or double-counted and is reported, not correc
 **M1a.** Codex attempts of M1a only had their raw archive collected, so they have only `usage_totals`; the API's
 `JobView.tokens` falls back to them ([api §3.2](api.md#32-jobs-and-outcomes)). The node keeps `session.json`, which
 names the rollout file, and from M1b the hub asks a node on every new connection for the transcripts of its attempts
-that ended in the last 7 days and have none: the node uploads those rollouts and reads their `codex_rollout` rows,
+that ended in the last 7 days, have a session and have none (the newest 100 per connection): the node uploads those rollouts and reads their `codex_rollout` rows,
 and the attempts are reconciled then. Older attempts, and rollouts Codex has meanwhile compressed (`.jsonl.zst`, after
 seven days; not read), keep only their totals until `colonyctl reprocess` adds their rows.
 

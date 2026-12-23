@@ -588,9 +588,11 @@ pub(crate) struct Uncollected {
 
 /// The attempts of `node` that the node reported ended after their process started,
 /// within [`COLLECT_WINDOW_MS`] before `now`, with those of `items` whose artifact has not
-/// arrived, oldest first. Each item is looked up on
-/// its own, at most [`UNCOLLECTED_PER_ITEM`] attempts each, so attempts that never get an
-/// item (no transcript, no telemetry) do not keep the others from being asked for.
+/// arrived, oldest first. A transcript is asked for only when the attempt has a session.
+/// Each item is looked up on its own, for at most the [`UNCOLLECTED_PER_ITEM`] newest
+/// attempts: attempts that never get an item (telemetry off, a transcript the runtime
+/// cannot collect) then never keep a recent attempt, whose `collect` was missed, from
+/// being asked again.
 pub(crate) fn uncollected_attempts(
     conn: &Connection,
     node: &str,
@@ -602,9 +604,10 @@ pub(crate) fn uncollected_attempts(
           WHERE a.node = ?1 AND a.node_outcome IS NOT NULL
             AND coalesce(a.process_end, 'unknown') <> 'not_started'
             AND coalesce(a.ended_at_ms, a.assigned_at_ms) >= ?2
+            AND (?3 <> 'transcript' OR a.session_id IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM artifacts f
                              WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = ?3)
-          ORDER BY a.lease_epoch LIMIT ?4",
+          ORDER BY a.lease_epoch DESC LIMIT ?4",
     )?;
     let mut missing: std::collections::BTreeMap<u64, (u64, u32, Vec<CollectItem>)> =
         std::collections::BTreeMap::new();
@@ -788,4 +791,93 @@ pub(crate) fn remove_reconcile_pending(conn: &Connection, node: &str) -> Result<
     }
     store_reconcile_pending(conn, &pending)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        crate::db::open_in_memory().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn exec(conn: &Connection, sql: &str) {
+        conn.execute_batch(sql)
+            .unwrap_or_else(|e| panic!("{e}: {sql}"));
+    }
+
+    /// `count` ended attempts of node `n`, one per job, with lease epochs `first..`, and
+    /// with a session when `session` is set.
+    fn ended_attempts(conn: &Connection, first: u64, count: u64, session: bool) {
+        let session = if session { "'thr-' || e" } else { "NULL" };
+        exec(
+            conn,
+            &format!(
+                "WITH RECURSIVE e(e) AS (SELECT {first} UNION ALL SELECT e + 1 FROM e
+                                          WHERE e < {first} + {count} - 1)
+                 INSERT INTO jobs (id, task, title, agent, agent_def, runtime, prompt,
+                                   workspace_json, requires_json, state, outcome, attempts,
+                                   queued_at_ms, finished_at_ms)
+                 SELECT e, 't', 'x', 'tester', '{def}', 'codex', 'x', '{{}}', '{{}}',
+                        'finished', 'completed', 1, 1000, 2000 FROM e;
+                 WITH RECURSIVE e(e) AS (SELECT {first} UNION ALL SELECT e + 1 FROM e
+                                          WHERE e < {first} + {count} - 1)
+                 INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms,
+                                       ended_at_ms, outcome, node_outcome, process_end,
+                                       session_id)
+                 SELECT e, 1, 'n', e, 'ended', 1000, 2000, 'completed', 'completed', 'exited',
+                        {session} FROM e;",
+                def = "0".repeat(64)
+            ),
+        );
+    }
+
+    /// Attempts that never get an item (here no telemetry, and no session for a
+    /// transcript) do not keep the newest attempt from being asked again, however many
+    /// there are; a transcript is asked for only when the attempt has a session.
+    #[test]
+    fn uncollected_attempts_prefer_the_newest_and_skip_transcripts_without_a_session() {
+        let conn = db();
+        exec(
+            &conn,
+            &format!(
+                "INSERT INTO nodes (name, created_at_ms) VALUES ('n', 1);
+                 INSERT INTO tasks (id, created_at_ms) VALUES ('t', 1);
+                 INSERT INTO agent_defs (hash, runtime, permissions, verdict_mode,
+                                         definition_json, first_used_at_ms)
+                 VALUES ('{}', 'codex', 'read-only', 'none', '{{}}', 1);",
+                "0".repeat(64)
+            ),
+        );
+        let stale = UNCOLLECTED_PER_ITEM.unsigned_abs() + 50;
+        ended_attempts(&conn, 1, stale, false);
+        ended_attempts(&conn, stale + 1, 1, true);
+        // Every raw output arrived; telemetry and transcripts never do.
+        exec(
+            &conn,
+            &format!(
+                "INSERT INTO blobs (sha256, size, created_at_ms) VALUES ('{0}', 1, 1);
+                 INSERT INTO artifacts (job, attempt, node, kind, name, sha256, size,
+                                        created_at_ms)
+                 SELECT job, attempt, node, 'raw_output', 'raw', '{0}', 1, 1 FROM attempts;",
+                "1".repeat(64)
+            ),
+        );
+        let missing = uncollected_attempts(&conn, "n", 3000, &CollectItem::ALL)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let newest = missing.last().unwrap_or_else(|| panic!("nothing missing"));
+        assert_eq!(newest.lease_epoch, stale + 1);
+        assert_eq!(
+            newest.items,
+            vec![CollectItem::Transcript, CollectItem::Otel]
+        );
+        assert_eq!(missing.len(), 100);
+        assert_eq!(missing[0].lease_epoch, stale + 2 - 100);
+        assert!(
+            missing[..99]
+                .iter()
+                .all(|m| m.items == vec![CollectItem::Otel]),
+            "{missing:?}"
+        );
+    }
 }
