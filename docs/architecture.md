@@ -387,8 +387,11 @@ already colonyctl's: an existing directory of other files is refused rather than
   or all, `timeout_s` ≤ 280 because Codex's default MCP tool timeout is 300 s; returns finished, pending and a retry
   hint), `stop_job`, `cancel_job`. For hour-long waits, run `colonyctl wait --any` in the background. The dispatching
   session is identified from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs (CLI dispatch),
-  and from `_meta.x-codex-turn-metadata.thread_id`, which Codex attaches to every MCP tool call. Whether a Claude Code
-  MCP server process sees the current session id is checked in M1a; without an id, the orchestrator passes `task`.
+  and from `_meta.x-codex-turn-metadata.thread_id`, which Codex attaches to every MCP tool call. Claude Code also sets
+  `CLAUDE_CODE_SESSION_ID` for the stdio MCP servers it starts
+  ([environment variables](https://code.claude.com/docs/en/env-vars.md)), but a server keeps the id it was started
+  with, so after `/clear` or `--continue` it may name an earlier session (api.md §6). When unsure (for example after
+  `/clear`), or without an id, the orchestrator passes `task`.
 - **Board** (approved look; browsing rules added): each task shows unfinished jobs plus the latest three finished ones;
   tasks idle for 6 h collapse; older than 3 days move to "Earlier"; tasks with quiet or failed jobs sort first; top-bar
   counts jump to the matching row; queued jobs can be cancelled; the status column shows the outcome and a separate

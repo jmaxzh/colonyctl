@@ -236,7 +236,13 @@ session is unknown, the hub creates a new task for the job (`<kind>:job-<job id>
 | MCP server started by Claude Code with `CLAUDE_CODE_SESSION_ID` in its environment | `claude-code` | that variable | `null` |
 | MCP otherwise | `other` | `null` | `null` |
 
-Whether a Claude Code MCP server process sees the session id is checked in M1a; without it, orchestrators pass `task`.
+Claude Code sets `CLAUDE_CODE_SESSION_ID` to the current session id in the commands its Bash and PowerShell tools run,
+in hook commands and in the stdio MCP servers it starts
+([Claude Code environment variables](https://code.claude.com/docs/en/env-vars.md)). Commands and hooks get the new id
+after `/clear`; an MCP server keeps the id it was started with. After `--resume <session-id>` an MCP server gets the
+resumed id; after `--continue`, or `--resume` without an id, it may get the id of the session Claude Code started
+with. So after `/clear` the CLI and `colonyctl mcp` can name different sessions. When unsure (for example after
+`/clear`), orchestrators pass `task`.
 A dispatch result whose task ends in `:job-<id>` shows that no session was identified; the `dispatch_job` description
 tells orchestrators to pass that task in later dispatches.
 The API trusts the dispatcher identity its token holder sends; counts per dispatcher are therefore no limit, and the
