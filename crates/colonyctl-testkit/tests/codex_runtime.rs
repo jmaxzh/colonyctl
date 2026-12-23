@@ -61,6 +61,14 @@ fn definition() -> ResolvedAgentDef {
     }
 }
 
+/// A node instance id of the test's own, as each node has one: attempt markers must be
+/// unique on the machine, since on Unix ending an attempt also ends every process that
+/// carries its marker, and these tests run in parallel.
+fn test_instance(dir: &TempDir) -> String {
+    let name = dir.path().file_name().unwrap_or_default().to_string_lossy();
+    format!("test-node-{name}")
+}
+
 impl Attempt {
     fn new(scenario: &str, definition: ResolvedAgentDef) -> TestResult<Self> {
         let dir = tempfile::Builder::new().prefix("cx").tempdir()?;
@@ -86,7 +94,7 @@ impl Attempt {
             working_dir: work,
             telemetry: None,
             timeout: None,
-            marker: AttemptMarker::new("test-node", lease_epoch.get()),
+            marker: AttemptMarker::new(&test_instance(&dir), lease_epoch.get()),
         };
         let job_dir = JobDir::for_attempt(
             &dir.path().join("data"),
@@ -334,7 +342,10 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     assert!(argv.contains(&r#"shell_environment_policy.exclude=["MOBILE_TOKEN"]"#));
     assert!(!argv.iter().any(|a| a.contains(SECRET)));
     assert_eq!(start["env"]["COLONYCTL_JOB_ID"], "7");
-    assert_eq!(start["env"]["COLONYCTL_ATTEMPT"], "test-node-3");
+    assert_eq!(
+        start["env"]["COLONYCTL_ATTEMPT"].as_str(),
+        Some(format!("{}-3", test_instance(&attempt.dir)).as_str())
+    );
     assert_eq!(start["env"]["MOBILE_TOKEN"], SECRET);
     assert_eq!(
         start["env"]["CODEX_HOME"],
