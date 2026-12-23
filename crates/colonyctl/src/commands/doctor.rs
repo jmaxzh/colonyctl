@@ -511,6 +511,16 @@ async fn claude_checks(
     for warning in diagnosis.settings_warnings {
         checks.push(check(NAME, Status::Warn, warning));
     }
+    for setting in diagnosis.widening_settings {
+        checks.push(check(
+            NAME,
+            Status::Warn,
+            format!(
+                "{setting}: it would let `workspace-write` jobs edit outside their workspace, so \
+                 such Claude Code jobs are refused while it is set"
+            ),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -639,6 +649,55 @@ mod tests {
             .find(|c| c.name == "api port")
             .map(|c| c.status);
         assert_eq!(api_port, Some(Status::Fail));
+    }
+
+    /// Settings of a workspace root that would widen `workspace-write` Claude Code jobs
+    /// are reported, with the file and the key.
+    #[tokio::test]
+    async fn settings_that_widen_claude_jobs_are_reported() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = Home {
+            dir: dir.path().join("h"),
+            from_env: true,
+        };
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join(".claude")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(home.node_dir()).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            home.node_config_path(),
+            format!(
+                "[policy]\nallowed_runtimes = [\"claude-code\"]\nworkspace_roots = ['{}']\n",
+                work.display()
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let settings = work.join(".claude").join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"permissions":{"additionalDirectories":["../shared"]}}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // An executable that does not exist, and directories of the test's own.
+        let claude = ClaudeOptions::new()
+            .with_executable(dir.path().join("no-claude"))
+            .with_config_dir(dir.path().join("claude"))
+            .with_managed_settings_dir(dir.path().join("managed"));
+        let checks = run_checks(
+            &home,
+            CodexOptions::new().with_executable(dir.path().join("no-codex")),
+            claude,
+        )
+        .await;
+        let widening: Vec<&Check> = checks
+            .iter()
+            .filter(|c| c.name == "claude-code" && c.detail.contains("additionalDirectories"))
+            .collect();
+        assert_eq!(widening.len(), 1, "{checks:?}");
+        assert_eq!(widening[0].status, Status::Warn);
+        assert!(
+            widening[0].detail.contains(&settings.display().to_string()),
+            "{widening:?}"
+        );
     }
 }
 

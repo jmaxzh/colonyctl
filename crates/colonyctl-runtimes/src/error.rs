@@ -66,6 +66,15 @@ pub enum RuntimeError {
     /// the user's or a project's Codex configuration); the job is not run.
     #[error("the agent's sandbox is wider than the job's permissions: {0}")]
     SandboxWidened(String),
+    /// The job would run with wider permissions than its definition grants, because of
+    /// the agent's own configuration on this node (for example Claude Code settings that
+    /// let a `workspace-write` job edit outside its workspace). Refused, never approximated
+    /// (ADR 0023); `detail` names the configuration and how to fix it.
+    #[error("{detail}")]
+    PolicyDenied {
+        /// What widens the job, and how to fix it.
+        detail: String,
+    },
     /// A launch plan is malformed (for example a file outside the job directory).
     #[error("invalid launch plan: {0}")]
     InvalidPlan(String),
@@ -130,6 +139,7 @@ impl RuntimeError {
             }
             Self::NotLoggedIn { .. } => Some(RejectReason::RuntimeNotLoggedIn),
             Self::UnsupportedOption { .. } => Some(RejectReason::UnsupportedOption),
+            Self::PolicyDenied { .. } => Some(RejectReason::PolicyDenied),
             Self::InvalidPlan(_) | Self::MissingSecret(_) => Some(RejectReason::InvalidRequest),
             _ => None,
         }

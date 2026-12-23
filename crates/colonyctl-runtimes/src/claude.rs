@@ -14,7 +14,7 @@
 //! |---|---|
 //! | `detect` | find the `claude` the user installed ([`ClaudeOptions::executable`] or `[runtimes.claude-code] executable`, otherwise the newest of `PATH`, `~/.local/bin` and npm's global directory, never the desktop app's own copy), `--version`, `claude auth status` (cached for a minute); billing `subscription` for `claude.ai` and `oauth_token` logins, `api` for API keys, key helpers, third-party providers and whenever `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set (`-p` always uses them) |
 //! | `quota` | the latest `rate_limit_event` a session of this runtime reported, if any |
-//! | `prepare` | the command line, `config/mcp.json`, `config/settings.json`, `config/instructions.md`, the skills as a plugin in `plugin/` (see `args`); refuses efforts the CLI does not list and MCP server names that cannot name tools |
+//! | `prepare` | the command line, `config/mcp.json`, `config/settings.json`, `config/instructions.md`, the skills as a plugin in `plugin/` (see `args`); refuses efforts the CLI does not list, MCP server names that cannot name tools, `${` in MCP commands, arguments and URLs, and `workspace-write` jobs whose settings would let them edit outside the workspace ([`ClaudeCodeRuntime::widening_settings`], `policy_denied`) |
 //! | `start` | spawn a process tree with the session id chosen up front (`--session-id`), send `Spawned`, `SessionStarted` and `SessionInfo` (CLI version, billing mode) at once |
 //! | `send` | one stream-json user message on stdin; `system/init` is reported whenever it arrives (`SessionInfo` with the CLI version, model, active MCP servers and a report of its tools, MCP servers, plugins, skills, subagents, model, permission mode, output style and API key source) and checked (permission mode, only the job's MCP servers): a mismatch interrupts the turn and ends it as `infra_error` |
 //! | output | every line archived, then parsed leniently (parser `claude-stream-json/1`); `result` ends the turn, `is_error` decides |
@@ -38,12 +38,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::ArtifactName;
 use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use colonyctl_protocol::usage::RateLimitSnapshot;
 
 pub use discover::CLAUDE_CONFIG_DIR_ENV_VAR;
+pub use settings::WideningSetting;
 pub use telemetry::ClaudeTelemetry;
 
 use crate::RuntimeError;
@@ -221,6 +222,22 @@ impl ClaudeCodeRuntime {
         Ok(status)
     }
 
+    /// The settings Claude Code would load for a job in `working_dir` (managed, user,
+    /// project and local) that would let a `workspace-write` job edit outside its
+    /// workspace: `permissions.additionalDirectories`, or allow rules for file-editing tools
+    /// that name no path, an absolute path, the home directory or `..` (the `settings`
+    /// module's rules). [`Runtime::prepare`] refuses such jobs with
+    /// [`RuntimeError::PolicyDenied`]. Reads settings files only.
+    pub fn widening_settings(&self, working_dir: &Path) -> Vec<WideningSetting> {
+        let config = self.config_dir();
+        let managed = self.managed_settings_dir();
+        settings::widening_settings(&settings::settings_files(
+            config.as_deref(),
+            managed.as_deref(),
+            &[working_dir],
+        ))
+    }
+
     /// What `colonyctl doctor` reports beyond [`Runtime::detect`] ([`Self::diagnose_in`]
     /// without workspaces: the managed and user settings only).
     pub fn diagnose(&self) -> Diagnosis {
@@ -237,8 +254,9 @@ impl ClaudeCodeRuntime {
         let workspaces: Vec<&Path> = workspaces.iter().map(PathBuf::as_path).collect();
         let config = self.config_dir();
         let managed = self.managed_settings_dir();
+        let files = settings::settings_files(config.as_deref(), managed.as_deref(), &workspaces);
         let mut settings_warnings = Vec::new();
-        for file in settings::settings_files(config.as_deref(), managed.as_deref(), &workspaces) {
+        for file in &files {
             if let settings::Read::Settings(value) = settings::read(&file.path)
                 && let Some(found) = settings_findings(&value, file.layer)
             {
@@ -256,6 +274,7 @@ impl ClaudeCodeRuntime {
             },
             api_key_variables: discover::api_key_variables(),
             settings_warnings,
+            widening_settings: settings::widening_settings(&files),
         }
     }
 }
@@ -280,6 +299,9 @@ pub struct Diagnosis {
     /// their settings do not replace, or sandbox network domains, which are merged into
     /// theirs.
     pub settings_warnings: Vec<String>,
+    /// Settings that would let a `workspace-write` job edit outside its workspace
+    /// ([`ClaudeCodeRuntime::widening_settings`]): such jobs are refused while they are set.
+    pub widening_settings: Vec<WideningSetting>,
 }
 
 /// Whether Claude Code's sandbox is available where the node runs (sandboxing page: macOS,
@@ -413,6 +435,9 @@ impl Runtime for ClaudeCodeRuntime {
 
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
         let found = self.installation().await?;
+        if job.definition().permissions == Permissions::WorkspaceWrite {
+            refuse_widening(&self.widening_settings(&job.working_dir))?;
+        }
         for skill in &job.definition().skills {
             let present = dir
                 .skill_dir(&skill.name)
@@ -505,6 +530,37 @@ impl Runtime for ClaudeCodeRuntime {
             })
             .unwrap_or_default()
     }
+}
+
+/// The most widening settings a refusal names.
+const MAX_NAMED_SETTINGS: usize = 5;
+
+/// Refuses a `workspace-write` job when settings would widen it
+/// ([`RuntimeError::PolicyDenied`]), naming the files and keys and how to fix them.
+/// `read-only` jobs need no such check (no edit tools, `dontAsk`), nor do `full-access`
+/// ones (nothing to widen).
+fn refuse_widening(found: &[WideningSetting]) -> Result<(), RuntimeError> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut named: Vec<String> = found
+        .iter()
+        .take(MAX_NAMED_SETTINGS)
+        .map(ToString::to_string)
+        .collect();
+    if found.len() > MAX_NAMED_SETTINGS {
+        named.push(format!("and {} more", found.len() - MAX_NAMED_SETTINGS));
+    }
+    Err(RuntimeError::PolicyDenied {
+        detail: format!(
+            "Claude Code's settings would let this `workspace-write` job edit outside its \
+             workspace (in `acceptEdits` mode Claude Code approves edits in additional working \
+             directories by itself, and allow rules apply): {}. Remove these entries or narrow \
+             the rules to paths inside the workspace (rules relative to it, without `..`, are \
+             fine), or give the agent `read-only` or `full-access`",
+            named.join("; ")
+        ),
+    })
 }
 
 /// How deep files below a session's `subagents/` directory are looked for.
@@ -727,7 +783,9 @@ mod tests {
                 .with_managed_settings_dir(temp.path().join("managed")),
         );
         assert!(runtime.diagnose().settings_warnings.is_empty());
-        let warnings = runtime.diagnose_in(std::slice::from_ref(&work)).settings_warnings;
+        let warnings = runtime
+            .diagnose_in(std::slice::from_ref(&work))
+            .settings_warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("OTEL_LOG_TOOL_DETAILS"),

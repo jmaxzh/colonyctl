@@ -11,7 +11,28 @@
 //!
 //! Settings merge across layers: `env` by key, arrays (permission rules, additional
 //! directories, sandbox domains) by concatenation.
+//!
+//! # Settings that widen `workspace-write`
+//!
+//! A `workspace-write` job runs in `acceptEdits` mode, which approves file edits in the
+//! working directory and in `permissions.additionalDirectories` by itself, and allow rules
+//! from every layer apply (ADR 0023: refuse, never approximate). [`widening`] finds what
+//! would let such a job edit outside its workspace:
+//!
+//! - `permissions.additionalDirectories` with any entry;
+//! - an allow rule for a file-editing tool ([`EDIT_RULE_TOOLS`]) that names no path (the
+//!   bare name, `(*)` or `()`: every path), an absolute path (`//path`, or a Windows path
+//!   such as `C:\...` or `\\server`), the home directory (`~`), a path with a `..`
+//!   component, or, in user or managed settings, a `/path`, which starts at the
+//!   configuration directory there (and at a place the documentation does not give for
+//!   managed settings), not at the workspace. Rules relative to the working directory, and
+//!   `/path` rules of project and local settings (which start at the working directory), are
+//!   fine.
+//!
+//! A settings file that exists but cannot be read as JSON counts too: what it would allow
+//! cannot be told.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -152,6 +173,141 @@ pub(crate) fn telemetry_env_keys(settings: &Value) -> Vec<String> {
     keys
 }
 
+/// The tools whose allow rules govern file edits (permissions page): `Edit` rules apply to
+/// every built-in tool that edits files, a bare `Write`, `NotebookEdit` or legacy
+/// `MultiEdit` allows that tool everywhere.
+pub(crate) const EDIT_RULE_TOOLS: [&str; 4] = ["Edit", "Write", "NotebookEdit", "MultiEdit"];
+
+/// A setting that would let a `workspace-write` Claude Code job edit outside its workspace
+/// ([`crate::ClaudeCodeRuntime::widening_settings`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WideningSetting {
+    /// The settings file.
+    pub file: PathBuf,
+    /// The key, for example `permissions.allow`.
+    pub key: String,
+    /// What the key holds that widens the job.
+    pub problem: String,
+}
+
+impl fmt::Display for WideningSetting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: `{}` {}",
+            self.file.display(),
+            self.key,
+            self.problem
+        )
+    }
+}
+
+/// The settings among `files` that would widen a `workspace-write` job, in file order.
+pub(crate) fn widening_settings(files: &[SettingsFile]) -> Vec<WideningSetting> {
+    let mut found = Vec::new();
+    for file in files {
+        let problems = match read(&file.path) {
+            Read::Missing => continue,
+            Read::Settings(value) => widening(&value, file.layer),
+            Read::Unreadable(e) => vec![(
+                "(file)".to_owned(),
+                format!(
+                    "cannot be read ({e}), so colonyctl cannot tell whether it widens the job; \
+                     fix the file"
+                ),
+            )],
+        };
+        found.extend(problems.into_iter().map(|(key, problem)| WideningSetting {
+            file: file.path.clone(),
+            key,
+            problem,
+        }));
+    }
+    found
+}
+
+/// What a settings file of `layer` holds that would widen a `workspace-write` job: the key
+/// and the problem.
+pub(crate) fn widening(settings: &Value, layer: Layer) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let permissions = settings.get("permissions");
+    let directories = permissions.and_then(|p| p.get("additionalDirectories"));
+    let lists_directories = match directories {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(entries)) => !entries.is_empty(),
+        Some(Value::String(entry)) => !entry.is_empty(),
+        Some(_) => true,
+    };
+    if lists_directories {
+        found.push((
+            "permissions.additionalDirectories".to_owned(),
+            "adds working directories besides the workspace, where `acceptEdits` approves \
+             edits by itself"
+                .to_owned(),
+        ));
+    }
+    let rules = permissions
+        .and_then(|p| p.get("allow"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    for rule in rules {
+        if let Some(reason) = rule_widens(rule, layer) {
+            found.push((
+                "permissions.allow".to_owned(),
+                format!("has `{rule}`, which {reason}"),
+            ));
+        }
+    }
+    found
+}
+
+/// Why an allow rule would let a file-editing tool work outside the workspace, if it
+/// would ([`widening`]).
+pub(crate) fn rule_widens(rule: &str, layer: Layer) -> Option<&'static str> {
+    let rule = rule.trim();
+    let (tool, specifier) = match rule.split_once('(') {
+        Some((tool, rest)) => (tool.trim(), Some(rest.strip_suffix(')').unwrap_or(rest))),
+        None => (rule, None),
+    };
+    if !EDIT_RULE_TOOLS.contains(&tool) {
+        return None;
+    }
+    let path = match specifier.map(str::trim) {
+        None | Some("" | "*") => {
+            return Some("allows the tool on every path, outside the workspace too");
+        }
+        Some(path) => path,
+    };
+    let bytes = path.as_bytes();
+    let windows_absolute = path.starts_with("\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+    if path.starts_with("//") || windows_absolute {
+        return Some("allows edits at an absolute path");
+    }
+    if path.starts_with('~') {
+        return Some("allows edits in the home directory");
+    }
+    if path.split(['/', '\\']).any(|component| component == "..") {
+        return Some("can leave the workspace with `..`");
+    }
+    if path.starts_with('/') {
+        return match layer {
+            Layer::User => Some(
+                "allows edits under Claude Code's configuration directory, where a `/` rule \
+                 of user settings starts",
+            ),
+            Layer::Managed => Some(
+                "allows edits at a `/` path of managed settings, which the documentation does \
+                 not anchor in the workspace",
+            ),
+            Layer::Project | Layer::Local => None,
+        };
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -201,6 +357,111 @@ mod tests {
         let got: Vec<(Layer, PathBuf)> = files.into_iter().map(|f| (f.layer, f.path)).collect();
         assert_eq!(got, expected);
         assert!(settings_files(None, None, &[]).is_empty());
+    }
+
+    #[test]
+    fn rules_that_widen_workspace_write() {
+        for layer in [Layer::Managed, Layer::User, Layer::Project, Layer::Local] {
+            for rule in [
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "MultiEdit",
+                "Edit(*)",
+                "Edit()",
+                "Edit(//etc/**)",
+                "Write(//c/Users/**)",
+                "Edit(C:\\work\\**)",
+                "Edit(c:/work/**)",
+                "Edit(\\\\server\\share\\**)",
+                "Edit(~/notes/**)",
+                "Edit(~)",
+                "Edit(../other/**)",
+                "Edit(src/../../x)",
+                "Edit(/docs/../../x)",
+                " Edit ( //tmp/x ) ",
+            ] {
+                assert!(rule_widens(rule, layer).is_some(), "{rule} in {layer:?}");
+            }
+            for rule in [
+                "Edit(src/**)",
+                "Edit(./docs/*.md)",
+                "Edit(**)",
+                "Read(//etc/**)",
+                "Read",
+                "Bash(npm test)",
+                "WebFetch(domain:example.test)",
+                "mcp__mobile__*",
+            ] {
+                assert_eq!(rule_widens(rule, layer), None, "{rule} in {layer:?}");
+            }
+        }
+        // A `/path` starts at the working directory in project and local settings only.
+        assert!(rule_widens("Edit(/src/**)", Layer::User).is_some());
+        assert!(rule_widens("Edit(/src/**)", Layer::Managed).is_some());
+        assert_eq!(rule_widens("Edit(/src/**)", Layer::Project), None);
+        assert_eq!(rule_widens("Edit(/src/**)", Layer::Local), None);
+    }
+
+    #[test]
+    fn additional_directories_and_allow_rules_are_found() {
+        let settings = json!({
+            "permissions": {
+                "additionalDirectories": ["../shared"],
+                "allow": ["Edit(src/**)", "Edit(//etc/hosts)", "Bash(npm test)", 7],
+                "deny": ["Edit"]
+            }
+        });
+        let found = widening(&settings, Layer::Project);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0, "permissions.additionalDirectories");
+        assert_eq!(found[1].0, "permissions.allow");
+        assert!(found[1].1.contains("`Edit(//etc/hosts)`"), "{found:?}");
+        assert!(
+            widening(
+                &json!({"permissions": {"additionalDirectories": []}}),
+                Layer::User
+            )
+            .is_empty()
+        );
+        assert!(widening(&json!({"permissions": {"deny": ["Edit"]}}), Layer::User).is_empty());
+        assert!(widening(&json!({}), Layer::Managed).is_empty());
+    }
+
+    #[test]
+    fn widening_settings_name_the_file_and_the_key() {
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let user = temp.path().join("settings.json");
+        let broken = temp.path().join("broken.json");
+        std::fs::write(&user, r#"{"permissions":{"allow":["Write"]}}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&broken, "{").unwrap_or_else(|e| panic!("{e}"));
+        let files = [
+            SettingsFile {
+                layer: Layer::User,
+                path: user.clone(),
+            },
+            SettingsFile {
+                layer: Layer::Project,
+                path: broken.clone(),
+            },
+            SettingsFile {
+                layer: Layer::Local,
+                path: temp.path().join("missing.json"),
+            },
+        ];
+        let found = widening_settings(&files);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].file, user);
+        assert_eq!(found[0].key, "permissions.allow");
+        let text = found[0].to_string();
+        assert!(
+            text.starts_with(&user.display().to_string())
+                && text.contains("`permissions.allow` has `Write`"),
+            "{text}"
+        );
+        assert_eq!(found[1].file, broken);
+        assert!(found[1].problem.contains("cannot be read"), "{found:?}");
     }
 
     #[test]

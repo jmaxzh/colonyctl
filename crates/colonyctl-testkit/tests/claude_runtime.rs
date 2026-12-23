@@ -1079,6 +1079,105 @@ async fn prepare_refuses_what_cannot_run_and_plans_skills() -> TestResult {
     Ok(())
 }
 
+/// Why `prepare` refuses the attempt, if it does.
+async fn refusal(attempt: &Attempt) -> Option<RuntimeError> {
+    attempt
+        .runtime
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await
+        .err()
+}
+
+/// Settings Claude Code would load that let a `workspace-write` job edit outside its
+/// workspace refuse the attempt with `policy_denied`, naming the file and the key; rules
+/// inside the workspace are fine, and `read-only` and `full-access` jobs are not checked.
+#[tokio::test]
+async fn prepare_refuses_settings_that_widen_workspace_write() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let user = attempt.config_dir().join("settings.json");
+    let managed = attempt
+        .config_dir()
+        .join(colonyctl_testkit::FAKE_CLAUDE_MANAGED_DIR_NAME);
+    let project = attempt.spec.working_dir.join(".claude");
+    std::fs::create_dir_all(&managed)?;
+    std::fs::create_dir_all(&project)?;
+
+    // Inside the workspace: fine.
+    std::fs::write(
+        &user,
+        r#"{"permissions":{"allow":["Edit(src/**)","Read(//etc/**)","Bash(npm test)"]}}"#,
+    )?;
+    std::fs::write(
+        project.join("settings.json"),
+        r#"{"permissions":{"allow":["Edit(/docs/**)"],"additionalDirectories":[]}}"#,
+    )?;
+    assert!(refusal(&attempt).await.is_none());
+
+    for (file, text, key, shown) in [
+        (
+            user.clone(),
+            r#"{"permissions":{"allow":["Edit(~/notes/**)"]}}"#,
+            "permissions.allow",
+            "Edit(~/notes/**)",
+        ),
+        (
+            user.clone(),
+            r#"{"permissions":{"allow":["Edit(/notes/**)"]}}"#,
+            "permissions.allow",
+            "Edit(/notes/**)",
+        ),
+        (
+            project.join("settings.json"),
+            r#"{"permissions":{"additionalDirectories":["../shared"]}}"#,
+            "permissions.additionalDirectories",
+            "working directories",
+        ),
+        (
+            project.join("settings.local.json"),
+            r#"{"permissions":{"allow":["Write(../other/**)"]}}"#,
+            "permissions.allow",
+            "Write(../other/**)",
+        ),
+        (
+            managed.join("managed-settings.json"),
+            r#"{"permissions":{"allow":["Edit"]}}"#,
+            "permissions.allow",
+            "every path",
+        ),
+    ] {
+        std::fs::write(&file, text)?;
+        let error = refusal(&attempt)
+            .await
+            .ok_or_else(|| format!("not refused: {text}"))?;
+        assert_eq!(
+            error.reject_reason(),
+            Some(colonyctl_protocol::node::RejectReason::PolicyDenied)
+        );
+        let detail = error.to_string();
+        for needle in [&file.display().to_string(), key, shown, "Remove"] {
+            assert!(detail.contains(needle), "{needle} not in {detail}");
+        }
+        std::fs::remove_file(&file)?;
+    }
+    // Nothing was started for the refused attempts.
+    assert!(attempt.log().is_err());
+
+    // `read-only` and `full-access` jobs are not checked.
+    std::fs::write(&user, r#"{"permissions":{"allow":["Edit(//etc/**)"]}}"#)?;
+    assert!(refusal(&attempt).await.is_some());
+    for permissions in [Permissions::ReadOnly, Permissions::FullAccess] {
+        let mut other = definition();
+        other.permissions = permissions;
+        let attempt = Attempt::new("success", other)?;
+        std::fs::write(
+            attempt.config_dir().join("settings.json"),
+            r#"{"permissions":{"allow":["Edit(//etc/**)"],"additionalDirectories":["/srv"]}}"#,
+        )?;
+        assert!(refusal(&attempt).await.is_none(), "{permissions:?}");
+    }
+    Ok(())
+}
+
 /// fake-claude refuses what the CLI refuses, so that the runtime's command line is checked:
 /// an unknown flag, a prompt on the command line (here swallowed by a variadic flag, as
 /// spike S5 saw), a session id that is not a UUID.
