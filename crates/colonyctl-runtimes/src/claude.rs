@@ -437,10 +437,8 @@ impl Runtime for ClaudeCodeRuntime {
                 )));
             }
         }
-        let inherited_otel: Vec<String> = std::env::vars_os()
-            .filter_map(|(name, _)| name.into_string().ok())
-            .filter(|name| name.starts_with("OTEL_"))
-            .collect();
+        let inherited_otel =
+            crate::plan::inherited_otel_vars(std::env::vars_os().map(|(name, _)| name));
         // The node detected the runtime just before, so the login is usually cached.
         let keys = !discover::api_key_variables().is_empty();
         let billing = match self.auth_status(&found.path).await {

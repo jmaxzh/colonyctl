@@ -419,7 +419,7 @@ pub(crate) fn build_plan(
     }
     let mut env_remove: Vec<String> = inherited_otel
         .iter()
-        .filter(|name| name.starts_with("OTEL_"))
+        .filter(|name| crate::plan::is_otel_var(name))
         .cloned()
         .chain(REMOVED_ENV.iter().map(|name| (*name).to_owned()))
         .collect();
@@ -989,9 +989,10 @@ mod tests {
                 ("colonyctl.note".into(), "a,b=c d".into()),
             ],
         });
+        // Windows compares variable names without regard to case.
         let inherited = vec![
             "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT".to_owned(),
-            "OTEL_SERVICE_NAME".to_owned(),
+            "otel_service_name".to_owned(),
         ];
         let plan = build_plan(
             &spec,
@@ -1040,7 +1041,7 @@ mod tests {
                 "CLAUDECODE",
                 "CLAUDE_CODE_SESSION_ID",
                 "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-                "OTEL_SERVICE_NAME"
+                "otel_service_name"
             ]
         );
     }

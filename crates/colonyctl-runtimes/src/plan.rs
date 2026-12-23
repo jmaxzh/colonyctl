@@ -286,6 +286,29 @@ impl LaunchPlan {
     }
 }
 
+/// The prefix of OpenTelemetry's environment variables, removed from an agent's
+/// environment so that the job's telemetry goes only to its endpoint.
+pub(crate) const OTEL_ENV_PREFIX: &str = "OTEL_";
+
+/// Whether `name` is an OpenTelemetry variable (`OTEL_*`), compared without regard to case
+/// as Windows compares environment variable names (on Unix a lower-case name is not read by
+/// the exporters, and removing it is harmless).
+pub(crate) fn is_otel_var(name: &str) -> bool {
+    name.get(..OTEL_ENV_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OTEL_ENV_PREFIX))
+}
+
+/// The names of the `OTEL_*` variables in `vars` (the node's environment), compared
+/// without regard to case ([`is_otel_var`]).
+pub(crate) fn inherited_otel_vars<K: AsRef<std::ffi::OsStr>>(
+    vars: impl IntoIterator<Item = K>,
+) -> Vec<String> {
+    vars.into_iter()
+        .filter_map(|name| name.as_ref().to_str().map(str::to_owned))
+        .filter(|name| is_otel_var(name))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

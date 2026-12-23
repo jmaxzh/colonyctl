@@ -39,13 +39,11 @@ use serde_json::{Value, json};
 
 use crate::RuntimeError;
 use crate::job::{JOB_ENV_VAR, JobDir, JobSpec, TelemetryEndpoint};
+pub(crate) use crate::plan::inherited_otel_vars;
 use crate::plan::{EnvValue, LaunchPlan};
 
 /// The environment variable that carries OpenTelemetry resource attributes.
 pub(crate) const OTEL_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
-
-/// The prefix of OpenTelemetry's environment variables, removed from Codex's environment.
-pub(crate) const OTEL_ENV_PREFIX: &str = "OTEL_";
 
 /// The Codex subcommand colonyctl runs.
 pub(crate) const APP_SERVER: &str = "app-server";
@@ -595,20 +593,6 @@ pub(crate) fn resource_attributes(attributes: &[(String, String)]) -> String {
         .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// The names of the `OTEL_*` variables in `vars` (the node's environment), compared
-/// without regard to case as Windows does.
-pub(crate) fn inherited_otel_vars<K: AsRef<std::ffi::OsStr>>(
-    vars: impl IntoIterator<Item = K>,
-) -> Vec<String> {
-    vars.into_iter()
-        .filter_map(|name| name.as_ref().to_str().map(str::to_owned))
-        .filter(|name| {
-            name.get(..OTEL_ENV_PREFIX.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OTEL_ENV_PREFIX))
-        })
-        .collect()
 }
 
 fn push(args: &mut Vec<String>, key: &str, value: String) {
