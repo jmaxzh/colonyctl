@@ -1175,8 +1175,9 @@ async fn lost_state_pauses_new_work_on_every_node_until_reconciled() -> TestResu
 }
 
 /// A node that showed the loss and then stays offline beyond `lost_after_s` no longer
-/// holds up new work: its running attempts end as `lost` (never assigned again), and the
-/// pause ends.
+/// holds up new work: its running attempts end as `lost` (never assigned again), also the
+/// one the hub did not know because it is queued in the restored records, and the pause
+/// ends.
 #[tokio::test]
 async fn the_pause_ends_when_the_node_that_showed_the_loss_is_lost() -> TestResult {
     let config = two_nodes_config("\n[hub]\nlost_after_s = 1\n");
@@ -1188,11 +1189,23 @@ async fn the_pause_ends_when_the_node_that_showed_the_loss_is_lost() -> TestResu
     let acked = a.events(vec![accepted(&first), started(&first)]).await?;
     let mut spec = a.spec.clone();
     a.close().await?;
+    // A job queued in the hub's records that node-a runs under an epoch the hub never
+    // handed out (the hub lost it).
+    let held = hub.api.dispatch_ok("tester", "held").await?;
+    let unknown = RunningAttempt {
+        job: JobId::new(held),
+        attempt: AttemptNo::new(1),
+        lease_epoch: LeaseEpoch::new(50),
+        phase: AttemptPhase::Running,
+        process: None,
+        session_id: None,
+        stop_requested: false,
+    };
     // It comes back showing that the hub lost state, with a backlog it never sends.
     spec.highest_seq = Some(acked + 2);
     spec.acked_seq = Some(acked);
     spec.highest_lease_epoch = Some(100);
-    spec.running = vec![running(&first, AttemptPhase::Running)];
+    spec.running = vec![running(&first, AttemptPhase::Running), unknown];
     let a = connect(&hub, spec).await?;
     assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
     let mut b = hub.node("node-b", node_info(&[])).await?;
@@ -1207,6 +1220,11 @@ async fn the_pause_ends_when_the_node_that_showed_the_loss_is_lost() -> TestResu
     assert_eq!(start.job.get(), job);
     let view = hub.api.job(known).await?;
     assert_eq!(view["outcome"], "lost", "{view}");
+    // The job node-a reported but the hub did not know ends as lost too, rather than
+    // going to node-b while node-a may still run it.
+    let view = hub.api.job(held).await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    b.no_command(Duration::from_millis(500)).await?;
     assert!(hub_paused(&hub).await?.is_null());
     hub.shutdown().await
 }

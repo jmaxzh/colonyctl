@@ -28,9 +28,12 @@ attempt's lease epoch is not above the `highestLeaseEpoch` of that connection's 
   assigns no new work to any node; nodes show `pausedReason: reconciling` and the board says which nodes the hub waits
   for.
 - A node leaves the set when the hub has reconciled with it (after its backlog was applied), or when it stayed offline
-  beyond `[hub] lost_after_s` and its live attempts were ended as `lost`. Jobs ended as `lost` are not assigned again
-  (ADR 0015), so lifting the pause then cannot run them twice; without this, one node that never returns would stop
-  all work, the reason ADR 0022 gave for rejecting a wait for every node.
+  beyond `[hub] lost_after_s` and its live attempts were ended as `lost`. The set keeps the attempts the node reported
+  in that `authenticate` and its `highestLeaseEpoch`; before ending the node's attempts the hub records those it does
+  not know, under the adoption rules above, so that their jobs, still queued in the restored records, end as `lost` as
+  well. Jobs ended as `lost` are not assigned again (ADR 0015), so lifting the pause then cannot run them twice;
+  without this, one node that never returns would stop all work, the reason ADR 0022 gave for rejecting a wait for
+  every node.
 - The window ADR 0022 describes stays: after a restore, a node that did not run the lost attempts can connect before
   the node that did, before anything has shown the loss.
 

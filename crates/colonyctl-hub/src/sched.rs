@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::LOCAL_NODE_NAME;
 use crate::core::{Core, Effects, Fail};
+use crate::node::reconcile;
 use crate::store::{self, JobCore};
 use crate::util::{enum_str, i64_of, now_ms, parse_enum, u64_of};
 
@@ -798,6 +799,27 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
             offline.iter().any(|n| n == node)
                 || (!known_live.contains(node) && now - core.started_ms >= lost_after_ms)
         };
+        // A node that showed the hub lost state and then stayed offline beyond
+        // `lost_after_s`, before the hub reconciled with it, may still run the attempts it
+        // reported in that `authenticate`: their jobs are queued in the hub's records. They
+        // are recorded now, under the adoption rules (ADRs 0022, 0024), so that they end as
+        // `lost` below with the node's other attempts and are never assigned again.
+        for pending in store::reconcile_pending(tx)? {
+            if !gone(&pending.node) {
+                continue;
+            }
+            let facts = reconcile::ConnFacts {
+                lost_state_sign: true,
+                highest_lease_epoch: pending.highest_lease_epoch,
+                reconciled_at_ms: 0,
+            };
+            for reported in &pending.running {
+                let epoch = reported.lease_epoch.get();
+                if store::attempt_by_epoch(tx, &pending.node, epoch)?.is_none() {
+                    reconcile::adopt(core, tx, fx, &pending.node, reported, &facts, now)?;
+                }
+            }
+        }
         let mut stmt = tx.prepare("SELECT DISTINCT node FROM attempts WHERE phase IN ('assigned', 'launching', 'running', 'stopping')")?;
         let busy: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
@@ -818,10 +840,9 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
             }
         }
         // A node that showed the hub lost state and then stayed offline beyond
-        // `lost_after_s` no longer holds up new work: its attempts the hub knows ended as
-        // `lost` above and are never assigned again. Jobs it ran without the hub knowing
-        // can now go to another node (a window protocol §7.1 documents); without this,
-        // one node that never returns would stop all work.
+        // `lost_after_s` no longer holds up new work: its attempts, those the hub knew and
+        // those it reported, ended as `lost` above and are never assigned again; without
+        // this, one node that never returns would stop all work.
         for pending in store::reconcile_pending(tx)? {
             if gone(&pending.node) && store::remove_reconcile_pending(tx, &pending.node)? {
                 tracing::warn!(

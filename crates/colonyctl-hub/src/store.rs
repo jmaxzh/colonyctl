@@ -7,7 +7,9 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::blob::BlobRef;
-use colonyctl_protocol::node::{Collect, CollectItem, HubFrame, StartJob, StopJob, StopReason};
+use colonyctl_protocol::node::{
+    Collect, CollectItem, HubFrame, RunningAttempt, StartJob, StopJob, StopReason,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
@@ -587,6 +589,15 @@ pub(crate) struct PendingNode {
     pub node: String,
     /// When it showed the loss (hub clock).
     pub since_ms: i64,
+    /// The attempts it reported in that `authenticate` (`running`). Should it stay offline
+    /// beyond `lost_after_s` before the hub reconciled with it, they are recorded and end
+    /// as `lost` with its other attempts, so that their jobs, still queued in the hub's
+    /// records, do not go to another node while it may still run them.
+    #[serde(default)]
+    pub running: Vec<RunningAttempt>,
+    /// The `highestLeaseEpoch` of that `authenticate`.
+    #[serde(default)]
+    pub highest_lease_epoch: u64,
 }
 
 /// The nodes the hub waits to reconcile with, in the order they showed the loss. A value
@@ -626,19 +637,35 @@ fn store_reconcile_pending(conn: &Connection, pending: &[PendingNode]) -> Result
     Ok(())
 }
 
-/// Adds `node` to the nodes the hub waits to reconcile with; a node already there keeps
-/// its time. Returns whether it was added.
-pub(crate) fn add_reconcile_pending(conn: &Connection, node: &str, now: i64) -> Result<bool, Fail> {
+/// Adds `node` to the nodes the hub waits to reconcile with, with the attempts and the
+/// highest lease epoch its `authenticate` reported; a node already there keeps its time
+/// and takes the latest report. Returns whether it was added.
+pub(crate) fn add_reconcile_pending(
+    conn: &Connection,
+    node: &str,
+    now: i64,
+    running: &[RunningAttempt],
+    highest_lease_epoch: u64,
+) -> Result<bool, Fail> {
     let mut pending = reconcile_pending(conn)?;
-    if pending.iter().any(|p| p.node == node) {
-        return Ok(false);
-    }
-    pending.push(PendingNode {
-        node: node.to_owned(),
-        since_ms: now,
-    });
+    let added = match pending.iter_mut().find(|p| p.node == node) {
+        Some(known) => {
+            known.running = running.to_vec();
+            known.highest_lease_epoch = known.highest_lease_epoch.max(highest_lease_epoch);
+            false
+        }
+        None => {
+            pending.push(PendingNode {
+                node: node.to_owned(),
+                since_ms: now,
+                running: running.to_vec(),
+                highest_lease_epoch,
+            });
+            true
+        }
+    };
     store_reconcile_pending(conn, &pending)?;
-    Ok(true)
+    Ok(added)
 }
 
 /// Removes `node` from the nodes the hub waits to reconcile with. Returns whether it was

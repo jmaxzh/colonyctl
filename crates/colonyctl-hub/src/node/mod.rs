@@ -3,7 +3,7 @@
 //! heartbeats and reconciliation, next to the blob endpoint ([`crate::blobs`]).
 
 mod ingest;
-mod reconcile;
+pub(crate) mod reconcile;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -545,8 +545,10 @@ fn authenticated(
                 [now.to_string()],
             )?;
             // No new work for any node until the hub has reconciled with this one: it may
-            // still run jobs that are queued in the hub's records (protocol §7.1).
-            fx.hub_paused |= store::add_reconcile_pending(tx, node, now)?;
+            // still run jobs that are queued in the hub's records (protocol §7.1). What it
+            // reports running is kept, in case it goes away before the reconciliation.
+            fx.hub_paused |=
+                store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
             tracing::warn!(
                 node,
                 "a node reported more than the hub knows: the hub lost state and assigns no \

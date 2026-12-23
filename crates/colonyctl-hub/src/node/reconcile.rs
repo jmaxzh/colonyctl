@@ -186,13 +186,13 @@ fn adopt_phase(
 /// What reconciliation needs to know about the connection the reported attempts came
 /// from, and about the node, to decide whether it may adopt an attempt it does not know.
 #[derive(Debug, Clone, Copy)]
-struct ConnFacts {
+pub(crate) struct ConnFacts {
     /// This connection's `authenticate` showed lost state or a changed node instance.
-    lost_state_sign: bool,
+    pub(crate) lost_state_sign: bool,
     /// The `highestLeaseEpoch` of this connection's `authenticate`.
-    highest_lease_epoch: u64,
+    pub(crate) highest_lease_epoch: u64,
     /// When the hub last reconciled with the node before this pass (hub clock).
-    reconciled_at_ms: i64,
+    pub(crate) reconciled_at_ms: i64,
 }
 
 /// Adopts an attempt the hub does not know (after a restore in which its job was still
@@ -210,7 +210,7 @@ struct ConnFacts {
 /// Otherwise a node, or an agent that reads its node's token, could take over any queued
 /// job by reporting it, also one whose requirements the node does not meet. The caller
 /// revokes an attempt that is not adopted.
-fn adopt(
+pub(crate) fn adopt(
     core: &Core,
     tx: &Connection,
     fx: &mut Effects,
