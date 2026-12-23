@@ -31,7 +31,8 @@
 //!   `stderr` (read from its stderr).
 //! - `text` holds the line exactly when it is valid UTF-8; otherwise `base64` holds the
 //!   bytes. Decoding gives the line byte for byte, except that known secret values are
-//!   masked with the same number of `*` bytes ([`Redactor`]).
+//!   masked with the same number of `*` bytes ([`Redactor`]), and so is the e-mail address
+//!   in Codex's answer to `account/read`.
 //! - A record's [`RawSpan`] is its byte offset and length in the file, without the
 //!   newline. Readers skip lines they cannot parse (for example a line cut short by a
 //!   crash).

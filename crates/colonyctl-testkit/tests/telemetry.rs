@@ -182,6 +182,26 @@ async fn codex_telemetry_reaches_the_hub_without_personal_data() -> TestResult {
     assert_eq!(header["signal"], "logs");
     assert_eq!(header["contentType"], "application/x-protobuf");
 
+    // Nothing else the job uploaded names the e-mail address: Codex's raw output has its
+    // answer to `account/read`, where it is masked.
+    let uploaded: Vec<(String, String)> = {
+        let db = cluster.hub_db()?;
+        let mut rows = db.prepare(
+            "SELECT a.kind, a.sha256 FROM artifacts a JOIN blobs b ON b.sha256 = a.sha256
+              WHERE a.job = ?1",
+        )?;
+        rows.query_map([job as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut account_answers = 0;
+    for (kind, sha256) in &uploaded {
+        let bytes = std::fs::read(cluster.data_dir().join("blobs").join(sha256))?;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(FAKE_CODEX_EMAIL), "{kind} names the address");
+        account_answers += text.matches("requiresOpenaiAuth").count();
+    }
+    assert_eq!(account_answers, 1, "{uploaded:?}");
+
     // The account is known to the hub only as its HMAC.
     let key: AccountHmacKey =
         std::fs::read_to_string(cluster.data_dir().join("secrets").join("account-hmac-key"))?

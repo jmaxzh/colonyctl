@@ -62,7 +62,7 @@
 The raw archive (`protocol.ndjson`, format `colonyctl-raw/1`) is not in the database: it is uploaded as a
 `raw_output` artifact. Its first line is a header; every further line is
 `{"at": <node time>, "dir": "recv" | "sent" | "stderr", "text": <line>}` (or `"base64"` for lines that are not UTF-8),
-holding every line read from or written to the agent byte for byte except masked secrets.
+holding every line read from or written to the agent byte for byte except masked secrets and the account's e-mail address.
 
 The telemetry archive (`otlp.bin`, uploaded as an `otel` artifact) is not in the database either. It holds the OTLP
 requests the attempt's telemetry endpoint accepted, in the order they arrived, each as a 4-byte big-endian header
