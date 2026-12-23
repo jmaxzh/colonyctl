@@ -490,7 +490,12 @@ that matter for jobs: managed settings that set telemetry variables, user, proje
 node's workspace roots) that set telemetry variables a job's settings do not replace, and sandbox network domains),
 free disk space and data-directory location.
 Claude Code's sandbox runs on macOS, Linux and WSL2, not on native Windows, where `workspace-write` Claude Code jobs
-edit files but get no shell tool. A node outside the
+edit files but get no shell tool. On Windows the node prefers the native `claude.exe` to npm's `claude.cmd`: a batch
+file runs through `cmd.exe`, which parses its command line again, and whether the verdict's JSON Schema
+(`--json-schema`) reaches Claude Code intact cannot be checked without the real CLI. When the `claude` the node runs
+is a batch file, its detection and `doctor` warn and suggest the native installer; a start the standard library
+refuses because an argument cannot be passed to a batch file safely (for example a line break) ends the attempt as
+`infra_error` with that explanation. A node outside the
 interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's
 sandbox (`read-only`, `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail
 that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox

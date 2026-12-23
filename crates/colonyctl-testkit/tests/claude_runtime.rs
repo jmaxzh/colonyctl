@@ -125,7 +125,16 @@ impl Attempt {
         &self,
     ) -> Result<(Box<dyn AgentSession>, Receiver<SessionEvent>, LaunchPlan), RuntimeError> {
         let plan = self.runtime.prepare(&self.spec, &self.job_dir).await?;
-        self.job_dir.write_plan(&plan)?;
+        let (session, receiver) = self.start_plan(&plan).await?;
+        Ok((session, receiver, plan))
+    }
+
+    /// Starts the attempt from `plan` as the node does: writes it, resolves its secrets.
+    async fn start_plan(
+        &self,
+        plan: &LaunchPlan,
+    ) -> Result<(Box<dyn AgentSession>, Receiver<SessionEvent>), RuntimeError> {
+        self.job_dir.write_plan(plan)?;
         let redactor = Redactor::default();
         let secrets = |name: &str| (name == "MOBILE_TOKEN").then(|| SECRET.to_owned());
         let resolved = plan.resolve_secrets(&secrets, &redactor)?;
@@ -147,7 +156,7 @@ impl Attempt {
             redactor,
         };
         let session = self.runtime.start(resolved, io).await?;
-        Ok((session, receiver, plan))
+        Ok((session, receiver))
     }
 
     /// Everything fake-claude logged, one JSON value per line.
@@ -1175,6 +1184,43 @@ async fn prepare_refuses_settings_that_widen_workspace_write() -> TestResult {
         )?;
         assert!(refusal(&attempt).await.is_none(), "{permissions:?}");
     }
+    Ok(())
+}
+
+/// A Claude Code that is a batch file (npm's `claude.cmd`) runs through cmd.exe; when the
+/// standard library refuses to pass an argument to it, the start fails with an
+/// explanation (the attempt ends as `infra_error`). Nothing runs: the refusal comes before
+/// any process starts.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_refused_batch_file_spawn_is_explained() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let mut plan = attempt
+        .runtime
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await?;
+    let batch = attempt.dir.path().join("claude.cmd");
+    std::fs::write(&batch, "@exit /b 0\r\n")?;
+    plan.program = batch;
+    plan.args.push("a line\nbreak".to_owned());
+    let error = attempt
+        .start_plan(&plan)
+        .await
+        .err()
+        .ok_or("the batch file was started")?;
+    assert!(
+        matches!(error, RuntimeError::Unavailable { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.outcome(),
+        colonyctl_protocol::domain::Outcome::InfraError
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("batch file") && message.contains("claude.exe"),
+        "{message}"
+    );
     Ok(())
 }
 

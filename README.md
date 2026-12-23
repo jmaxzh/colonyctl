@@ -55,7 +55,9 @@ not use the Agent SDK ([ADR 0007](docs/adr/0007-launch-users-claude-cli.md)). Ea
 narrowed to its definition. Claude Code's sandbox does not run on native Windows, so there `workspace-write` jobs can
 edit files but get no shell tool. If your Claude Code settings would let a `workspace-write` job edit outside its
 workspace (`permissions.additionalDirectories`, or allow rules for `Edit` or `Write` with an absolute path, `~` or
-`..`), the node refuses such jobs and says which file and key to change; `colonyctl doctor` lists them.
+`..`), the node refuses such jobs and says which file and key to change; `colonyctl doctor` lists them. On Windows,
+install the native build (`claude.exe`): npm's `claude.cmd` runs through `cmd.exe`, and `colonyctl doctor` warns
+about it.
 
 colonyctl's tests never run the real `claude` CLI
 ([ADR 0018](docs/adr/0018-claude-code-without-real-cli.md)). The runtime follows Claude Code's documentation and the

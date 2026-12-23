@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use colonyctl_platform::ProcessTree;
+use colonyctl_platform::{PlatformError, ProcessTree};
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::SessionId;
@@ -204,7 +204,8 @@ pub(crate) async fn start(
     latest: Latest,
 ) -> Result<ClaudeSession, RuntimeError> {
     let settings = SessionPlan::from_plan(&plan)?;
-    let mut tree = ProcessTree::spawn(plan.command()?)?;
+    let mut tree =
+        ProcessTree::spawn(plan.command()?).map_err(|e| explain_spawn(&plan.program, e))?;
     if let Some(crate::plan::EnvValue::Literal(marker)) =
         plan.env.get(colonyctl_platform::ATTEMPT_MARKER_ENV_VAR)
     {
@@ -858,6 +859,29 @@ async fn interrupt_failed(io: &SessionIo, message: &str) {
         .events
         .notice(NoticeLevel::Warning, "interrupt_failed", message)
         .await;
+}
+
+/// The error of a spawn that failed: when the standard library refused to pass the
+/// arguments to a batch file (an npm installation's `claude.cmd`), because `cmd.exe` could
+/// not take them safely, an explanation and what to install instead; the attempt ends as
+/// `infra_error`.
+fn explain_spawn(program: &std::path::Path, error: PlatformError) -> RuntimeError {
+    if let PlatformError::Spawn { source, .. } = &error
+        && source.kind() == std::io::ErrorKind::InvalidInput
+        && super::discover::is_batch_file(program)
+    {
+        return RuntimeError::Unavailable {
+            runtime: RuntimeId::ClaudeCode,
+            detail: format!(
+                "Windows refused to start the batch file {} with this job's arguments ({source}): \
+                 an npm installation's `claude.cmd` runs through cmd.exe, which cannot take \
+                 every argument safely; install Claude Code's native build (`claude.exe`) or \
+                 set `[runtimes.claude-code] executable` to one",
+                program.display()
+            ),
+        };
+    }
+    RuntimeError::Platform(error)
 }
 
 /// Sleeps until `deadline`, or forever without one.

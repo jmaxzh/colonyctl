@@ -59,7 +59,10 @@ pub(crate) async fn discover(configured: Option<&Path>) -> Discovery {
     if let Some(path) = configured {
         return match version_of(path).await {
             Ok(version) => Discovery {
-                warnings: version_warning(&version).into_iter().collect(),
+                warnings: version_warning(&version)
+                    .into_iter()
+                    .chain(batch_file_warning(path))
+                    .collect(),
                 chosen: Some(Installation {
                     path: path.to_path_buf(),
                     version,
@@ -99,7 +102,10 @@ pub(crate) fn choose(found: Vec<Installation>) -> Discovery {
     let Some(chosen) = chosen.cloned() else {
         return Discovery::default();
     };
-    let mut warnings: Vec<String> = version_warning(&chosen.version).into_iter().collect();
+    let mut warnings: Vec<String> = version_warning(&chosen.version)
+        .into_iter()
+        .chain(batch_file_warning(&chosen.path))
+        .collect();
     if found.len() > 1 {
         let list: Vec<String> = found
             .iter()
@@ -135,6 +141,32 @@ pub(crate) fn version_warning(version: &str) -> Option<String> {
             "Claude Code reported a version colonyctl cannot read: `{version}`"
         )),
     }
+}
+
+/// Whether `path` is a batch file (`.cmd` or `.bat`), such as the `claude.cmd` an npm
+/// installation puts on Windows' `PATH`: Windows runs it through `cmd.exe`.
+pub(crate) fn is_batch_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+/// A warning when the Claude Code to run is a batch file ([`is_batch_file`]): `cmd.exe`
+/// parses its command line again, and whether the verdict's JSON Schema
+/// (`--json-schema`, full of quotes) reaches Claude Code intact cannot be checked without
+/// the real CLI. The standard library refuses arguments it cannot pass to a batch file
+/// safely; the session explains such a refusal.
+pub(crate) fn batch_file_warning(path: &Path) -> Option<String> {
+    is_batch_file(path).then(|| {
+        format!(
+            "Claude Code at {} is a batch file (an npm installation's `claude.cmd`): Windows runs \
+             it through cmd.exe, and whether the verdict's JSON Schema (`--json-schema`) reaches \
+             Claude Code intact cannot be checked without the real CLI; install the native \
+             build (Claude Code's native installer puts `claude.exe` in `~/.local/bin`, which \
+             colonyctl prefers) or set `[runtimes.claude-code] executable` to a `claude.exe`",
+            path.display()
+        )
+    })
 }
 
 /// `major.minor.patch` of a version such as `2.1.357` or `2.1.357-beta.1`.
@@ -362,6 +394,33 @@ pub(crate) fn is_desktop_app_copy(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_files_are_warned_about() {
+        for path in [r"C:\npm\claude.cmd", "/npm/claude.CMD", "claude.bat"] {
+            assert!(is_batch_file(Path::new(path)), "{path}");
+            let warning = batch_file_warning(Path::new(path)).unwrap_or_default();
+            assert!(
+                warning.contains("cmd.exe") && warning.contains("claude.exe"),
+                "{warning}"
+            );
+        }
+        for path in [
+            r"C:\Users\me\.local\bin\claude.exe",
+            "/usr/local/bin/claude",
+            "claude",
+        ] {
+            assert!(!is_batch_file(Path::new(path)), "{path}");
+            assert_eq!(batch_file_warning(Path::new(path)), None);
+        }
+        // The chosen installation's warnings say so.
+        let found = choose(vec![Installation {
+            path: PathBuf::from(r"C:\npm\claude.cmd"),
+            version: super::super::FOLLOWED_CLI_VERSION.to_owned(),
+        }]);
+        assert_eq!(found.warnings.len(), 1, "{:?}", found.warnings);
+        assert!(found.warnings[0].contains("batch file"));
+    }
 
     fn at(path: &str, version: &str) -> Installation {
         Installation {
