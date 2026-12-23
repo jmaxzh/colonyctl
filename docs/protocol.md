@@ -290,8 +290,8 @@ After authentication, in this order:
 | `rejected stale_generation` (after authentication) | Another process already spoke for this stream with a higher generation. Since the data directory is locked, that was an earlier run of this node program; the node starts a new stream as above and reconnects. |
 | `welcome.lastAckedSeq` (at least `ackedSeq`) is below the node's highest seq | the node treats it as an `ack` (deletes the rows up to it), resends every event after it, then continues |
 | `welcome.lastAckedSeq` is `null` | the hub has nothing from this stream: the node sends its whole outbox |
-| `hubInstance` differs from the one the node last saw (new hub data directory, or the hub found it lost state) | the node keeps everything and resends from `lastAckedSeq`; the hub pauses new work (`reconciling`) until its view matches the reported attempts |
-| `nodeInstance` differs from the one the hub knows | the hub pauses new work (`reconciling`); attempts it believed running on the old instance become `lost` once the new instance reports it does not run them |
+| `hubInstance` differs from the one the node last saw (new hub data directory, or the hub found it lost state) | the node keeps everything and resends from `lastAckedSeq`; the hub pauses new work on this node (`reconciling`) until its view matches the reported attempts (from M1b on, on every node when the hub has lost state, as above) |
+| `nodeInstance` differs from the one the hub knows | the hub pauses new work on this node (`reconciling`); attempts it believed running on the old instance become `lost` once the new instance reports it does not run them |
 
 ### 7.2 Running attempts
 
