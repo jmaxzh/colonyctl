@@ -212,8 +212,10 @@ What CI runs on Windows, macOS and Linux:
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --no-fail-fast
 ```
+
+`--no-fail-fast` runs every test binary even after one fails, so that one CI run shows every failure.
 
 After changing types in `colonyctl-protocol`, regenerate the JSON Schemas and the board's TypeScript types and
 commit them:
