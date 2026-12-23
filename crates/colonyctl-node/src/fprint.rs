@@ -2,9 +2,9 @@
 //!
 //! While the agent starts, the node gathers the parts that do not depend on the agent
 //! ([`gather`]): colonyctl's version, the operating system, the runtime, a digest of the
-//! agent executable's path, the workspace's git state (commit, branch, changed and
-//! untracked files, through the `git` command with a timeout; left out when the
-//! workspace is not a repository) and the runtime's inputs
+//! agent executable's path, the workspace's git state (commit and branch read from the
+//! git directory, changed and untracked files through `git status` with a timeout; left
+//! out when the workspace is not a repository) and the runtime's inputs
 //! ([`colonyctl_runtimes::Runtime::fingerprint_inputs`]), each hashed after its secrets
 //! were masked ([`colonyctl_runtimes::fingerprint`]): a file as its digest and size, a
 //! directory as the sorted relative names of its files with their digests and sizes. When
@@ -26,6 +26,8 @@ use colonyctl_runtimes::fingerprint::{
     FingerprintInput, InputFormat, content_digest, is_skipped_file,
 };
 use serde_json::{Map, Value, json};
+
+mod repo;
 
 /// How long each `git` command may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -256,18 +258,51 @@ fn walk(
 }
 
 /// The workspace's git state: `commit` (absent before the first commit), `branch`
-/// (absent when detached), `changed` and `untracked` file counts. `None` when `dir` is
-/// not in a repository, `git` is missing or does not answer in time.
+/// (absent when detached), read from the git directory without running git
+/// ([`repo`]), and the `changed` and `untracked` file counts from `git status`, left out
+/// when git is missing, fails or does not answer in time. `None` when `dir` is not in a
+/// repository.
+///
+/// `git status` runs in the workspace with the repository's configuration, which can name
+/// commands for git to run, as the node's user and outside any sandbox. It runs with
+/// `core.fsmonitor` and the untracked cache switched off and without optional locks, so
+/// that it starts no file system monitor and writes nothing; other configured commands,
+/// such as a clean filter of a file whose timestamps changed, can still run. Workspace
+/// roots are directories the node's owner lists (architecture §10).
 pub(crate) async fn git_state(dir: &Path) -> Option<Value> {
+    let owned = dir.to_owned();
+    let head = tokio::task::spawn_blocking(move || repo::find(&owned).map(|repo| repo.head()))
+        .await
+        .ok()??;
+    let mut git = Map::new();
+    if let Some(commit) = head.commit {
+        git.insert("commit".into(), json!(commit));
+    }
+    if let Some(branch) = head.branch {
+        git.insert("branch".into(), json!(branch));
+    }
+    if let Some((changed, untracked)) = git_counts(dir).await {
+        git.insert("changed".into(), json!(changed));
+        git.insert("untracked".into(), json!(untracked));
+    }
+    Some(Value::Object(git))
+}
+
+/// The numbers of changed and untracked files by `git status`; `None` when git is
+/// missing, fails or does not answer in time.
+async fn git_counts(dir: &Path) -> Option<(u64, u64)> {
     let mut command = tokio::process::Command::new("git");
     command
         .arg("-C")
         .arg(dir)
         .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
-            "--branch",
             "--untracked-files=all",
             "-z",
         ])
@@ -288,31 +323,22 @@ pub(crate) async fn git_state(dir: &Path) -> Option<Value> {
             return None;
         }
         Err(_) => {
-            tracing::warn!("git status did not answer in time; the fingerprint has no git part");
+            tracing::warn!("git status did not answer in time; the fingerprint has no file counts");
             return None;
         }
     };
     Some(parse_status(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Reads `git status --porcelain=v2 --branch -z`.
-fn parse_status(text: &str) -> Value {
-    let mut commit = None;
-    let mut branch = None;
+/// Counts the changed and untracked files in `git status --porcelain=v2 -z`.
+fn parse_status(text: &str) -> (u64, u64) {
     let mut changed = 0u64;
     let mut untracked = 0u64;
     let mut records = text.split('\0').filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         match record.as_bytes().first() {
-            Some(b'#') => {
-                if let Some(oid) = record.strip_prefix("# branch.oid ") {
-                    commit = (oid != "(initial)").then(|| oid.to_owned());
-                } else if let Some(head) = record.strip_prefix("# branch.head ") {
-                    branch = (head != "(detached)").then(|| head.to_owned());
-                }
-            }
             Some(b'?') => untracked += 1,
-            Some(b'!') | None => {}
+            Some(b'#' | b'!') | None => {}
             Some(b'2') => {
                 changed += 1;
                 // A rename or copy: its original path follows as a record of its own.
@@ -321,16 +347,7 @@ fn parse_status(text: &str) -> Value {
             Some(_) => changed += 1,
         }
     }
-    let mut git = Map::new();
-    if let Some(commit) = commit {
-        git.insert("commit".into(), json!(commit));
-    }
-    if let Some(branch) = branch {
-        git.insert("branch".into(), json!(branch));
-    }
-    git.insert("changed".into(), json!(changed));
-    git.insert("untracked".into(), json!(untracked));
-    Value::Object(git)
+    (changed, untracked)
 }
 
 #[cfg(windows)]

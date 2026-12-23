@@ -237,10 +237,150 @@ fn porcelain_v2_is_read() {
                 1 .M N... 100644 100644 100644 a a f.txt\0\
                 2 R. N... 100644 100644 100644 a a R100 new.txt\0old.txt\0\
                 u UU N... 1 2 3 4 a b c x.txt\0? u.txt\0! ignored.txt\0";
+    assert_eq!(parse_status(text), (3, 1));
+}
+
+/// The output of `git rev-parse <rev>` in `dir`.
+fn rev_parse(dir: &Path, rev: &str) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    String::from_utf8(output.stdout)
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// A repository's configuration can name a command that `git status` runs
+/// (`core.fsmonitor`, as the node's user, outside any sandbox): the git state runs none.
+#[tokio::test]
+async fn git_state_runs_no_fsmonitor_command_of_the_repository() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+    if !git(&repo, &["init", "-q", "-b", "work"]) {
+        eprintln!("git is not installed; skipped");
+        return;
+    }
+    assert!(git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "first"]
+    ));
+    // The hook runs in the top directory of the work tree.
+    assert!(git(
+        &repo,
+        &["config", "core.fsmonitor", "echo ran > fsmonitor-ran"]
+    ));
+    let marker = repo.join("fsmonitor-ran");
+    git(&repo, &["status", "--porcelain=v2"]);
+    if !marker.exists() {
+        eprintln!("this git runs no core.fsmonitor command; skipped");
+        return;
+    }
+    std::fs::remove_file(&marker).unwrap_or_else(|e| panic!("{e}"));
+    let state = git_state(&repo.join("sub"))
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
+    assert!(!marker.exists(), "git status ran the fsmonitor command");
+    assert_eq!(state["branch"], "work", "{state}");
+    assert_eq!(state["untracked"], 0, "{state}");
+}
+
+/// Commit and branch come from the git directory: packed refs, and a worktree, whose
+/// `.git` file names its git directory and whose branches are in the main repository's.
+#[tokio::test]
+async fn git_state_reads_packed_refs_and_worktrees() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap_or_else(|e| panic!("{e}"));
+    if !git(&repo, &["init", "-q", "-b", "work"]) {
+        eprintln!("git is not installed; skipped");
+        return;
+    }
+    assert!(git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "first"]
+    ));
+    let first = rev_parse(&repo, "HEAD");
+    assert!(git(&repo, &["pack-refs", "--all"]));
+    assert!(!repo.join(".git/refs/heads/work").exists());
+    let state = git_state(&repo)
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
+    assert_eq!(state["commit"].as_str(), Some(first.as_str()), "{state}");
+    assert_eq!(state["branch"], "work", "{state}");
+
+    let tree = dir.path().join("wt");
+    assert!(git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            &tree.to_string_lossy()
+        ]
+    ));
+    assert!(git(
+        &tree,
+        &["commit", "-q", "--allow-empty", "-m", "second"]
+    ));
+    let second = rev_parse(&tree, "HEAD");
+    assert_ne!(second, first);
+    let state = git_state(&tree)
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
+    assert_eq!(state["commit"].as_str(), Some(second.as_str()), "{state}");
+    assert_eq!(state["branch"], "side", "{state}");
+    assert_eq!(state["changed"], 0, "{state}");
+}
+
+/// Without git, or where it fails, the commit and branch are still read; the counts are
+/// left out.
+#[tokio::test]
+async fn git_state_reads_the_git_directory_without_git() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let work = dir.path().join("work");
+    let git_dir = dir.path().join("gd");
+    std::fs::create_dir_all(work.join("deep")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap_or_else(|e| panic!("{e}"));
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::write(work.join(".git"), "gitdir: ../gd\n").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/x\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::create_dir_all(git_dir.join("refs").join("heads").join("feature"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        git_dir.join("refs").join("heads").join("feature").join("x"),
+        format!("{commit}\n"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let state = git_state(&work.join("deep"))
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
     assert_eq!(
-        parse_status(text),
-        json!({ "branch": "main", "changed": 3, "untracked": 1 })
+        state,
+        json!({ "commit": commit, "branch": "feature/x" }),
+        "{state}"
     );
+    // A detached HEAD, and a HEAD naming a ref outside `refs/`: no branch, no file read
+    // outside the git directory.
+    std::fs::write(git_dir.join("HEAD"), commit).unwrap_or_else(|e| panic!("{e}"));
+    let state = git_state(&work)
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
+    assert_eq!(state, json!({ "commit": commit }), "{state}");
+    std::fs::write(dir.path().join("outside"), commit).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/../../outside")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let state = git_state(&work)
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
+    assert_eq!(state, json!({}), "{state}");
 }
 
 #[tokio::test]
