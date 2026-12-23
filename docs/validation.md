@@ -74,13 +74,28 @@ Pages are under `https://code.claude.com/docs/en/`.
 | a plugin is `.claude-plugin/plugin.json` with a `name` and `skills/<name>/SKILL.md`; skills are named `<plugin>:<skill>` | `plugins/create` |
 | messages: `SDKUserMessage` (what the runtime writes); `SDKSystemMessage` (`init`: `permissionMode`, `mcp_servers`, `model`, `claude_code_version`, `apiKeySource`); `SDKAssistantMessage` (`parent_tool_use_id`, `error`); `SDKResultMessage` (`subtype`, `is_error`, `result`, `errors`, `usage`, `modelUsage` with `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, `thinkingTokens`, `total_cost_usd`, `permission_denials`, `structured_output`); `SDKRateLimitEvent` (`status` `allowed`, `allowed_warning`, `rejected`; `rateLimitType`; `resetsAt`); `system` subtypes `compact_boundary`, `status`, `api_retry`, `task_*`, `permission_denied`; tool inputs (`sdk-tools.d.ts`) | Agent SDK declarations 0.3.357 |
 | the interrupt: `SDKControlRequest` `{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"}}`, answered by `SDKControlResponse`; the interrupted turn ends with `error_during_execution` | Agent SDK declarations 0.3.357, `agent-sdk/typescript` |
+| the `claude_code.api_request` event's `event.name` (`api_request`), `event.timestamp`, `event.sequence`, `model`, `cost_usd`, `cost_usd_micros`, `duration_ms`, `ttft_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` (and its `cache_creation_5m_tokens`, `cache_creation_1h_tokens` split), `request_id` (from the `request-id` response header, absent without one), `request_status`; other events' `tool_name`, `success`, `decision`, `decision_type`, `decision_source`, `error`, `error_type`, `status_code`, `attempt`; the standard attributes `session.id`, `prompt.id` (events only), `user.account_uuid`, `user.account_id`, `user.id`, `user.email`, `organization.id`, and `workspace.host_paths` and `vcs.*`, which hold paths and repository URLs (checked 2026-12-23, step 7d) | `monitoring-usage` |
+| permission rule paths: `//path` is absolute, `~/path` is in the home directory, `/path` starts at the settings source (the working directory for project and local settings, `~/.claude` for user settings, the file's directory for `--settings`; managed settings are not listed), other paths at the working directory; Windows paths are matched in POSIX form (`/c/...`); a bare tool name (and, before 2.1.317, `(*)`) allows a file tool on every path; `Edit` rules cover every built-in file-editing tool; `permissions.additionalDirectories` adds working directories, where `acceptEdits` approves edits; rules of every settings layer merge; project allow rules and additional directories apply only once the folder was trusted (never in a `-p` run of a folder that was not); `.claude/settings.json` loads from the working directory only, `.claude/settings.local.json` from the repository root except on Windows (checked 2026-12-23, step 7d) | `permissions`, `settings` |
+
+From these, the runtime (step 7d) maps `api_request` events to usage, forwards only an allow-list of these attributes
+(never the account, the organisation, paths or the repository), and refuses `workspace-write` jobs whose settings list
+additional directories or allow file edits outside the workspace; it also reads the project layer, although a `-p`
+run applies its allow rules only in a folder trusted earlier, since colonyctl cannot see that trust (Claude Code keeps
+it in its own state, which colonyctl does not read). Two
+things come from elsewhere: the OpenTelemetry exporters prefer a signal's own endpoint, protocol and headers
+(`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` and the like) to the generic ones, as the OpenTelemetry specification says, so a
+job's settings set all of them; and since Rust 1.77.2 the standard library refuses arguments it cannot pass to a batch
+file safely (a test sees it refuse a line break for a `.cmd`), which is why a `claude.cmd` gets a warning and such a
+refusal an explanation.
 
 Not documented, and handled so that a wrong guess fails visibly or safely: whether `system/init` precedes the first
 prompt (checked whenever it arrives), whether `--mcp-config` files expand `${VAR}` (an unexpanded secret fails the
 server's authentication, nothing leaks), whether `--settings` may set OTel variables (also set in the process), whether
 subagents inherit `--tools` (their tool calls are recorded with their parent), the values of `apiKeySource` (kept as
 reported), and the units of `rate_limit_event`'s `resetsAt` (read as seconds or milliseconds by size) and
-`utilization` (kept in the raw archive only).
+`utilization` (kept in the raw archive only), where a `/path` rule of managed settings starts (treated as outside the
+workspace), and whether Claude Code expands `${VAR}` once (values with `$` reach it through a variable of their own;
+were it expanded again, the text would come from colonyctl's own variables, never from a secret it did not list).
 
 ## S4 — Telemetry egress and token reconciliation (2026-12-22): passed, one limitation
 
