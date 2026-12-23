@@ -401,7 +401,7 @@ while the agent starts and sends it in `session_info` once the session reported 
 | Part | Content |
 |---|---|
 | `colonyctl`, `os`, `runtime` | colonyctl's version, the platform and architecture, the runtime |
-| `cli` | the CLI version and the SHA-256 of the executable's path |
+| `cli` | the CLI version and `executablePathHmac`, `HMAC-SHA256(welcome.accountHmacKey, the executable's path)`, computed like an account's HMAC: the same on every node of the installation, and not reversible by trying user names as a plain digest of a path such as `C:\Users\<name>\...\claude.exe` would be; left out when the node has no key (a hub of protocol 1.0) |
 | `git` | the workspace's commit and branch, read from its git directory without running git (`HEAD`, loose refs, `packed-refs`, a worktree's `.git` file and `commondir`; left out for refs in the reftable format), and the numbers of changed and untracked files (`git status --porcelain=v2`, 10 s timeout, left out when `git` fails or does not answer); the part is left out when the workspace is not in a repository. `git status` runs in the workspace with the repository's configuration, as the node's user and outside the agent's sandbox, also for `read-only` jobs; it runs with `core.fsmonitor` and the untracked cache switched off and without optional locks (§10) |
 | `inputs` | the runtime's `fingerprint_inputs` (§8): a file as `{label, sha256, size}`; a directory as `{label, sha256, files, entries}`, its files' relative names with digests and sizes (sorted, at most 200 listed, the digest covers all; links are named, never followed); `missing`, or an `error` (`unparsable`, `unreadable`, `too_large` above 8 MiB) without a digest |
 | `report` | what the agent says it loaded (§8) |

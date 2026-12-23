@@ -984,6 +984,11 @@ impl Executor {
             working_dir: spec.working_dir.clone(),
             inputs: runtime.fingerprint_inputs(&spec),
             redactor: self.ctx.redactor().clone(),
+            key: *self
+                .ctx
+                .account_hmac_key
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
         }));
         let setup = PumpSetup {
             ids,

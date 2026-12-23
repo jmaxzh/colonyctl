@@ -411,15 +411,28 @@ async fn the_parts_hold_labels_and_digests_without_paths() {
             input("codex-home/skills", home.join("skills"), InputFormat::Plain),
         ],
         redactor: Redactor::default(),
+        key: Some(AccountHmacKey::from_bytes([7; 32])),
     };
+    let executable = source.executable.to_string_lossy().into_owned();
+    let without_key = gather(Source {
+        key: None,
+        ..source.clone()
+    })
+    .await;
     let base = gather(source).await;
     assert_eq!(base["colonyctl"], env!("CARGO_PKG_VERSION"));
     assert_eq!(base["runtime"], "codex");
     assert_eq!(base["os"]["platform"], std::env::consts::OS);
-    assert_eq!(
-        base["cli"]["executablePathSha256"].as_str().map(str::len),
-        Some(64)
-    );
+    // The executable's path as an HMAC with the installation's key, never as a plain
+    // digest, which trying user names would reverse; left out without a key.
+    let hmac = AccountHmacKey::from_bytes([7; 32])
+        .account_hmac(&executable)
+        .unwrap_or_default();
+    assert_eq!(base["cli"], json!({ "executablePathHmac": hmac }));
+    assert_eq!(without_key["cli"], json!({}));
+    let plain_digest = Sha256Digest::of(executable.as_bytes()).to_hex();
+    let text = Value::Object(base.clone()).to_string();
+    assert!(!text.contains(&plain_digest), "{text}");
     let inputs = base["inputs"].as_array().cloned().unwrap_or_default();
     assert_eq!(inputs.len(), 3);
     assert_eq!(inputs[1]["missing"], true);

@@ -1,8 +1,10 @@
 //! The environment fingerprint of an attempt (architecture §9.6, ADR 0023).
 //!
 //! While the agent starts, the node gathers the parts that do not depend on the agent
-//! ([`gather`]): colonyctl's version, the operating system, the runtime, a digest of the
-//! agent executable's path, the workspace's git state (commit and branch read from the
+//! ([`gather`]): colonyctl's version, the operating system, the runtime, an HMAC of the
+//! agent executable's path with the installation's key (`welcome.accountHmacKey`; a
+//! plain digest of a path such as `C:\Users\<name>\...` is reversed by trying user
+//! names), the workspace's git state (commit and branch read from the
 //! git directory, changed and untracked files through `git status` with a timeout; left
 //! out when the workspace is not a repository) and the runtime's inputs
 //! ([`colonyctl_runtimes::Runtime::fingerprint_inputs`]), each hashed after its secrets
@@ -20,6 +22,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::node::auth::AccountHmacKey;
 use colonyctl_protocol::{Sha256Digest, canonical_json};
 use colonyctl_runtimes::Redactor;
 use colonyctl_runtimes::fingerprint::{
@@ -57,6 +60,9 @@ pub(crate) struct Source {
     pub inputs: Vec<FingerprintInput>,
     /// Known secret values, masked before anything is hashed.
     pub redactor: Redactor,
+    /// The installation's key (`welcome.accountHmacKey`), for the executable path's HMAC;
+    /// `None` before a hub of protocol 1.1 sent it, and the HMAC is left out.
+    pub key: Option<AccountHmacKey>,
 }
 
 /// The parts that do not depend on the agent: hashing the inputs runs on a blocking
@@ -68,6 +74,7 @@ pub(crate) async fn gather(source: Source) -> Map<String, Value> {
         working_dir,
         inputs,
         redactor,
+        key,
     } = source;
     let hashed = tokio::task::spawn_blocking(move || {
         inputs
@@ -84,11 +91,13 @@ pub(crate) async fn gather(source: Source) -> Map<String, Value> {
         json!({ "platform": std::env::consts::OS, "arch": std::env::consts::ARCH }),
     );
     parts.insert("runtime".into(), json!(runtime.to_string()));
-    let path = executable.to_string_lossy();
-    parts.insert(
-        "cli".into(),
-        json!({ "executablePathSha256": Sha256Digest::of(path.as_bytes()).to_hex() }),
-    );
+    // HMAC-SHA256 with the installation's key, computed like an account's HMAC: the same
+    // on every node of the installation, and not reversed by trying user names.
+    let mut cli = Map::new();
+    if let Some(hmac) = key.and_then(|key| key.account_hmac(&executable.to_string_lossy()).ok()) {
+        cli.insert("executablePathHmac".into(), json!(hmac));
+    }
+    parts.insert("cli".into(), Value::Object(cli));
     if let Some(git) = git {
         parts.insert("git".into(), git);
     }
