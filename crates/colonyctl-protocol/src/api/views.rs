@@ -144,7 +144,9 @@ pub enum WaitReason {
     /// Every eligible node is offline.
     NodeOffline,
     /// The eligible nodes rejected it for a temporary reason (see `lastRejection`); it is
-    /// offered again when they report a change.
+    /// offered to such a node again when the node reports a change, and from the second
+    /// such rejection by the same node in a row only after a wait as well (15 s, doubling
+    /// with each further one, at most 10 minutes).
     Rejected,
 }
 

@@ -93,6 +93,14 @@ impl TestHub {
         Ok(self.db()?.query_row(sql, [], |r| r.get(0))?)
     }
 
+    /// Changes the running hub's database, for tests that would otherwise wait for the
+    /// clock (for example moving a recorded time back).
+    pub fn write_db(&self, sql: &str) -> TestResult<usize> {
+        let conn = rusqlite::Connection::open(self.data_dir().join("colonyctl.db"))?;
+        conn.busy_timeout(WAIT)?;
+        Ok(conn.execute(sql, [])?)
+    }
+
     pub async fn provision(&self, name: &str) -> TestResult<NodeToken> {
         Ok(self.hub.provision_node(&NodeName::new(name)).await?)
     }

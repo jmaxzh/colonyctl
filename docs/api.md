@@ -129,9 +129,12 @@ failed test is `completed` + `failed`; a crashed agent is `agent_error` with no 
 the latest attempt's last message step (at most 16 KiB, `finalMessageTruncated` when cut): usually the agent's report.
 
 A job whose node rejected it goes back to `queued` (`lastRejection` says which node, why and when). Temporary reasons
-(`resource_busy`, `capacity`, `draining`, `disk_full`) wait for a change on that node (`waitingFor.reason =
-rejected`); lasting ones keep that node away from the job, and when no node is left the job finishes as `infra_error`
-with the error `<reason>: <detail>` ([protocol §7.3](protocol.md#73-commands-phases-and-rejections)).
+(`resource_busy`, `capacity`, `draining`, `disk_full`) wait for that node's next heartbeat (`waitingFor.reason =
+rejected`); when the same node rejects the job for such a reason again, the job also waits 15 s before it is offered
+to that node again, twice as long after each further rejection in a row, at most 10 minutes, so a node whose disk
+stays full or whose device stays busy does not get the job back at every heartbeat. Lasting reasons keep that node
+away from the job, and when no node is left the job finishes as `infra_error` with the error `<reason>: <detail>`
+([protocol §7.3](protocol.md#73-commands-phases-and-rejections)).
 
 `lastActivityAt` is the node time of the latest step. The hub decides quietness: `quietSince` (hub clock) is set when
 a running job has had no activity for `[hub] quiet_after_s`, counting only time while its node is online, and the hub

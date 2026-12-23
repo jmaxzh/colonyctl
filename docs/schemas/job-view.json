@@ -527,7 +527,7 @@
           "const": "node_offline"
         },
         {
-          "description": "The eligible nodes rejected it for a temporary reason (see `lastRejection`); it is\noffered again when they report a change.",
+          "description": "The eligible nodes rejected it for a temporary reason (see `lastRejection`); it is\noffered to such a node again when the node reports a change, and from the second\nsuch rejection by the same node in a row only after a wait as well (15 s, doubling\nwith each further one, at most 10 minutes).",
           "type": "string",
           "const": "rejected"
         }

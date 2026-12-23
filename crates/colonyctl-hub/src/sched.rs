@@ -28,6 +28,13 @@ pub(crate) const LOCAL_DEFAULT_PRIORITY: i32 = -100;
 /// enforces the timeout from process start; the hub only backs it up).
 const TIMEOUT_SLACK_MS: i64 = 30_000;
 
+/// The wait after the second temporary rejection of a job by a node in a row before the
+/// job is offered to that node again; it doubles with every further one (protocol §7.3).
+const RETRY_WAIT_FIRST_MS: i64 = 15_000;
+
+/// The longest wait after temporary rejections in a row.
+const RETRY_WAIT_MAX_MS: i64 = 600_000;
+
 /// What a node offers, from its latest `node_info` and the hub's configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct NodeCaps {
@@ -240,14 +247,37 @@ pub(crate) struct PastRejection {
     pub reason: RejectReason,
     /// When (hub clock).
     pub at_ms: i64,
+    /// For a temporary reason, how many temporary rejections of the job by this node in a
+    /// row end with this one (1 for the first); 0 for other reasons.
+    pub in_a_row: u32,
 }
 
-/// Whether a past rejection still keeps the node away from the job (protocol §7.3).
-pub(crate) fn excluded_by(rejection: &PastRejection, state: &NodeState) -> bool {
+/// How long after the latest of `in_a_row` temporary rejections of a job by one node the
+/// job waits before it is offered to that node again, on top of waiting for the node's
+/// next heartbeat or probe result: nothing after the first, 15 s after the second,
+/// doubling with each further one, at most 10 minutes (protocol §7.3). A node that stays
+/// busy or short of disk space would otherwise get the job, and reject it, at every
+/// heartbeat. The scheduler's pass every second ([`run`]) offers the job once the wait
+/// has passed.
+pub(crate) fn retry_wait_ms(in_a_row: u32) -> i64 {
+    match in_a_row.checked_sub(2) {
+        None => 0,
+        Some(doublings) => RETRY_WAIT_FIRST_MS
+            .saturating_mul(1 << doublings.min(16))
+            .min(RETRY_WAIT_MAX_MS),
+    }
+}
+
+/// Whether a past rejection still keeps the node away from the job at `now` (hub clock;
+/// protocol §7.3).
+pub(crate) fn excluded_by(rejection: &PastRejection, state: &NodeState, now: i64) -> bool {
     match rejection.reason.handling() {
         RejectHandling::ExcludeNode => state.info_changed_ms <= rejection.at_ms,
         RejectHandling::Reconcile => state.reconciled_at_ms <= rejection.at_ms,
-        _ => state.last_heartbeat_ms <= rejection.at_ms,
+        _ => {
+            state.last_heartbeat_ms <= rejection.at_ms
+                || now < rejection.at_ms + retry_wait_ms(rejection.in_a_row)
+        }
     }
 }
 
@@ -257,6 +287,7 @@ pub(crate) fn excluded_by(rejection: &PastRejection, state: &NodeState) -> bool 
 pub(crate) fn awaiting_reconciliation<'a>(
     rejections: &'a [PastRejection],
     states: &HashMap<String, NodeState>,
+    now: i64,
 ) -> Option<&'a str> {
     rejections
         .iter()
@@ -264,7 +295,7 @@ pub(crate) fn awaiting_reconciliation<'a>(
             r.reason.handling() == RejectHandling::Reconcile
                 && states
                     .get(&r.node)
-                    .is_none_or(|state| excluded_by(r, state))
+                    .is_none_or(|state| excluded_by(r, state, now))
         })
         .map(|r| r.node.as_str())
 }
@@ -286,16 +317,18 @@ pub(crate) enum Block {
     Capacity,
     /// A resource is leased or busy.
     Resource(String, Option<u64>),
-    /// It rejected the job and has not reported a change since.
+    /// It rejected the job and has not reported a change since, or the wait after
+    /// temporary rejections in a row ([`retry_wait_ms`]) has not passed yet.
     Rejected,
 }
 
-/// Whether a statically capable node can take a job now.
+/// Whether a statically capable node can take a job at `now` (hub clock).
 pub(crate) fn availability(
     caps: &NodeCaps,
     state: &NodeState,
     needs: &Needs,
     rejections: &[PastRejection],
+    now: i64,
 ) -> Result<(), Block> {
     if !state.ready {
         return Err(Block::Offline);
@@ -305,7 +338,7 @@ pub(crate) fn availability(
     }
     if rejections
         .iter()
-        .any(|r| r.node == caps.name && excluded_by(r, state))
+        .any(|r| r.node == caps.name && excluded_by(r, state, now))
     {
         return Err(Block::Rejected);
     }
@@ -410,25 +443,41 @@ pub(crate) fn job_needs(conn: &Connection, job: &JobCore) -> Result<Option<Needs
     Ok(Some(Needs::new(&def, job.requires(), &workspace)))
 }
 
-/// The rejections of a job.
+/// The rejections of a job, oldest first. Temporary rejections in a row are counted per
+/// node: any other attempt on the node, accepted or rejected for another reason, ends a
+/// series; attempts on other nodes do not.
 pub(crate) fn rejections(conn: &Connection, job: u64) -> Result<Vec<PastRejection>, Fail> {
     let mut stmt = conn.prepare(
         "SELECT node, reject_reason, coalesce(ended_at_ms, assigned_at_ms) FROM attempts
-         WHERE job = ?1 AND phase = 'rejected'",
+         WHERE job = ?1 ORDER BY attempt",
     )?;
     let rows = stmt.query_map([i64_of(job)], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(1)?,
             r.get::<_, i64>(2)?,
         ))
     })?;
+    let mut in_a_row: HashMap<String, u32> = HashMap::new();
     let mut out = Vec::new();
     for row in rows {
         let (node, reason, at_ms) = row?;
+        let count = in_a_row.entry(node.clone()).or_default();
+        // Only rejected attempts have a reason.
+        let Some(reason) = reason else {
+            *count = 0;
+            continue;
+        };
+        let reason = parse_enum(&reason).unwrap_or(RejectReason::Unknown);
+        *count = if reason.handling() == RejectHandling::RetryLater {
+            count.saturating_add(1)
+        } else {
+            0
+        };
         out.push(PastRejection {
+            in_a_row: *count,
             node,
-            reason: parse_enum(&reason).unwrap_or(RejectReason::Unknown),
+            reason,
             at_ms,
         });
     }
@@ -513,7 +562,7 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
                 continue;
             };
             let rejections = rejections(tx, job.id)?;
-            if let Some(node) = awaiting_reconciliation(&rejections, &states) {
+            if let Some(node) = awaiting_reconciliation(&rejections, &states, now) {
                 waiting.insert(
                     job.id,
                     WaitingFor {
@@ -535,7 +584,7 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
                 let Some(state) = states.get(&caps.name) else {
                     continue;
                 };
-                match availability(caps, state, &needs, &rejections) {
+                match availability(caps, state, &needs, &rejections, now) {
                     Ok(()) => candidates.push((*caps, state)),
                     Err(block) => blocks.push((caps.name.clone(), block)),
                 }
@@ -985,6 +1034,7 @@ mod tests {
 
     #[test]
     fn availability_checks_capacity_leases_resources_and_rejections() {
+        const NOW: i64 = 1_000;
         let node = caps(
             "win-laptop",
             info(Platform::Windows, &["phone"], &["C:/work"]),
@@ -999,26 +1049,29 @@ mod tests {
             info_changed_ms: 50,
             ..NodeState::default()
         };
-        assert_eq!(availability(&node, &ready, &job, &[]), Ok(()));
+        assert_eq!(availability(&node, &ready, &job, &[], NOW), Ok(()));
         let offline = NodeState {
             ready: false,
             ..ready.clone()
         };
         assert_eq!(
-            availability(&node, &offline, &job, &[]),
+            availability(&node, &offline, &job, &[], NOW),
             Err(Block::Offline)
         );
         let full = NodeState {
             running: 2,
             ..ready.clone()
         };
-        assert_eq!(availability(&node, &full, &job, &[]), Err(Block::Capacity));
+        assert_eq!(
+            availability(&node, &full, &job, &[], NOW),
+            Err(Block::Capacity)
+        );
         let leased = NodeState {
             leased: HashMap::from([("phone".to_owned(), 7)]),
             ..ready.clone()
         };
         assert_eq!(
-            availability(&node, &leased, &job, &[]),
+            availability(&node, &leased, &job, &[], NOW),
             Err(Block::Resource("phone".into(), Some(7)))
         );
         let busy = NodeState {
@@ -1026,7 +1079,7 @@ mod tests {
             ..ready.clone()
         };
         assert!(matches!(
-            availability(&node, &busy, &job, &[]),
+            availability(&node, &busy, &job, &[], NOW),
             Err(Block::Resource(..))
         ));
         // A temporary rejection lasts until the next heartbeat.
@@ -1034,24 +1087,35 @@ mod tests {
             node: "win-laptop".into(),
             reason: RejectReason::ResourceBusy,
             at_ms: 100,
+            in_a_row: 1,
         };
         assert_eq!(
-            availability(&node, &ready, &job, std::slice::from_ref(&busy_rejection)),
+            availability(
+                &node,
+                &ready,
+                &job,
+                std::slice::from_ref(&busy_rejection),
+                NOW
+            ),
             Err(Block::Rejected)
         );
         let later = NodeState {
             last_heartbeat_ms: 101,
             ..ready.clone()
         };
-        assert_eq!(availability(&node, &later, &job, &[busy_rejection]), Ok(()));
+        assert_eq!(
+            availability(&node, &later, &job, &[busy_rejection], NOW),
+            Ok(())
+        );
         // A lasting rejection lasts until node_info changes.
         let lasting = PastRejection {
             node: "win-laptop".into(),
             reason: RejectReason::PolicyDenied,
             at_ms: 100,
+            in_a_row: 0,
         };
         assert_eq!(
-            availability(&node, &later, &job, std::slice::from_ref(&lasting)),
+            availability(&node, &later, &job, std::slice::from_ref(&lasting), NOW),
             Err(Block::Rejected)
         );
         assert!(lastingly_excluded(&lasting, &later));
@@ -1059,7 +1123,126 @@ mod tests {
             info_changed_ms: 150,
             ..later
         };
-        assert_eq!(availability(&node, &changed, &job, &[lasting]), Ok(()));
+        assert_eq!(availability(&node, &changed, &job, &[lasting], NOW), Ok(()));
+    }
+
+    #[test]
+    fn the_wait_after_temporary_rejections_in_a_row_doubles_up_to_ten_minutes() {
+        let waits: Vec<i64> = (0..=10).map(retry_wait_ms).collect();
+        assert_eq!(
+            waits,
+            vec![
+                0, 0, 15_000, 30_000, 60_000, 120_000, 240_000, 480_000, 600_000, 600_000, 600_000
+            ]
+        );
+        assert_eq!(retry_wait_ms(u32::MAX), 600_000);
+    }
+
+    #[test]
+    fn repeated_temporary_rejections_keep_the_node_away_longer() {
+        let node = caps("win-laptop", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let job = needs(&[], None, "C:/work");
+        let at_ms = 1_000_000;
+        let rejection = |in_a_row| PastRejection {
+            node: "win-laptop".into(),
+            reason: RejectReason::DiskFull,
+            at_ms,
+            in_a_row,
+        };
+        let heartbeat_at = |ms| NodeState {
+            ready: true,
+            online: true,
+            accepts: true,
+            last_heartbeat_ms: ms,
+            ..NodeState::default()
+        };
+        let check = |in_a_row, heartbeat_ms, now| {
+            availability(
+                &node,
+                &heartbeat_at(heartbeat_ms),
+                &job,
+                &[rejection(in_a_row)],
+                now,
+            )
+        };
+        // The first one lasts until the node's next heartbeat or probe result.
+        assert_eq!(check(1, at_ms, at_ms + 1), Err(Block::Rejected));
+        assert_eq!(check(1, at_ms + 1, at_ms + 1), Ok(()));
+        // Each further one in a row also needs its wait to pass: 15 s, 30 s, ... 10 min.
+        for (in_a_row, wait) in [(2, 15_000), (3, 30_000), (4, 60_000), (9, 600_000)] {
+            assert_eq!(
+                check(in_a_row, at_ms + 1, at_ms + wait - 1),
+                Err(Block::Rejected),
+                "rejection {in_a_row} in a row, before its wait"
+            );
+            assert_eq!(
+                check(in_a_row, at_ms + 1, at_ms + wait),
+                Ok(()),
+                "rejection {in_a_row} in a row, after its wait"
+            );
+            // Without a heartbeat since the rejection the wait alone is not enough.
+            assert_eq!(
+                check(in_a_row, at_ms, at_ms + wait),
+                Err(Block::Rejected),
+                "rejection {in_a_row} in a row, no heartbeat since"
+            );
+        }
+        assert_eq!(check(30, at_ms + 1, at_ms + 600_000), Ok(()));
+    }
+
+    #[test]
+    fn temporary_rejections_are_counted_in_a_row_per_node() -> Result<(), Fail> {
+        let conn = crate::db::open_in_memory().map_err(|e| Fail::Other(e.to_string()))?;
+        conn.execute_batch(
+            "INSERT INTO nodes (name, created_at_ms) VALUES ('node-a', 1), ('node-b', 1);
+             INSERT INTO tasks (id, created_at_ms) VALUES ('cli:1', 1);
+             INSERT INTO agent_defs (hash, runtime, permissions, verdict_mode, definition_json, first_used_at_ms)
+                 VALUES (printf('%064d', 1), 'codex', 'workspace-write', 'none', '{}', 1);
+             INSERT INTO jobs (id, task, title, agent, agent_def, runtime, prompt, workspace_json, requires_json,
+                               state, queued_at_ms)
+                 VALUES (1, 'cli:1', 'x', 'tester', printf('%064d', 1), 'codex', 'x',
+                         '{\"kind\":\"directory\",\"path\":\"/work\"}', '{}', 'queued', 1);",
+        )?;
+        let attempts: [(&str, &str, Option<&str>); 9] = [
+            ("node-a", "rejected", Some("resource_busy")),
+            ("node-b", "rejected", Some("disk_full")),
+            // Rejections by another node do not end node-a's series.
+            ("node-a", "rejected", Some("disk_full")),
+            ("node-a", "rejected", Some("capacity")),
+            // A rejection for another reason ends it.
+            ("node-a", "rejected", Some("policy_denied")),
+            ("node-a", "rejected", Some("draining")),
+            ("node-b", "rejected", Some("capacity")),
+            // So does an attempt the node accepted.
+            ("node-a", "lost", None),
+            ("node-a", "rejected", Some("resource_busy")),
+        ];
+        for (index, (node, phase, reason)) in attempts.iter().enumerate() {
+            let n = i64::try_from(index).unwrap_or(0) + 1;
+            conn.execute(
+                "INSERT INTO attempts (job, attempt, node, lease_epoch, phase, reject_reason, assigned_at_ms,
+                                       ended_at_ms, outcome)
+                 VALUES (1, ?1, ?2, ?1, ?3, ?4, ?1, ?1 * 10, CASE WHEN ?3 = 'lost' THEN 'lost' END)",
+                params![n, node, phase, reason],
+            )?;
+        }
+        let counted: Vec<(String, RejectReason, i64, u32)> = rejections(&conn, 1)?
+            .into_iter()
+            .map(|r| (r.node, r.reason, r.at_ms, r.in_a_row))
+            .collect();
+        let expected = [
+            ("node-a", RejectReason::ResourceBusy, 10, 1),
+            ("node-b", RejectReason::DiskFull, 20, 1),
+            ("node-a", RejectReason::DiskFull, 30, 2),
+            ("node-a", RejectReason::Capacity, 40, 3),
+            ("node-a", RejectReason::PolicyDenied, 50, 0),
+            ("node-a", RejectReason::Draining, 60, 1),
+            ("node-b", RejectReason::Capacity, 70, 2),
+            ("node-a", RejectReason::ResourceBusy, 90, 1),
+        ]
+        .map(|(node, reason, at_ms, in_a_row)| (node.to_owned(), reason, at_ms, in_a_row));
+        assert_eq!(counted, expected);
+        Ok(())
     }
 
     #[test]

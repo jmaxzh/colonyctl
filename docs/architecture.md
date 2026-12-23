@@ -127,9 +127,11 @@ How a definition is applied per job (items marked *spike* are verified before im
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
-- **Rejections are handled by reason** (protocol §7.3): temporary ones (busy, capacity, draining, disk) wait for a change
-  on that node; lasting ones (missing resource or runtime, policy, workspace, invalid request) keep that node away from
-  the job, and a job no node is left for ends as `infra_error`, so one machine never rejects the same job in a loop.
+- **Rejections are handled by reason** (protocol §7.3): temporary ones (busy, capacity, draining, disk) wait for that
+  node's next heartbeat, and when the node rejects the job again also for a wait of 15 s that doubles with each further
+  rejection in a row, up to 10 minutes; lasting ones (missing resource or runtime, policy, workspace, invalid request)
+  keep that node away from the job, and a job no node is left for ends as `infra_error`, so one machine does not reject
+  the same job at every heartbeat.
 - Nodes report agent quota in heartbeats; nodes close to their quota are ranked last.
 
 ## 6. Node protocol

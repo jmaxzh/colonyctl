@@ -396,6 +396,69 @@ async fn rejections_are_handled_by_reason() -> TestResult {
     hub.shutdown().await
 }
 
+/// Moves the time of a job's rejected attempt back by `ms`, as if the rejection were
+/// older: the scheduler reads it from the database at every pass.
+fn age_rejection(hub: &TestHub, start: &StartJob, ms: i64) -> TestResult {
+    let changed = hub.write_db(&format!(
+        "UPDATE attempts SET ended_at_ms = ended_at_ms - {ms}
+         WHERE job = {} AND attempt = {} AND phase = 'rejected'",
+        start.job.get(),
+        start.attempt.get()
+    ))?;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+/// A node that keeps rejecting a job for a temporary reason (here its disk stays above
+/// the watermark) does not get it back at every heartbeat: from the second rejection in
+/// a row the hub also waits, 15 s, then 30 s, doubling up to 10 minutes (protocol §7.3).
+#[tokio::test]
+async fn repeated_temporary_rejections_back_off() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let first = start_job(&mut node).await?;
+    node.events(vec![rejected(&first, RejectReason::DiskFull)])
+        .await?;
+    hub.api.job_until(job, |j| j["state"] == "queued").await?;
+    // The first rejection lasts until the node's next heartbeat.
+    node.heartbeat(vec![]).await?;
+    let second = start_job(&mut node).await?;
+    node.events(vec![rejected(&second, RejectReason::DiskFull)])
+        .await?;
+    hub.api.job_until(job, |j| j["state"] == "queued").await?;
+    // The second in a row waits 15 s as well: heartbeats alone do not bring the job back.
+    for _ in 0..3 {
+        node.heartbeat(vec![]).await?;
+        node.no_command(Duration::from_millis(500)).await?;
+    }
+    let view = hub.api.job(job).await?;
+    assert_eq!(view["waitingFor"]["reason"], "rejected", "{view}");
+    assert_eq!(view["waitingFor"]["node"], "win-laptop", "{view}");
+    assert_eq!(view["attempts"], 2, "{view}");
+    // Once the wait has passed, the scheduler's periodic pass offers the job again
+    // without another heartbeat.
+    age_rejection(&hub, &second, 15_000)?;
+    let third = start_job(&mut node).await?;
+    assert_eq!(third.attempt.get(), 3);
+    // The third in a row waits 30 s.
+    node.events(vec![rejected(&third, RejectReason::DiskFull)])
+        .await?;
+    hub.api.job_until(job, |j| j["state"] == "queued").await?;
+    node.heartbeat(vec![]).await?;
+    age_rejection(&hub, &third, 15_000)?;
+    node.no_command(Duration::from_millis(1500)).await?;
+    age_rejection(&hub, &third, 15_000)?;
+    let fourth = start_job(&mut node).await?;
+    assert_eq!(fourth.attempt.get(), 4);
+    // A rejection for a lasting reason ends the series (and here the job).
+    node.events(vec![rejected(&fourth, RejectReason::PolicyDenied)])
+        .await?;
+    let view = hub.api.job_until(job, |j| j["state"] == "finished").await?;
+    assert_eq!(view["outcome"], "infra_error");
+    hub.shutdown().await
+}
+
 /// `stale_epoch`: the node knows a later attempt of the job. The job is offered to no
 /// node until the hub has reconciled with that node; a later attempt it still runs is
 /// adopted, otherwise the job is assigned again (protocol §7.3).

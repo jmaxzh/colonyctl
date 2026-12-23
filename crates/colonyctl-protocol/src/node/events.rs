@@ -363,7 +363,9 @@ pub struct JobRejected {
 #[non_exhaustive]
 pub enum RejectHandling {
     /// Temporary: the job goes back to the queue, and the hub does not offer it to this
-    /// node again until the node's next heartbeat or probe result shows a change.
+    /// node again until the node's next heartbeat or probe result; from the second such
+    /// rejection by the node in a row, also not before a wait of 15 s that doubles with
+    /// each further one, at most 10 minutes.
     RetryLater,
     /// Lasting for this node: the job goes back to the queue but is not offered to this
     /// node again until its `node_info` changes. When no eligible node remains, the job
