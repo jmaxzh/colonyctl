@@ -99,20 +99,21 @@ async fn codex_telemetry_reaches_the_hub_without_personal_data() -> TestResult {
     );
 
     // One usage row per response, ids derived from the conversation and position; Codex
-    // telemetry does not count for the job until it is matched to rollout records.
+    // telemetry never counts for the job (tests/usage.rs follows the matching to rollout
+    // records).
     let usage = eventually(AFTER_CLOSE, || async {
         let db = cluster.hub_db().ok()?;
         let mut select = db
             .prepare(
-                "SELECT request_id, role, input_uncached, cache_read, output FROM usage_requests
-                  WHERE job = ?1 AND source = 'otel' ORDER BY request_id",
+                "SELECT request_id, role <> 'authoritative', input_uncached, cache_read, output
+                   FROM usage_requests WHERE job = ?1 AND source = 'otel' ORDER BY request_id",
             )
             .ok()?;
         let rows = select
             .query_map([job as i64], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
@@ -125,13 +126,7 @@ async fn codex_telemetry_reaches_the_hub_without_personal_data() -> TestResult {
     })
     .await?;
     let expected = |n: u32, input: i64, cached: i64, output: i64| {
-        (
-            format!("{THREAD_ID}:{n}"),
-            "auxiliary".to_owned(),
-            input,
-            cached,
-            output,
-        )
+        (format!("{THREAD_ID}:{n}"), true, input, cached, output)
     };
     assert_eq!(
         usage,
