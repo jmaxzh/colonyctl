@@ -1,5 +1,5 @@
 //! What the node program's parts share: the store, the event writer, the configuration,
-//! the runtimes and the hub's blob endpoint.
+//! the runtimes, the hub's blob endpoint and the skill bundle cache.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use colonyctl_protocol::usage::RateLimitSnapshot;
 use colonyctl_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
 
 use crate::blob::BlobClient;
+use crate::bundle::BundleCache;
 use crate::store::Store;
 use crate::writer::EventQueue;
 
@@ -28,6 +29,8 @@ pub(crate) struct Context {
     pub runtimes: RuntimeRegistry,
     /// The hub's blob endpoint.
     pub blobs: BlobClient,
+    /// Verified skill bundles, by digest (`bundles/` in the data directory).
+    pub bundles: BundleCache,
     /// What the runtimes reported when last detected.
     detected: RwLock<Vec<RuntimeInfo>>,
     /// The latest quota snapshot per runtime and limit.
@@ -47,6 +50,7 @@ impl Context {
             store,
             events,
             config,
+            bundles: BundleCache::new(&data_dir),
             data_dir,
             runtimes,
             blobs,

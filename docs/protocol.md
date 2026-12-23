@@ -512,8 +512,13 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
   a time.
 - Downloads need the digest, which a node only learns for its own uploads and the bundles of its `start_job`
   commands; restricting downloads to exactly those is optional hardening.
-- The node fetches every blob in `start_job.bundles` while preparing the attempt, before accepting it, and checks its
-  digest.
+- The node fetches every blob in `start_job.bundles` while preparing the attempt, before accepting it, with
+  `GET /v1/blobs/{sha256}`, checks its size and digest, and caches it by digest, so it fetches a bundle once however
+  many attempts use it. A bundle it cannot fetch now (no connection, `401`, `5xx`) rejects the attempt with
+  `capacity` (temporary); one the hub does not hold (`404`), one larger than 64 MiB, or bytes that do not match reject
+  it with `invalid_request` (lasting). The node unpacks each skill into the job directory and refuses a bundle that
+  holds anything but regular files and directories with plain relative paths, more than 4096 files, or no `SKILL.md`
+  at its root (`invalid_request`, development §4).
 
 ## 10. Limits
 

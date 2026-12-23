@@ -632,6 +632,41 @@ async fn a_missing_runtime_and_full_capacity_are_rejected() {
     assert_eq!(h.of_kind("job_rejected")[0]["job"], 2);
 }
 
+/// A runtime that does not report skills gets no job with skills, even from a hub that
+/// sends one: the node refuses it before fetching anything.
+#[tokio::test]
+async fn a_runtime_without_skills_refuses_jobs_with_skills() {
+    let h = harness(Script::Complete);
+    let mut command = h.start_job(1, 1);
+    let sha256 = colonyctl_protocol::Sha256Digest::of(b"bundle");
+    command.agent.definition.skills = vec![colonyctl_protocol::domain::SkillRef {
+        name: "api-kit".into(),
+        sha256,
+        size: 6,
+    }];
+    command.agent = AgentDefSnapshot::new(
+        command.agent.name.clone(),
+        false,
+        command.agent.definition.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    command.bundles = vec![BlobRef {
+        sha256,
+        size: 6,
+        media_type: None,
+    }];
+    h.send(&command).await;
+    h.settle().await;
+    let rejected = &h.of_kind("job_rejected")[0];
+    assert_eq!(rejected["reason"], "unsupported_option");
+    let detail = rejected["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("does not run skills") && detail.contains("api-kit"),
+        "{detail}"
+    );
+    assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn secrets_are_resolved_from_the_file_and_masked() {
     let runtime = FakeRuntime {

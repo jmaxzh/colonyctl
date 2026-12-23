@@ -105,6 +105,10 @@ How a definition is applied per job (items marked *spike* are verified before im
 | Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
+- Skills reach the node as bundles (blobs the hub packs from `skills/<name>/` in its data directory). The node fetches
+  them while preparing the attempt, caches them by digest and unpacks each into the job directory's
+  `skills/<name>/`, refusing links, paths that leave the directory, more than 64 MiB or 4096 files, a missing
+  `SKILL.md` and, on Windows, paths too long for programs (development §4); the runtime takes them from there.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
   own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop

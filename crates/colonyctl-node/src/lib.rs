@@ -13,6 +13,7 @@
 #![warn(missing_docs)]
 
 mod blob;
+mod bundle;
 mod connection;
 mod context;
 pub mod db;

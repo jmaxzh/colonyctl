@@ -139,11 +139,6 @@ defined for M1b and not produced by the hub yet: `skills` (no node runs skills f
 `mcp_secret` (against the nodes' `mcpUrls` and `mcpSecrets`). A dispatch whose `start_job` frame would exceed 1 MiB
 (long instructions or prompt) fails with `payload_too_large`.
 
-**Skills before M1b.** The hub packs an agent's `skills` into bundles, but nodes of M1a do not run skills yet (that is
-M1b work): they reject such an attempt with `unsupported_option` ("skills are not supported by colonyctl M1a nodes
-..."), so with no other node the job finishes as `infra_error` with that error, and the hub logs a warning at start
-for every agent that names skills.
-
 **Nodes outside the desktop session.** In Windows session 0 (a node started over SSH or as a service) Codex's
 sandboxed commands time out, so such a node rejects Codex jobs with `read-only` or `workspace-write` permissions with
 `runtime_unavailable` and a detail that says so ("... the node runs in Windows session 0 ...; start the node in the
