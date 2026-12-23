@@ -14,3 +14,9 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* Where the counts come from and whether they were reconciled: one quiet line. */
+.note {
+  display: block;
+  margin-top: 4px;
+}
