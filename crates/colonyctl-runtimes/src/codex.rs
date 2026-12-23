@@ -51,6 +51,7 @@ use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use serde_json::{Value, json};
 
 use crate::RuntimeError;
+use crate::fingerprint::{FingerprintInput, InputFormat};
 use crate::info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
 use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
@@ -472,6 +473,27 @@ impl Runtime for CodexRuntime {
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
         Some(Arc::new(CodexTelemetry))
     }
+
+    /// `CODEX_HOME`'s `config.toml`, `AGENTS.md` and `skills/` (the user's skills),
+    /// never `auth.json`. The effective configuration, which adds the system, managed and
+    /// project layers, is in the session's report instead.
+    fn fingerprint_inputs(&self, _job: &JobSpec) -> Vec<FingerprintInput> {
+        self.codex_home()
+            .map(|home| codex_inputs(&home))
+            .unwrap_or_default()
+    }
+}
+
+/// What a Codex attempt's fingerprint hashes in `home` (`CODEX_HOME`).
+fn codex_inputs(home: &Path) -> Vec<FingerprintInput> {
+    let input = |name: &str, format| {
+        FingerprintInput::new(format!("codex-home/{name}"), home.join(name), format)
+    };
+    vec![
+        input(args::CONFIG_FILE_NAME, InputFormat::CodexConfig),
+        input("AGENTS.md", InputFormat::Plain),
+        input("skills", InputFormat::Plain),
+    ]
 }
 
 #[cfg(test)]
@@ -557,6 +579,28 @@ mod tests {
                 .transcript_usage(&session, &artifact(ArtifactKind::File), line)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fingerprint_inputs_are_codex_home_files() {
+        let runtime = CodexRuntime::new(CodexOptions::new().with_codex_home("/home/me/.codex"));
+        let inputs = codex_inputs(Path::new("/home/me/.codex"));
+        let labels: Vec<&str> = inputs.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "codex-home/config.toml",
+                "codex-home/AGENTS.md",
+                "codex-home/skills"
+            ]
+        );
+        assert_eq!(inputs[0].format, InputFormat::CodexConfig);
+        assert_eq!(
+            inputs[0].path,
+            Path::new("/home/me/.codex").join("config.toml")
+        );
+        assert!(inputs.iter().all(|i| !i.path.ends_with("auth.json")));
+        assert_eq!(runtime.codex_home().map(|h| codex_inputs(&h)), Some(inputs));
     }
 
     #[test]

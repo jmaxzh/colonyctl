@@ -14,8 +14,8 @@ use colonyctl_protocol::domain::{
 use colonyctl_protocol::ids::{AgentName, BootId, TaskId};
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_runtimes::{
-    AgentRequest, Artifact, Decision, EnvValue, QuotaSnapshot, RuntimeInfo, RuntimeRegistry,
-    SessionExit, TurnEnd,
+    AgentRequest, Artifact, Decision, EnvValue, FingerprintInput, InputFormat, QuotaSnapshot,
+    RuntimeInfo, RuntimeRegistry, SessionExit, TurnEnd,
 };
 use tokio::sync::Notify;
 
@@ -43,6 +43,12 @@ struct FakeRuntime {
     leak: Option<String>,
     /// The telemetry endpoint of every job `prepare` saw.
     telemetry_seen: std::sync::Mutex<Vec<Option<colonyctl_runtimes::TelemetryEndpoint>>>,
+    /// What the session reports about itself once started, if anything.
+    details: Option<SessionDetails>,
+    /// The runtime's fingerprint inputs.
+    inputs: Vec<FingerprintInput>,
+    /// A quota snapshot the session observes during its turn.
+    rate_limit: Option<RateLimitSnapshot>,
 }
 
 impl FakeRuntime {
@@ -54,6 +60,9 @@ impl FakeRuntime {
             starts: AtomicUsize::new(0),
             leak: None,
             telemetry_seen: std::sync::Mutex::new(Vec::new()),
+            details: None,
+            inputs: Vec::new(),
+            rate_limit: None,
         }
     }
 }
@@ -63,6 +72,7 @@ struct FakeSession {
     script: Script,
     leak: Option<String>,
     session: SessionRef,
+    rate_limit: Option<RateLimitSnapshot>,
 }
 
 #[async_trait]
@@ -141,12 +151,18 @@ impl Runtime for FakeRuntime {
                 transcript: None,
             })
             .await?;
+        if let Some(details) = &self.details {
+            io.events
+                .emit(SessionEvent::SessionInfo(details.clone()))
+                .await?;
+        }
         let job_dir: PathBuf = serde_json::from_value(plan.session["jobDir"].clone())
             .map_err(|e| RuntimeError::InvalidPlan(e.to_string()))?;
         Ok(Box::new(FakeSession {
             io,
             script: self.script,
             leak: self.leak.clone(),
+            rate_limit: self.rate_limit.clone(),
             session: SessionRef {
                 runtime: RuntimeId::Codex,
                 job: JobId::new(1),
@@ -177,6 +193,10 @@ impl Runtime for FakeRuntime {
     fn telemetry(&self) -> Option<Arc<dyn colonyctl_runtimes::TelemetryMapper>> {
         Some(Arc::new(colonyctl_runtimes::codex::CodexTelemetry))
     }
+
+    fn fingerprint_inputs(&self, _job: &JobSpec) -> Vec<FingerprintInput> {
+        self.inputs.clone()
+    }
 }
 
 #[async_trait]
@@ -203,6 +223,12 @@ impl AgentSession for FakeSession {
                     .events
                     .step(None, "fake/1", StepPayload::Message { markdown: text })
                     .await?;
+                if let Some(snapshot) = &self.rate_limit {
+                    self.io
+                        .events
+                        .emit(SessionEvent::RateLimit(snapshot.clone()))
+                        .await?;
+                }
                 self.io
                     .events
                     .emit(SessionEvent::Verdict(VerdictOutcome::parse(Some(
@@ -436,6 +462,122 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
         resources: vec![],
         timeout_s: None,
     }
+}
+
+fn quota(used_percent: f64) -> RateLimitSnapshot {
+    RateLimitSnapshot {
+        runtime: RuntimeId::Codex,
+        limit_id: "primary".into(),
+        plan: Some("pro".into()),
+        window_minutes: Some(300),
+        used: None,
+        limit: None,
+        used_percent: Some(used_percent),
+        resets_at: None,
+        observed_at: Timestamp::now(),
+        status: None,
+    }
+}
+
+/// The session's report becomes `session_info` with the session id, the account's HMAC
+/// and the environment fingerprint; `job_started` and `job_finished` carry the quota
+/// the node held for the runtime at the time.
+#[tokio::test]
+async fn a_session_report_becomes_session_info_with_the_fingerprint() {
+    let mut runtime = FakeRuntime::new(Script::Complete);
+    let config_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let config = config_dir.path().join("config.toml");
+    std::fs::write(&config, "model = \"m\"\n[env]\nAPI_TOKEN = \"tok-77\"\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    runtime.inputs = vec![
+        FingerprintInput::new("codex-home/config.toml", &config, InputFormat::Toml),
+        FingerprintInput::new(
+            "codex-home/AGENTS.md",
+            config_dir.path().join("AGENTS.md"),
+            InputFormat::Plain,
+        ),
+    ];
+    let mut details = SessionDetails::default();
+    details.cli_version = Some("0.0.2".into());
+    details.model = Some("gpt-served".into());
+    details.billing = Some(BillingMode::Subscription);
+    details.account_id = Some("acct-0042".into());
+    details.active_mcp = Some(vec![colonyctl_protocol::node::ActiveMcpServer {
+        name: "mobile".into(),
+        status: "ready".into(),
+    }]);
+    details.report = serde_json::json!({ "mcpServers": [{ "name": "mobile" }] })
+        .as_object()
+        .cloned();
+    runtime.details = Some(details);
+    runtime.rate_limit = Some(quota(20.0));
+    let h = harness_with(runtime, |_| {});
+    let key = colonyctl_protocol::node::auth::AccountHmacKey::from_bytes([9; 32]);
+    h.ctx.set_account_hmac_key(Some(key));
+    h.ctx.note_rate_limit(quota(10.0));
+    h.send(&h.start_job(1, 1)).await;
+    h.settle().await;
+    assert_eq!(
+        h.kinds(),
+        vec![
+            "job_accepted",
+            "job_started",
+            "session_info",
+            "step",
+            "rate_limit",
+            "turn_ended",
+            "job_finished"
+        ]
+    );
+    let info = &h.of_kind("session_info")[0];
+    assert_eq!(info["sessionId"], "thread-1");
+    assert_eq!(info["cliVersion"], "0.0.2");
+    assert_eq!(info["model"], "gpt-served");
+    assert_eq!(info["billingMode"], "subscription");
+    assert_eq!(
+        info["accountHmac"],
+        key.account_hmac("acct-0042").unwrap_or_default().as_str()
+    );
+    assert_eq!(info["activeMcp"][0]["name"], "mobile");
+    let parts = info["envFingerprintJson"]
+        .as_object()
+        .cloned()
+        .unwrap_or_else(|| panic!("no fingerprint parts: {info}"));
+    assert_eq!(
+        info["envFingerprint"],
+        SessionInfoEvent::fingerprint_of(&parts).to_hex().as_str()
+    );
+    assert_eq!(parts["cli"]["version"], "0.0.2");
+    assert_eq!(parts["report"]["mcpServers"][0]["name"], "mobile");
+    assert_eq!(parts["inputs"][0]["label"], "codex-home/config.toml");
+    assert!(parts["inputs"][0]["sha256"].is_string());
+    assert_eq!(parts["inputs"][1]["missing"], true);
+    let text = info.to_string();
+    for private in [
+        "acct-0042",
+        "tok-77",
+        &config_dir.path().to_string_lossy().replace('\\', "\\\\"),
+        &h.work.to_string_lossy().replace('\\', "\\\\"),
+    ] {
+        assert!(!text.contains(private), "{private} in {text}");
+    }
+
+    let started = &h.of_kind("job_started")[0];
+    assert_eq!(started["quotaStart"][0]["usedPercent"], 10.0);
+    let finished = &h.of_kind("job_finished")[0];
+    assert_eq!(finished["quotaEnd"][0]["usedPercent"], 20.0);
+}
+
+/// Without a session report there is no `session_info`, and without quota snapshots no
+/// `quotaStart` or `quotaEnd`.
+#[tokio::test]
+async fn nothing_is_reported_that_the_node_does_not_know() {
+    let h = harness(Script::Complete);
+    h.send(&h.start_job(1, 1)).await;
+    h.settle().await;
+    assert!(h.of_kind("session_info").is_empty());
+    assert!(h.of_kind("job_started")[0]["quotaStart"].is_null());
+    assert!(h.of_kind("job_finished")[0]["quotaEnd"].is_null());
 }
 
 fn stop(job: u64, epoch: u64) -> StopJob {

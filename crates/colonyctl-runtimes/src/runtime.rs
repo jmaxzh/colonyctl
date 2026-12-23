@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::RuntimeError;
 use crate::approval::{AgentRequest, Decision};
+use crate::fingerprint::FingerprintInput;
 use crate::info::{QuotaSnapshot, RuntimeInfo};
 use crate::io::{SessionExit, SessionIo};
 use crate::job::{JobDir, JobSpec};
@@ -121,6 +122,18 @@ pub trait Runtime: Send + Sync {
     /// agent sends to the attempt's endpoint, but forwards no attributes and maps no usage.
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
         None
+    }
+
+    /// The agent's configuration files and directories whose content goes into the
+    /// attempt's environment fingerprint ([`crate::fingerprint`]), each with a label that
+    /// does not contain the user's path and the format it is masked in (Codex:
+    /// `CODEX_HOME/config.toml`, `AGENTS.md` and `skills/`; Claude Code:
+    /// [`crate::fingerprint::claude_code_inputs`]). Never credential files. The node
+    /// hashes them while the agent starts; a missing file is recorded as missing. The
+    /// default is none.
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> {
+        let _ = job;
+        Vec::new()
     }
 }
 

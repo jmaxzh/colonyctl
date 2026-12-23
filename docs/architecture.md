@@ -251,6 +251,7 @@ pub trait Runtime: Send + Sync {
     fn transcript_usage(&self, session: &SessionRef, artifact: &Artifact, bytes: &[u8])
         -> Option<TranscriptUsage> { None }                       // per-request usage in a collected file (§9.2)
     fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> { None } // reads the agent's OTel (§9.1)
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> { vec![] } // hashed files (§9.6)
 }
 
 #[async_trait]
@@ -266,6 +267,19 @@ pub trait AgentSession: Send {
 `capabilities` says what the node can do with the runtime; the node reports it per runtime in `node_info` (protocol
 §8.1), and the hub offers a job whose agent has skills only to a node whose runtime reports skills (§5). Codex reports
 skills and a structured verdict.
+
+Once a session knows its details, it sends `SessionEvent::SessionInfo`: the CLI version, the model that serves it, the
+billing mode, the account id (which the node turns into an HMAC and never sends) and a report of what the agent says it
+loaded. Codex sends it after `mcpServerStatus/list` while starting: every listed MCP server with its status and tool
+names, and a digest of the effective configuration `config/read` returned while preparing, secrets masked. Claude
+Code's comes from its `system/init` message (tools, MCP servers with status, plugins, skills, subagents, model,
+permission mode, output style, API key source, version). `fingerprint_inputs` names the agent's configuration files
+for the environment fingerprint (§9.6), each with a label instead of its path and the format it is masked in: for
+Codex `CODEX_HOME`'s `config.toml` (without its `projects` table, which lists every folder the user trusts; its
+effect on the job is in the effective configuration), `AGENTS.md` and `skills/`; for Claude Code its configuration directory's
+`settings.json`, `CLAUDE.md`, `rules/`, `skills/` and `agents/`, the platform's managed settings
+(`managed-settings.json`, `managed-settings.d/`, `managed-mcp.json`) and the workspace's `.claude/settings.json`,
+`.claude/settings.local.json`, `CLAUDE.md` and `.mcp.json`. Never credential files.
 
 Every runtime does two things:
 
@@ -376,9 +390,26 @@ health (planned vs valid per arm, deviation rate, error rate).
 
 ### 9.6 Confounders
 
-Each attempt records an environment fingerprint: hashes of user-level agent configuration (with secrets removed), visible
-skills and plugins, MCP inventory, worktree commit and dirtiness, and Claude's `system/init` message. Experiment mode
-disables Codex cross-session memory and loads only project settings for Claude, and records that it did.
+Each attempt records an environment fingerprint ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)): a JSON
+object of labels, digests, sizes, counts and names, never file contents or the user's paths, and its SHA-256 digest
+under the domain `colonyctl env fingerprint v1` ([protocol §1.1](protocol.md#11-canonical-json)). The node gathers it
+while the agent starts and sends it in `session_info` once the session reported what it loaded (§8):
+
+| Part | Content |
+|---|---|
+| `colonyctl`, `os`, `runtime` | colonyctl's version, the platform and architecture, the runtime |
+| `cli` | the CLI version and the SHA-256 of the executable's path |
+| `git` | the workspace's commit, branch, and numbers of changed and untracked files (`git status --porcelain=v2`, 10 s timeout); left out when the workspace is not a repository or `git` does not answer |
+| `inputs` | the runtime's `fingerprint_inputs` (§8): a file as `{label, sha256, size}`; a directory as `{label, sha256, files, entries}`, its files' relative names with digests and sizes (sorted, at most 200 listed, the digest covers all; links are named, never followed); `missing`, or an `error` (`unparsable`, `unreadable`, `too_large` above 8 MiB) without a digest |
+| `report` | what the agent says it loaded (§8) |
+
+Secrets are masked before anything is hashed, so that changing a secret does not change the fingerprint and no digest
+of a secret leaves the node: TOML and JSON files are parsed, every value under a key named `env`, `headers` or
+`http_headers`, or a key containing `token`, `key`, `secret` or `password` (without regard to case), becomes
+`<masked>`, known secret values are masked, and the canonical JSON is hashed. A file that does not parse gets no
+digest. Plain text is hashed with known secret values masked. Credential files (`auth.json`, `.credentials.json`) and
+`.env` files are never read. Experiment mode disables Codex cross-session memory and loads only project settings for
+Claude, and records that it did.
 
 ### 9.7 Scope and privacy
 

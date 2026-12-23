@@ -224,6 +224,10 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 async fn protobuf_logs_become_events_without_personal_attributes() {
     let h = Harness::start().await;
     let registration = h.codex();
+    registration
+        .session_link()
+        .set(SessionId::new("thr_1"))
+        .await;
     let base = registration.endpoint().base_url;
     let request = logs(vec![
         response(2, 0, 0),
@@ -276,6 +280,7 @@ async fn protobuf_logs_become_events_without_personal_attributes() {
         .account_hmac(ACCOUNT)
         .unwrap_or_default();
     assert_eq!(info[0]["accountHmac"], expected.as_str());
+    assert_eq!(info[0]["sessionId"], "thr_1");
 
     // A second request sends no second `session_info`, and positions go on.
     let (status, _, _) = h
@@ -649,6 +654,50 @@ async fn an_account_seen_before_the_key_is_sent_later() {
     assert_eq!(summary[0]["source"], "otel");
     assert_eq!(summary[0]["records"], 1);
     assert_eq!(summary[0]["dropped"], 0);
+}
+
+/// An account id seen before the node knew the attempt's session waits for it, so that
+/// the hub can attach the HMAC to the session; it goes without one only when the endpoint
+/// closes.
+#[tokio::test]
+async fn an_account_waits_for_the_session_id() {
+    let h = Harness::start().await;
+    let registration = h.codex();
+    let url = format!("{}/v1/logs", registration.endpoint().base_url);
+    let body = logs(vec![response(1, 0, 1)]).encode_to_vec();
+    let (status, _, _) = h
+        .post(&url, "application/x-protobuf", false, body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(of_kind(&h.events().await, "session_info").is_empty());
+    let link = registration.session_link();
+    link.set(SessionId::new("thr_1")).await;
+    let events = h.events().await;
+    let info = of_kind(&events, "session_info");
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0]["sessionId"], "thr_1");
+    assert!(info[0]["accountHmac"].is_string());
+    // Once only.
+    link.set(SessionId::new("thr_1")).await;
+    assert_eq!(of_kind(&h.events().await, "session_info").len(), 1);
+
+    // Without a session id, at the close.
+    let other = h.codex();
+    let (status, _, _) = h
+        .post(
+            &format!("{}/v1/logs", other.endpoint().base_url),
+            "application/x-protobuf",
+            false,
+            body,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(of_kind(&h.events().await, "session_info").len(), 1);
+    other.retire_after(Duration::ZERO).await;
+    let events = h.events().await;
+    let info = of_kind(&events, "session_info");
+    assert_eq!(info.len(), 2);
+    assert!(info[1]["sessionId"].is_null(), "{}", info[1]);
 }
 
 /// The endpoint stays open for 10 seconds after the attempt ended, then closes and

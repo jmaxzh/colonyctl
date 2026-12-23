@@ -277,6 +277,41 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     assert_eq!(runtime_version.as_deref(), Some(FAKE_CODEX_VERSION));
     assert!(transcript.as_ref().is_some_and(|t| t.is_file()));
 
+    // What the session reports once it is isolated, for `session_info` and the
+    // environment fingerprint.
+    let details = seen
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::SessionInfo(details) => Some(details),
+            _ => None,
+        })
+        .ok_or("no SessionInfo")?;
+    assert_eq!(details.cli_version.as_deref(), Some(FAKE_CODEX_VERSION));
+    assert_eq!(details.model.as_deref(), Some("gpt-test"));
+    assert_eq!(details.billing, Some(BillingMode::Subscription));
+    assert_eq!(details.account_id, None);
+    let active = details.active_mcp.as_ref().ok_or("no active servers")?;
+    assert_eq!(
+        active.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["mobile"]
+    );
+    let report = Value::Object(details.report.clone().ok_or("no report")?);
+    let listed: Vec<&str> = report["mcpServers"]
+        .as_array()
+        .ok_or("no servers in the report")?
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(listed, ["mobile", "node_repl"], "{report}");
+    let digest = report["effectiveConfigSha256"]
+        .as_str()
+        .ok_or("no digest")?;
+    assert_eq!(digest.len(), 64, "{report}");
+    let text = report.to_string();
+    let home = attempt.dir.path().to_string_lossy().replace('\\', "\\\\");
+    assert!(!text.contains(&home), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+
     let payloads = steps(&seen);
     assert!(payloads.iter().any(
         |p| matches!(p, StepPayload::Thinking { text } if text == "Thinking about the task.")
@@ -364,6 +399,7 @@ async fn a_successful_turn_end_to_end() -> TestResult {
             // Lists the user's `node_repl`, switched off: the configuration confirms it.
             "mcpServerStatus/list",
             "config/read",
+            "account/read",
             "turn/start"
         ]
     );
@@ -374,7 +410,7 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     assert_eq!(thread_start["sandbox"], "workspace-write");
     assert_eq!(thread_start["model"], "gpt-test");
     assert_eq!(thread_start["developerInstructions"], "Test the thing.");
-    let turn_start = &received[6]["params"];
+    let turn_start = &received[7]["params"];
     assert_eq!(turn_start["threadId"], "thr_fake");
     assert_eq!(turn_start["effort"], "low");
     assert_eq!(turn_start["input"][0]["text"], "Check the build.");

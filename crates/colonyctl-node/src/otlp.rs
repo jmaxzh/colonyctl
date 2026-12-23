@@ -23,8 +23,9 @@
 //!    with only the attributes the runtime's [`TelemetryMapper`] allows and never a personal
 //!    one; strings are cut to [`MAX_ATTRIBUTE_BYTES`];
 //! 3. read by the mapper: usage records become `usage` events, and the first account id
-//!    becomes `session_info {accountHmac}` (`HMAC-SHA256(welcome.accountHmacKey, id)`; the
-//!    id itself never leaves the node).
+//!    becomes `session_info {sessionId, accountHmac}` (`HMAC-SHA256(welcome.accountHmacKey,
+//!    id)`; the id itself never leaves the node), sent once the node knows the attempt's
+//!    session id ([`SessionLink`]), or when the endpoint closes without one.
 //!
 //! An endpoint is closed [`RETIRE_DELAY`] after its attempt ended (its process tree
 //! confirmed gone, or given up on), so that the agent's last export arrives. Then, if the
@@ -46,7 +47,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use colonyctl_protocol::Timestamp;
-use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
+use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, SessionId};
 use colonyctl_protocol::node::auth::{AccountHmac, AccountHmacKey};
 use colonyctl_protocol::node::limits::MAX_EVENT_BYTES;
 use colonyctl_protocol::node::{
@@ -149,9 +150,11 @@ struct EndpointState {
     usage_records: u64,
     /// The values of personal attributes seen, masked in the archive.
     personal: Redactor,
-    /// An account id not turned into `session_info` yet (no key yet).
+    /// An account id not turned into `session_info` yet (no key or no session id yet).
     pending_account: Option<String>,
     account_sent: bool,
+    /// The attempt's agent session, once the node knows it ([`SessionLink::set`]).
+    session_id: Option<SessionId>,
     closed: bool,
 }
 
@@ -297,6 +300,14 @@ impl Registration {
         }
     }
 
+    /// What the node uses to tell the endpoint the attempt's session id.
+    pub fn session_link(&self) -> SessionLink {
+        SessionLink {
+            endpoint: self.endpoint.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+
     /// Closes the endpoint after `delay`: waits for requests still being handled, sends a
     /// pending account HMAC if the key arrived meanwhile, and reports the telemetry usage
     /// source complete (`usage_summary`) if the runtime maps usage.
@@ -339,6 +350,31 @@ impl Drop for Registration {
         if !self.retired {
             self.shared.forget(&self.token, &self.endpoint);
         }
+    }
+}
+
+/// Tells an endpoint its attempt's session id, so that the `session_info` it sends
+/// carries it: the hub attaches the account HMAC to the session row.
+#[derive(Clone)]
+pub(crate) struct SessionLink {
+    endpoint: Arc<Endpoint>,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for SessionLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionLink")
+            .field("owner", &self.endpoint.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionLink {
+    /// Records the session id and sends an account HMAC that waited for it.
+    pub async fn set(&self, session_id: SessionId) {
+        let mut state = self.endpoint.state.lock().await;
+        state.session_id = Some(session_id);
+        send_account(&self.shared, &self.endpoint, &mut state).await;
     }
 }
 
@@ -577,10 +613,11 @@ async fn handle_records(
     }
 }
 
-/// Sends `session_info {accountHmac}` once, when an account id and the hub's key are
-/// both known.
+/// Sends `session_info {sessionId, accountHmac}` once, when an account id, the hub's key
+/// and the attempt's session id are known; without a session id only when the endpoint
+/// closes (the agent never reported its session).
 async fn send_account(shared: &Shared, endpoint: &Endpoint, state: &mut EndpointState) {
-    if state.account_sent {
+    if state.account_sent || (state.session_id.is_none() && !state.closed) {
         return;
     }
     let Some(account) = &state.pending_account else {
@@ -601,7 +638,7 @@ async fn send_account(shared: &Shared, endpoint: &Endpoint, state: &mut Endpoint
         job: owner.job,
         attempt: owner.attempt,
         lease_epoch: owner.epoch,
-        session_id: None,
+        session_id: state.session_id.clone(),
         cli_version: None,
         model: None,
         billing_mode: None,

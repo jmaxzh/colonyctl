@@ -530,11 +530,19 @@ fn apply(
                 }
             }
             if let (Some(session), Some(job)) = (&e.session_id, &job) {
+                let existed = has_session(tx, &a)?;
+                // A `session_info` may have created the row: what it set stays, what
+                // only job_started knows is added.
                 tx.execute(
                     "INSERT INTO sessions (runtime, session_id, origin, node, job, attempt, cli_version, model,
                                            transcript_path, node_started_at_ms)
                      VALUES (?1, ?2, 'dispatched', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT (runtime, session_id) DO NOTHING",
+                     ON CONFLICT (runtime, session_id) DO UPDATE SET
+                         cli_version = coalesce(sessions.cli_version, excluded.cli_version),
+                         model = coalesce(sessions.model, excluded.model),
+                         transcript_path = coalesce(sessions.transcript_path, excluded.transcript_path),
+                         node_started_at_ms = coalesce(sessions.node_started_at_ms, excluded.node_started_at_ms)
+                     WHERE sessions.job = excluded.job AND sessions.attempt = excluded.attempt",
                     params![
                         job.runtime,
                         session.as_str(),
@@ -547,6 +555,9 @@ fn apply(
                         node_time
                     ],
                 )?;
+                if !existed && apply_pending_session_info(tx, &a)? {
+                    store::account_known(tx, a.job, a.attempt)?;
+                }
             }
             fx.job(a.job);
             Ok(true)
@@ -903,7 +914,10 @@ fn usage_role(source: UsageSource, request_id_derived: bool, runtime: &str) -> &
 
 /// Applies `session_info` to the attempt and its session: later non-null fields replace
 /// earlier ones. The session row is created if `job_started` did not create it (it had no
-/// session id yet).
+/// session id yet). Without a session id and before the row exists, the event's session
+/// fields wait in its stored body (`node_events`) and are applied when the row is created
+/// ([`apply_pending_session_info`]). An account HMAC updates the concurrent job counts
+/// ([`store::account_known`]).
 fn apply_session_info(
     tx: &Connection,
     node: &str,
@@ -927,54 +941,89 @@ fn apply_session_info(
             fingerprint_json
         ],
     )?;
+    let mut account = e.account_hmac.is_some();
+    if let Some(session) = &e.session_id {
+        let existed = has_session(tx, a)?;
+        tx.execute(
+            "INSERT INTO sessions (runtime, session_id, origin, node, job, attempt, node_started_at_ms)
+             VALUES ((SELECT runtime FROM jobs WHERE id = ?3), ?1, 'dispatched', ?2, ?3, ?4,
+                     (SELECT node_started_at_ms FROM attempts WHERE job = ?3 AND attempt = ?4))
+             ON CONFLICT (runtime, session_id) DO NOTHING",
+            params![session.as_str(), node, i64_of(a.job), a.attempt],
+        )?;
+        // Earlier events first, so that this one's fields win.
+        if !existed {
+            account |= apply_pending_session_info(tx, a)?;
+        }
+    }
+    update_session(tx, a, e)?;
+    if account {
+        store::account_known(tx, a.job, a.attempt)?;
+    }
+    Ok(())
+}
+
+/// Sets the session fields `e` carries on the attempt's session row, if there is one.
+fn update_session(tx: &Connection, a: &AttemptCore, e: &SessionInfoEvent) -> Result<(), Fail> {
     // A billing mode of a later version is not stored (the column's CHECK).
     let billing = e
         .billing_mode
         .filter(|mode| *mode != BillingMode::Unknown)
         .map(|mode| enum_str(&mode));
-    let account = e.account_hmac.map(|hmac| hmac.to_hex());
-    match &e.session_id {
-        Some(session) => {
-            tx.execute(
-                "INSERT INTO sessions (runtime, session_id, origin, node, job, attempt, cli_version, model,
-                                       billing_mode, account_hmac, node_started_at_ms)
-                 VALUES ((SELECT runtime FROM jobs WHERE id = ?3), ?1, 'dispatched', ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                         (SELECT node_started_at_ms FROM attempts WHERE job = ?3 AND attempt = ?4))
-                 ON CONFLICT (runtime, session_id) DO UPDATE SET
-                     cli_version = coalesce(excluded.cli_version, cli_version),
-                     model = coalesce(excluded.model, model),
-                     billing_mode = coalesce(excluded.billing_mode, billing_mode),
-                     account_hmac = coalesce(excluded.account_hmac, account_hmac)
-                 WHERE sessions.job = excluded.job AND sessions.attempt = excluded.attempt",
-                params![
-                    session.as_str(),
-                    node,
-                    i64_of(a.job),
-                    a.attempt,
-                    e.cli_version,
-                    e.model,
-                    billing,
-                    account
-                ],
-            )?;
-        }
-        None => {
-            tx.execute(
-                "UPDATE sessions SET cli_version = coalesce(?3, cli_version), model = coalesce(?4, model),
-                        billing_mode = coalesce(?5, billing_mode), account_hmac = coalesce(?6, account_hmac)
-                 WHERE job = ?1 AND attempt = ?2",
-                params![
-                    i64_of(a.job),
-                    a.attempt,
-                    e.cli_version,
-                    e.model,
-                    billing,
-                    account
-                ],
-            )?;
+    tx.execute(
+        "UPDATE sessions SET cli_version = coalesce(?3, cli_version), model = coalesce(?4, model),
+                billing_mode = coalesce(?5, billing_mode), account_hmac = coalesce(?6, account_hmac)
+         WHERE job = ?1 AND attempt = ?2",
+        params![
+            i64_of(a.job),
+            a.attempt,
+            e.cli_version,
+            e.model,
+            billing,
+            e.account_hmac.map(|hmac| hmac.to_hex())
+        ],
+    )?;
+    Ok(())
+}
+
+/// Whether the attempt has a session row.
+fn has_session(tx: &Connection, a: &AttemptCore) -> Result<bool, Fail> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM sessions WHERE job = ?1 AND attempt = ?2",
+            params![i64_of(a.job), a.attempt],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Applies, in the order they arrived, the `session_info` events of the attempt that came
+/// before its session row existed (their session fields had nowhere to go). Returns
+/// whether one carried an account HMAC.
+fn apply_pending_session_info(tx: &Connection, a: &AttemptCore) -> Result<bool, Fail> {
+    let bodies: Vec<String> = {
+        let mut select = tx.prepare(
+            "SELECT body_json FROM node_events
+              WHERE job = ?1 AND attempt = ?2 AND lease_epoch = ?3 AND kind = 'session_info'
+                AND applied = 1 AND body_json IS NOT NULL
+              ORDER BY id",
+        )?;
+        select
+            .query_map(
+                params![i64_of(a.job), a.attempt, i64_of(a.lease_epoch)],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_, _>>()?
+    };
+    let mut account = false;
+    for body in bodies {
+        if let Ok(KnownEvent::SessionInfo(e)) = serde_json::from_str::<KnownEvent>(&body) {
+            account |= e.account_hmac.is_some();
+            update_session(tx, a, &e)?;
         }
     }
-    Ok(())
+    Ok(account)
 }
 
 /// Whether the job's latest stop request was the hub's own timeout.
@@ -1059,6 +1108,7 @@ fn finish_attempt(
         "finished"
     };
     store::release_leases(tx, a.job, a.attempt, reason, now)?;
+    store::record_concurrent_jobs(tx, a.job, a.attempt)?;
     if let Some(job) = store::job(tx, a.job)?
         && job.attempts == a.attempt
     {

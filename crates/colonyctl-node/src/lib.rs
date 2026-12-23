@@ -21,6 +21,7 @@ mod context;
 pub mod db;
 mod error;
 mod executor;
+mod fprint;
 mod info;
 pub mod layout;
 mod node;

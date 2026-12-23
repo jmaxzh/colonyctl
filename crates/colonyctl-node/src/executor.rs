@@ -18,6 +18,12 @@
 //! sends the usage the runtime reads from them as `usage` events and a `usage_summary`
 //! per source, also for attempts that ended before this version ran.
 //!
+//! While the agent starts, the node gathers the environment fingerprint's parts
+//! ([`crate::fprint`]); when the session reports itself (`SessionEvent::SessionInfo`) it
+//! sends `session_info` with them, and tells the telemetry endpoint the session id once
+//! `job_started` is queued. `job_started.quotaStart` and `job_finished.quotaEnd` carry the
+//! latest quota snapshots the node holds for the runtime.
+//!
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
 
@@ -27,29 +33,31 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use colonyctl_platform::{AttemptMarker, PlatformError, RecordedLaunch, RecordedTree};
-use colonyctl_protocol::domain::{AgentDefSnapshot, Outcome, VerdictReport};
+use colonyctl_protocol::domain::{AgentDefSnapshot, Outcome, RuntimeId, VerdictReport};
 use colonyctl_protocol::ids::{
     ArtifactName, AttemptNo, JobId, LeaseEpoch, ResourceName, SessionId,
 };
+use colonyctl_protocol::node::auth::AccountHmac;
 use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::limits::MAX_PATH_BYTES;
 use colonyctl_protocol::node::{
     ArtifactEvent, ArtifactKind, AttemptPhase, Collect, CollectItem, ExitInfo, JobAccepted,
     JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
-    ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, StartJob, StepEvent,
-    StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus, UsageEvent,
-    UsageSummaryEvent, UsageTotalsEvent,
+    ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, SessionInfoEvent,
+    StartJob, StepEvent, StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus,
+    UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
 use colonyctl_protocol::steps::truncate_text;
+use colonyctl_protocol::usage::{BillingMode as WireBillingMode, RateLimitSnapshot};
 use colonyctl_protocol::{Sha256Digest, Timestamp};
 use colonyctl_runtimes::io::{VerdictOutcome, limit_event_text, limit_raw_usage};
 use colonyctl_runtimes::{
-    AgentSession, ApprovalPolicy, EventSink, JobDir, JobSpec, LaunchPlan, LoginState, RawArchive,
-    RawHeader, Runtime, RuntimeError, SessionEvent, SessionIo, SessionRef, TranscriptUsage,
-    TurnStatus,
+    AgentSession, ApprovalPolicy, BillingMode, EventSink, JobDir, JobSpec, LaunchPlan, LoginState,
+    RawArchive, RawHeader, Runtime, RuntimeError, SessionDetails, SessionEvent, SessionIo,
+    SessionRef, TranscriptUsage, TurnStatus,
 };
 use rusqlite::params;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -57,7 +65,8 @@ use tokio::time::Instant;
 use crate::blob::{UploadOwner, digest_file};
 use crate::bundle;
 use crate::context::Context;
-use crate::otlp::{self, Registration};
+use crate::fprint;
+use crate::otlp::{self, Registration, SessionLink};
 use crate::policy::{self, Rejection};
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{LaunchRow, NewEvent};
@@ -78,6 +87,9 @@ const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Capacity of a session's event channel.
 const SESSION_EVENT_CAPACITY: usize = 256;
+
+/// How long the node waits for the fingerprint's parts when the session reports itself.
+const FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StopRequest {
@@ -187,6 +199,8 @@ struct End {
     duration_ms: Option<u64>,
     error: Option<String>,
     tree_gone: bool,
+    /// The quota the node held for the runtime's account when the attempt ended.
+    quota_end: Option<Vec<RateLimitSnapshot>>,
 }
 
 impl End {
@@ -203,7 +217,60 @@ impl End {
             duration_ms: None,
             error,
             tree_gone: true,
+            quota_end: None,
         }
+    }
+}
+
+/// What the event pump of an attempt needs besides the session's events.
+struct PumpSetup {
+    ids: AttemptIds,
+    runtime: RuntimeId,
+    working_dir: PathBuf,
+    model: Option<String>,
+    /// The fingerprint's parts that do not depend on the agent, being gathered.
+    fingerprint: JoinHandle<Map<String, Value>>,
+    /// Tells the attempt's telemetry endpoint the session id.
+    telemetry: Option<SessionLink>,
+}
+
+/// The fingerprint's parts that do not depend on the agent: being gathered, or gathered
+/// (`None` when that failed or took too long).
+enum FingerprintBase {
+    Pending(JoinHandle<Map<String, Value>>),
+    Ready(Option<Map<String, Value>>),
+}
+
+impl FingerprintBase {
+    async fn get(&mut self) -> Option<&Map<String, Value>> {
+        if let Self::Pending(handle) = self {
+            let parts = match tokio::time::timeout(FINGERPRINT_TIMEOUT, &mut *handle).await {
+                Ok(Ok(parts)) => Some(parts),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "gathering the environment fingerprint failed");
+                    None
+                }
+                Err(_) => {
+                    handle.abort();
+                    tracing::warn!("gathering the environment fingerprint took too long");
+                    None
+                }
+            };
+            *self = Self::Ready(parts);
+        }
+        match self {
+            Self::Ready(parts) => parts.as_ref(),
+            Self::Pending(_) => None,
+        }
+    }
+}
+
+/// The protocol's billing mode of a runtime's; `None` when unknown.
+fn wire_billing(billing: BillingMode) -> Option<WireBillingMode> {
+    match billing {
+        BillingMode::Subscription => Some(WireBillingMode::Subscription),
+        BillingMode::Api => Some(WireBillingMode::Api),
+        _ => None,
     }
 }
 
@@ -640,7 +707,8 @@ impl Executor {
         if !self.accept(&command, &prepared).await {
             return;
         }
-        let end = self.run_launched(ids, *prepared, stop).await;
+        let link = telemetry.as_ref().map(Registration::session_link);
+        let end = self.run_launched(ids, *prepared, link, stop).await;
         self.finish(ids, end).await;
         if let Some(telemetry) = telemetry {
             self.spawn(telemetry.retire_after(otlp::RETIRE_DELAY));
@@ -882,6 +950,7 @@ impl Executor {
         self: &Arc<Self>,
         ids: AttemptIds,
         prepared: Prepared,
+        telemetry: Option<SessionLink>,
         mut stop: watch::Receiver<Option<StopRequest>>,
     ) -> End {
         let Prepared {
@@ -907,13 +976,24 @@ impl Executor {
             };
         let (sink, receiver) = EventSink::channel(SESSION_EVENT_CAPACITY);
         let (signals, mut signal_rx) = mpsc::unbounded_channel();
-        let pump = tokio::spawn(Arc::clone(self).pump(
+        let runtime_id = runtime.id();
+        // Gathered while the agent starts; the session's report completes it.
+        let fingerprint = tokio::spawn(fprint::gather(fprint::Source {
+            runtime: runtime_id.clone(),
+            executable: plan.program.clone(),
+            working_dir: spec.working_dir.clone(),
+            inputs: runtime.fingerprint_inputs(&spec),
+            redactor: self.ctx.redactor().clone(),
+        }));
+        let setup = PumpSetup {
             ids,
-            spec.working_dir.clone(),
-            spec.definition().model.clone(),
-            receiver,
-            signals,
-        ));
+            runtime: runtime_id.clone(),
+            working_dir: spec.working_dir.clone(),
+            model: spec.definition().model.clone(),
+            fingerprint,
+            telemetry,
+        };
+        let pump = tokio::spawn(Arc::clone(self).pump(setup, receiver, signals));
         let io = SessionIo {
             events: sink,
             archive: archive.clone(),
@@ -1092,6 +1172,7 @@ impl Executor {
             duration_ms,
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             tree_gone,
+            quota_end: self.ctx.rate_limits_of(&runtime_id),
         }
     }
 
@@ -1130,16 +1211,27 @@ impl Executor {
     /// Turns a session's events into outbox events until the session is gone.
     async fn pump(
         self: Arc<Self>,
-        ids: AttemptIds,
-        working_dir: PathBuf,
-        model: Option<String>,
+        setup: PumpSetup,
         mut receiver: mpsc::Receiver<SessionEvent>,
         signals: mpsc::UnboundedSender<Signal>,
     ) -> PumpResult {
+        let PumpSetup {
+            ids,
+            runtime,
+            working_dir,
+            model,
+            fingerprint,
+            telemetry,
+        } = setup;
         let redactor = self.ctx.redactor().clone();
         let mut result = PumpResult::default();
         let mut step_seq = 0u64;
         let mut process: Option<ProcessIdentity> = None;
+        let mut session: Option<SessionId> = None;
+        let mut cli_version: Option<String> = None;
+        let mut details = SessionDetails::default();
+        let mut base = FingerprintBase::Pending(fingerprint);
+        let mut last_info: Option<SessionInfoEvent> = None;
         while let Some(event) = receiver.recv().await {
             let known = match event {
                 SessionEvent::Spawned { process: spawned } => {
@@ -1157,11 +1249,13 @@ impl Executor {
                         let text = p.to_string_lossy();
                         truncate_text(&text, MAX_PATH_BYTES).0.to_owned()
                     };
-                    KnownEvent::JobStarted(JobStarted {
+                    session = Some(session_id.clone());
+                    cli_version.clone_from(&runtime_version);
+                    let started = KnownEvent::JobStarted(JobStarted {
                         job: ids.job,
                         attempt: ids.attempt,
                         lease_epoch: ids.epoch,
-                        session_id: Some(session_id),
+                        session_id: Some(session_id.clone()),
                         process: process.unwrap_or(ProcessIdentity {
                             pid: 0,
                             start_time: 0,
@@ -1170,8 +1264,44 @@ impl Executor {
                         working_directory: path(&working_dir),
                         transcript_path: transcript.as_deref().map(path),
                         model: model.clone(),
-                        quota_start: None,
-                    })
+                        quota_start: self.ctx.rate_limits_of(&runtime),
+                    });
+                    self.ctx.events.push(started.into()).await;
+                    // After job_started, so the hub has the session when the account
+                    // HMAC arrives.
+                    if let Some(link) = &telemetry {
+                        link.set(session_id).await;
+                    }
+                    continue;
+                }
+                SessionEvent::SessionInfo(reported) => {
+                    details.merge(reported);
+                    let version = details.cli_version.clone().or_else(|| cli_version.clone());
+                    let parts = base.get().await.map(|base| {
+                        fprint::complete(base, version.as_deref(), details.report.as_ref())
+                    });
+                    let info = SessionInfoEvent {
+                        job: ids.job,
+                        attempt: ids.attempt,
+                        lease_epoch: ids.epoch,
+                        session_id: session.clone(),
+                        cli_version: version,
+                        model: details.model.clone(),
+                        billing_mode: details.billing.and_then(wire_billing),
+                        account_hmac: details
+                            .account_id
+                            .as_deref()
+                            .and_then(|id| self.account_hmac(id)),
+                        env_fingerprint: parts.as_ref().map(SessionInfoEvent::fingerprint_of),
+                        env_fingerprint_json: parts,
+                        active_mcp: details.active_mcp.clone(),
+                        truncated: false,
+                    };
+                    if last_info.as_ref() == Some(&info) {
+                        continue;
+                    }
+                    last_info = Some(info.clone());
+                    KnownEvent::SessionInfo(info)
                 }
                 SessionEvent::Step(draft) => {
                     step_seq += 1;
@@ -1262,7 +1392,21 @@ impl Executor {
             };
             self.ctx.events.push(known.into()).await;
         }
+        if let FingerprintBase::Pending(handle) = base {
+            handle.abort();
+        }
         result
+    }
+
+    /// `HMAC-SHA256(welcome.accountHmacKey, id)`; `None` before a hub of 1.1 sent its key.
+    fn account_hmac(&self, id: &str) -> Option<AccountHmac> {
+        let key = *self
+            .ctx
+            .account_hmac_key
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        key.and_then(|key| key.account_hmac(id).ok())
+            .and_then(|hex| hex.parse().ok())
     }
 
     fn record_spawn(&self, ids: AttemptIds, process: ProcessIdentity) {
@@ -1376,7 +1520,7 @@ impl Executor {
             error: error.clone(),
             tree_gone: end.tree_gone,
             truncated,
-            quota_end: None,
+            quota_end: end.quota_end.clone(),
         };
         let event = KnownEvent::JobFinished(finished);
         let mut finished_value = serde_json::to_value(&event).unwrap_or(Value::Null);
@@ -2010,6 +2154,8 @@ impl Executor {
                         .to_owned(),
                 ),
                 tree_gone,
+                // Recovered after a restart: the node holds no quota of that time.
+                quota_end: None,
             };
             self.commit_finished(ids, end, None, "lost").await;
         }
