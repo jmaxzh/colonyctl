@@ -136,8 +136,10 @@ listing for each missing requirement the nodes that do have it: runtime, resourc
 MCP command (against the nodes' `mcpCommands`: an entry that is a command allows it with any arguments, an array entry
 only with its argument prefix), workspace (a directory under no node's `workspaceRoots`) and skills (one entry per
 skill, value the skill's name, when no node's runtime reports that it runs skills; a node of protocol 1.0 reports no
-capabilities, so it never gets a job whose agent has skills). Two more kinds are defined for M1b and not produced by
-the hub yet: `mcp_url` and `mcp_secret` (against the nodes' `mcpUrls` and `mcpSecrets`). A dispatch whose
+capabilities, so it never gets a job whose agent has skills), MCP URL (the URL of a streamable HTTP MCP server under
+no node's `mcpUrls` prefix, compared after parsing, so `https://mcp.example.com.evil.example` is not under
+`https://mcp.example.com/`) and MCP secret (a `${node:NAME}` secret an MCP server refers to that no node's
+`mcpSecrets` lists; value the name). Both lists are empty unless the node's owner fills them. A dispatch whose
 `start_job` frame would exceed 1 MiB (long instructions or prompt) fails with `payload_too_large`.
 
 **Nodes outside the desktop session.** In Windows session 0 (a node started over SSH or as a service) Codex's

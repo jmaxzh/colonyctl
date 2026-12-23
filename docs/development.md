@@ -156,6 +156,20 @@ MOBILE_TOKEN = "..."
   reference the file does not hold rejects the attempt with `invalid_request`.
 - Values reach MCP servers through environment variables only and are masked in everything that leaves the node
   (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+- A definition may refer only to the names `node.toml` lists in `[policy] mcp_secrets`; any other reference rejects
+  the attempt with `policy_denied` before the file is read. Likewise a URL MCP server must lie under a prefix in
+  `[policy] mcp_urls`, and a command server must match `[policy] mcp_commands` (a string allows the command with any
+  arguments, an array only with the arguments it starts with):
+
+  ```toml
+  [policy]
+  mcp_commands = ["uvx", ["npx", "-y", "some-mobile-mcp"]]
+  mcp_urls = ["https://mcp.example.com/"]
+  mcp_secrets = ["MOBILE_TOKEN"]
+  ```
+
+  `mcp_urls` and `mcp_secrets` are empty by default, so URL servers and secrets are refused until the owner lists
+  them.
 
 ## 5. Tests
 

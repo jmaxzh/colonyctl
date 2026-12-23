@@ -421,7 +421,7 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 | `hello` | no | §4 |
 | `authenticate` | no | §4 |
 | `heartbeat` | latest only | `nodeTime`, `bootId`, `running`, `resources` (state `free`/`held`/`busy`/`missing`/`unknown`, `heldBy`), `freeDiskBytes`, `rateLimits`, `outbox` statistics, `draining`. Sent every `heartbeatIntervalS`; the hub estimates clock skew from it. Heartbeats run no probe commands: a resource that has a probe is `unknown` unless an attempt holds it (`held`) or processes of an ended attempt still run (`busy`). |
-| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`). An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1) |
+| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`). An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1). `mcpUrls` are prefixes of the URLs of streamable HTTP MCP servers the node allows, compared after parsing: scheme, user, host and port equal, and the path equal to the prefix's or continuing it after a `/`. `mcpSecrets` are the `${node:NAME}` names MCP servers may refer to in `env` and `headers`. Both are empty unless the owner lists entries, and missing (a node of 1.0) means none |
 | `event_batch` | from the outbox | §6 |
 | `probe_result` | latest only | the answer to `probe`, which the M1a hub does not send yet (probes come with M2). The hub keeps a `free`, `busy` or `missing` without `heldBy` from it until the node's second heartbeat after it: the first one's `unknown` for that resource does not replace it, since heartbeats run no probe commands. Any other state a heartbeat reports replaces it at once. |
 
@@ -438,8 +438,10 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 
 The node checks `start_job` against its policy using the snapshot's content only: runtime, permission level,
-workspace (`workspace_roots`, §10), MCP commands. Because a hub holding `K` can send anything, the policy is what
-bounds it; the snapshot's `inline` flag only matters for an honest hub.
+workspace (`workspace_roots`, §10), each MCP server's command with its arguments (`mcp_commands`), URL (`mcp_urls`)
+and the secrets it refers to (`mcp_secrets`), all refused with `policy_denied` and a detail naming the server and the
+list. Skills need a runtime that reports them (otherwise `unsupported_option`). Because a hub holding `K` can send
+anything, the policy is what bounds it; the snapshot's `inline` flag only matters for an honest hub.
 
 ### 8.3 Events (`event_batch` envelopes, tagged by `kind`)
 

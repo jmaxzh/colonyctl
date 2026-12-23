@@ -32,7 +32,8 @@ impl Rejection {
 }
 
 /// Checks the definition against the policy: runtime, permission level, inline
-/// definitions, MCP server commands and the required platform.
+/// definitions, MCP servers (command and arguments, URL, the secrets they refer to) and
+/// the required platform.
 pub(crate) fn check_definition(
     config: &NodeConfig,
     agent: &AgentDefSnapshot,
@@ -65,14 +66,13 @@ pub(crate) fn check_definition(
         ));
     }
     for (name, server) in &definition.mcp {
-        if let Some(command) = &server.command
-            && !policy.allows_mcp_server(command, &server.args)
-        {
+        // The command with its arguments, the URL, every secret it refers to.
+        if let Some(refusal) = policy.mcp_refusals(server).first() {
             return Err(Rejection::new(
                 RejectReason::PolicyDenied,
                 format!(
-                    "MCP server `{name}`: command `{command}` with its arguments is not allowed on \
-                     this node (`[policy] mcp_commands`)"
+                    "MCP server `{name}`: {refusal} is not allowed on this node (`[policy] {}`)",
+                    refusal.policy_key()
                 ),
             ));
         }
@@ -448,6 +448,65 @@ mod tests {
             Some(RejectReason::PolicyDenied)
         );
         assert_eq!(reason("npx", &[]), Some(RejectReason::PolicyDenied));
+    }
+
+    /// A URL server must lie under `mcp_urls` and every secret be listed in
+    /// `mcp_secrets`; both are empty by default, so neither is allowed until the owner
+    /// lists them.
+    #[test]
+    fn mcp_urls_and_secrets_must_be_listed() {
+        let with = |server: SnapshotMcpServer| {
+            let mut snapshot = snapshot(Permissions::ReadOnly, None);
+            snapshot.definition.mcp.insert("issues".into(), server);
+            snapshot
+        };
+        let remote = with(SnapshotMcpServer {
+            url: Some("https://issues.example.com/mcp".into()),
+            headers: std::collections::BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer ${node:ISSUES_TOKEN}".into(),
+            )]),
+            ..SnapshotMcpServer::default()
+        });
+        let mut config = config(Path::new("/"));
+        let detail = |config: &NodeConfig| {
+            check_definition(config, &remote)
+                .err()
+                .map(|r| (r.reason, r.detail))
+        };
+        let (reason, text) = detail(&config).unwrap_or_else(|| panic!("allowed"));
+        assert_eq!(reason, RejectReason::PolicyDenied);
+        assert!(
+            text.contains("URL `https://issues.example.com/mcp`")
+                && text.contains("`[policy] mcp_urls`"),
+            "{text}"
+        );
+        // A prefix that is only the same text does not count.
+        config.policy.mcp_urls = vec!["https://issues.example.com.evil.example/".into()];
+        assert!(detail(&config).is_some());
+        config.policy.mcp_urls = vec!["https://issues.example.com/".into()];
+        let (_, text) = detail(&config).unwrap_or_else(|| panic!("allowed"));
+        assert!(
+            text.contains("secret `ISSUES_TOKEN`") && text.contains("`[policy] mcp_secrets`"),
+            "{text}"
+        );
+        config.policy.mcp_secrets = vec!["ISSUES_TOKEN".into()];
+        assert_eq!(detail(&config), None);
+
+        // Secrets of stdio servers too.
+        let local = with(SnapshotMcpServer {
+            command: Some("ok-mcp".into()),
+            env: std::collections::BTreeMap::from([(
+                "TOKEN".into(),
+                "${node:MOBILE_TOKEN}".into(),
+            )]),
+            ..SnapshotMcpServer::default()
+        });
+        let refused = check_definition(&config, &local).err();
+        assert!(
+            refused.is_some_and(|r| r.detail.contains("secret `MOBILE_TOKEN`")),
+            "a secret that is not listed was allowed"
+        );
     }
 
     #[test]

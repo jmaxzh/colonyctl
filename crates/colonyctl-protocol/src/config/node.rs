@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
-use crate::domain::{Permissions, RuntimeId};
+use crate::domain::{Permissions, RuntimeId, SnapshotMcpServer, node_secret_refs};
 use crate::ids::{Label, ResourceName};
 
 /// `node.toml`: what a node's owner allows and offers. Requests the node cannot honour
@@ -20,6 +20,8 @@ use crate::ids::{Label, ResourceName};
 /// max_permissions = "workspace-write"
 /// workspace_roots = ["C:/work/repos"]
 /// mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe", ["npx", "-y", "some-mcp"]]
+/// mcp_urls = ["https://mcp.example.com/"]
+/// mcp_secrets = ["MOBILE_TOKEN"]
 ///
 /// [resources.phone]
 /// description = "Android test phone"
@@ -141,11 +143,11 @@ pub struct NodePolicy {
     /// paths of specific servers, or a launcher with the arguments that name the server
     /// (`["npx", "-y", "some-mcp"]`).
     pub mcp_commands: Vec<McpCommandRule>,
-    /// URL prefixes of the MCP servers (streamable HTTP) jobs may use. Empty (the default)
-    /// allows none.
+    /// URL prefixes of the MCP servers (streamable HTTP) jobs may use, compared after
+    /// parsing ([`mcp_url_allowed`]). Empty (the default) allows none.
     pub mcp_urls: Vec<String>,
-    /// Names of the `${node:NAME}` secrets MCP server definitions may refer to. Empty (the
-    /// default) allows none.
+    /// Names of the `${node:NAME}` secrets MCP server definitions may refer to in `env`
+    /// and `headers`. Empty (the default) allows none.
     pub mcp_secrets: Vec<String>,
     /// Whether inline (unnamed) agent definitions are accepted. Only effective with an
     /// honest hub (see above).
@@ -180,10 +182,140 @@ impl NodePolicy {
             .any(|allowed| allowed.allows(command, args))
     }
 
+    /// Whether a streamable HTTP MCP server at `url` may be used: it lies under one of
+    /// `mcp_urls` ([`mcp_url_allowed`]).
+    pub fn allows_mcp_url(&self, url: &str) -> bool {
+        mcp_url_allowed(&self.mcp_urls, url)
+    }
+
+    /// Whether MCP server definitions may refer to the secret `name` (`mcp_secrets`).
+    pub fn allows_mcp_secret(&self, name: &str) -> bool {
+        self.mcp_secrets.iter().any(|allowed| allowed == name)
+    }
+
+    /// Everything about one MCP server this policy does not allow, in the order command
+    /// or URL, then secrets by name; empty when it allows the server.
+    pub fn mcp_refusals(&self, server: &SnapshotMcpServer) -> Vec<McpRefusal> {
+        let mut refusals = Vec::new();
+        if let Some(command) = &server.command
+            && !self.allows_mcp_server(command, &server.args)
+        {
+            refusals.push(McpRefusal::Command {
+                command: command.clone(),
+                args: server.args.clone(),
+            });
+        }
+        if let Some(url) = &server.url
+            && !self.allows_mcp_url(url)
+        {
+            refusals.push(McpRefusal::Url(url.clone()));
+        }
+        for name in server.secret_names() {
+            if !self.allows_mcp_secret(name) {
+                refusals.push(McpRefusal::Secret(name.to_owned()));
+            }
+        }
+        refusals
+    }
+
     /// Whether directory workspaces are allowed at all. The containment check itself
     /// needs the file system (`colonyctl_platform::paths`).
     pub fn allows_directory_workspaces(&self) -> bool {
         !self.workspace_roots.is_empty()
+    }
+}
+
+/// Whether the URL of a streamable HTTP MCP server lies under one of `prefixes`
+/// (`[policy] mcp_urls`, `node_info.mcpUrls`). Both are parsed and compared part by part,
+/// so a URL that merely starts with the same text (`https://good.example.com.evil.example`,
+/// `https://good.example.com@evil.example`) is not under `https://good.example.com/`:
+/// scheme, user name, password, host and port (with the scheme's default) must be equal,
+/// and the URL's path must equal the prefix's path or continue it after a `/` (`/api`
+/// allows `/api` and `/api/x`, not `/apix`). Dot segments and the case of scheme and host
+/// are normalised first; the query is not compared. A prefix that is not an `http` or
+/// `https` URL allows nothing, and so does an unparsable URL.
+pub fn mcp_url_allowed(prefixes: &[String], url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    prefixes
+        .iter()
+        .filter_map(|prefix| url::Url::parse(prefix).ok())
+        .any(|prefix| url_under(&url, &prefix))
+}
+
+fn url_under(url: &url::Url, prefix: &url::Url) -> bool {
+    if !matches!(prefix.scheme(), "http" | "https") {
+        return false;
+    }
+    let (path, root) = (url.path(), prefix.path());
+    url.scheme() == prefix.scheme()
+        && url.username() == prefix.username()
+        && url.password() == prefix.password()
+        && url.host().is_some()
+        && url.host() == prefix.host()
+        && url.port_or_known_default() == prefix.port_or_known_default()
+        && (path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| root.ends_with('/') || rest.starts_with('/')))
+}
+
+/// Something a node's policy does not allow about an MCP server
+/// ([`NodePolicy::mcp_refusals`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum McpRefusal {
+    /// The command with its arguments is under no `mcp_commands` entry.
+    Command {
+        /// The command.
+        command: String,
+        /// Its arguments.
+        args: Vec<String>,
+    },
+    /// The URL is under no `mcp_urls` prefix.
+    Url(String),
+    /// A `${node:NAME}` secret that `mcp_secrets` does not list.
+    Secret(String),
+}
+
+impl McpRefusal {
+    /// The `[policy]` key whose list would allow it.
+    pub fn policy_key(&self) -> &'static str {
+        match self {
+            Self::Command { .. } => "mcp_commands",
+            Self::Url(_) => "mcp_urls",
+            Self::Secret(_) => "mcp_secrets",
+        }
+    }
+
+    /// The narrowest entry of that list that would allow it, written as TOML: the command
+    /// with its arguments as a prefix (`["npx", "-y", "some-mcp"]`, or `"uvx"` without
+    /// arguments), the URL, or the secret's name.
+    pub fn entry(&self) -> String {
+        let quote = |text: &str| serde_json::Value::from(text).to_string();
+        match self {
+            Self::Command { command, args } if args.is_empty() => quote(command),
+            Self::Command { command, args } => {
+                let parts: Vec<String> = std::iter::once(command)
+                    .chain(args)
+                    .map(|part| quote(part))
+                    .collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Self::Url(url) => quote(url),
+            Self::Secret(name) => quote(name),
+        }
+    }
+}
+
+impl std::fmt::Display for McpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command { command, .. } => write!(f, "command `{command}` with its arguments"),
+            Self::Url(url) => write!(f, "URL `{url}`"),
+            Self::Secret(name) => write!(f, "secret `{name}`"),
+        }
     }
 }
 
@@ -303,6 +435,29 @@ impl NodeConfig {
             return Err(ConfigError::Invalid(
                 "`policy.mcp_commands` entries must name a program".to_owned(),
             ));
+        }
+        for prefix in &self.policy.mcp_urls {
+            let usable = url::Url::parse(prefix).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            });
+            if !usable {
+                return Err(ConfigError::Invalid(format!(
+                    "`policy.mcp_urls` entries must be http or https URLs without query or \
+                     fragment: `{prefix}`"
+                )));
+            }
+        }
+        for name in &self.policy.mcp_secrets {
+            let reference = format!("{}{name}}}", crate::domain::NODE_SECRET_PREFIX);
+            if !node_secret_refs(&reference).is_ok_and(|names| names == [name.as_str()]) {
+                return Err(ConfigError::Invalid(format!(
+                    "`policy.mcp_secrets` entries must be secret names (letters, digits and \
+                     `_`, not starting with a digit): `{name}`"
+                )));
+            }
         }
         if self.node.max_parallel == 0 {
             return Err(ConfigError::Invalid(

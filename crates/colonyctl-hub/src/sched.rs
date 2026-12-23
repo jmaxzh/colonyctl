@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use colonyctl_protocol::api::{MissingRequirement, RequirementKind, WaitReason, WaitingFor};
+use colonyctl_protocol::config::mcp_url_allowed;
 use colonyctl_protocol::domain::{
     JobState, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, WorkspaceSpec,
 };
@@ -62,6 +63,10 @@ pub(crate) struct Needs {
     pub mcp_commands: Vec<String>,
     /// The definition's stdio MCP servers: command and arguments.
     pub mcp_servers: Vec<(String, Vec<String>)>,
+    /// URLs of the definition's streamable HTTP MCP servers, each once.
+    pub mcp_urls: Vec<String>,
+    /// The `${node:NAME}` secrets the definition's MCP servers refer to, each once.
+    pub mcp_secrets: Vec<String>,
     /// The definition's skills, by name.
     pub skills: Vec<String>,
     /// The directory of a directory workspace.
@@ -88,12 +93,25 @@ impl Needs {
         let mut mcp_commands: Vec<String> = mcp_servers.iter().map(|(c, _)| c.clone()).collect();
         mcp_commands.sort();
         mcp_commands.dedup();
+        let mut mcp_urls: Vec<String> = def.mcp.values().filter_map(|s| s.url.clone()).collect();
+        mcp_urls.sort();
+        mcp_urls.dedup();
+        let mut mcp_secrets: Vec<String> = def
+            .mcp
+            .values()
+            .flat_map(|server| server.secret_names())
+            .map(str::to_owned)
+            .collect();
+        mcp_secrets.sort();
+        mcp_secrets.dedup();
         Self {
             runtime: def.runtime.clone(),
             permissions: def.permissions,
             requires,
             mcp_commands,
             mcp_servers,
+            mcp_urls,
+            mcp_secrets,
             skills: def.skills.iter().map(|skill| skill.name.clone()).collect(),
             directory: match workspace {
                 WorkspaceSpec::Directory { path } => Some(path.clone()),
@@ -117,6 +135,12 @@ impl Needs {
         all.push((RequirementKind::Permissions, enum_str(&self.permissions)));
         for command in &self.mcp_commands {
             all.push((RequirementKind::McpCommand, command.clone()));
+        }
+        for url in &self.mcp_urls {
+            all.push((RequirementKind::McpUrl, url.clone()));
+        }
+        for secret in &self.mcp_secrets {
+            all.push((RequirementKind::McpSecret, secret.clone()));
         }
         for skill in &self.skills {
             all.push((RequirementKind::Skills, skill.clone()));
@@ -152,6 +176,9 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
             .iter()
             .filter(|(command, _)| command == value)
             .all(|(command, args)| info.mcp_commands.iter().any(|e| e.allows(command, args))),
+        // Compared after parsing, as the node does: text that only starts the same fails.
+        RequirementKind::McpUrl => mcp_url_allowed(&info.mcp_urls, value),
+        RequirementKind::McpSecret => info.mcp_secrets.iter().any(|s| s == value),
         // The node runs skills for the runtime; a node of protocol 1.0 reports no
         // capabilities and runs none.
         RequirementKind::Skills => info
@@ -347,9 +374,9 @@ pub(crate) fn stale_epoch_since(
 /// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
 /// requirements of `job` that do not change from moment to moment: the scheduler's
 /// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
-/// permissions, MCP commands, skills, workspace roots) without free capacity, busy or leased
-/// resources, login state and past rejections. A node that never reported its
-/// information meets nothing here.
+/// permissions, MCP commands, URLs and secrets, skills, workspace roots) without free
+/// capacity, busy or leased resources, login state and past rejections. A node that never
+/// reported its information meets nothing here.
 pub(crate) fn meets_lasting_requirements(
     core: &Core,
     conn: &Connection,
@@ -1174,6 +1201,79 @@ mod tests {
             0,
         )];
         assert!(unsatisfiable(&plain, &with_args(&["--other"])).is_none());
+    }
+
+    /// A URL server needs a node whose `mcpUrls` has a prefix of it (compared after
+    /// parsing), and every secret a node whose `mcpSecrets` lists it; both are empty on a
+    /// node that does not report them.
+    #[test]
+    fn mcp_urls_and_secrets_need_a_node_that_lists_them() {
+        let job = {
+            let mut def = ResolvedAgentDef {
+                runtime: RuntimeId::Codex,
+                model: None,
+                effort: None,
+                instructions: None,
+                skills: vec![],
+                mcp: BTreeMap::new(),
+                permissions: Permissions::WorkspaceWrite,
+                requires: SnapshotRequirements::default(),
+                verdict: VerdictMode::Off,
+            };
+            def.mcp.insert(
+                "issues".into(),
+                SnapshotMcpServer {
+                    url: Some("https://issues.example.com/mcp".into()),
+                    headers: BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer ${node:ISSUES_TOKEN}".into(),
+                    )]),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+            def.mcp.insert(
+                "mobile".into(),
+                SnapshotMcpServer {
+                    command: Some("mobile-mcp".into()),
+                    env: BTreeMap::from([("TOKEN".into(), "${node:ISSUES_TOKEN}".into())]),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+            Needs::new(
+                &def,
+                Requirements::default(),
+                &WorkspaceSpec::Directory {
+                    path: "C:/work/repo".into(),
+                },
+            )
+        };
+        assert_eq!(job.mcp_urls, vec!["https://issues.example.com/mcp"]);
+        assert_eq!(job.mcp_secrets, vec!["ISSUES_TOKEN"], "each secret once");
+        let bare = caps("bare", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let missing = unsatisfiable(std::slice::from_ref(&bare), &job).unwrap_or_default();
+        let kinds: Vec<_> = missing
+            .iter()
+            .map(|m| (m.requirement, m.value.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (RequirementKind::McpUrl, "https://issues.example.com/mcp"),
+                (RequirementKind::McpSecret, "ISSUES_TOKEN")
+            ]
+        );
+        let mut tricked = info(Platform::Windows, &[], &["C:/work"]);
+        tricked.mcp_urls = vec!["https://issues.example.com.evil.example/".into()];
+        tricked.mcp_secrets = vec!["ISSUES_TOKEN".into()];
+        let tricked = caps("tricked", tricked, 0);
+        assert_eq!(failed_requirements(&tricked, &job).len(), 1);
+        let mut listing = info(Platform::Windows, &[], &["C:/work"]);
+        listing.mcp_urls = vec!["https://issues.example.com/".into()];
+        listing.mcp_secrets = vec!["ISSUES_TOKEN".into()];
+        let listing = caps("listing", listing, 0);
+        assert!(failed_requirements(&listing, &job).is_empty());
+        let missing = unsatisfiable(&[bare, listing], &job);
+        assert!(missing.is_none());
     }
 
     /// A job whose agent has skills goes only to a node whose runtime reports skills; a

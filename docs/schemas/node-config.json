@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "NodeConfig",
-  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\", [\"npx\", \"-y\", \"some-mcp\"]]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n```",
+  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\", [\"npx\", \"-y\", \"some-mcp\"]]\nmcp_urls = [\"https://mcp.example.com/\"]\nmcp_secrets = [\"MOBILE_TOKEN\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n```",
   "type": "object",
   "properties": {
     "node": {
@@ -121,7 +121,7 @@
           }
         },
         "mcp_secrets": {
-          "description": "Names of the `${node:NAME}` secrets MCP server definitions may refer to. Empty (the\ndefault) allows none.",
+          "description": "Names of the `${node:NAME}` secrets MCP server definitions may refer to in `env`\nand `headers`. Empty (the default) allows none.",
           "type": "array",
           "default": [],
           "items": {
@@ -129,7 +129,7 @@
           }
         },
         "mcp_urls": {
-          "description": "URL prefixes of the MCP servers (streamable HTTP) jobs may use. Empty (the default)\nallows none.",
+          "description": "URL prefixes of the MCP servers (streamable HTTP) jobs may use, compared after\nparsing ([`mcp_url_allowed`]). Empty (the default) allows none.",
           "type": "array",
           "default": [],
           "items": {

@@ -769,6 +769,36 @@ async fn only_nodes_that_run_skills_get_jobs_with_skills() -> TestResult {
     hub.shutdown().await
 }
 
+/// A URL MCP server and a secret that no node lists in `mcpUrls` and `mcpSecrets` fail
+/// at dispatch (`mcp_url`, `mcp_secret`); a node that lists them gets the job.
+#[tokio::test]
+async fn mcp_urls_and_secrets_no_node_lists_fail_at_dispatch() -> TestResult {
+    let config = format!(
+        "{}\n[agents.tracker]\nruntime = \"codex\"\npermissions = \"workspace-write\"\n\
+         mcp = [\"issues\"]\n\n[mcp.issues]\nurl = \"https://issues.example.com/mcp\"\n\
+         headers = {{ Authorization = \"Bearer ${{node:ISSUES_TOKEN}}\" }}\n",
+        common::DEFAULT_CONFIG
+    );
+    let hub = TestHub::start_with(&config).await?;
+    let _bare = hub.node("bare-node", node_info(&[])).await?;
+    let (status, body) = hub.api.dispatch("tracker", "x", json!({})).await?;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["missing"],
+        json!([
+            {"requirement": "mcp_url", "value": "https://issues.example.com/mcp", "nodesWithIt": []},
+            {"requirement": "mcp_secret", "value": "ISSUES_TOKEN", "nodesWithIt": []}
+        ])
+    );
+    let mut info = node_info(&[]);
+    info.mcp_urls = vec!["https://issues.example.com/".into()];
+    info.mcp_secrets = vec!["ISSUES_TOKEN".into()];
+    let mut listing = hub.node("listing-node", info).await?;
+    let job = hub.api.dispatch_ok("tracker", "x").await?;
+    assert_eq!(start_job(&mut listing).await?.job.get(), job);
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn a_lasting_rejection_moves_the_job_to_another_node() -> TestResult {
     let hub = TestHub::start().await?;

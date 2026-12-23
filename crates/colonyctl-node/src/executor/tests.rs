@@ -267,6 +267,7 @@ fn harness_with(runtime: FakeRuntime, configure: impl FnOnce(&mut NodeConfig)) -
     config.policy.max_permissions = Permissions::WorkspaceWrite;
     config.policy.workspace_roots = vec![work.clone()];
     config.policy.mcp_commands = vec!["mobile-mcp".into()];
+    config.policy.mcp_secrets = vec!["MOBILE_TOKEN".into()];
     config.node.max_parallel = 2;
     config.node.min_free_disk_bytes = 0;
     configure(&mut config);
@@ -583,6 +584,23 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     h.send(&secret).await;
+    // A secret the node's policy does not list.
+    let mut unlisted = h.start_job(5, 5);
+    unlisted.agent.definition.mcp.insert(
+        "mobile".into(),
+        SnapshotMcpServer {
+            command: Some("mobile-mcp".into()),
+            env: BTreeMap::from([("TOKEN".into(), "${node:OTHER_TOKEN}".into())]),
+            ..SnapshotMcpServer::default()
+        },
+    );
+    unlisted.agent = AgentDefSnapshot::new(
+        unlisted.agent.name.clone(),
+        false,
+        unlisted.agent.definition.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    h.send(&unlisted).await;
     // A snapshot whose hash does not match.
     let mut forged = serde_json::to_value(h.start_job(4, 4)).unwrap_or_default();
     forged["agent"]["definition"]["permissions"] = "read-only".into();
@@ -603,6 +621,7 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     assert_eq!(reasons.get(&2).map(String::as_str), Some("policy_denied"));
     assert_eq!(reasons.get(&3).map(String::as_str), Some("invalid_request"));
     assert_eq!(reasons.get(&4).map(String::as_str), Some("invalid_request"));
+    assert_eq!(reasons.get(&5).map(String::as_str), Some("policy_denied"));
     assert!(h.of_kind("job_accepted").is_empty());
     assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
     assert!(h.executor.running().is_empty());

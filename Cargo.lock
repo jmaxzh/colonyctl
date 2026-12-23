@@ -373,6 +373,7 @@ dependencies = [
  "time",
  "toml",
  "ts-rs",
+ "url",
  "uuid",
 ]
 
