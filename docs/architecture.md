@@ -128,8 +128,9 @@ How a definition is applied per job (items marked *spike* are verified before im
 
 ## 5. Scheduling
 
-- Filter nodes: online; runtime installed and logged in; platform and labels match; resources present; under the
-  concurrency limit; quota not exhausted. Order by priority (the hub's own machine is lowest), then by fewest running jobs.
+- Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
+  has any; platform and labels match; resources present; under the concurrency limit; quota not exhausted. Order by
+  priority (the hub's own machine is lowest), then by fewest running jobs.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
@@ -251,7 +252,8 @@ pub trait AgentSession: Send {
 ```
 
 `capabilities` says what the node can do with the runtime; the node reports it per runtime in `node_info` (protocol
-§8.1). Codex reports skills and a structured verdict.
+§8.1), and the hub offers a job whose agent has skills only to a node whose runtime reports skills (§5). Codex reports
+skills and a structured verdict.
 
 Every runtime does two things:
 

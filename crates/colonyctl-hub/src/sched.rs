@@ -62,6 +62,8 @@ pub(crate) struct Needs {
     pub mcp_commands: Vec<String>,
     /// The definition's stdio MCP servers: command and arguments.
     pub mcp_servers: Vec<(String, Vec<String>)>,
+    /// The definition's skills, by name.
+    pub skills: Vec<String>,
     /// The directory of a directory workspace.
     pub directory: Option<String>,
 }
@@ -92,6 +94,7 @@ impl Needs {
             requires,
             mcp_commands,
             mcp_servers,
+            skills: def.skills.iter().map(|skill| skill.name.clone()).collect(),
             directory: match workspace {
                 WorkspaceSpec::Directory { path } => Some(path.clone()),
                 _ => None,
@@ -114,6 +117,9 @@ impl Needs {
         all.push((RequirementKind::Permissions, enum_str(&self.permissions)));
         for command in &self.mcp_commands {
             all.push((RequirementKind::McpCommand, command.clone()));
+        }
+        for skill in &self.skills {
+            all.push((RequirementKind::Skills, skill.clone()));
         }
         if let Some(directory) = &self.directory {
             all.push((RequirementKind::Workspace, directory.clone()));
@@ -146,6 +152,12 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
             .iter()
             .filter(|(command, _)| command == value)
             .all(|(command, args)| info.mcp_commands.iter().any(|e| e.allows(command, args))),
+        // The node runs skills for the runtime; a node of protocol 1.0 reports no
+        // capabilities and runs none.
+        RequirementKind::Skills => info
+            .runtimes
+            .iter()
+            .any(|r| r.runtime == needs.runtime && r.capabilities.is_some_and(|c| c.skills)),
         RequirementKind::Workspace => {
             let insensitive = matches!(info.os.platform, Some(Platform::Windows | Platform::Macos));
             info.workspace_roots
@@ -335,7 +347,7 @@ pub(crate) fn stale_epoch_since(
 /// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
 /// requirements of `job` that do not change from moment to moment: the scheduler's
 /// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
-/// permissions, MCP commands, workspace roots) without free capacity, busy or leased
+/// permissions, MCP commands, skills, workspace roots) without free capacity, busy or leased
 /// resources, login state and past rejections. A node that never reported its
 /// information meets nothing here.
 pub(crate) fn meets_lasting_requirements(
@@ -1162,6 +1174,55 @@ mod tests {
             0,
         )];
         assert!(unsatisfiable(&plain, &with_args(&["--other"])).is_none());
+    }
+
+    /// A job whose agent has skills goes only to a node whose runtime reports skills; a
+    /// node of protocol 1.0 reports no capabilities and gets none.
+    #[test]
+    fn skills_need_a_node_that_runs_them() {
+        use colonyctl_protocol::node::RuntimeCapabilities;
+        let skilled = |mut needs: Needs| {
+            needs.skills = vec!["api-kit".into(), "mobile-kit".into()];
+            needs
+        };
+        let older = caps("old-node", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let mut current_info = info(Platform::Windows, &[], &["C:/work"]);
+        current_info.runtimes[0].capabilities = Some(RuntimeCapabilities {
+            skills: true,
+            ..RuntimeCapabilities::default()
+        });
+        let current = caps("new-node", current_info, 0);
+        let job = skilled(needs(&[], None, "C:/work/repo"));
+        assert!(unsatisfiable(std::slice::from_ref(&current), &job).is_none());
+        assert!(failed_requirements(&current, &job).is_empty());
+        let missing = unsatisfiable(std::slice::from_ref(&older), &job).unwrap_or_default();
+        let kinds: Vec<_> = missing
+            .iter()
+            .map(|m| (m.requirement, m.value.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (RequirementKind::Skills, "api-kit"),
+                (RequirementKind::Skills, "mobile-kit")
+            ]
+        );
+        // With both nodes the job can run, but only on the newer one.
+        assert!(unsatisfiable(&[older.clone(), current], &job).is_none());
+        assert_eq!(failed_requirements(&older, &job).len(), 2);
+        // Skills of another runtime do not count, and a job without skills needs none.
+        let mut other_runtime = info(Platform::Windows, &[], &["C:/work"]);
+        other_runtime.runtimes[0].runtime = RuntimeId::ClaudeCode;
+        other_runtime.runtimes[0].capabilities = Some(RuntimeCapabilities {
+            skills: true,
+            ..RuntimeCapabilities::default()
+        });
+        other_runtime
+            .runtimes
+            .push(info(Platform::Windows, &[], &[]).runtimes[0].clone());
+        let other = caps("other-node", other_runtime, 0);
+        assert_eq!(failed_requirements(&other, &job).len(), 2);
+        assert!(failed_requirements(&older, &needs(&[], None, "C:/work/repo")).is_empty());
     }
 
     #[test]

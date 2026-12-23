@@ -719,6 +719,56 @@ async fn a_node_of_1_0_never_receives_the_otel_collect_item() -> TestResult {
     hub.shutdown().await
 }
 
+/// A job whose agent has skills goes only to a node whose runtime reports skills
+/// (protocol 1.1): with a node of 1.0 alone the dispatch fails at once with requirement
+/// `skills`; once a node that runs skills is connected the job goes to it, with the
+/// skill's bundle, and never to the older node.
+#[tokio::test]
+async fn only_nodes_that_run_skills_get_jobs_with_skills() -> TestResult {
+    let dir = tempfile::Builder::new().prefix("ch").tempdir()?;
+    // Created user-only first, as `colonyctl init` does; the hub does not change the
+    // access of a directory that already holds other files.
+    colonyctl_platform::create_private_dir(&dir.path().join("home"))?;
+    let skill = dir.path().join("home").join("skills").join("kit");
+    std::fs::create_dir_all(&skill)?;
+    std::fs::write(skill.join("SKILL.md"), "# Kit\n")?;
+    let config = format!(
+        "{}\n[agents.skilled]\nruntime = \"codex\"\npermissions = \"workspace-write\"\n\
+         skills = [\"kit\"]\n",
+        common::DEFAULT_CONFIG
+    );
+    let hub = TestHub::start_in(dir, &config).await?;
+    let token = hub.provision("old-node").await?;
+    let mut spec = NodeSpec::new(token, node_info(&[]));
+    spec.protocol = colonyctl_protocol::node::ProtocolVersion::new(1, 0);
+    let mut older = connect(&hub, spec).await?;
+    let (status, body) = hub.api.dispatch("skilled", "x", json!({})).await?;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["code"], "unsatisfiable_requirements");
+    assert_eq!(
+        body["missing"],
+        json!([{"requirement": "skills", "value": "kit", "nodesWithIt": []}])
+    );
+
+    let mut info = node_info(&[]);
+    info.runtimes[0].capabilities = Some(colonyctl_protocol::node::RuntimeCapabilities {
+        skills: true,
+        ..Default::default()
+    });
+    let mut current = hub.node("new-node", info).await?;
+    let job = hub.api.dispatch_ok("skilled", "x").await?;
+    let start = start_job(&mut current).await?;
+    assert_eq!(start.job.get(), job);
+    assert_eq!(start.bundles.len(), 1);
+    assert_eq!(
+        start.bundles[0].sha256,
+        start.agent.definition.skills[0].sha256
+    );
+    older.heartbeat(vec![]).await?;
+    older.no_command(Duration::from_millis(500)).await?;
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn a_lasting_rejection_moves_the_job_to_another_node() -> TestResult {
     let hub = TestHub::start().await?;

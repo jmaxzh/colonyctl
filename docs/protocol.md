@@ -212,6 +212,8 @@ Version 1.1 (M1b) adds, all optional for receivers of 1.0:
 Each side keeps the other from seeing what the negotiated version does not define:
 
 - The hub sends `accountHmacKey` and the `otel` collect item only when the negotiated version is 1.1 or later.
+- A node of 1.0 reports no runtime `capabilities`, so the hub offers it no job whose agent has skills (`start_job`
+  with `bundles`); with no other node such a dispatch fails with `unsatisfiable_requirements` (requirement `skills`).
 - The node commits `session_info`, `usage_summary` and `otel` events only while the version it negotiated last is 1.1
   or later (before its first connection it commits them). Events already in the outbox are sent as they were
   committed (§6.4): a hub of 1.0 stores the new kinds as raw JSON.
