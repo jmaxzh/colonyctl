@@ -47,6 +47,10 @@ impl ApiClient {
         let http = reqwest::Client::builder()
             // The API is on loopback; a proxy from the environment must not see the token.
             .no_proxy()
+            // The API never redirects these routes. Followed, a redirect would let whatever
+            // listens on the API port pass the health check with another hub's proof, and
+            // then receive the token itself.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("colonyctl/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| Failure::internal(format!("cannot create the HTTP client: {e}")))?;
@@ -545,6 +549,44 @@ mod tests {
             // A fresh challenge every time.
             assert_ne!(requests[0], requests[1], "{case}");
         }
+    }
+
+    /// A program on the API port that redirects the health check to a hub holding the same
+    /// token (on another port) does not get the token: the client follows no redirect, so
+    /// the proof must come from what answers on the API port itself.
+    #[tokio::test]
+    async fn the_health_check_follows_no_redirect() {
+        let hub =
+            fake::start(|request, _| Some(fake::health_with_proof(request, fake::TOKEN))).await;
+        let target = hub
+            .url
+            .join("api/v1/health")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let squatter = fake::start(move |request, _| {
+            let query = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|path| path.split_once('?'))
+                .map_or(String::new(), |(_, query)| query.to_owned());
+            Some(format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: {target}?{query}\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+            ))
+        })
+        .await;
+        let client =
+            ApiClient::new(squatter.url.clone(), fake::TOKEN).unwrap_or_else(|e| panic!("{e}"));
+        let failure = client
+            .get(&["api", "v1", "agents"], &[])
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("the request succeeded"));
+        assert_eq!(failure.code(), "hub_unverified", "{failure}");
+        assert!(hub.requests().is_empty(), "{:?}", hub.requests());
+        let requests = squatter.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(!fake::has_authorization(&requests[0]), "{}", requests[0]);
     }
 
     /// A hub that proves itself gets the request with the token; the health check before

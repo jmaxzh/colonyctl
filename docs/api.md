@@ -71,6 +71,9 @@ proves that what listens holds the same token:
   characters is `400 invalid_request` (`field: "challenge"`); without `challenge` the answer is `{"status": "ok"}`.
 - The client compares the proof in constant time. A missing or wrong proof (an older hub, another program, an error
   page) means the token is not sent and the command fails with the local code `hub_unverified` (exit code 8, §4, §8).
+  The client follows no redirect, on the health check or any other request: the API never redirects them, and a
+  program on the API port could otherwise pass the check by redirecting the challenge to another hub that holds the
+  same token, then receive the token itself. A redirect is an answer without a proof.
 - Checking before every request, not once per process, also covers a hub that restarts while a long `wait` or an MCP
   server runs. It costs one more loopback request per request.
 
