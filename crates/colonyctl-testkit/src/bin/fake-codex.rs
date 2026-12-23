@@ -1145,8 +1145,10 @@ impl Fake {
         );
     }
 
-    /// Appends a response's `token_usage_record` to the rollout, as Codex 0.180 writes it.
-    /// The `rollout-mismatch` scenario's second record leaves out some output tokens.
+    /// Appends a response's `token_usage_record` to the rollout, as Codex 0.180 writes it,
+    /// with the thread's totals after it as the running totals. The `rollout-mismatch`
+    /// scenario's second record leaves some output tokens out of the response's usage
+    /// (not out of the running totals).
     fn record_usage(&mut self, turn: &str, response: Tokens) {
         let Some(rollout) = &self.rollout else {
             return;
@@ -1164,6 +1166,15 @@ impl Fake {
             "reasoning_output_tokens": response.reasoning.min(output),
             "total_tokens": response.input + output
         });
+        // The thread's running totals after the response: what the protocol reports.
+        let thread = json!({
+            "input_tokens": self.totals.input,
+            "cached_input_tokens": self.totals.cached,
+            "cache_write_input_tokens": 0,
+            "output_tokens": self.totals.output,
+            "reasoning_output_tokens": self.totals.reasoning,
+            "total_tokens": self.totals.input + self.totals.output
+        });
         let line = json!({
             "timestamp": "2026-12-22T00:00:01.000Z",
             "type": "token_usage_record",
@@ -1175,8 +1186,8 @@ impl Fake {
                 "response_id": format!("resp_{}_{}", self.run_id, self.records),
                 "model": "gpt-fake",
                 "usage": usage,
-                "turn_token_usage": usage,
-                "thread_token_usage": usage
+                "turn_token_usage": thread,
+                "thread_token_usage": thread
             }
         });
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(rollout) {

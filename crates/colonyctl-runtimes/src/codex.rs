@@ -37,7 +37,7 @@ mod rpc;
 mod session;
 mod telemetry;
 
-pub use rollout::{TOKEN_USAGE_RECORD, rollout_usage};
+pub use rollout::{TOKEN_USAGE_RECORD, USAGE_OBJECTS, codex_token_counts, rollout_usage};
 pub use telemetry::CodexTelemetry;
 
 use std::path::{Path, PathBuf};
