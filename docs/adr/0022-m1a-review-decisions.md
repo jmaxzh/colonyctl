@@ -1,6 +1,7 @@
 # 0022. M1a review decisions: rejection backoff, Windows session 0, killing the hub; adoption and hub checks in M1b
 
-- Status: Accepted
+- Status: Accepted, amended by [0024](0024-m1b-hub-hardening.md) (the pause on every node also ends when the node
+  that showed the loss is lost, and is stored; the form of the hub's proof)
 - Date: 2026-12-22
 - Amends: [0019](0019-m1a-interface-review.md)
 

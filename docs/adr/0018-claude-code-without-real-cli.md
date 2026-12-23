@@ -1,6 +1,7 @@
 # 0018. Cover the Claude Code runtime without running the `claude` CLI
 
-- Status: Accepted
+- Status: Accepted, amended by [0023](0023-m1b-claude-code-telemetry-and-usage.md) (how permissions, telemetry and
+  usage work for Claude Code, from its documentation)
 - Date: 2026-12-22
 - Amends: [0012](0012-write-runtimes-directly.md)
 
