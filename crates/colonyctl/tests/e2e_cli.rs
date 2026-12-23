@@ -226,59 +226,12 @@ fn quickstart_through_the_cli() -> TestResult {
     let agents = json_ok(&dirs, &["status", "--agents"])?;
     assert_eq!(agents[0]["name"], "coder", "{agents}");
 
-    // dispatch, wait, status
     let repo_arg = repo.to_string_lossy().into_owned();
-    let dispatched = json_ok(
-        &dirs,
-        &[
-            "dispatch",
-            "--agent",
-            "coder",
-            "--prompt",
-            "Say hello.",
-            "--workspace",
-            &repo_arg,
-        ],
-    )?;
-    assert_eq!(
-        dispatched["task"].as_str().map(|t| t.starts_with("cli:")),
-        Some(true)
-    );
-    let job = dispatched["job"].as_u64().ok_or("no job id")?.to_string();
-    let waited = json_ok(&dirs, &["wait", &job, "--timeout", "60s"])?;
-    assert_eq!(waited["finished"][0]["outcome"], "completed", "{waited}");
-    let status = json_ok(&dirs, &["status", &job])?;
-    assert_eq!(status["outcome"], "completed", "{status}");
-    assert!(status["untrusted"]["finalMessage"].is_string(), "{status}");
-    let list = json_ok(&dirs, &["status"])?;
-    assert_eq!(
-        list["jobs"][0]["id"].as_u64().map(|id| id.to_string()),
-        Some(job)
-    );
-
-    // stop a running job
-    write_scenario(&dirs, "until-interrupted")?;
-    let dispatched = json_ok(
-        &dirs,
-        &[
-            "dispatch",
-            "--agent",
-            "coder",
-            "--prompt",
-            "Run on.",
-            "--workspace",
-            &repo_arg,
-        ],
-    )?;
-    let job = dispatched["job"].as_u64().ok_or("no job id")?.to_string();
-    until(Duration::from_secs(30), || {
-        let view = json_ok(&dirs, &["status", &job]).ok()?;
-        (view["state"] == "running").then_some(())
-    })?;
-    let stopped = json_ok(&dirs, &["stop", &job, "--reason", "enough"])?;
-    assert_eq!(stopped["changed"], true, "{stopped}");
-    let waited = json_ok(&dirs, &["wait", &job, "--timeout", "60s"])?;
-    assert_eq!(waited["finished"][0]["outcome"], "stopped", "{waited}");
+    if colonyctl_platform::interactive_session() == Some(false) {
+        refused_in_session_0(&dirs, &repo_arg)?;
+    } else {
+        jobs_complete_and_stop(&dirs, &repo_arg)?;
+    }
 
     // A graceful shutdown: exit code 0, the locks released, no agent left behind.
     request_stop(&up)?;
@@ -299,5 +252,90 @@ fn quickstart_through_the_cli() -> TestResult {
     // The data directory is free for the next `up`.
     let (again, _) = start_up(&dirs)?;
     drop(again);
+    Ok(())
+}
+
+/// Dispatches `coder` to `repo_arg`, waits for it to complete and checks its status; then
+/// stops a running one.
+fn jobs_complete_and_stop(dirs: &Dirs, repo_arg: &str) -> TestResult {
+    // dispatch, wait, status
+    let dispatched = json_ok(
+        dirs,
+        &[
+            "dispatch",
+            "--agent",
+            "coder",
+            "--prompt",
+            "Say hello.",
+            "--workspace",
+            repo_arg,
+        ],
+    )?;
+    assert_eq!(
+        dispatched["task"].as_str().map(|t| t.starts_with("cli:")),
+        Some(true)
+    );
+    let job = dispatched["job"].as_u64().ok_or("no job id")?.to_string();
+    let waited = json_ok(dirs, &["wait", &job, "--timeout", "60s"])?;
+    assert_eq!(waited["finished"][0]["outcome"], "completed", "{waited}");
+    let status = json_ok(dirs, &["status", &job])?;
+    assert_eq!(status["outcome"], "completed", "{status}");
+    assert!(status["untrusted"]["finalMessage"].is_string(), "{status}");
+    let list = json_ok(dirs, &["status"])?;
+    assert_eq!(
+        list["jobs"][0]["id"].as_u64().map(|id| id.to_string()),
+        Some(job)
+    );
+
+    // stop a running job
+    write_scenario(dirs, "until-interrupted")?;
+    let dispatched = json_ok(
+        dirs,
+        &[
+            "dispatch",
+            "--agent",
+            "coder",
+            "--prompt",
+            "Run on.",
+            "--workspace",
+            repo_arg,
+        ],
+    )?;
+    let job = dispatched["job"].as_u64().ok_or("no job id")?.to_string();
+    until(Duration::from_secs(30), || {
+        let view = json_ok(dirs, &["status", &job]).ok()?;
+        (view["state"] == "running").then_some(())
+    })?;
+    let stopped = json_ok(dirs, &["stop", &job, "--reason", "enough"])?;
+    assert_eq!(stopped["changed"], true, "{stopped}");
+    let waited = json_ok(dirs, &["wait", &job, "--timeout", "60s"])?;
+    assert_eq!(waited["finished"][0]["outcome"], "stopped", "{waited}");
+    Ok(())
+}
+
+/// In Windows session 0 (for example over SSH) Codex's sandboxed commands time out, so the
+/// node refuses the quickstart's `coder` (`workspace-write`); with no other node the job
+/// ends as `infra_error` without running.
+fn refused_in_session_0(dirs: &Dirs, repo_arg: &str) -> TestResult {
+    let dispatched = json_ok(
+        dirs,
+        &[
+            "dispatch",
+            "--agent",
+            "coder",
+            "--prompt",
+            "Say hello.",
+            "--workspace",
+            repo_arg,
+        ],
+    )?;
+    let job = dispatched["job"].as_u64().ok_or("no job id")?.to_string();
+    let waited = json_ok(dirs, &["wait", &job, "--timeout", "60s"])?;
+    let finished = &waited["finished"][0];
+    assert_eq!(finished["outcome"], "infra_error", "{waited}");
+    assert_eq!(
+        finished["lastRejection"]["reason"], "runtime_unavailable",
+        "{waited}"
+    );
     Ok(())
 }
