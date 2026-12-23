@@ -7,9 +7,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use colonyctl_platform::ProcessIdentity;
 use colonyctl_testkit::{
-    TEST_AGENT, TestCluster, TestResult, eventually, fake_codex, hub_config, process_alive,
-    test_hub, test_node,
+    TEST_AGENT, TestCluster, TestResult, eventually, fake_codex, grandchild_process, hub_config,
+    logged_process, running_process, test_hub, test_node,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +29,11 @@ fn agent_starts(cluster: &TestCluster, job: u64) -> Vec<Value> {
         .into_iter()
         .filter(|entry| entry["argv"].is_array() && entry["env"]["COLONYCTL_JOB_ID"] == id.as_str())
         .collect()
+}
+
+/// The hub process that runs now.
+fn hub_process(cluster: &TestCluster) -> TestResult<ProcessIdentity> {
+    running_process(cluster.hub_pid()?).ok_or_else(|| "the hub process is not running".into())
 }
 
 /// How many `turn/start` requests fake-codex received.
@@ -104,7 +110,7 @@ async fn hub_kills_and_a_dropped_connection_lose_and_repeat_nothing() -> TestRes
         json!({"scenario": "until-released", "stepsPerTick": STEPS_PER_TICK}).to_string(),
     )?;
     cluster.node_online().await?;
-    let mut hub_pids = vec![cluster.hub_pid()?];
+    let mut hubs = vec![hub_process(&cluster)?];
     let repo = cluster.workspace().join("repo");
     std::fs::create_dir_all(&repo)?;
     let job = cluster
@@ -122,7 +128,7 @@ async fn hub_kills_and_a_dropped_connection_lose_and_repeat_nothing() -> TestRes
     for kill in 1..=2 {
         let (stored, backlog_end) = wait_for_backlog(&cluster).await?;
         let db = start_hub_and_wait_until_applying(&mut cluster, stored).await?;
-        hub_pids.push(cluster.hub_pid()?);
+        hubs.push(hub_process(&cluster)?);
         cluster.stop_hub(false).await?;
         let at_kill = hub_stored_seq(&db)?;
         assert!(
@@ -133,7 +139,7 @@ async fn hub_kills_and_a_dropped_connection_lose_and_repeat_nothing() -> TestRes
     // The hub comes back; the connection drops while it applies the backlog.
     let (stored, backlog_end) = wait_for_backlog(&cluster).await?;
     let db = start_hub_and_wait_until_applying(&mut cluster, stored).await?;
-    hub_pids.push(cluster.hub_pid()?);
+    hubs.push(hub_process(&cluster)?);
     cluster.drop_node_connection();
     let at_drop = hub_stored_seq(&db)?;
     assert!(
@@ -210,15 +216,16 @@ async fn hub_kills_and_a_dropped_connection_lose_and_repeat_nothing() -> TestRes
     let starts = agent_starts(&cluster, job);
     assert_eq!(starts.len(), 1);
     assert_eq!(turn_starts(&cluster), 1);
-    let agent = starts[0]["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .ok_or("fake-codex logged no pid")?;
+    let agent = logged_process(&starts[0]).ok_or("fake-codex logged no pid and start time")?;
 
     cluster.shutdown().await?;
     // Nothing is left behind: every hub process and the agent are gone.
-    for pid in hub_pids.into_iter().chain([agent]) {
-        assert!(!process_alive(pid), "process {pid} is still running");
+    for process in hubs.into_iter().chain([agent]) {
+        assert!(
+            !process.is_running(),
+            "process {} is still running",
+            process.pid
+        );
     }
     Ok(())
 }
@@ -240,26 +247,24 @@ async fn a_hard_killed_node_takes_the_agent_tree_with_it_and_reports_it_lost() -
         .await?;
     api.job_until(job, |v| v["state"] == "running").await?;
     let (agent, grandchild) = eventually(Duration::from_secs(30), || async {
-        let agent = agent_starts(&cluster, job).first()?["pid"].as_u64()?;
-        let grandchild = std::fs::read_to_string(cluster.codex_home().join("grandchild.pid"))
-            .ok()?
-            .trim()
-            .parse::<u32>()
-            .ok()?;
-        Some((u32::try_from(agent).ok()?, grandchild))
+        let agent = logged_process(agent_starts(&cluster, job).first()?)?;
+        Some((agent, grandchild_process(&cluster.codex_home())?))
     })
     .await?;
-    assert!(process_alive(agent) && process_alive(grandchild));
+    assert!(agent.is_running() && grandchild.is_running());
 
     node.kill()?;
     let killed_at = std::time::Instant::now();
     eventually(
         Duration::from_secs(10).saturating_sub(killed_at.elapsed()),
-        || async { (!process_alive(agent) && !process_alive(grandchild)).then_some(()) },
+        || async { (!agent.is_running() && !grandchild.is_running()).then_some(()) },
     )
     .await
     .map_err(|e| {
-        format!("fake-codex {agent} or its grandchild {grandchild} survived the node: {e}")
+        format!(
+            "fake-codex {} or its grandchild {} survived the node: {e}",
+            agent.pid, grandchild.pid
+        )
     })?;
 
     // The node comes back: the attempt is reported lost and never runs again.

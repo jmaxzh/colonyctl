@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use colonyctl_testkit::{TestResult, process_alive, workspace_binary};
+use colonyctl_testkit::{TestResult, logged_process, workspace_binary};
 use serde_json::{Value, json};
 
 fn colonyctl() -> PathBuf {
@@ -245,8 +245,9 @@ fn quickstart_through_the_cli() -> TestResult {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
     {
-        if let Some(pid) = entry["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
-            assert!(!process_alive(pid), "fake-codex {pid} still runs");
+        if entry["pid"].is_u64() {
+            let agent = logged_process(&entry).ok_or("fake-codex logged no start time")?;
+            assert!(!agent.is_running(), "fake-codex {} still runs", agent.pid);
         }
     }
     // The data directory is free for the next `up`.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use colonyctl_platform::AttemptMarker;
+use colonyctl_platform::{AttemptMarker, ProcessIdentity};
 use colonyctl_protocol::domain::{
     AgentDefSnapshot, Effort, Permissions, ResolvedAgentDef, RuntimeId, SnapshotMcpServer,
     SnapshotRequirements, VerdictMode,
@@ -23,7 +23,7 @@ use colonyctl_runtimes::{
 };
 use colonyctl_testkit::{
     FAKE_CODEX_LOG_FILE_NAME, FAKE_CODEX_VERSION, TestResult, eventually, fake_codex,
-    fake_codex_options, write_fake_codex_scenario,
+    fake_codex_options, grandchild_process, write_fake_codex_scenario,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -514,28 +514,24 @@ async fn a_crash_mid_turn_is_reported_as_an_exit() -> TestResult {
     Ok(())
 }
 
-/// The grandchild's pid, once it wrote it.
-async fn grandchild_pid(attempt: &Attempt) -> TestResult<u32> {
-    let pid_file = attempt.codex_home().join("grandchild.pid");
+/// The grandchild fake-codex left behind, once it wrote its pid and start time.
+async fn grandchild(attempt: &Attempt) -> TestResult<ProcessIdentity> {
+    let codex_home = attempt.codex_home().to_path_buf();
     eventually(WAIT, || {
-        let pid_file = pid_file.clone();
-        async move {
-            std::fs::read_to_string(&pid_file)
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-        }
+        let codex_home = codex_home.clone();
+        async move { grandchild_process(&codex_home) }
     })
     .await
 }
 
-/// Waits briefly until `pid` is gone: Windows reports a Job Object empty a moment
+/// Waits briefly until `process` is gone: Windows reports a Job Object empty a moment
 /// before its terminated processes are signaled.
-async fn gone(pid: u32) -> TestResult {
+async fn gone(process: ProcessIdentity) -> TestResult {
     eventually(Duration::from_secs(2), || async {
-        matches!(colonyctl_platform::process_identity(pid), Ok(None)).then_some(())
+        (!process.is_running()).then_some(())
     })
     .await
-    .map_err(|e| format!("process {pid} still runs: {e}").into())
+    .map_err(|e| format!("process {} still runs: {e}", process.pid).into())
 }
 
 /// Leaves a grandchild in `attempt`'s scenario; it holds fake-codex's output open.
@@ -556,7 +552,7 @@ async fn a_crash_is_reported_while_a_grandchild_holds_the_output() -> TestResult
     let attempt = Attempt::new("crash", definition)?;
     with_grandchild(&attempt, "crash")?;
     let (mut session, mut events, _) = attempt.start().await?;
-    let pid = grandchild_pid(&attempt).await?;
+    let grandchild = grandchild(&attempt).await?;
     let started = Instant::now();
     session.send("Build it.").await?;
     let seen = events_until(&mut events, |e| matches!(e, SessionEvent::Exited { .. })).await?;
@@ -565,9 +561,9 @@ async fn a_crash_is_reported_while_a_grandchild_holds_the_output() -> TestResult
         panic!("no exit");
     };
     assert_eq!(exit.code, Some(3));
-    assert!(colonyctl_platform::process_identity(pid)?.is_some());
+    assert!(grandchild.is_running());
     session.dispose(Duration::from_secs(10)).await?;
-    gone(pid).await?;
+    gone(grandchild).await?;
     Ok(())
 }
 
@@ -582,7 +578,7 @@ async fn dispose_ends_a_left_behind_grandchild_once_codex_exits() -> TestResult 
     let (mut session, mut events, _) = attempt.start().await?;
     session.send("Go.").await?;
     events_until(&mut events, turn_ended).await?;
-    let pid = grandchild_pid(&attempt).await?;
+    let grandchild = grandchild(&attempt).await?;
 
     let started = Instant::now();
     let exit = session.dispose(Duration::from_secs(10)).await?;
@@ -592,7 +588,7 @@ async fn dispose_ends_a_left_behind_grandchild_once_codex_exits() -> TestResult 
         started.elapsed()
     );
     assert_eq!(exit.exit.end, ProcessEnd::Exited);
-    gone(pid).await?;
+    gone(grandchild).await?;
     let rest = drain(&mut events).await;
     let killed = lifecycle_texts(&rest, lifecycle::PROCESS_TREE_KILLED);
     assert_eq!(killed.len(), 1, "{killed:?}");
@@ -750,17 +746,8 @@ async fn dispose_ends_the_whole_tree_within_its_grace_period() -> TestResult {
     session.send("Go.").await?;
     events_until(&mut events, turn_ended).await?;
 
-    let pid_file = attempt.codex_home().join("grandchild.pid");
-    let pid: u32 = eventually(WAIT, || {
-        let pid_file = pid_file.clone();
-        async move {
-            std::fs::read_to_string(&pid_file)
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-        }
-    })
-    .await?;
-    assert!(colonyctl_platform::process_identity(pid)?.is_some());
+    let grandchild = grandchild(&attempt).await?;
+    assert!(grandchild.is_running());
 
     let grace = Duration::from_millis(500);
     let started = Instant::now();
@@ -769,7 +756,7 @@ async fn dispose_ends_the_whole_tree_within_its_grace_period() -> TestResult {
     assert!(started.elapsed() >= grace);
     assert!(started.elapsed() < grace + Duration::from_secs(10));
     // dispose returns once the tree is gone, grandchild included.
-    assert!(colonyctl_platform::process_identity(pid)?.is_none());
+    assert!(!grandchild.is_running());
 
     let rest = drain(&mut events).await;
     assert_eq!(

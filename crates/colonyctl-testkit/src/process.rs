@@ -7,11 +7,35 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
 
+use colonyctl_platform::ProcessIdentity;
+use serde_json::Value;
+
 use crate::TestResult;
 
-/// Whether a process with this pid is running.
-pub fn process_alive(pid: u32) -> bool {
-    matches!(colonyctl_platform::process_identity(pid), Ok(Some(_)))
+/// The identity of the running process with this pid: for a process the test knows runs
+/// (one it started, a hub it just restarted). Later checks use
+/// [`ProcessIdentity::is_running`], which a process that reuses the pid does not pass;
+/// operating systems reuse pids, Windows within seconds.
+pub fn running_process(pid: u32) -> Option<ProcessIdentity> {
+    colonyctl_platform::process_identity(pid).ok().flatten()
+}
+
+/// The process a fake-codex log entry records (`pid` and `startTime`).
+pub fn logged_process(entry: &Value) -> Option<ProcessIdentity> {
+    Some(ProcessIdentity {
+        pid: u32::try_from(entry["pid"].as_u64()?).ok()?,
+        start_time: entry["startTime"].as_u64()?,
+    })
+}
+
+/// The grandchild fake-codex left behind, from `grandchild.pid` in `codex_home` (`<pid>
+/// <start time>`), once the grandchild has written it.
+pub fn grandchild_process(codex_home: &Path) -> Option<ProcessIdentity> {
+    let text = std::fs::read_to_string(codex_home.join("grandchild.pid")).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse().ok()?;
+    let start_time = parts.next()?.parse().ok()?;
+    (start_time != 0).then_some(ProcessIdentity { pid, start_time })
 }
 
 /// A `test-node` process: the node program with the Codex runtime running `fake-codex`.

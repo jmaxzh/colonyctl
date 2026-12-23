@@ -63,7 +63,7 @@ mod process;
 mod proxy;
 
 pub use api::Api;
-pub use process::{HubProcess, NodeProcess, process_alive};
+pub use process::{HubProcess, NodeProcess, grandchild_process, logged_process, running_process};
 pub use proxy::TcpProxy;
 
 /// The path of the `test-node` binary (the node program in a process of its own), as a

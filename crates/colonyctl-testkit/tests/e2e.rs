@@ -4,12 +4,13 @@
 use std::process::Command;
 use std::time::Duration;
 
+use colonyctl_platform::ProcessIdentity;
 use colonyctl_protocol::config::HubConfig;
 use colonyctl_protocol::domain::Permissions;
 use colonyctl_testkit::{
     FAKE_CODEX_VERSION, JUDGE_AGENT, TEST_AGENT, TestCluster, TestResult, codex_registry,
-    eventually, fake_codex, fake_codex_options, hub_config, node_config, process_alive,
-    write_fake_codex_scenario,
+    eventually, fake_codex, fake_codex_options, grandchild_process, hub_config, logged_process,
+    node_config, write_fake_codex_scenario,
 };
 use serde_json::json;
 
@@ -155,8 +156,8 @@ async fn a_stopped_job_leaves_no_process_behind() -> TestResult {
         .dispatch(TEST_AGENT, "Run forever.", &repo, json!({}))
         .await?;
     api.job_until(job, |v| v["state"] == "running").await?;
-    let (agent, grandchild) = agent_pids(&cluster).await?;
-    assert!(process_alive(agent) && process_alive(grandchild));
+    let (agent, grandchild) = agent_processes(&cluster).await?;
+    assert!(agent.is_running() && grandchild.is_running());
 
     let (status, answer) = api
         .post(
@@ -169,12 +170,14 @@ async fn a_stopped_job_leaves_no_process_behind() -> TestResult {
     // Counted from the stop, before waiting for the job to finish.
     eventually(
         Duration::from_secs(10).saturating_sub(stopped_at.elapsed()),
-        || async { (!process_alive(agent) && !process_alive(grandchild)).then_some(()) },
+        || async { (!agent.is_running() && !grandchild.is_running()).then_some(()) },
     )
     .await
     .map_err(|e| {
         format!(
-            "fake-codex {agent} or its grandchild {grandchild} still runs {:?} after the stop: {e}",
+            "fake-codex {} or its grandchild {} still runs {:?} after the stop: {e}",
+            agent.pid,
+            grandchild.pid,
             stopped_at.elapsed()
         )
     })?;
@@ -185,21 +188,16 @@ async fn a_stopped_job_leaves_no_process_behind() -> TestResult {
     cluster.shutdown().await
 }
 
-/// The pids of the job's fake-codex (from its log) and of its grandchild.
-async fn agent_pids(cluster: &TestCluster) -> TestResult<(u32, u32)> {
+/// The job's fake-codex (from its log) and its grandchild.
+async fn agent_processes(cluster: &TestCluster) -> TestResult<(ProcessIdentity, ProcessIdentity)> {
     eventually(Duration::from_secs(30), || async {
         let agent = cluster
             .fake_codex_log()
             .iter()
             .rev()
             .find(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
-            .and_then(|entry| entry["pid"].as_u64())?;
-        let grandchild = std::fs::read_to_string(cluster.codex_home().join("grandchild.pid"))
-            .ok()?
-            .trim()
-            .parse::<u32>()
-            .ok()?;
-        Some((u32::try_from(agent).ok()?, grandchild))
+            .and_then(logged_process)?;
+        Some((agent, grandchild_process(&cluster.codex_home())?))
     })
     .await
 }

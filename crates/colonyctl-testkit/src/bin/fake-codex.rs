@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 const SCENARIO_ENV_VAR: &str = "FAKE_CODEX_SCENARIO";
 /// The environment variable that names the log file (overrides `fake-codex.json`).
 const LOG_ENV_VAR: &str = "FAKE_CODEX_LOG";
-/// The file in `CODEX_HOME` where the `ignore-stdin` scenario's grandchild writes its pid.
+/// The file in `CODEX_HOME` where a grandchild writes its pid and start time.
 const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
 /// The file in `CODEX_HOME` that ends the `until-released` scenario's turn.
 const RELEASE_FILE: &str = "release";
@@ -108,10 +108,21 @@ fn main() -> ExitCode {
     }
 }
 
-/// A process the `ignore-stdin` scenario leaves behind: writes its pid, then sleeps.
+/// This process's start time as `colonyctl_platform::ProcessIdentity` has it, logged
+/// next to its pid so that tests tell it from a later process that reuses the pid.
+fn own_start_time() -> Option<u64> {
+    colonyctl_platform::process_identity(std::process::id())
+        .ok()
+        .flatten()
+        .map(|me| me.start_time)
+}
+
+/// A process the `ignore-stdin` scenario leaves behind: writes its pid and start time,
+/// then sleeps.
 fn grandchild(pid_file: Option<PathBuf>) -> ExitCode {
     if let Some(path) = pid_file {
-        let _ = std::fs::write(path, std::process::id().to_string());
+        let start = own_start_time().unwrap_or(0);
+        let _ = std::fs::write(path, format!("{} {start}", std::process::id()));
     }
     std::thread::sleep(Duration::from_secs(600));
     ExitCode::SUCCESS
@@ -325,9 +336,13 @@ impl Fake {
             })
             .collect();
         let cwd = std::env::current_dir().ok();
-        self.append_log(
-            &json!({ "argv": args, "env": env, "cwd": cwd, "pid": std::process::id() }),
-        );
+        self.append_log(&json!({
+            "argv": args,
+            "env": env,
+            "cwd": cwd,
+            "pid": std::process::id(),
+            "startTime": own_start_time(),
+        }));
     }
 
     fn spawn_grandchild(&self) {
