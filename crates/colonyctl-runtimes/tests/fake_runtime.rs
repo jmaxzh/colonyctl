@@ -266,6 +266,11 @@ async fn node_drives_a_runtime_through_the_interface() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(registry.require(&RuntimeId::ClaudeCode).is_err());
     assert!(registry.detect_all().await[0].is_usable());
+    // A runtime that does not say otherwise can do none of the optional things.
+    assert_eq!(
+        runtime.capabilities(),
+        colonyctl_protocol::node::RuntimeCapabilities::default()
+    );
 
     let command = start_job(&work.to_string_lossy());
     let spec = JobSpec::from_start_job(

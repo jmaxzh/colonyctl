@@ -43,7 +43,7 @@ use async_trait::async_trait;
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::ArtifactName;
-use colonyctl_protocol::node::ArtifactKind;
+use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use serde_json::{Value, json};
 
 use crate::RuntimeError;
@@ -297,6 +297,16 @@ impl Runtime for CodexRuntime {
         RuntimeId::Codex
     }
 
+    /// Skills (`skills/extraRoots/set` and `skill` input items, spike S1) and a
+    /// structured verdict (`outputSchema`). No telemetry receiver yet.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            skills: true,
+            telemetry: false,
+            structured_verdict: true,
+        }
+    }
+
     async fn detect(&self) -> RuntimeInfo {
         let discovery = discover::discover(self.options.executable.as_deref()).await;
         let mut info = RuntimeInfo::not_installed(self.id());
@@ -492,6 +502,10 @@ mod tests {
             .with_codex_home("codex-home");
         let runtime = CodexRuntime::new(options);
         assert_eq!(runtime.id(), RuntimeId::Codex);
+        // Skills and a structured verdict; telemetry only once the node receives it.
+        let capabilities = runtime.capabilities();
+        assert!(capabilities.skills && capabilities.structured_verdict);
+        assert!(!capabilities.telemetry);
         assert_eq!(runtime.executable(), Some(Path::new("fake-codex")));
         assert_eq!(
             runtime.options().codex_home.as_deref(),

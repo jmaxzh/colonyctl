@@ -34,8 +34,8 @@ use colonyctl_protocol::node::auth::{
 use colonyctl_protocol::node::blob::{BlobState, BlobStatus};
 use colonyctl_protocol::node::{
     Ack, Authenticate, Challenge, Collect, CollectItem, ExitInfo, Hello, HubFrame,
-    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected, StartJob,
-    StopJob, StopReason, Welcome,
+    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected,
+    RuntimeCapabilities, StartJob, StopJob, StopReason, Welcome,
 };
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_protocol::{Sha256Digest, Timestamp};
@@ -395,6 +395,14 @@ impl Runtime for FakeRuntime {
         RuntimeId::Codex
     }
 
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            skills: true,
+            telemetry: false,
+            structured_verdict: true,
+        }
+    }
+
     async fn detect(&self) -> RuntimeInfo {
         RuntimeInfo {
             installed: true,
@@ -683,6 +691,15 @@ async fn handshake_run_and_acknowledge() -> TestResult {
     assert!(authenticate.running.is_empty());
     assert_eq!(authenticate.info.max_parallel, 1);
     assert_eq!(authenticate.info.runtimes.len(), 1);
+    // What the runtime says it can do reaches the hub with it (protocol 1.1).
+    assert_eq!(
+        authenticate.info.runtimes[0].capabilities,
+        Some(RuntimeCapabilities {
+            skills: true,
+            telemetry: false,
+            structured_verdict: true,
+        })
+    );
 
     conn.send_value(&setup.start_job(1, 1));
     let events = conn.events_until(|e| has_kind(e, "job_finished")).await;

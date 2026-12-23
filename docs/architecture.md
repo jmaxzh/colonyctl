@@ -226,6 +226,7 @@ See [ADR 0012](adr/0012-write-runtimes-directly.md).
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn id(&self) -> RuntimeId;                                   // may carry a parameter, e.g. acp:gemini
+    fn capabilities(&self) -> RuntimeCapabilities;               // skills, telemetry, structured verdict; default none
     async fn detect(&self) -> RuntimeInfo;                       // installed, version, login, billing mode
     async fn quota(&self) -> Option<QuotaSnapshot>;
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan>;
@@ -244,6 +245,9 @@ pub trait AgentSession: Send {
     async fn dispose(self: Box<Self>) -> Result<()>;                       // ends the whole process tree
 }
 ```
+
+`capabilities` says what the node can do with the runtime; the node reports it per runtime in `node_info` (protocol
+§8.1). Codex reports skills and a structured verdict.
 
 Every runtime does two things:
 
