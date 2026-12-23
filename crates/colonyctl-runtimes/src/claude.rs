@@ -14,19 +14,23 @@
 //! |---|---|
 //! | `detect` | find the `claude` the user installed ([`ClaudeOptions::executable`] or `[runtimes.claude-code] executable`, otherwise the newest of `PATH`, `~/.local/bin` and npm's global directory, never the desktop app's own copy), `--version`, `claude auth status` (cached for a minute); billing `subscription` for `claude.ai` and `oauth_token` logins, `api` for API keys, key helpers, third-party providers and whenever `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set (`-p` always uses them) |
 //! | `quota` | the latest `rate_limit_event` a session of this runtime reported, if any |
-//! | `prepare` | the command line, `config/mcp.json`, `config/settings.json`, `config/instructions.md`, the skills as a plugin in `plugin/` (see `args`); refuses efforts the CLI does not list and MCP server names that cannot name tools |
-//! | `start` | spawn a process tree with the session id chosen up front (`--session-id`), send `Spawned` and `SessionStarted` at once |
-//! | `send` | one stream-json user message on stdin; `system/init` is checked whenever it arrives (permission mode, only the job's MCP servers), and a mismatch interrupts the turn and ends it as `infra_error` |
+//! | `prepare` | the command line, `config/mcp.json`, `config/settings.json`, `config/instructions.md`, the skills as a plugin in `plugin/` (see `args`); refuses efforts the CLI does not list, MCP server names that cannot name tools, `${` in MCP commands, arguments and URLs, and `workspace-write` jobs whose settings would let them edit outside the workspace ([`ClaudeCodeRuntime::widening_settings`], `policy_denied`) |
+//! | `start` | spawn a process tree with the session id chosen up front (`--session-id`), send `Spawned`, `SessionStarted` and `SessionInfo` (CLI version, billing mode) at once |
+//! | `send` | one stream-json user message on stdin; `system/init` is reported whenever it arrives (`SessionInfo` with the CLI version, model, active MCP servers and a report of its tools, MCP servers, plugins, skills, subagents, model, permission mode, output style and API key source) and checked (permission mode, only the job's MCP servers): a mismatch interrupts the turn and ends it as `infra_error` |
 //! | output | every line archived, then parsed leniently (parser `claude-stream-json/1`); `result` ends the turn, `is_error` decides |
 //! | `interrupt` | the `interrupt` control request; the turn ends with `error_during_execution` |
 //! | `dispose` | close stdin (Claude Code exits and flushes its telemetry), wait for the grace period, end the tree |
 //! | `resume` | not implemented (M3) |
 //! | `collect` | `<session id>.jsonl` under the configuration directory's `projects/*/` and the files in `projects/*/<session id>/subagents/`, as transcripts (not parsed, ADR 0023) |
+//! | `fingerprint_inputs` | the configuration directory's `settings.json`, `CLAUDE.md`, `rules/`, `skills/`, `agents/`; the managed settings; the working directory's `.claude/settings.json`, `.claude/settings.local.json`, `CLAUDE.md`, `.mcp.json` |
+//! | `telemetry` | `claude_code.api_request` events as `otel` usage keyed by `request_id` (the usage of record), the account id (`user.account_uuid`), an allow-list of attributes ([`ClaudeTelemetry`]) |
 
 mod args;
 mod discover;
 mod parse;
 mod session;
+mod settings;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,19 +38,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::ArtifactName;
 use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use colonyctl_protocol::usage::RateLimitSnapshot;
 
 pub use discover::CLAUDE_CONFIG_DIR_ENV_VAR;
+pub use settings::WideningSetting;
+pub use telemetry::ClaudeTelemetry;
 
 use crate::RuntimeError;
+use crate::fingerprint::{FingerprintInput, claude_code_inputs};
 use crate::info::{LoginState, QuotaSnapshot, RuntimeInfo};
 use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+use crate::telemetry::TelemetryMapper;
 
 /// The version of the Agent SDK's TypeScript declarations
 /// (`@anthropic-ai/claude-agent-sdk`) whose message and control-request types the runtime
@@ -65,9 +73,6 @@ pub const DOCS_CHECKED: &str = "2026-12-23";
 /// whether the command goes online, so it is not run for every attempt.
 const AUTH_CACHE: Duration = Duration::from_secs(60);
 
-/// The largest settings file `doctor` reads.
-const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
-
 /// How the Claude Code runtime finds `claude` and its configuration.
 ///
 /// Built with [`ClaudeOptions::new`] (or `default()`) and the `with_*` methods; more
@@ -84,6 +89,12 @@ pub struct ClaudeOptions {
     /// set, the runtime also sets `CLAUDE_CONFIG_DIR` to it for `claude`, so that both
     /// agree (tests point it at a temporary directory).
     pub config_dir: Option<PathBuf>,
+    /// The directory of Claude Code's managed settings files (`managed-settings.json`,
+    /// `managed-settings.d/`, `managed-mcp.json`), read for the environment fingerprint and
+    /// the settings checks. `None` uses the platform's
+    /// ([`crate::fingerprint::claude_code_managed_dir`]); tests point it at a directory of
+    /// their own, so that the machine's managed settings do not change their results.
+    pub managed_settings_dir: Option<PathBuf>,
 }
 
 impl ClaudeOptions {
@@ -101,6 +112,12 @@ impl ClaudeOptions {
     /// Uses `config_dir` as Claude Code's configuration directory.
     pub fn with_config_dir(mut self, config_dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(config_dir.into());
+        self
+    }
+
+    /// Reads Claude Code's managed settings from `dir` instead of the platform's directory.
+    pub fn with_managed_settings_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.managed_settings_dir = Some(dir.into());
         self
     }
 }
@@ -155,6 +172,14 @@ impl ClaudeCodeRuntime {
             .or_else(discover::default_config_dir)
     }
 
+    /// The directory of Claude Code's managed settings: the option, or the platform's.
+    pub fn managed_settings_dir(&self) -> Option<PathBuf> {
+        self.options
+            .managed_settings_dir
+            .clone()
+            .or_else(crate::fingerprint::claude_code_managed_dir)
+    }
+
     /// The installation to run: the configured executable (asked for its version), or
     /// the one discovery found (which runs once if [`Runtime::detect`] has not run yet).
     async fn installation(&self) -> Result<discover::Installation, RuntimeError> {
@@ -197,20 +222,46 @@ impl ClaudeCodeRuntime {
         Ok(status)
     }
 
-    /// What `colonyctl doctor` reports beyond [`Runtime::detect`]: whether Claude Code's
-    /// sandbox can run here, and warnings about the user's and managed settings files
-    /// (telemetry variables or network domains that would override or widen a job's).
-    /// Reads settings files only, never credential files, and runs nothing.
+    /// The settings Claude Code would load for a job in `working_dir` (managed, user,
+    /// project and local) that would let a `workspace-write` job edit or write outside its
+    /// workspace: `permissions.additionalDirectories`, allow rules for file-editing tools
+    /// that name no path, an absolute path, the home directory or `..`, and, on macOS and
+    /// Linux, where Bash runs in Claude Code's sandbox, `sandbox.excludedCommands`,
+    /// `sandbox.filesystem.allowWrite` entries outside the workspace and
+    /// `sandbox.filesystem.disabled` (the `settings` module's rules). [`Runtime::prepare`]
+    /// refuses such jobs with [`RuntimeError::PolicyDenied`]. Reads settings files only.
+    pub fn widening_settings(&self, working_dir: &Path) -> Vec<WideningSetting> {
+        let config = self.config_dir();
+        let managed = self.managed_settings_dir();
+        settings::widening_settings(
+            &settings::settings_files(config.as_deref(), managed.as_deref(), &[working_dir]),
+            sandboxed(),
+        )
+    }
+
+    /// What `colonyctl doctor` reports beyond [`Runtime::detect`] ([`Self::diagnose_in`]
+    /// without workspaces: the managed and user settings only).
     pub fn diagnose(&self) -> Diagnosis {
-        let mut files = Vec::new();
-        if let Some(dir) = self.config_dir() {
-            files.push(dir.join("settings.json"));
-        }
-        files.extend(managed_settings_files());
+        self.diagnose_in(&[])
+    }
+
+    /// What `colonyctl doctor` reports beyond [`Runtime::detect`]: whether Claude Code's
+    /// sandbox can run here, and warnings about the settings files Claude Code would load
+    /// for a job in one of `workspaces` (managed, user, and each workspace's project and
+    /// local settings): telemetry variables a job's settings do not replace, or that
+    /// managed settings force, and sandbox network domains, which merge into a job's.
+    /// Reads settings files only, never credential files, and runs nothing.
+    pub fn diagnose_in(&self, workspaces: &[PathBuf]) -> Diagnosis {
+        let workspaces: Vec<&Path> = workspaces.iter().map(PathBuf::as_path).collect();
+        let config = self.config_dir();
+        let managed = self.managed_settings_dir();
+        let files = settings::settings_files(config.as_deref(), managed.as_deref(), &workspaces);
         let mut settings_warnings = Vec::new();
-        for file in files {
-            if let Some(warning) = settings_warning(&file) {
-                settings_warnings.push(warning);
+        for file in &files {
+            if let settings::Read::Settings(value) = settings::read(&file.path)
+                && let Some(found) = settings_findings(&value, file.layer)
+            {
+                settings_warnings.push(format!("{}: {found}", file.path.display()));
             }
         }
         Diagnosis {
@@ -224,6 +275,7 @@ impl ClaudeCodeRuntime {
             },
             api_key_variables: discover::api_key_variables(),
             settings_warnings,
+            widening_settings: settings::widening_settings(&files, sandboxed()),
         }
     }
 }
@@ -244,9 +296,13 @@ pub struct Diagnosis {
     /// jobs then bill the API key.
     pub api_key_variables: Vec<&'static str>,
     /// Settings files that set telemetry variables (`OTEL_*`,
-    /// `CLAUDE_CODE_ENABLE_TELEMETRY`) or sandbox network domains, which jobs cannot
-    /// override (managed settings) or which are merged into theirs (domains).
+    /// `CLAUDE_CODE_ENABLE_TELEMETRY`) that jobs cannot override (managed settings) or that
+    /// their settings do not replace, or sandbox network domains, which are merged into
+    /// theirs.
     pub settings_warnings: Vec<String>,
+    /// Settings that would let a `workspace-write` job edit outside its workspace
+    /// ([`ClaudeCodeRuntime::widening_settings`]): such jobs are refused while they are set.
+    pub widening_settings: Vec<WideningSetting>,
 }
 
 /// Whether Claude Code's sandbox is available where the node runs (sandboxing page: macOS,
@@ -261,60 +317,45 @@ pub enum SandboxSupport {
     NotOnNativeWindows,
 }
 
-/// Managed settings files (settings page): they rank above a job's `--settings`.
-fn managed_settings_files() -> Vec<PathBuf> {
-    let dir = if cfg!(windows) {
-        PathBuf::from(r"C:\Program Files\ClaudeCode")
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from("/Library/Application Support/ClaudeCode")
-    } else {
-        PathBuf::from("/etc/claude-code")
-    };
-    let mut files = vec![dir.join("managed-settings.json")];
-    if let Ok(entries) = std::fs::read_dir(dir.join("managed-settings.d")) {
-        let mut more: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
-        more.sort();
-        files.extend(more);
-    }
-    files
-}
-
-/// A warning when the settings file `path` sets telemetry variables in its `env` or
-/// sandbox network domains. Missing, unreadable or oversized files give none.
-fn settings_warning(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    settings_findings(&text).map(|found| format!("{}: {found}", path.display()))
-}
-
-/// What a settings file's text sets that matters for jobs, if anything.
-fn settings_findings(text: &str) -> Option<String> {
-    let settings: serde_json::Value = serde_json::from_str(text).ok()?;
-    let mut found: Vec<String> = settings
-        .get("env")
-        .and_then(serde_json::Value::as_object)
-        .map(|env| {
-            env.keys()
-                .filter(|k| k.starts_with("OTEL_") || *k == "CLAUDE_CODE_ENABLE_TELEMETRY")
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+/// What a settings file of `layer` sets that matters for jobs, if anything: telemetry
+/// variables (managed settings rank above a job's settings and decide its telemetry; in the
+/// other layers, the variables a job's settings do not set,
+/// [`args::TELEMETRY_ENV_NAMES`], still apply to it, except those Claude Code ignores in
+/// project and local settings, [`settings::ignored_in_repository`]) and sandbox network
+/// domains (arrays merge into the job's settings).
+fn settings_findings(settings: &serde_json::Value, layer: settings::Layer) -> Option<String> {
+    let keys = settings::telemetry_env_keys(settings);
     let mut notes = Vec::new();
-    if !found.is_empty() {
-        found.sort();
-        notes.push(format!(
-            "sets {} in `env`; managed settings override a job's telemetry, user settings are \
-             overridden by it",
-            found.join(", ")
-        ));
+    if layer == settings::Layer::Managed {
+        if !keys.is_empty() {
+            notes.push(format!(
+                "sets {} in `env`; managed settings rank above a job's own settings, so Claude \
+                 Code jobs' telemetry follows them and may go elsewhere or stop (then jobs have \
+                 only their usage totals)",
+                keys.join(", ")
+            ));
+        }
+    } else {
+        let repository = matches!(layer, settings::Layer::Project | settings::Layer::Local);
+        let kept: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| {
+                !args::TELEMETRY_ENV_NAMES
+                    .iter()
+                    .any(|set| set.eq_ignore_ascii_case(key))
+                    && !key.eq_ignore_ascii_case("OTEL_RESOURCE_ATTRIBUTES")
+                    && !(repository && settings::ignored_in_repository(key))
+            })
+            .collect();
+        if !kept.is_empty() {
+            notes.push(format!(
+                "sets {} in `env`, which a job's own settings do not replace (they set the \
+                 exporters, endpoints, protocols, headers, intervals and resource attributes), \
+                 so it applies to Claude Code jobs' telemetry too",
+                kept.join(", ")
+            ));
+        }
     }
     let domains = settings
         .pointer("/sandbox/network/allowedDomains")
@@ -398,6 +439,9 @@ impl Runtime for ClaudeCodeRuntime {
 
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
         let found = self.installation().await?;
+        if job.definition().permissions == Permissions::WorkspaceWrite {
+            refuse_widening(&self.widening_settings(&job.working_dir))?;
+        }
         for skill in &job.definition().skills {
             let present = dir
                 .skill_dir(&skill.name)
@@ -411,15 +455,22 @@ impl Runtime for ClaudeCodeRuntime {
                 )));
             }
         }
-        let inherited_otel: Vec<String> = std::env::vars_os()
-            .filter_map(|(name, _)| name.into_string().ok())
-            .filter(|name| name.starts_with("OTEL_"))
-            .collect();
+        let inherited_otel =
+            crate::plan::inherited_otel_vars(std::env::vars_os().map(|(name, _)| name));
+        // The node detected the runtime just before, so the login is usually cached.
+        let keys = !discover::api_key_variables().is_empty();
+        let billing = match self.auth_status(&found.path).await {
+            Ok(status) => discover::billing(status.method.as_deref(), keys),
+            Err(_) => discover::billing(None, keys),
+        };
         args::build_plan(
             job,
             dir,
-            &found.path,
-            Some(found.version.as_str()).filter(|v| !v.is_empty()),
+            args::Found {
+                program: &found.path,
+                version: Some(found.version.as_str()).filter(|v| !v.is_empty()),
+                billing,
+            },
             self.options.config_dir.as_deref(),
             args::Host::current(),
             &inherited_otel,
@@ -461,6 +512,66 @@ impl Runtime for ClaudeCodeRuntime {
         };
         Ok(transcripts(&dir, session.session_id.as_str()))
     }
+
+    /// Claude Code's `claude_code.api_request` events as `otel` usage, its usage of record,
+    /// and its account id (`user.account_uuid`), with an allow-list of attributes
+    /// ([`ClaudeTelemetry`]).
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        Some(Arc::new(ClaudeTelemetry))
+    }
+
+    /// The configuration directory's settings, instructions, rules, skills and subagents,
+    /// the managed settings and the working directory's settings, instructions and
+    /// `.mcp.json` ([`crate::fingerprint::claude_code_inputs`]); never credential files.
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> {
+        self.config_dir()
+            .map(|config| {
+                claude_code_inputs(
+                    &config,
+                    self.managed_settings_dir().as_deref(),
+                    &job.working_dir,
+                )
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Whether a `workspace-write` job's Bash runs in Claude Code's sandbox here (macOS and
+/// Linux); on native Windows it gets no shell tool.
+fn sandboxed() -> bool {
+    args::Host::current() == args::Host::Unix
+}
+
+/// The most widening settings a refusal names.
+const MAX_NAMED_SETTINGS: usize = 5;
+
+/// Refuses a `workspace-write` job when settings would widen it
+/// ([`RuntimeError::PolicyDenied`]), naming the files and keys and how to fix them.
+/// `read-only` jobs need no such check (no edit tools, `dontAsk`), nor do `full-access`
+/// ones (nothing to widen).
+fn refuse_widening(found: &[WideningSetting]) -> Result<(), RuntimeError> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut named: Vec<String> = found
+        .iter()
+        .take(MAX_NAMED_SETTINGS)
+        .map(ToString::to_string)
+        .collect();
+    if found.len() > MAX_NAMED_SETTINGS {
+        named.push(format!("and {} more", found.len() - MAX_NAMED_SETTINGS));
+    }
+    Err(RuntimeError::PolicyDenied {
+        detail: format!(
+            "Claude Code's settings would let this `workspace-write` job write outside its \
+             workspace (in `acceptEdits` mode Claude Code approves edits in additional working \
+             directories by itself, allow rules apply, and sandboxed commands write wherever \
+             the sandbox settings let them): {}. Remove these entries or narrow the rules and \
+             paths to the workspace (paths relative to it, without `..`, are fine), or give the \
+             agent `read-only` or `full-access`",
+            named.join("; ")
+        ),
+    })
 }
 
 /// How deep files below a session's `subagents/` directory are looked for.
@@ -564,22 +675,143 @@ mod tests {
         assert!(capabilities.skills && capabilities.telemetry && capabilities.structured_verdict);
     }
 
+    /// The fingerprint hashes the configured directories and the job's working directory,
+    /// never a credential file.
+    #[test]
+    fn fingerprint_inputs_are_the_configuration_and_the_workspace() {
+        use colonyctl_platform::AttemptMarker;
+        use colonyctl_protocol::domain::{
+            AgentDefSnapshot, Permissions, ResolvedAgentDef, SnapshotRequirements, VerdictMode,
+        };
+        use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
+
+        let runtime = ClaudeCodeRuntime::new(
+            ClaudeOptions::new()
+                .with_executable("fake-claude")
+                .with_config_dir("/home/me/claude")
+                .with_managed_settings_dir("/home/me/managed"),
+        );
+        let definition = ResolvedAgentDef {
+            runtime: RuntimeId::ClaudeCode,
+            model: None,
+            effort: None,
+            instructions: None,
+            skills: vec![],
+            mcp: BTreeMap::new(),
+            permissions: Permissions::ReadOnly,
+            requires: SnapshotRequirements::default(),
+            verdict: VerdictMode::Off,
+        };
+        let job = JobSpec {
+            job: JobId::new(1),
+            task: TaskId::new("cli:1"),
+            attempt: AttemptNo::FIRST,
+            lease_epoch: LeaseEpoch::new(2),
+            agent: AgentDefSnapshot::new(AgentName::new("c"), false, definition)
+                .unwrap_or_else(|e| panic!("{e}")),
+            prompt: "x".into(),
+            working_dir: PathBuf::from("/home/me/project"),
+            telemetry: None,
+            timeout: None,
+            marker: AttemptMarker::new("n", 2),
+        };
+        let inputs = runtime.fingerprint_inputs(&job);
+        assert_eq!(inputs.len(), 12);
+        assert_eq!(inputs[0].label, "claude-config/settings.json");
+        assert_eq!(
+            inputs[0].path,
+            Path::new("/home/me/claude").join("settings.json")
+        );
+        assert_eq!(
+            inputs[5].path,
+            Path::new("/home/me/managed").join("managed-settings.json")
+        );
+        assert_eq!(inputs[11].label, "workspace/.mcp.json");
+        assert!(inputs.iter().all(|i| !i.label.contains("/home/me")));
+    }
+
     #[test]
     fn settings_that_matter_for_jobs_are_reported() {
-        assert_eq!(settings_findings(r#"{"model":"x"}"#), None);
-        assert_eq!(settings_findings("not json"), None);
-        let otel = settings_findings(
-            r#"{"env":{"OTEL_EXPORTER_OTLP_ENDPOINT":"http://collector","CLAUDE_CODE_ENABLE_TELEMETRY":"1","X":"y"}}"#,
+        use serde_json::json;
+        use settings::Layer;
+
+        assert_eq!(settings_findings(&json!({"model": "x"}), Layer::User), None);
+        let otel = json!({"env": {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://collector/v1/logs",
+            "otel_exporter_otlp_logs_headers": "a=b",
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+            "X": "y"
+        }});
+        // Managed settings decide a job's telemetry.
+        let managed = settings_findings(&otel, Layer::Managed).unwrap_or_default();
+        assert!(
+            managed.contains("CLAUDE_CODE_ENABLE_TELEMETRY, OTEL_EXPORTER_OTLP_ENDPOINT")
+                && managed.contains("rank above"),
+            "{managed}"
+        );
+        // Elsewhere a job's settings replace the endpoints, protocols and headers ...
+        for layer in [Layer::User, Layer::Project, Layer::Local] {
+            assert_eq!(settings_findings(&otel, layer), None, "{layer:?}");
+        }
+        // ... but not the other variables, apart from those Claude Code ignores in a
+        // repository's settings.
+        let kept = json!({"env": {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector",
+            "OTEL_METRICS_INCLUDE_ACCOUNT_UUID": "false",
+            "OTEL_LOG_USER_PROMPTS": "1"
+        }});
+        let found = settings_findings(&kept, Layer::User).unwrap_or_default();
+        assert!(
+            found.starts_with("sets OTEL_LOG_USER_PROMPTS, OTEL_METRICS_INCLUDE_ACCOUNT_UUID in")
+                && !found.contains("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            "{found}"
+        );
+        for layer in [Layer::Project, Layer::Local] {
+            let found = settings_findings(&kept, layer).unwrap_or_default();
+            assert!(
+                found.starts_with("sets OTEL_METRICS_INCLUDE_ACCOUNT_UUID in"),
+                "{layer:?}: {found}"
+            );
+        }
+        let domains = settings_findings(
+            &json!({"sandbox": {"network": {"allowedDomains": ["example.test"]}}}),
+            Layer::Project,
         )
         .unwrap_or_default();
-        assert!(
-            otel.contains("CLAUDE_CODE_ENABLE_TELEMETRY, OTEL_EXPORTER_OTLP_ENDPOINT"),
-            "{otel}"
-        );
-        let domains =
-            settings_findings(r#"{"sandbox":{"network":{"allowedDomains":["example.test"]}}}"#)
-                .unwrap_or_default();
         assert!(domains.contains("network domains"), "{domains}");
+    }
+
+    /// `doctor` reads the workspaces' project and local settings too.
+    #[test]
+    fn diagnose_reads_the_workspaces_settings() {
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = temp.path().join("claude");
+        let work = temp.path().join("work");
+        std::fs::create_dir_all(work.join(".claude")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(&config).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            work.join(".claude").join("settings.json"),
+            r#"{"env":{"OTEL_LOG_TOOL_DETAILS":"1","OTEL_METRICS_INCLUDE_ACCOUNT_UUID":"false"}}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let runtime = ClaudeCodeRuntime::new(
+            ClaudeOptions::new()
+                .with_executable("fake-claude")
+                .with_config_dir(&config)
+                .with_managed_settings_dir(temp.path().join("managed")),
+        );
+        assert!(runtime.diagnose().settings_warnings.is_empty());
+        let warnings = runtime
+            .diagnose_in(std::slice::from_ref(&work))
+            .settings_warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // Claude Code ignores `OTEL_LOG_TOOL_DETAILS` in a repository's settings.
+        assert!(
+            warnings[0].contains("OTEL_METRICS_INCLUDE_ACCOUNT_UUID")
+                && !warnings[0].contains("OTEL_LOG_TOOL_DETAILS"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

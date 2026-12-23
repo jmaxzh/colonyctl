@@ -453,7 +453,10 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 The node checks `start_job` against its policy using the snapshot's content only: runtime, permission level,
 workspace (`workspace_roots`, §10), each MCP server's command with its arguments (`mcp_commands`), URL (`mcp_urls`)
 and the secrets it refers to (`mcp_secrets`), all refused with `policy_denied` and a detail naming the server and the
-list. Skills need a runtime that reports them (otherwise `unsupported_option`). Because a hub holding `K` can send
+list. Skills need a runtime that reports them (otherwise `unsupported_option`). The runtime may refuse too: Claude
+Code refuses a `workspace-write` job with `policy_denied` when the settings it would load let the job edit outside
+its workspace (architecture §4), and a `${` in an MCP server's command, arguments or URL with `unsupported_option`.
+Because a hub holding `K` can send
 anything, the policy is what bounds it; the snapshot's `inline` flag only matters for an honest hub.
 
 ### 8.3 Events (`event_batch` envelopes, tagged by `kind`)

@@ -196,8 +196,11 @@ MOBILE_TOKEN = "..."
 Unless `[node] telemetry = false` in `node.toml` (the default is `true`), `Node::start` also starts the node's OTLP
 receiver on `127.0.0.1`, on a free port (architecture §9.1). Each attempt gets an endpoint of its own while it is
 prepared, which the runtime hands to the agent (`JobSpec.telemetry`); it closes 10 s after the attempt ended. With
-`telemetry = false`, or when the receiver cannot bind, agents get no endpoint and their exporters stay off, as in
-M1a. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to the hub.
+`telemetry = false`, or when the receiver cannot bind, agents get no endpoint: Codex's exporters are switched off, as
+in M1a; Claude Code gets no OpenTelemetry variables of colonyctl's own (the `OTEL_*` variables the node inherited are
+still removed), so its own telemetry follows the user's Claude Code settings, as ADR 0023 leaves it, and the job has
+only its usage totals. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to
+the hub.
 
 ## 5. Tests
 
@@ -269,9 +272,13 @@ covered in three ways:
   command line, checks that `--session-id` is a UUID and that the files colonyctl names exist and parse, answers
   `--version` and `auth status`, reads stream-json on stdin, writes messages shaped after the Agent SDK types,
   answers the `interrupt` control request, writes a transcript of its own format to
-  `projects/<encoded directory>/<session id>.jsonl` in its `CLAUDE_CONFIG_DIR`, and, when telemetry is switched on
-  the way the runtime does it, sends `claude_code.api_request` log records over OTLP/HTTP with protobuf to
-  `OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, with token counts that add up to the result's `modelUsage`. It reads its
+  `projects/<encoded directory>/<session id>.jsonl` in its `CLAUDE_CONFIG_DIR`, and, when telemetry is switched on,
+  sends `claude_code.api_request` log records over OTLP/HTTP with protobuf to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, else
+  to `OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, with token counts that add up to the result's `modelUsage`; like Claude
+  Code it reads these variables from the `env` of the settings files (the user's `settings.json` in its
+  `CLAUDE_CONFIG_DIR`, the working directory's `.claude/settings.json` and `settings.local.json`, then `--settings`)
+  before its environment, and ignores the telemetry variables a repository may not set in the project and local ones
+  (apart from values that turn telemetry off). It reads its
   scenario from `fake-claude.json` in its `CLAUDE_CONFIG_DIR` (`colonyctl_testkit::write_fake_claude_scenario`;
   `FAKE_CLAUDE_SCENARIO` overrides it for manual runs) and logs its command line, the names of its environment
   variables (values only of colonyctl's own non-secret ones), whether each MCP server's `${VAR}` references resolve,
@@ -289,7 +296,11 @@ that does not add up), `init-after-prompt` (`system/init` only after the first p
 `"grandchild": true` and `"initAfterPrompt": true` apply to any scenario.
 
 `tests/claude_runtime.rs` drives the runtime against these scenarios without a hub or node; the binary's path comes
-from the `fake_claude!()` macro, and `colonyctl_testkit::fake_claude_options` points a runtime at it.
+from the `fake_claude!()` macro, and `colonyctl_testkit::fake_claude_options` points a runtime at it, with
+`managed/` in its `CLAUDE_CONFIG_DIR` as the managed settings directory, so that the machine's own managed settings
+never change a test's result. It also covers what the runtime does without fake-claude running: settings files that
+widen a `workspace-write` job (in the test's configuration, managed and workspace directories) refuse it, and on
+Windows a batch file that the standard library refuses to start is explained.
 
 ### 5.3 End-to-end tests
 
@@ -299,7 +310,7 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 |---|---|
 | `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills runs with the skill unpacked in its job directory, which fake-codex receives in `skills/extraRoots/set` and as a `skill` input item, and the bundle stays cached on the node; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
 | `colonyctl-testkit/tests/telemetry.rs` | a Codex job's telemetry reaches the hub through the attempt's endpoint: `otel_events` rows without the e-mail address or account id, `usage_requests` rows of source `otel` with derived ids, the `usage_sources` row once the endpoint closed, the `otel` artifact without personal values, and `sessions.account_hmac` set to the account's HMAC; the attempt's environment fingerprint (labels and digests of `CODEX_HOME`'s files, fake-codex's report, the new repository's git state) without the test machine's paths or the configuration's secret, the session's CLI version, model and billing mode, the quota at the end, `concurrent_jobs` once the account is known, and the next job's quota at the start |
-| `colonyctl-testkit/tests/e2e_claude.rs` | a Claude Code job (`TestCluster::start_with_claude`, its runtime running `fake-claude`) completes with steps of every kind (a subagent's with `parent_call_id`), the final message, token totals from `modelUsage`, a structured verdict and its raw archive; a stopped one sends the interrupt control request and leaves no process behind (agent and grandchild); one whose `system/init` lists an MCP server that is not the job's ends as `infra_error` |
+| `colonyctl-testkit/tests/e2e_claude.rs` | a Claude Code job (`TestCluster::start_with_claude`, its runtime running `fake-claude`) completes with steps of every kind (a subagent's with `parent_call_id`), the final message, token totals from `modelUsage`, a structured verdict, its raw archive, and its transcript and the subagent's as `transcript` artifacts (`tools`); its `api_request` telemetry becomes authoritative `otel` rows keyed by request id that reconcile with `modelUsage` (`usage_reconciled = 1`), with `sessions.account_hmac`, `billing_mode` and the CLI version, and the attempt's environment fingerprint with the agent's report, without the test machine's paths or the account's e-mail address (`success`); `otel-mismatch` ends with `usage_reconciled = 0`, `otel-missing` with `totals_only` and unreconciled; a job of an agent with skills runs with `--plugin-dir` and the skill's `SKILL.md` in the plugin directory (`TestCluster::start_with_claude_prepared`); a stopped one sends the interrupt control request and leaves no process behind (agent and grandchild); one whose `system/init` lists an MCP server that is not the job's ends as `infra_error` |
 | `colonyctl-testkit/tests/usage.rs` | a Codex job's rollout records, uploaded and read by the node after the job, are its authoritative usage and reconcile with the protocol totals (`usage_reconciled = 1`); once the telemetry endpoint closed, the telemetry requests that match them are `cross_check` with `matches` and the background request stays `auxiliary`; `rollout-mismatch` ends with `usage_reconciled = 0` and the differences in `usage_mismatch_json`; an attempt whose rollout never reached the hub (as M1a's) gets its rows when the node connects again |
 | `colonyctl-testkit/tests/durability.rs` | during one job the hub, running as `test-hub`, stops cleanly once, is killed hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each time while it applies a backlog of events that piled up while it was down (fake-codex reports about 500 thinking steps a second; the hub applies the backlog in transactions of up to 128 events, back to back, so a kill almost always cuts one off): no event is lost or duplicated (sequence numbers and counts compared between `node.db` and `colonyctl.db`, every stored step applied), the agent starts once and no hub process is left; a job that ends while the hub is down (`HubHandle::crash` in the test process) is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
 | `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |

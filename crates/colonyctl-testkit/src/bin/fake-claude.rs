@@ -8,8 +8,11 @@
 //! declarations (`@anthropic-ai/claude-agent-sdk` 0.3.357). It answers the `interrupt`
 //! control request, writes a transcript of its own format to
 //! `$CLAUDE_CONFIG_DIR/projects/<encoded working directory>/<session id>.jsonl`, and, when
-//! telemetry is switched on the way colonyctl does it, sends `claude_code.api_request` log
-//! events over OTLP/HTTP with protobuf to `OTEL_EXPORTER_OTLP_ENDPOINT`.
+//! telemetry is switched on, sends `claude_code.api_request` log events over OTLP/HTTP with
+//! protobuf to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`, reading
+//! these variables from the `env` of the settings files (user, project, local, `--settings`)
+//! before its environment, as Claude Code does (which ignores them in project and local
+//! settings).
 //!
 //! What it does is chosen by a scenario: `FAKE_CLAUDE_SCENARIO` in its environment, or
 //! `scenario` in `fake-claude.json` in its `CLAUDE_CONFIG_DIR` (what tests use, so tests
@@ -30,7 +33,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use colonyctl_testkit::{
-    FAKE_CLAUDE_LOG_FILE_NAME, FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION,
+    FAKE_CLAUDE_ACCOUNT_UUID, FAKE_CLAUDE_EMAIL, FAKE_CLAUDE_LOG_FILE_NAME,
+    FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION,
 };
 use serde_json::{Map, Value, json};
 
@@ -44,8 +48,6 @@ const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
 const DEFAULT_MODEL: &str = "claude-fake-5";
 /// The model of the `tools` scenario's subagent.
 const SUBAGENT_MODEL: &str = "claude-fake-haiku-5";
-/// The account id in telemetry (fictional).
-const ACCOUNT_UUID: &str = "0f0e0d0c-0b0a-4909-8807-060504030201";
 
 /// Environment variables whose values are logged: none of them holds a secret.
 const LOGGED_VALUES: &[&str] = &[
@@ -472,9 +474,73 @@ struct Run {
     input: Receiver<Option<String>>,
     transcript: PathBuf,
     sequence: u64,
+    /// The `env` of the settings files, merged by key ([`settings_env`]).
+    settings_env: Map<String, Value>,
+}
+
+/// The `env` tables of the settings layers fake-claude reads, merged by key the way Claude
+/// Code merges them (settings page): the user's `settings.json` in `CLAUDE_CONFIG_DIR`,
+/// the working directory's `.claude/settings.json` and `.claude/settings.local.json`, then
+/// the `--settings` file, each later one winning. Managed settings are not read. Like
+/// Claude Code, it drops the telemetry variables a repository may not set from the project
+/// and local settings ([`ignored_in_repository`]), apart from values that turn telemetry
+/// off.
+fn settings_env(home: &Path, cwd: &Path, flag: Option<&Value>) -> Map<String, Value> {
+    let read = |path: PathBuf| -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    };
+    let layers = [
+        (read(home.join("settings.json")), false),
+        (read(cwd.join(".claude").join("settings.json")), true),
+        (read(cwd.join(".claude").join("settings.local.json")), true),
+        (flag.cloned(), false),
+    ];
+    let mut env = Map::new();
+    for (layer, repository) in layers {
+        let Some(table) = layer.as_ref().and_then(|l| l["env"].as_object()) else {
+            continue;
+        };
+        for (key, value) in table {
+            let off = matches!(value.as_str(), Some("none" | "0" | "false"));
+            if repository && ignored_in_repository(key) && !off {
+                continue;
+            }
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    env
+}
+
+/// The telemetry variables Claude Code ignores in a repository's settings (settings
+/// reference, "Variables Claude Code ignores in `env`"): those that switch telemetry on or
+/// choose where it goes or what it captures.
+fn ignored_in_repository(key: &str) -> bool {
+    let key = key.to_ascii_uppercase();
+    [
+        "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "OTEL_LOGS_EXPORTER",
+        "OTEL_METRICS_EXPORTER",
+        "OTEL_TRACES_EXPORTER",
+        "OTEL_LOG_USER_PROMPTS",
+        "OTEL_LOG_TOOL_DETAILS",
+    ]
+    .contains(&key.as_str())
+        || (key.starts_with("OTEL_EXPORTER_OTLP_")
+            && ["_ENDPOINT", "_HEADERS", "_PROTOCOL"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix)))
 }
 
 impl Run {
+    /// A variable as Claude Code sees it: from the settings' `env`, else from the process.
+    fn var(&self, name: &str) -> Option<String> {
+        match self.settings_env.get(name) {
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => None,
+            None => std::env::var(name).ok(),
+        }
+    }
+
     /// Checks what colonyctl passed, logs the start and writes the transcript.
     fn new(
         args: &[String],
@@ -531,9 +597,13 @@ impl Run {
             }
             None => false,
         };
-        if let Some(settings_file) = one("--settings") {
-            json_file_or_string(&settings_file).map_err(|e| format!("Error: --settings {e}"))?;
-        }
+        let flag_settings = match one("--settings") {
+            Some(settings_file) => Some(
+                json_file_or_string(&settings_file)
+                    .map_err(|e| format!("Error: --settings {e}"))?,
+            ),
+            None => None,
+        };
         let mut mcp_servers = Vec::new();
         let mut resolved = Map::new();
         for config in parsed.get("--mcp-config").into_iter().flatten() {
@@ -595,6 +665,7 @@ impl Run {
                 .collect()
             });
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let settings_env = settings_env(&settings.home, &cwd, flag_settings.as_ref());
         let project = settings.home.join("projects").join(encode_dir(&cwd));
         let _ = std::fs::create_dir_all(&project);
         let transcript = project.join(format!("{session_id}.jsonl"));
@@ -633,6 +704,7 @@ impl Run {
             input: spawn_reader(),
             transcript,
             sequence: 0,
+            settings_env,
         };
         run.record(&json!({ "fake": "transcript", "sessionId": run.session_id }));
         Ok(run)
@@ -1082,21 +1154,29 @@ impl Run {
         self.result("success", false, Some("Fixed it."), extra);
     }
 
-    /// Sends the turn's `claude_code.api_request` events when colonyctl switched telemetry
-    /// on: OTLP/HTTP with protobuf to `$OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`. The token
-    /// counts add up to `modelUsage`, except in `otel-mismatch`; `otel-missing` sends none.
+    /// Sends the turn's `claude_code.api_request` events when telemetry is switched on:
+    /// OTLP/HTTP with protobuf to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, else to
+    /// `$OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, the per-signal variables winning as in the
+    /// OpenTelemetry exporters; variables come from the settings' `env` before the
+    /// process's. The token counts add up to `modelUsage`, except in `otel-mismatch`;
+    /// `otel-missing` sends none.
     fn export_telemetry(&self) {
-        let var = |name: &str| std::env::var(name).ok();
+        let var = |name: &str| self.var(name).filter(|value| !value.is_empty());
         if self.settings.scenario == Scenario::OtelMissing
             || var("CLAUDE_CODE_ENABLE_TELEMETRY").as_deref() != Some("1")
             || var("OTEL_LOGS_EXPORTER").as_deref() != Some("otlp")
         {
             return;
         }
-        let Some(endpoint) = var("OTEL_EXPORTER_OTLP_ENDPOINT") else {
+        let Some(url) = var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").or_else(|| {
+            var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .map(|endpoint| format!("{}/v1/logs", endpoint.trim_end_matches('/')))
+        }) else {
             return;
         };
-        if var("OTEL_EXPORTER_OTLP_PROTOCOL").as_deref() != Some("http/protobuf") {
+        let protocol =
+            var("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL").or_else(|| var("OTEL_EXPORTER_OTLP_PROTOCOL"));
+        if protocol.as_deref() != Some("http/protobuf") {
             append_log(
                 &self.settings.log,
                 &json!({ "otlp": "not http/protobuf: nothing sent" }),
@@ -1116,8 +1196,11 @@ impl Run {
                 ("event.name", Attr::Str("api_request".to_owned())),
                 ("event.sequence", Attr::Int(n as i64)),
                 ("session.id", Attr::Str(self.session_id.clone())),
-                ("user.account_uuid", Attr::Str(ACCOUNT_UUID.to_owned())),
-                ("user.email", Attr::Str("user@example.test".to_owned())),
+                (
+                    "user.account_uuid",
+                    Attr::Str(FAKE_CLAUDE_ACCOUNT_UUID.to_owned()),
+                ),
+                ("user.email", Attr::Str(FAKE_CLAUDE_EMAIL.to_owned())),
                 ("organization.id", Attr::Str("org-fake".to_owned())),
                 ("model", Attr::Str(model)),
                 ("input_tokens", Attr::Int(input as i64)),
@@ -1141,13 +1224,10 @@ impl Run {
             }
         }
         let body = otlp::logs_request(&resource, &records);
-        let outcome = otlp::post(
-            &format!("{}/v1/logs", endpoint.trim_end_matches('/')),
-            &body,
-        );
+        let outcome = otlp::post(&url, &body);
         append_log(
             &self.settings.log,
-            &json!({ "otlp": { "records": records.len(), "bytes": body.len(), "status": outcome } }),
+            &json!({ "otlp": { "records": records.len(), "bytes": body.len(), "url": url, "status": outcome } }),
         );
     }
 }

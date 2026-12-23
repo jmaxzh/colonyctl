@@ -12,7 +12,7 @@ use colonyctl_protocol::domain::{
     SnapshotMcpServer, SnapshotRequirements, Verdict, VerdictMode,
 };
 use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
-use colonyctl_protocol::node::{ArtifactKind, ProcessEnd};
+use colonyctl_protocol::node::{ActiveMcpServer, ArtifactKind, ProcessEnd};
 use colonyctl_protocol::steps::{FileChangeKind, StepPayload, ToolKind, lifecycle};
 use colonyctl_protocol::usage::{RateLimitStatus, TokenCounts};
 use colonyctl_runtimes::archive::read_archive;
@@ -20,7 +20,7 @@ use colonyctl_runtimes::io::VerdictOutcome;
 use colonyctl_runtimes::{
     AgentSession, ApprovalPolicy, BillingMode, ClaudeCodeRuntime, ClaudeOptions, EventSink, JobDir,
     JobSpec, LaunchPlan, LoginState, RawArchive, RawHeader, Redactor, Runtime, RuntimeError,
-    SessionEvent, TelemetryEndpoint, TurnEnd, TurnStatus,
+    SessionDetails, SessionEvent, TelemetryEndpoint, TurnEnd, TurnStatus,
 };
 use colonyctl_testkit::{
     FAKE_CLAUDE_LOG_FILE_NAME, FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION, TestResult,
@@ -125,7 +125,16 @@ impl Attempt {
         &self,
     ) -> Result<(Box<dyn AgentSession>, Receiver<SessionEvent>, LaunchPlan), RuntimeError> {
         let plan = self.runtime.prepare(&self.spec, &self.job_dir).await?;
-        self.job_dir.write_plan(&plan)?;
+        let (session, receiver) = self.start_plan(&plan).await?;
+        Ok((session, receiver, plan))
+    }
+
+    /// Starts the attempt from `plan` as the node does: writes it, resolves its secrets.
+    async fn start_plan(
+        &self,
+        plan: &LaunchPlan,
+    ) -> Result<(Box<dyn AgentSession>, Receiver<SessionEvent>), RuntimeError> {
+        self.job_dir.write_plan(plan)?;
         let redactor = Redactor::default();
         let secrets = |name: &str| (name == "MOBILE_TOKEN").then(|| SECRET.to_owned());
         let resolved = plan.resolve_secrets(&secrets, &redactor)?;
@@ -147,7 +156,7 @@ impl Attempt {
             redactor,
         };
         let session = self.runtime.start(resolved, io).await?;
-        Ok((session, receiver, plan))
+        Ok((session, receiver))
     }
 
     /// Everything fake-claude logged, one JSON value per line.
@@ -243,6 +252,13 @@ async fn drain(receiver: &mut Receiver<SessionEvent>) -> Vec<SessionEvent> {
     rest
 }
 
+/// Whether the test's environment holds an API key, which makes Claude Code bill it.
+fn api_key_in_env() -> bool {
+    ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
 /// The messages of `kind` (`type`) fake-claude received.
 fn received<'a>(lines: &'a [Value], kind: &str) -> Vec<&'a Value> {
     lines.iter().filter(|m| m["type"] == kind).collect()
@@ -256,10 +272,7 @@ async fn detect_reports_the_version_the_login_and_the_billing() -> TestResult {
     assert_eq!(info.version.as_deref(), Some(FAKE_CLAUDE_VERSION));
     assert_eq!(info.login, LoginState::LoggedIn);
     assert_eq!(info.executable, Some(fake_claude!()));
-    let api_key_in_env = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
-    if api_key_in_env {
+    if api_key_in_env() {
         assert_eq!(info.billing, BillingMode::Api);
         assert!(info.warnings.iter().any(|w| w.contains("API key")));
     } else {
@@ -312,6 +325,54 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     };
     assert_eq!(started.as_str(), session_id);
     assert_eq!(runtime_version.as_deref(), Some(FAKE_CLAUDE_VERSION));
+
+    // The session reports itself at once (version, billing) and again with `system/init`.
+    let infos: Vec<&SessionDetails> = seen
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::SessionInfo(details) => Some(details),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(infos.len(), 2, "{infos:?}");
+    assert!(matches!(seen[2], SessionEvent::SessionInfo(_)));
+    let billing = if api_key_in_env() {
+        BillingMode::Api
+    } else {
+        BillingMode::Subscription
+    };
+    assert_eq!(infos[0].cli_version.as_deref(), Some(FAKE_CLAUDE_VERSION));
+    assert_eq!(infos[0].billing, Some(billing));
+    assert_eq!(infos[0].report, None);
+    let init = infos[1];
+    assert_eq!(init.cli_version.as_deref(), Some(FAKE_CLAUDE_VERSION));
+    assert_eq!(init.model.as_deref(), Some("claude-fable-5-2"));
+    assert_eq!(init.billing, Some(billing));
+    assert_eq!(
+        init.active_mcp,
+        Some(vec![ActiveMcpServer {
+            name: "mobile".into(),
+            status: "connected".into()
+        }])
+    );
+    let report = Value::Object(init.report.clone().ok_or("no report")?);
+    assert_eq!(report["permissionMode"], "acceptEdits");
+    assert_eq!(report["outputStyle"], "default");
+    assert_eq!(report["apiKeySource"], "none");
+    assert_eq!(
+        report["mcpServers"],
+        json!([{"name": "mobile", "status": "connected"}])
+    );
+    let tools = report["tools"].as_array().ok_or("no tools")?;
+    assert!(tools.contains(&json!("Edit")) && !tools.contains(&json!("WebFetch")));
+    assert_eq!(report["plugins"], json!([]));
+    // Names only: no path of the test machine.
+    assert!(
+        !report
+            .to_string()
+            .contains(&*attempt.dir.path().to_string_lossy()),
+        "{report}"
+    );
 
     let payloads = steps(&seen);
     let started_steps = lifecycle_texts(&seen, lifecycle::SESSION_STARTED);
@@ -549,8 +610,15 @@ async fn interrupt_ends_a_running_turn() -> TestResult {
     session.send("Wait forever.").await?;
     events_until(&mut events, tool_call).await?;
     session.interrupt().await?;
-    let seen = events_until(&mut events, turn_ended).await?;
-    assert!(!lifecycle_texts(&seen, lifecycle::INTERRUPT_SENT).is_empty());
+    let mut seen = events_until(&mut events, turn_ended).await?;
+    // `interrupt` queues its step before it returns, but the turn's end, read from Claude
+    // Code's answer meanwhile, may be queued first: the step is then among the rest.
+    seen.extend(drain(&mut events).await);
+    assert_eq!(
+        lifecycle_texts(&seen, lifecycle::INTERRUPT_SENT).len(),
+        1,
+        "{seen:#?}"
+    );
     assert_eq!(
         last_turn(&seen).map(|t| t.status),
         Some(TurnStatus::Interrupted)
@@ -867,9 +935,28 @@ fn log_records(request: &[u8]) -> Vec<BTreeMap<String, Value>> {
 /// Runs `scenario` with telemetry sent to a local endpoint; returns the usage totals and
 /// what the endpoint received.
 async fn run_with_telemetry(scenario: &str) -> TestResult<(TokenCounts, Vec<Received>, Value)> {
+    let (totals, received, start, _) = run_with_telemetry_and_settings(scenario, None).await?;
+    Ok((totals, received, start))
+}
+
+/// Like [`run_with_telemetry`], with `settings` as the user's settings file and the
+/// workspace's project settings file when given; also returns fake-claude's log.
+async fn run_with_telemetry_and_settings(
+    scenario: &str,
+    settings: Option<Value>,
+) -> TestResult<(TokenCounts, Vec<Received>, Value, Vec<Value>)> {
     let mut definition = definition();
     definition.mcp.clear();
     let mut attempt = Attempt::new(scenario, definition)?;
+    if let Some(settings) = settings {
+        std::fs::write(
+            attempt.config_dir().join("settings.json"),
+            settings.to_string(),
+        )?;
+        let project = attempt.spec.working_dir.join(".claude");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join("settings.json"), settings.to_string())?;
+    }
     let (url, mut requests) = otlp_endpoint().await?;
     attempt.spec.telemetry = Some(TelemetryEndpoint {
         base_url: url,
@@ -891,7 +978,31 @@ async fn run_with_telemetry(scenario: &str) -> TestResult<(TokenCounts, Vec<Rece
         received.push(request);
     }
     let (start, _) = attempt.log()?;
-    Ok((totals, received, start))
+    Ok((totals, received, start, attempt.log_entries()))
+}
+
+/// A per-signal endpoint, protocol or headers variable in the user's settings does not send
+/// the job's telemetry elsewhere: the job's settings set them too. (The project's settings
+/// hold them too; Claude Code, and fake-claude like it, ignores them there.)
+#[tokio::test]
+async fn settings_cannot_send_the_jobs_telemetry_elsewhere() -> TestResult {
+    let elsewhere = "http://127.0.0.1:9/elsewhere/v1/logs";
+    let settings = json!({ "env": {
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": elsewhere,
+        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/json",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "authorization=x",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9/elsewhere"
+    }});
+    let (_, received, _, log) = run_with_telemetry_and_settings("success", Some(settings)).await?;
+    assert_eq!(received.len(), 1, "one export to the job's endpoint");
+    assert_eq!(received[0].0, "/otlp/t0k3n/v1/logs");
+    let urls: Vec<&str> = log
+        .iter()
+        .filter_map(|entry| entry["otlp"]["url"].as_str())
+        .collect();
+    assert_eq!(urls.len(), 1, "{log:?}");
+    assert!(urls[0].ends_with("/otlp/t0k3n/v1/logs"), "{urls:?}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -982,6 +1093,185 @@ async fn prepare_refuses_what_cannot_run_and_plans_skills() -> TestResult {
     session.send("Use the kit.").await?;
     events_until(&mut events, turn_ended).await?;
     session.dispose(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
+/// Why `prepare` refuses the attempt, if it does.
+async fn refusal(attempt: &Attempt) -> Option<RuntimeError> {
+    attempt
+        .runtime
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await
+        .err()
+}
+
+/// Settings Claude Code would load that let a `workspace-write` job edit outside its
+/// workspace refuse the attempt with `policy_denied`, naming the file and the key; rules
+/// inside the workspace are fine, and `read-only` and `full-access` jobs are not checked.
+#[tokio::test]
+async fn prepare_refuses_settings_that_widen_workspace_write() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let user = attempt.config_dir().join("settings.json");
+    let managed = attempt
+        .config_dir()
+        .join(colonyctl_testkit::FAKE_CLAUDE_MANAGED_DIR_NAME);
+    let project = attempt.spec.working_dir.join(".claude");
+    std::fs::create_dir_all(&managed)?;
+    std::fs::create_dir_all(&project)?;
+
+    // Inside the workspace: fine.
+    std::fs::write(
+        &user,
+        r#"{"permissions":{"allow":["Edit(src/**)","Read(//etc/**)","Bash(npm test)"]}}"#,
+    )?;
+    std::fs::write(
+        project.join("settings.json"),
+        r#"{"permissions":{"allow":["Edit(/docs/**)"],"additionalDirectories":[]}}"#,
+    )?;
+    assert!(refusal(&attempt).await.is_none());
+
+    for (file, text, key, shown) in [
+        (
+            user.clone(),
+            r#"{"permissions":{"allow":["Edit(~/notes/**)"]}}"#,
+            "permissions.allow",
+            "Edit(~/notes/**)",
+        ),
+        (
+            user.clone(),
+            r#"{"permissions":{"allow":["Edit(/notes/**)"]}}"#,
+            "permissions.allow",
+            "Edit(/notes/**)",
+        ),
+        (
+            project.join("settings.json"),
+            r#"{"permissions":{"additionalDirectories":["../shared"]}}"#,
+            "permissions.additionalDirectories",
+            "working directories",
+        ),
+        (
+            project.join("settings.local.json"),
+            r#"{"permissions":{"allow":["Write(../other/**)"]}}"#,
+            "permissions.allow",
+            "Write(../other/**)",
+        ),
+        (
+            managed.join("managed-settings.json"),
+            r#"{"permissions":{"allow":["Edit"]}}"#,
+            "permissions.allow",
+            "every path",
+        ),
+    ] {
+        std::fs::write(&file, text)?;
+        let error = refusal(&attempt)
+            .await
+            .ok_or_else(|| format!("not refused: {text}"))?;
+        assert_eq!(
+            error.reject_reason(),
+            Some(colonyctl_protocol::node::RejectReason::PolicyDenied)
+        );
+        let detail = error.to_string();
+        for needle in [&file.display().to_string(), key, shown, "Remove"] {
+            assert!(detail.contains(needle), "{needle} not in {detail}");
+        }
+        std::fs::remove_file(&file)?;
+    }
+    // Sandbox settings count where Bash runs in the sandbox (macOS and Linux); on native
+    // Windows a `workspace-write` job has no shell, so they do not.
+    for (text, key, shown) in [
+        (
+            r#"{"sandbox":{"excludedCommands":["docker"]}}"#,
+            "sandbox.excludedCommands",
+            "outside Claude Code's sandbox",
+        ),
+        (
+            r#"{"sandbox":{"filesystem":{"allowWrite":["~/.kube"]}}}"#,
+            "sandbox.filesystem.allowWrite",
+            "~/.kube",
+        ),
+        (
+            r#"{"sandbox":{"filesystem":{"disabled":true}}}"#,
+            "sandbox.filesystem.disabled",
+            "isolation",
+        ),
+    ] {
+        std::fs::write(&user, text)?;
+        match refusal(&attempt).await {
+            Some(error) if !cfg!(windows) => {
+                let detail = error.to_string();
+                for needle in [&user.display().to_string(), key, shown] {
+                    assert!(detail.contains(needle), "{needle} not in {detail}");
+                }
+            }
+            None if cfg!(windows) => {}
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // A relative path of the project's settings stays in the workspace.
+    std::fs::write(
+        &user,
+        r#"{"sandbox":{"excludedCommands":[],"filesystem":{"disabled":false}}}"#,
+    )?;
+    std::fs::write(
+        project.join("settings.json"),
+        r#"{"sandbox":{"filesystem":{"allowWrite":["./build"]}}}"#,
+    )?;
+    assert!(refusal(&attempt).await.is_none());
+    std::fs::remove_file(project.join("settings.json"))?;
+    std::fs::remove_file(&user)?;
+    // Nothing was started for the refused attempts.
+    assert!(attempt.log().is_err());
+
+    // `read-only` and `full-access` jobs are not checked.
+    std::fs::write(&user, r#"{"permissions":{"allow":["Edit(//etc/**)"]}}"#)?;
+    assert!(refusal(&attempt).await.is_some());
+    for permissions in [Permissions::ReadOnly, Permissions::FullAccess] {
+        let mut other = definition();
+        other.permissions = permissions;
+        let attempt = Attempt::new("success", other)?;
+        std::fs::write(
+            attempt.config_dir().join("settings.json"),
+            r#"{"permissions":{"allow":["Edit(//etc/**)"],"additionalDirectories":["/srv"]}}"#,
+        )?;
+        assert!(refusal(&attempt).await.is_none(), "{permissions:?}");
+    }
+    Ok(())
+}
+
+/// A Claude Code that is a batch file (npm's `claude.cmd`) runs through cmd.exe; when the
+/// standard library refuses to pass an argument to it, the start fails with an
+/// explanation (the attempt ends as `infra_error`). Nothing runs: the refusal comes before
+/// any process starts.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_refused_batch_file_spawn_is_explained() -> TestResult {
+    let attempt = Attempt::new("success", definition())?;
+    let mut plan = attempt
+        .runtime
+        .prepare(&attempt.spec, &attempt.job_dir)
+        .await?;
+    let batch = attempt.dir.path().join("claude.cmd");
+    std::fs::write(&batch, "@exit /b 0\r\n")?;
+    plan.program = batch;
+    plan.args.push("a line\nbreak".to_owned());
+    let error = attempt
+        .start_plan(&plan)
+        .await
+        .err()
+        .ok_or("the batch file was started")?;
+    assert!(
+        matches!(error, RuntimeError::Unavailable { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.outcome(),
+        colonyctl_protocol::domain::Outcome::InfraError
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("batch file") && message.contains("claude.exe"),
+        "{message}"
+    );
     Ok(())
 }
 

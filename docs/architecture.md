@@ -98,11 +98,12 @@ How a definition is applied per job (items marked *spike* are verified before im
 |---|---|---|---|
 | Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option`, if the agent offers the option |
 | Instructions | `developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` if the agent advertises it, otherwise prepended to the first prompt |
-| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | always `--mcp-config <job file> --strict-mcp-config` (an empty table without servers), so the user's, the project's and plugins' servers stay off; secrets as `${CCTL_<SERVER>_<VAR>}` references that Claude Code expands from its environment; the job's servers pre-approved with `--allowedTools mcp__<server>__*` | `session/new.mcpServers` |
+| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | always `--mcp-config <job file> --strict-mcp-config` (an empty table without servers), so the user's, the project's and plugins' servers stay off; secrets as `${CCTL_<SERVER>_<VAR>}` references that Claude Code expands from its environment, and every other `env` or `headers` value holding `$` passed the same way as literal text, so that Claude Code's `${VAR}` expansion never reads the node's environment (a `${` in `command`, `args` or `url` is refused); the job's servers pre-approved with `--allowedTools mcp__<server>__*` | `session/new.mcpServers` |
 | Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`colonyctl-job`), `--plugin-dir` (skills are named `colonyctl-job:<skill>`) | placed where the agent looks in the working dir |
 | Session id | from `thread/start` | chosen up front with `--session-id` (UUID v5 of the node instance and the lease epoch) | `sessionId` |
 | Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
-| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode` and an allow-list of built-in tools (`--tools`), [ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md): `dontAsk` with reading, planning and subagent tools; `acceptEdits` adds file edits, and Bash in Claude Code's sandbox on macOS and Linux (none on native Windows, which has no sandbox); `bypassPermissions` for `full-access`; no network tools below it; `system/init` is checked | permission requests answered per definition |
+| Usage | per request: the rollout's `token_usage_record` lines (read after the job); total: the protocol's token totals; telemetry for cross-checking | per request: the `claude_code.api_request` telemetry events, keyed by `request_id`; total: the `result` message's `modelUsage`; transcripts are uploaded, not parsed ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)) | `usage_update` (context only); per request from the agent's own telemetry where it has it |
+| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode` and an allow-list of built-in tools (`--tools`), [ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md): `dontAsk` with reading, planning and subagent tools; `acceptEdits` adds file edits, and Bash in Claude Code's sandbox on macOS and Linux (none on native Windows, which has no sandbox); `bypassPermissions` for `full-access`; no network tools below it; `system/init` is checked; a `workspace-write` job is refused (`policy_denied`) when the settings Claude Code would load (managed, user, the workspace's project and local) list `permissions.additionalDirectories` or allow file edits outside the workspace | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
 - Skills reach the node as bundles (blobs the hub packs from `skills/<name>/` in its data directory). The node fetches
@@ -124,12 +125,32 @@ How a definition is applied per job (items marked *spike* are verified before im
   CLI. The project's spikes and tests do not run the `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
 - A Claude Code job gets a settings file of its own (`--settings`, which ranks above user, project and local settings
   and below managed ones) whose `env` sets `DISABLE_AUTOUPDATER=1`, `DISABLE_ERROR_REPORTING=1` and the job's
-  telemetry variables; the same variables are set in its process, where inherited `OTEL_*` variables are removed. For
+  telemetry variables, including every signal's own endpoint, protocol and headers (settings merge `env` by key, and a
+  per-signal variable in the user's settings would otherwise win over the generic one and send the job's telemetry
+  elsewhere; Claude Code ignores these variables in project and local settings); the same variables are set in its process, where inherited `OTEL_*` variables (compared
+  without regard to case) are removed. For
   `workspace-write` on macOS and Linux it also switches on the sandbox (`enabled`, `autoAllowBashIfSandboxed`,
   `allowUnsandboxedCommands = false`, `failIfUnavailable`) without network domains.
-- Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime checks it
-  whenever it arrives: a permission mode other than the one asked for (managed settings can force one), or an active
-  MCP server that is not the job's, interrupts the turn and ends the attempt as `infra_error`.
+- In `acceptEdits` mode Claude Code approves edits in the working directory and in `permissions.additionalDirectories`
+  by itself, and allow rules from every settings layer apply. So while preparing a `workspace-write` job the runtime
+  reads the settings files Claude Code would load (the platform's managed settings, `settings.json` in the
+  configuration directory, the workspace's `.claude/settings.json` and `.claude/settings.local.json`, on macOS and
+  Linux also the repository root's; never credential files) and refuses the job with `policy_denied`, naming the file
+  and the key, when one lists additional directories or an allow rule for `Edit`, `Write`, `NotebookEdit` or
+  `MultiEdit` that names no path, an absolute path (`//path`, a drive or UNC path), the home directory (`~`), a `..`
+  component, or, in user or managed settings, a `/path` (which starts at the configuration directory there, not at the
+  workspace). On macOS and Linux, where its Bash runs in Claude Code's sandbox, it is also refused when a layer lists
+  `sandbox.excludedCommands` (those commands run outside the sandbox), a `sandbox.filesystem.allowWrite` entry outside
+  the workspace (absolute, `~`, a `..` component, or, in user or managed settings, a relative path, which starts at the
+  configuration directory there), or, in user or managed settings, `sandbox.filesystem.disabled`. A settings file
+  that cannot be read as JSON refuses it too. Rules relative to the workspace are fine;
+  `read-only` (`dontAsk` without edit tools) and `full-access` jobs are not checked. Managed settings delivered by
+  other means (MDM, the registry, the server) are not read. `doctor` reports the same findings for the local node's
+  workspace roots.
+- Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime reports it
+  (`session_info`, §8) and checks it whenever it arrives: a permission mode other than the one asked for (managed
+  settings can force one), or an active MCP server that is not the job's, interrupts the turn and ends the attempt as
+  `infra_error`.
 - The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before M3.
 - Every dispatch stores an immutable snapshot (full prompt, definition, content hashes of skills and MCP config) and an
   environment fingerprint (§9.6).
@@ -273,8 +294,10 @@ Once a session knows its details, it sends `SessionEvent::SessionInfo`: the CLI 
 billing mode, the account id (which the node turns into an HMAC and never sends) and a report of what the agent says it
 loaded. Codex sends it after `mcpServerStatus/list` while starting: every listed MCP server with its status and tool
 names, and a digest of the effective configuration `config/read` returned while preparing, secrets masked. Claude
-Code's comes from its `system/init` message (tools, MCP servers with status, plugins, skills, subagents, model,
-permission mode, output style, API key source, version). `fingerprint_inputs` names the agent's configuration files
+Code sends one as soon as it started (the CLI version and the billing mode detection found: `claude auth status` and
+the API key variables), and another when its `system/init` message arrives: the version, the model, the MCP servers
+that are not switched off, and a report of its tools, MCP servers with status, plugins, skills and subagents (names
+only, sorted), model, permission mode, output style and API key source. Its account id comes with its telemetry. `fingerprint_inputs` names the agent's configuration files
 for the environment fingerprint (§9.6), each with a label instead of its path and the format it is masked in: for
 Codex `CODEX_HOME`'s `config.toml` (without its `projects` table, which lists every folder the user trusts; its
 effect on the job is in the effective configuration), `AGENTS.md` and `skills/`; for Claude Code its configuration directory's
@@ -319,9 +342,12 @@ Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.
 `-c otel.exporter={otlp-http={endpoint="<endpoint>/v1/logs",protocol="binary"}}`, the same for
 `otel.metrics_exporter` with `/v1/metrics`, `otel.trace_exporter="none"` and `otel.log_user_prompt=false`; analytics
 stay off. Spike S1 verified this shape with `protocol="json"`; `binary` (protobuf) is to be confirmed with a real
-Codex at the end of M1b. Without an endpoint all three exporters are `none`. Either way the `OTEL_*` variables the
-node inherited are removed from the agent's environment, so that a per-signal endpoint from the user's environment
-cannot send the job's data elsewhere.
+Codex at the end of M1b. Without an endpoint (`[node] telemetry = false`, or a receiver that could not start) all
+three Codex exporters are `none`, while a Claude Code job gets no OpenTelemetry variables of colonyctl's own: its
+telemetry follows the user's own Claude Code settings, which colonyctl leaves as configured
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Either way the `OTEL_*` variables the node inherited
+are removed from the agent's environment, so that a per-signal endpoint from the user's environment cannot send the
+job's data elsewhere.
 
 **Telemetry receiver.** The node serves OTLP over HTTP on `127.0.0.1` (any free port), unless `[node] telemetry =
 false` in `node.toml`. While it prepares an attempt it opens an endpoint for it, `http://127.0.0.1:<port>/otlp/<token>`
@@ -338,7 +364,10 @@ request is
 2. sent as `otel` events with the attributes the runtime allows (§9.7, [protocol §8.3](protocol.md#83-events-event_batch-envelopes-tagged-by-kind));
 3. read by the runtime (`Runtime::telemetry`): API requests become `usage` records of source `otel`, and an account id
    becomes `session_info.accountHmac`, sent when the endpoint closes; when the attempt's records name different account
-   ids, none is sent, but a `telemetry_accounts_differ` notice (§10).
+   ids, none is sent, but a `telemetry_accounts_differ` notice (§10). Codex: `codex.sse_event` records of completed
+   responses, with ids derived from `conversation.id` and the position, and `user.account_id`. Claude Code:
+   `claude_code.api_request` events keyed by their `request_id` (derived from `session.id` and the position when
+   missing), and `user.account_uuid`.
 
 The endpoint is closed 10 seconds after the attempt ended, so that the agent's last export still arrives (Codex sends
 its last metrics only when it exits gracefully). Then the node reports the source complete (`usage_summary`) and
@@ -354,7 +383,9 @@ rollout records by conversation id, order and token values, for cross-checking a
 `input_uncached`, `cache_read`, `cache_write`, `output`, `reasoning` (nullable, part of output), `model_requested`,
 `model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Cumulative
 totals (Codex protocol totals, Claude Code's `modelUsage`) are stored separately for reconciliation only. Codex
-`input_tokens` include cached tokens, so `input_uncached = input - cached`.
+`input_tokens` include cached tokens, so `input_uncached = input - cached`; the Anthropic API's `input_tokens` exclude
+cache reads and writes, so for Claude Code `input_uncached = input_tokens`, `cache_read = cache_read_tokens` and
+`cache_write = cache_creation_tokens`.
 
 Reconciliation (measured in spike S4; [data model §4](data-model.md#4-usage-one-row-per-api-request)) is a pure
 function of what the hub stored for an attempt, recomputed whenever its usage, totals, source reports
@@ -447,12 +478,12 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
 | Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
 | Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn |
-| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `colonyctl init` writes the URL and secret lists empty, with a comment; `colonyctl doctor` lists every agent MCP server the local node would refuse and the entry that would allow it |
+| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `colonyctl init` writes the URL and secret lists empty, with a comment; `colonyctl doctor` lists every agent MCP server the local node would refuse and the entry that would allow it; Claude Code settings that would let a `workspace-write` job edit outside its workspace refuse the job (§4) |
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
-| Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint |
+| Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint; a Claude Code job's settings set every signal's own endpoint, protocol and headers too, so that user settings cannot send its telemetry elsewhere (Claude Code ignores these variables in a repository's settings; managed settings can, `doctor` warns) |
 | Other system users sending telemetry to an attempt's endpoint | not prevented: Codex gets the endpoint, token included, on its command line, which other users can read (`ps` on Unix); any local process that has it can send records there, which the node attributes to the attempt (`otel` events; `usage` records, for Claude Code the usage of record, so forged ones show as a reconciliation mismatch). The damage is bounded: requests are limited to 4 MiB, the attempt's archive to 256 MiB (then it stops growing, with a notice), events by the node's backlog limits, and when the records name different account ids no account HMAC is sent, but a notice, so another user cannot attribute the attempt to an account of their choice once the agent reports its own |
-| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files) |
+| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files); values of a Claude Code job's MCP configuration that Claude Code would expand (`${VAR}`) reach it only through variables of their own, as literal text, so a definition cannot read the node's environment |
 | A workspace's repository naming commands for git to run | the node runs `git status` in the workspace for the environment fingerprint (§9.6), with the repository's configuration, as the node's user and outside any sandbox, also for `read-only` jobs. It switches `core.fsmonitor` and the untracked cache off and takes no optional locks, so no file system monitor starts and nothing is written; commit and branch are read from the git directory without running git. Other configured commands, such as a clean filter for a file whose timestamps changed, can still run: workspace roots are directories the node's owner lists, trusted like a project whose hooks Claude Code runs |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
 | Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |
@@ -467,10 +498,17 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 `doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
 Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
-`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and user or managed
-settings that set telemetry variables or sandbox network domains), free disk space and data-directory location.
+`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files
+that matter for jobs: managed settings that set telemetry variables, user, project or local settings (of the local
+node's workspace roots) that set telemetry variables a job's settings do not replace and Claude Code takes from them,
+and sandbox network domains), free disk space and data-directory location.
 Claude Code's sandbox runs on macOS, Linux and WSL2, not on native Windows, where `workspace-write` Claude Code jobs
-edit files but get no shell tool. A node outside the
+edit files but get no shell tool. On Windows the node prefers the native `claude.exe` to npm's `claude.cmd`: a batch
+file runs through `cmd.exe`, which parses its command line again, and whether the verdict's JSON Schema
+(`--json-schema`) reaches Claude Code intact cannot be checked without the real CLI. When the `claude` the node runs
+is a batch file, its detection and `doctor` warn and suggest the native installer; a start the standard library
+refuses because an argument cannot be passed to a batch file safely (for example a line break) ends the attempt as
+`infra_error` with that explanation. A node outside the
 interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's
 sandbox (`read-only`, `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail
 that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox

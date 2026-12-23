@@ -139,6 +139,13 @@ macro_rules! fake_claude {
 /// version whose documentation the runtime follows.
 pub const FAKE_CLAUDE_VERSION: &str = colonyctl_runtimes::claude::FOLLOWED_CLI_VERSION;
 
+/// The account UUID `fake-claude` sends in its telemetry (`user.account_uuid`;
+/// fictional).
+pub const FAKE_CLAUDE_ACCOUNT_UUID: &str = "0f0e0d0c-0b0a-4909-8807-060504030201";
+
+/// The e-mail address `fake-claude` sends in its telemetry (`user.email`; fictional).
+pub const FAKE_CLAUDE_EMAIL: &str = "user@example.test";
+
 /// The file in `CLAUDE_CONFIG_DIR` from which `fake-claude` reads its scenario.
 pub const FAKE_CLAUDE_SCENARIO_FILE_NAME: &str = "fake-claude.json";
 
@@ -156,12 +163,19 @@ pub fn write_fake_claude_scenario(config_dir: &Path, scenario: &str) -> TestResu
     Ok(())
 }
 
+/// The directory in a test's `CLAUDE_CONFIG_DIR` that stands in for the machine's managed
+/// settings directory ([`fake_claude_options`]); it exists only when a test creates it.
+pub const FAKE_CLAUDE_MANAGED_DIR_NAME: &str = "managed";
+
 /// The options of a test node's Claude Code runtime: `fake_claude` with `config_dir` as
-/// `CLAUDE_CONFIG_DIR`. Tests never let the runtime look for a `claude` of its own.
+/// `CLAUDE_CONFIG_DIR`, and `config_dir/managed` ([`FAKE_CLAUDE_MANAGED_DIR_NAME`]) as the
+/// managed settings directory, so that the machine's managed settings never change a
+/// test's result. Tests never let the runtime look for a `claude` of its own.
 pub fn fake_claude_options(fake_claude: &Path, config_dir: &Path) -> ClaudeOptions {
     ClaudeOptions::new()
         .with_executable(fake_claude)
         .with_config_dir(config_dir)
+        .with_managed_settings_dir(config_dir.join(FAKE_CLAUDE_MANAGED_DIR_NAME))
 }
 
 /// Makes `fake-codex` run `scenario` (for example `success` or `until-interrupted`, see
@@ -364,12 +378,25 @@ impl TestCluster {
     /// cluster's `claude/` directory as `CLAUDE_CONFIG_DIR` ([`TestCluster::claude_config_dir`];
     /// write the scenario there with [`write_fake_claude_scenario`]).
     pub async fn start_with_claude(fake_codex: &Path, fake_claude: &Path) -> TestResult<Self> {
+        Self::start_with_claude_prepared(fake_codex, fake_claude, claude_hub_config()?, |_| Ok(()))
+            .await
+    }
+
+    /// Like [`TestCluster::start_with_claude`], with another hub configuration; `prepare`
+    /// gets the data directory before the hub starts, to create files the configuration
+    /// names (skill directories, instructions).
+    pub async fn start_with_claude_prepared(
+        fake_codex: &Path,
+        fake_claude: &Path,
+        config: HubConfig,
+        prepare: impl FnOnce(&Path) -> TestResult,
+    ) -> TestResult<Self> {
         let fake_claude = fake_claude.to_path_buf();
         Self::start_customized(
             fake_codex,
             None,
-            claude_hub_config()?,
-            |_| Ok(()),
+            config,
+            prepare,
             move |options, codex_home| {
                 let config_dir = codex_home.with_file_name(CLAUDE_DIR_NAME);
                 options

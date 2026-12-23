@@ -21,7 +21,10 @@
 //!   job has no MCP servers, so the user's, the project's and plugins' MCP servers are not
 //!   loaded. A secret in a server's `env` or `headers` is written as a `${CCTL_<SERVER>_<VAR>}`
 //!   reference, which Claude Code expands from its environment; the value goes into
-//!   [`LaunchPlan::mcp_env`], so it never reaches a file or an argument.
+//!   [`LaunchPlan::mcp_env`], so it never reaches a file or an argument. Any other value
+//!   holding `$` is passed the same way, as literal text, so that Claude Code's expansion
+//!   never reads the node's environment; `${` in `command`, `args` or `url` is refused
+//!   ([`mcp_config`]).
 //! - Permissions follow ADR 0023's table: a permission mode, an allow-list of built-in
 //!   tools (tools a later version adds stay unavailable), and for `workspace-write` on
 //!   macOS and Linux Claude Code's sandbox in the per-job settings file. Native Windows has
@@ -32,7 +35,9 @@
 //!   `DISABLE_ERROR_REPORTING` and the job's telemetry variables in its `env`, because a
 //!   settings file's `env` replaces variables inherited from the process; the same
 //!   variables are set in the process environment too, where inherited `OTEL_*` variables
-//!   are removed first.
+//!   are removed first. The telemetry variables include every signal's own endpoint,
+//!   protocol and headers ([`TELEMETRY_ENV_NAMES`]), since settings merge `env` by key and
+//!   a per-signal variable wins over the generic one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +52,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::RuntimeError;
+use crate::info::BillingMode;
 use crate::job::{JOB_ENV_VAR, JobDir, JobSpec, TelemetryEndpoint};
 use crate::plan::{EnvValue, LaunchPlan, PlannedCopy, PlannedFile};
 
@@ -163,6 +169,10 @@ pub(crate) struct SessionPlan {
     /// Whether a structured verdict was asked for (`--json-schema`).
     #[serde(default)]
     pub verdict: bool,
+    /// How the account is billed, as `prepare` detected it (`billingMode` on the wire:
+    /// `subscription` or `api`), if known.
+    #[serde(default)]
+    pub billing: Option<String>,
 }
 
 impl SessionPlan {
@@ -170,6 +180,15 @@ impl SessionPlan {
     pub(crate) fn from_plan(plan: &LaunchPlan) -> Result<Self, RuntimeError> {
         serde_json::from_value(plan.session.clone())
             .map_err(|e| RuntimeError::InvalidPlan(format!("not a Claude Code launch plan: {e}")))
+    }
+
+    /// The billing mode `prepare` detected, if known.
+    pub(crate) fn billing_mode(&self) -> Option<BillingMode> {
+        match self.billing.as_deref() {
+            Some("subscription") => Some(BillingMode::Subscription),
+            Some("api") => Some(BillingMode::Api),
+            _ => None,
+        }
     }
 }
 
@@ -218,18 +237,33 @@ pub(crate) fn session_id(job: &JobSpec) -> Uuid {
     Uuid::new_v5(&SESSION_NAMESPACE, format!("{instance}/{epoch}").as_bytes())
 }
 
-/// Builds the launch plan for `job` from what `prepare` found: the program and its
-/// version, the configuration directory when colonyctl sets one, the host, and the names
-/// of the `OTEL_*` variables the node's environment holds. Pure: touches no files.
+/// What `prepare` found about the installation that runs a job.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Found<'a> {
+    /// The program.
+    pub program: &'a Path,
+    /// Its version, if known.
+    pub version: Option<&'a str>,
+    /// How its account is billed.
+    pub billing: BillingMode,
+}
+
+/// Builds the launch plan for `job` from what `prepare` found: the installation, the
+/// configuration directory when colonyctl sets one, the host, and the names of the
+/// `OTEL_*` variables the node's environment holds. Pure: touches no files.
 pub(crate) fn build_plan(
     job: &JobSpec,
     dir: &JobDir,
-    program: &Path,
-    version: Option<&str>,
+    found: Found<'_>,
     config_dir: Option<&Path>,
     host: Host,
     inherited_otel: &[String],
 ) -> Result<LaunchPlan, RuntimeError> {
+    let Found {
+        program,
+        version,
+        billing,
+    } = found;
     let definition = job.definition();
     if definition.runtime != RuntimeId::ClaudeCode {
         return Err(RuntimeError::InvalidPlan(format!(
@@ -387,7 +421,7 @@ pub(crate) fn build_plan(
     }
     let mut env_remove: Vec<String> = inherited_otel
         .iter()
-        .filter(|name| name.starts_with("OTEL_"))
+        .filter(|name| crate::plan::is_otel_var(name))
         .cloned()
         .chain(REMOVED_ENV.iter().map(|name| (*name).to_owned()))
         .collect();
@@ -406,6 +440,7 @@ pub(crate) fn build_plan(
         permission_mode: mode.to_owned(),
         mcp_servers: definition.mcp.keys().cloned().collect(),
         verdict,
+        billing: billing.as_wire().map(str::to_owned),
     };
     let plan = LaunchPlan {
         runtime: RuntimeId::ClaudeCode,
@@ -425,22 +460,67 @@ pub(crate) fn build_plan(
     Ok(plan)
 }
 
+/// The OpenTelemetry variables a job with a telemetry endpoint sets, in its settings file
+/// and its process ([`telemetry_env`]). Settings merge `env` by key, and the OpenTelemetry
+/// exporters prefer a signal's own endpoint, protocol and headers to the generic ones, so
+/// every one of them is set: a per-signal variable in the user's settings would otherwise
+/// send the job's telemetry elsewhere (Claude Code ignores these variables in project and
+/// local settings, but older versions may not). Only managed settings rank above the
+/// job's.
+pub(crate) const TELEMETRY_ENV_NAMES: [&str; 17] = [
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_LOGS_EXPORT_INTERVAL",
+    "OTEL_METRIC_EXPORT_INTERVAL",
+];
+
 /// The OpenTelemetry variables of a job's receiver (monitoring page, plan §3.3): logs and
-/// metrics over OTLP/HTTP with protobuf to the job's own endpoint, tagged with the
-/// endpoint's resource attributes.
+/// metrics over OTLP/HTTP with protobuf to the job's own endpoint, every signal's own
+/// endpoint (with its path, as per-signal endpoints are used as given) and protocol set to
+/// the same, and no headers ([`TELEMETRY_ENV_NAMES`]); tagged with the endpoint's resource
+/// attributes. Traces are not switched on, but if a settings file switches them on they go
+/// to the job's endpoint too.
 pub(crate) fn telemetry_env(telemetry: &TelemetryEndpoint) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = [
-        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
-        ("OTEL_LOGS_EXPORTER", "otlp"),
-        ("OTEL_METRICS_EXPORTER", "otlp"),
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", telemetry.base_url.as_str()),
-        ("OTEL_LOGS_EXPORT_INTERVAL", "1000"),
-        ("OTEL_METRIC_EXPORT_INTERVAL", "10000"),
-    ]
-    .iter()
-    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-    .collect();
+    let base = telemetry.base_url.trim_end_matches('/');
+    let signal = |path: &str| format!("{base}/v1/{path}");
+    let protocol = "http/protobuf".to_owned();
+    let values: [String; 17] = [
+        "1".to_owned(),
+        "otlp".to_owned(),
+        "otlp".to_owned(),
+        protocol.clone(),
+        protocol.clone(),
+        protocol.clone(),
+        protocol,
+        base.to_owned(),
+        signal("logs"),
+        signal("metrics"),
+        signal("traces"),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "1000".to_owned(),
+        "10000".to_owned(),
+    ];
+    let mut env: Vec<(String, String)> = TELEMETRY_ENV_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .zip(values)
+        .collect();
     if !telemetry.resource_attributes.is_empty() {
         let attributes: Vec<String> = telemetry
             .resource_attributes
@@ -470,10 +550,23 @@ fn percent_encode(text: &str) -> String {
 pub(crate) type McpEnv = BTreeMap<String, BTreeMap<String, EnvValue>>;
 
 /// The `--mcp-config` file and the servers' variables: stdio servers with `command`,
-/// `args` and `env`, HTTP servers with `url` and `headers` (MCP page). A value holding a
-/// `${node:NAME}` secret becomes a `${CCTL_<SERVER>_<VAR>}` reference whose value (secrets
-/// still as references) goes into `mcp_env`; other values are written as they are. stdio
-/// servers also get the job id and the attempt marker from Claude Code's environment.
+/// `args` and `env`, HTTP servers with `url` and `headers` (MCP page).
+///
+/// Claude Code expands every `${VAR}` in these fields from its own environment, which is
+/// the node's, so a value written as it is could send any of the node's variables to an
+/// MCP server, secrets the node's policy does not list (`[policy] mcp_secrets`) and other
+/// servers' variables included. Therefore:
+///
+/// - an `env` or `headers` value holding a `${node:NAME}` secret, or any `$` at all,
+///   becomes a `${CCTL_<SERVER>_<VAR>}` reference whose value goes into `mcp_env`: the
+///   template with its secrets still as references, or the literal text. Claude Code
+///   expands the reference once, so the text it gets stays literal;
+/// - `${` in `command`, `args` or `url` is refused ([`RuntimeError::UnsupportedOption`]):
+///   there is no documented way to pass it literally;
+/// - other values are written as they are.
+///
+/// stdio servers also get the job id and the attempt marker from Claude Code's environment
+/// (references colonyctl writes itself).
 pub(crate) fn mcp_config(
     servers: &BTreeMap<String, SnapshotMcpServer>,
 ) -> Result<(Value, McpEnv), RuntimeError> {
@@ -492,19 +585,44 @@ pub(crate) fn mcp_config(
         for value in server.env.values().chain(server.headers.values()) {
             node_secret_refs(value).map_err(|e| RuntimeError::InvalidPlan(e.to_string()))?;
         }
+        let expanded = server
+            .command
+            .iter()
+            .map(|command| ("command", command))
+            .chain(server.args.iter().map(|arg| ("args", arg)))
+            .chain(server.url.iter().map(|url| ("url", url)))
+            .find(|(_, text)| text.contains("${"));
+        if let Some((field, _)) = expanded {
+            return Err(unsupported(
+                "mcp",
+                format!(
+                    "the `{field}` of MCP server `{name}` contains `${{`, which Claude Code would \
+                     expand from the node's environment and which colonyctl cannot pass \
+                     literally; remove it (a secret belongs in `env` or `headers` as \
+                     `${{node:NAME}}`)"
+                ),
+            ));
+        }
         let mut vars = BTreeMap::new();
         let mut values = |table: &BTreeMap<String, String>| -> Map<String, Value> {
             table
                 .iter()
                 .map(|(key, value)| {
-                    let written = match EnvValue::from_definition(value) {
-                        EnvValue::WithSecrets(template) => {
+                    let through_variable = match EnvValue::from_definition(value) {
+                        template @ EnvValue::WithSecrets(_) => Some(template),
+                        // Claude Code would expand it: passed through a variable, it stays
+                        // literal.
+                        literal if value.contains('$') => Some(literal),
+                        _ => None,
+                    };
+                    let written = match through_variable {
+                        Some(env_value) => {
                             let var = env_ref(name, key);
                             let reference = format!("${{{var}}}");
-                            vars.insert(var, EnvValue::WithSecrets(template));
+                            vars.insert(var, env_value);
                             reference
                         }
-                        _ => value.clone(),
+                        None => value.clone(),
                     };
                     (key.clone(), Value::String(written))
                 })
@@ -625,8 +743,11 @@ mod tests {
         build_plan(
             &job(definition),
             &dir(),
-            Path::new("/home/me/.local/bin/claude"),
-            Some("2.1.357"),
+            Found {
+                program: Path::new("/home/me/.local/bin/claude"),
+                version: Some("2.1.357"),
+                billing: BillingMode::Subscription,
+            },
             None,
             host,
             &[],
@@ -703,10 +824,20 @@ mod tests {
             plan.env_remove,
             vec!["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"]
         );
+        // Without an endpoint (`[node] telemetry = false`) colonyctl sets no telemetry
+        // variable of its own: the user's Claude Code settings decide.
+        assert!(
+            plan.env
+                .keys()
+                .all(|k| !crate::plan::is_otel_var(k) && k != "CLAUDE_CODE_ENABLE_TELEMETRY"),
+            "{:?}",
+            plan.env
+        );
         assert!(plan.copies.is_empty());
         assert_eq!(session.permission_mode, "dontAsk");
         assert!(!session.verdict);
         assert_eq!(session.version.as_deref(), Some("2.1.357"));
+        assert_eq!(session.billing_mode(), Some(BillingMode::Subscription));
         // No network and no shell tool, no edits.
         for tool in [
             "WebFetch",
@@ -908,27 +1039,33 @@ mod tests {
     fn telemetry_goes_into_the_settings_file_and_the_process() {
         let mut spec = job(definition(Permissions::ReadOnly));
         spec.telemetry = Some(TelemetryEndpoint {
-            base_url: "http://127.0.0.1:43117/otlp/abc".into(),
+            base_url: "http://127.0.0.1:43117/otlp/abc/".into(),
             resource_attributes: vec![
                 ("colonyctl.job_id".into(), "12".into()),
                 ("colonyctl.note".into(), "a,b=c d".into()),
             ],
         });
+        // Windows compares variable names without regard to case.
         let inherited = vec![
             "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT".to_owned(),
-            "OTEL_SERVICE_NAME".to_owned(),
+            "otel_service_name".to_owned(),
         ];
         let plan = build_plan(
             &spec,
             &dir(),
-            Path::new("claude"),
-            None,
+            Found {
+                program: Path::new("claude"),
+                version: None,
+                billing: BillingMode::Unknown,
+            },
             Some(Path::new("/home/me/claude-config")),
             Host::Unix,
             &inherited,
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let settings = json_file(&plan, SETTINGS_FILE);
+        // Every signal's own endpoint, protocol and headers too: a settings file's
+        // per-signal variable would otherwise win over the generic one.
         let expected = json!({
             "DISABLE_AUTOUPDATER": "1",
             "DISABLE_ERROR_REPORTING": "1",
@@ -936,7 +1073,17 @@ mod tests {
             "OTEL_LOGS_EXPORTER": "otlp",
             "OTEL_METRICS_EXPORTER": "otlp",
             "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
             "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:43117/otlp/abc",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://127.0.0.1:43117/otlp/abc/v1/logs",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:43117/otlp/abc/v1/metrics",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:43117/otlp/abc/v1/traces",
+            "OTEL_EXPORTER_OTLP_HEADERS": "",
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "",
             "OTEL_LOGS_EXPORT_INTERVAL": "1000",
             "OTEL_METRIC_EXPORT_INTERVAL": "10000",
             "OTEL_RESOURCE_ATTRIBUTES": "colonyctl.job_id=12,colonyctl.note=a%2Cb%3Dc%20d"
@@ -962,7 +1109,7 @@ mod tests {
                 "CLAUDECODE",
                 "CLAUDE_CODE_SESSION_ID",
                 "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-                "OTEL_SERVICE_NAME"
+                "otel_service_name"
             ]
         );
     }
@@ -982,6 +1129,113 @@ mod tests {
         later.lease_epoch = LeaseEpoch::new(58);
         later.marker = AttemptMarker::new("0b5c-node", 58);
         assert_ne!(session_id(&later), first);
+    }
+
+    /// Claude Code expands `${VAR}` in the MCP configuration from the node's environment:
+    /// a value with `$` reaches it only through a variable of its own, as literal text, and
+    /// `${` where no variable can stand in is refused.
+    #[test]
+    fn mcp_values_never_expand_the_nodes_environment() {
+        let mut definition = definition(Permissions::ReadOnly);
+        definition.mcp.insert(
+            "issues".into(),
+            SnapshotMcpServer {
+                url: Some("https://mcp.example.test/v1".into()),
+                headers: BTreeMap::from([
+                    ("X-Token".into(), "${GITHUB_TOKEN}".into()),
+                    ("X-Price".into(), "5$".into()),
+                    ("X-Team".into(), "qa".into()),
+                ]),
+                ..SnapshotMcpServer::default()
+            },
+        );
+        definition.mcp.insert(
+            "mobile".into(),
+            SnapshotMcpServer {
+                command: Some("mobile-mcp".into()),
+                env: BTreeMap::from([(
+                    "MIXED".into(),
+                    "${node:MOBILE_TOKEN}:${CCTL_ISSUES_X_TOKEN}".into(),
+                )]),
+                ..SnapshotMcpServer::default()
+            },
+        );
+        let plan = build(definition.clone(), Host::Unix).unwrap_or_else(|e| panic!("{e}"));
+        let mcp = json_file(&plan, MCP_CONFIG_FILE);
+        assert_eq!(
+            mcp["mcpServers"]["issues"]["headers"],
+            json!({
+                "X-Token": "${CCTL_ISSUES_X_TOKEN}",
+                "X-Price": "${CCTL_ISSUES_X_PRICE}",
+                "X-Team": "qa"
+            })
+        );
+        assert_eq!(
+            plan.mcp_env["issues"]["CCTL_ISSUES_X_TOKEN"],
+            EnvValue::Literal("${GITHUB_TOKEN}".into())
+        );
+        assert_eq!(
+            plan.mcp_env["issues"]["CCTL_ISSUES_X_PRICE"],
+            EnvValue::Literal("5$".into())
+        );
+        assert_eq!(
+            mcp["mcpServers"]["mobile"]["env"]["MIXED"],
+            "${CCTL_MOBILE_MIXED}"
+        );
+        assert_eq!(
+            plan.mcp_env["mobile"]["CCTL_MOBILE_MIXED"],
+            EnvValue::WithSecrets("${node:MOBILE_TOKEN}:${CCTL_ISSUES_X_TOKEN}".into())
+        );
+        // No `${` of the definition is left in the file for Claude Code to expand.
+        let text = file(&plan, MCP_CONFIG_FILE);
+        for reference in ["${GITHUB_TOKEN}", "${node:", "5$"] {
+            assert!(!text.contains(reference), "{reference} in {text}");
+        }
+        // The only secret is still the one the definition names.
+        assert_eq!(
+            plan.secret_names().ok(),
+            Some(vec!["MOBILE_TOKEN".to_owned()])
+        );
+
+        let server = |command: Option<&str>, args: &[&str], url: Option<&str>| {
+            let mut definition = definition.clone();
+            definition.mcp.clear();
+            definition.mcp.insert(
+                "x".into(),
+                SnapshotMcpServer {
+                    command: command.map(str::to_owned),
+                    args: args.iter().map(|a| (*a).to_owned()).collect(),
+                    url: url.map(str::to_owned),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+            build(definition, Host::Unix)
+        };
+        for (refused, field) in [
+            (server(Some("${HOME}/bin/mcp"), &[], None), "command"),
+            (
+                server(Some("mcp"), &["--key", "${AWS_SECRET_ACCESS_KEY}"], None),
+                "args",
+            ),
+            (
+                server(
+                    None,
+                    &[],
+                    Some("https://mcp.example.test/?k=${AWS_SECRET_ACCESS_KEY}"),
+                ),
+                "url",
+            ),
+        ] {
+            match refused {
+                Err(RuntimeError::UnsupportedOption { option, detail, .. }) => {
+                    assert_eq!(option, "mcp");
+                    assert!(detail.contains(&format!("`{field}`")), "{detail}");
+                }
+                other => panic!("{field}: {other:?}"),
+            }
+        }
+        // A `$` that is not `${` is no expansion there.
+        assert!(server(Some("mcp"), &["--price", "5$"], None).is_ok());
     }
 
     #[test]

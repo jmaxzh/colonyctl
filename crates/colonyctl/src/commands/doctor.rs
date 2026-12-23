@@ -4,7 +4,7 @@
 //! (architecture §11).
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
 use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
@@ -308,7 +308,18 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
         checks.push(check("codex", Status::Warn, warning.clone()));
     }
 
-    claude_checks(&mut checks, claude, claude_source, claude_allowed).await;
+    let workspaces = policy
+        .as_ref()
+        .map(|policy| policy.workspace_roots.clone())
+        .unwrap_or_default();
+    claude_checks(
+        &mut checks,
+        claude,
+        claude_source,
+        claude_allowed,
+        &workspaces,
+    )
+    .await;
 
     // Ports.
     for (name, port) in [
@@ -410,7 +421,8 @@ fn mcp_policy_checks(config: &HubConfig, policy: &NodePolicy) -> Vec<Check> {
 
 /// Claude Code, found the way the node finds it: the executable, its version and login
 /// (`claude auth status`), an API key that switches billing, the Agent SDK type version
-/// the runtime follows, the sandbox, and settings files that override or widen what jobs
+/// the runtime follows, the sandbox, and settings files (managed, user, and the project
+/// and local settings of the local node's `workspaces`) that override or widen what jobs
 /// get. When Claude Code is neither installed nor allowed in `node.toml`, one line says
 /// so.
 async fn claude_checks(
@@ -418,6 +430,7 @@ async fn claude_checks(
     options: ClaudeOptions,
     source: &str,
     allowed: bool,
+    workspaces: &[PathBuf],
 ) {
     const NAME: &str = "claude-code";
     let configured = options.executable.clone();
@@ -471,7 +484,7 @@ async fn claude_checks(
     for warning in &info.warnings {
         checks.push(check(NAME, Status::Warn, warning.clone()));
     }
-    let diagnosis = runtime.diagnose();
+    let diagnosis = runtime.diagnose_in(workspaces);
     checks.push(check(
         NAME,
         Status::Ok,
@@ -497,6 +510,16 @@ async fn claude_checks(
     });
     for warning in diagnosis.settings_warnings {
         checks.push(check(NAME, Status::Warn, warning));
+    }
+    for setting in diagnosis.widening_settings {
+        checks.push(check(
+            NAME,
+            Status::Warn,
+            format!(
+                "{setting}: it would let `workspace-write` jobs write outside their workspace, so \
+                 such Claude Code jobs are refused while it is set"
+            ),
+        ));
     }
 }
 
@@ -626,6 +649,61 @@ mod tests {
             .find(|c| c.name == "api port")
             .map(|c| c.status);
         assert_eq!(api_port, Some(Status::Fail));
+    }
+
+    /// Settings of a workspace root that would widen `workspace-write` Claude Code jobs
+    /// are reported, with the file and the key.
+    #[tokio::test]
+    async fn settings_that_widen_claude_jobs_are_reported() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = Home {
+            dir: dir.path().join("h"),
+            from_env: true,
+        };
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(work.join(".claude")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(home.node_dir()).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            home.node_config_path(),
+            format!(
+                "[policy]\nallowed_runtimes = [\"claude-code\"]\nworkspace_roots = ['{}']\n",
+                work.display()
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let settings = work.join(".claude").join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"permissions":{"additionalDirectories":["../shared"]},"sandbox":{"excludedCommands":["docker"]}}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // An executable that does not exist, and directories of the test's own.
+        let claude = ClaudeOptions::new()
+            .with_executable(dir.path().join("no-claude"))
+            .with_config_dir(dir.path().join("claude"))
+            .with_managed_settings_dir(dir.path().join("managed"));
+        let checks = run_checks(
+            &home,
+            CodexOptions::new().with_executable(dir.path().join("no-codex")),
+            claude,
+        )
+        .await;
+        let widening: Vec<&Check> = checks
+            .iter()
+            .filter(|c| c.name == "claude-code" && c.detail.contains("additionalDirectories"))
+            .collect();
+        assert_eq!(widening.len(), 1, "{checks:?}");
+        assert_eq!(widening[0].status, Status::Warn);
+        assert!(
+            widening[0].detail.contains(&settings.display().to_string()),
+            "{widening:?}"
+        );
+        // Sandbox settings count where Bash runs in Claude Code's sandbox.
+        let sandbox = checks
+            .iter()
+            .filter(|c| c.name == "claude-code" && c.detail.contains("sandbox.excludedCommands"))
+            .count();
+        assert_eq!(sandbox, usize::from(!cfg!(windows)), "{checks:?}");
     }
 }
 
