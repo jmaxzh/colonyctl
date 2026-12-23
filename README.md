@@ -134,6 +134,8 @@ other commands print the API's JSON. `colonyctl stop 1` stops a job.
 
   Codex asks you to approve each call of these tools. Where no one can approve, as in `codex exec`, the calls fail
   unless the server's tools are approved in advance: add `default_tools_approval_mode = "approve"` to the table.
+  Codex starts MCP servers with only a few of its own environment variables: if you set `COLONYCTL_HOME`, add it to
+  the table as well, for example `env = { COLONYCTL_HOME = 'D:\colonyctl' }`.
 
 Jobs a Codex session dispatches are grouped on the board under its thread. The CLI and the MCP server refuse to
 dispatch from inside a job that colonyctl runs, so an agent does not start jobs by accident.

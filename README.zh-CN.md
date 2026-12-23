@@ -108,7 +108,7 @@ colonyctl logs 1 --tail 20
   args = ["mcp"]
   ```
 
-  Codex 每次调用这些工具都要你批准。在没人批准的场合（比如 `codex exec`），要在这一节里加上 `default_tools_approval_mode = "approve"` 预先批准，否则调用会失败。
+  Codex 每次调用这些工具都要你批准。在没人批准的场合（比如 `codex exec`），要在这一节里加上 `default_tools_approval_mode = "approve"` 预先批准，否则调用会失败。Codex 启动 MCP 服务时只传给它少数几个环境变量：如果设置了 `COLONYCTL_HOME`，也要写进这一节，比如 `env = { COLONYCTL_HOME = 'D:\colonyctl' }`。
 
 Codex 会话派出的任务在看板上按它的对话线程归组。在 colonyctl 运行的任务里，命令行和 MCP 服务会拒绝再派任务，免得 agent 误派。
 
