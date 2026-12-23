@@ -923,6 +923,26 @@ fn session_info_drops_an_oversized_fingerprint() {
     assert!(info.env_fingerprint.is_some());
 }
 
+/// Test vector of the environment fingerprint (protocol §8.3): the domain, a zero byte
+/// and the canonical JSON of the parts.
+#[test]
+fn env_fingerprint_test_vector() {
+    let parts = json!({
+        "inputs": [{ "label": "codex-home/config.toml", "missing": true, "sha256": null }],
+        "colonyctl": "0.1.0",
+        "git": {}
+    });
+    let parts = parts.as_object().cloned().unwrap_or_default();
+    assert_eq!(
+        SessionInfoEvent::fingerprint_of(&parts).to_hex(),
+        "aa11bbf713de950fcfe21b655c6fa3c2124358f57baf85e73473143ffd018813"
+    );
+    assert_eq!(
+        colonyctl_protocol::node::ENV_FINGERPRINT_DOMAIN,
+        "colonyctl env fingerprint v1"
+    );
+}
+
 #[test]
 fn otel_records_keep_their_numbers() {
     let value = round_trip(&otel());

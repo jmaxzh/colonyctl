@@ -888,7 +888,22 @@ pub struct SessionInfoEvent {
     pub truncated: bool,
 }
 
+/// The domain of environment fingerprints: `envFingerprint = SHA-256("colonyctl env
+/// fingerprint v1" || 0x00 || canonical JSON of envFingerprintJson)` (protocol §1.1,
+/// [`SessionInfoEvent::fingerprint_of`]).
+pub const ENV_FINGERPRINT_DOMAIN: &str = "colonyctl env fingerprint v1";
+
 impl SessionInfoEvent {
+    /// The environment fingerprint of its parts: `SHA-256("colonyctl env fingerprint v1"
+    /// || 0x00 || canonical JSON of parts)` ([`ENV_FINGERPRINT_DOMAIN`]). Computed over the
+    /// whole object, also when `envFingerprintJson` is left out for its size.
+    pub fn fingerprint_of(parts: &serde_json::Map<String, serde_json::Value>) -> Sha256Digest {
+        Sha256Digest::of_json(
+            ENV_FINGERPRINT_DOMAIN,
+            &serde_json::Value::Object(parts.clone()),
+        )
+    }
+
     /// Leaves out `envFingerprintJson` and marks the event `truncated` when its serialised
     /// form exceeds [`super::limits::MAX_ENV_FINGERPRINT_JSON_BYTES`].
     pub fn limit_fingerprint_json(&mut self) {

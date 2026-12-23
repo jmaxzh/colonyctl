@@ -49,6 +49,13 @@ re-serialised the parsed value would drop fields a newer hub added and compute a
 | Canonical JSON | `{"instructions":"Test the login.","model":"gpt-6.2-sol","permissions":"read-only","requires":{"resources":["phone"]},"runtime":"codex","verdict":"structured"}` |
 | Hash | `65d976dc1ced16d14a25c07d4f54ddf26066026e42e2084ba3e5595cbac6b14a` |
 
+Environment fingerprints (`session_info.envFingerprint`, §8.3) are
+`SHA-256("colonyctl env fingerprint v1" || 0x00 || canonical(envFingerprintJson))`. Test vector (also in
+`roundtrip.rs`): the parts `{"inputs":[{"label":"codex-home/config.toml","missing":true,"sha256":null}],
+"colonyctl":"0.1.0","git":{}}` have the canonical JSON
+`{"colonyctl":"0.1.0","inputs":[{"label":"codex-home/config.toml","missing":true}]}` and the fingerprint
+`aa11bbf713de950fcfe21b655c6fa3c2124358f57baf85e73473143ffd018813`.
+
 ## 2. Connection
 
 - The node dials `ws://127.0.0.1:7601/v1/node`. Port 7601 is the only port forwarded through the SSH reverse tunnel the
@@ -463,7 +470,7 @@ Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional
 | `job_finished` | lifecycle | `outcome` as the node saw it, `verdict` report (summary ≤ 8 KiB), `exit {code, signal, end}`, `stopRequested`, `durationMs`, `error` (≤ 8 KiB), `treeGone`, `truncated`; 1.1: `quotaEnd` (as `quotaStart`, at the end). Releases the lease and wakes waiters. The hub decides the job's outcome; when a stop and a finish race, this report wins and the stop is recorded separately. |
 | `notice` | telemetry | `level`, `code`, `message` (≤ 8 KiB), `job`, `attempt`, `leaseEpoch` (for example an unknown CLI version) |
 | `dropped` | lifecycle | §6.3 |
-| `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
+| `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex: `SHA-256("colonyctl env fingerprint v1" \|\| 0x00 \|\| canonical(envFingerprintJson))`, §1.1, computed over the whole object also when it is left out), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
 | `usage_summary` | lifecycle | 1.1. `source` (a usage source), `records` (how many `usage` records of that source the node sent for the attempt), `dropped` (how many it had to drop): the source is complete for the attempt. Sent once per source and attempt, for example when the rollout file is read or the telemetry endpoint is closed. It overtakes the records (lifecycle before telemetry), so the hub waits until it holds `records` rows before it reconciles |
 
 The node's telemetry receiver ([architecture §9.1](architecture.md#91-sources-and-keys)) produces `otel` events: one per

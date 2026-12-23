@@ -37,11 +37,12 @@ use serde::{Deserialize, Serialize};
 
 pub use commands::{Collect, CollectItem, NodeSettings, Probe, StartJob, StopJob, StopReason};
 pub use events::{
-    Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, DroppedEvent, EventBatch, EventClass,
-    EventEnvelope, ExitInfo, InvalidEvent, JobAccepted, JobFinished, JobRejected, JobStarted,
-    KnownEvent, NodeEvent, NoticeEvent, NoticeLevel, OtelEvent, OtelRecord, OtelSignal, ProcessEnd,
-    RateLimitEvent, RejectHandling, RejectReason, SessionInfoEvent, StepEvent, StreamPosition,
-    TurnEndedEvent, TurnStatus, UnknownEvent, UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
+    Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, DroppedEvent, ENV_FINGERPRINT_DOMAIN,
+    EventBatch, EventClass, EventEnvelope, ExitInfo, InvalidEvent, JobAccepted, JobFinished,
+    JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel, OtelEvent,
+    OtelRecord, OtelSignal, ProcessEnd, RateLimitEvent, RejectHandling, RejectReason,
+    SessionInfoEvent, StepEvent, StreamPosition, TurnEndedEvent, TurnStatus, UnknownEvent,
+    UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
 pub use handshake::{
     Authenticate, Challenge, Hello, NodeInfo, OsInfo, PauseReason, RejectCode, Rejected,
