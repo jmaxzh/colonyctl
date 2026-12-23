@@ -10,8 +10,9 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use colonyctl_protocol::api::{
-    DispatchRequest, ErrorDetail, JobList, ListJobsQuery, ListTasksQuery, StepList, StepsQuery,
-    StopRequest, TaskList, WaitMode, WaitRequest, WaitRequestError, WaitResponse,
+    DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM, HubChallenge, JobList, ListJobsQuery,
+    ListTasksQuery, StepList, StepsQuery, StopRequest, TaskList, WaitMode, WaitRequest,
+    WaitRequestError, WaitResponse, hub_proof,
 };
 use colonyctl_protocol::domain::JobState;
 use colonyctl_protocol::ids::JobId;
@@ -99,9 +100,32 @@ pub(crate) async fn not_found(uri: Uri) -> ApiFail {
     )
 }
 
-/// `GET /api/v1/health`.
-pub(crate) async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok" }))
+/// The query of `GET /api/v1/health`.
+#[derive(Debug, serde::Deserialize)]
+struct HealthQuery {
+    challenge: Option<String>,
+}
+
+/// `GET /api/v1/health`, which needs no credential. With `?challenge=<64 hex>` the answer
+/// also carries the hub's proof that it holds this data directory's API token (api §2):
+/// clients check it before they send the token.
+pub(crate) async fn health(State(core): State<Arc<Core>>, uri: Uri) -> ApiResult<Response> {
+    let query: HealthQuery = parse_query(&uri)?;
+    let Some(challenge) = query.challenge else {
+        return Ok(Json(serde_json::json!({ "status": "ok" })).into_response());
+    };
+    let invalid = || {
+        ApiFail::new(
+            ErrorDetail::InvalidRequest {
+                field: Some(HEALTH_CHALLENGE_PARAM.into()),
+            },
+            "`challenge` must be 64 lowercase hexadecimal characters",
+        )
+    };
+    let challenge: HubChallenge = challenge.parse().map_err(|_| invalid())?;
+    let proof = hub_proof(&core.api_token, &challenge)
+        .map_err(|e| Fail::Other(format!("cannot compute the hub's proof: {e}")))?;
+    Ok(Json(serde_json::json!({ "status": "ok", "proof": proof })).into_response())
 }
 
 /// `GET /api/v1/agents`.

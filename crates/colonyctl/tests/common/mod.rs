@@ -1,6 +1,8 @@
 //! A small fake of the hub's HTTP API for the CLI and MCP tests: it records every request
-//! and answers with what the test's script returns. It runs on its own thread and
-//! runtime and listens on `127.0.0.1:0`.
+//! and answers with what the test's script returns. It answers the health check like the
+//! hub, with the proof for [`TOKEN`] (`docs/api.md` §2), and records those checks apart
+//! from the other requests. It runs on its own thread and runtime and listens on
+//! `127.0.0.1:0`.
 
 #![allow(dead_code)]
 
@@ -14,7 +16,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use colonyctl_protocol::Timestamp;
-use colonyctl_protocol::api::{ApiError, ErrorDetail, JobUntrusted, JobView};
+use colonyctl_protocol::api::{
+    ApiError, ErrorDetail, HubChallenge, JobUntrusted, JobView, hub_proof, routes,
+};
 use colonyctl_protocol::domain::{JobState, Outcome, RuntimeId, Verdict};
 use colonyctl_protocol::ids::{AgentName, JobId, NodeName, TaskId};
 use serde_json::Value;
@@ -47,6 +51,7 @@ type Script = dyn Fn(&Recorded) -> (u16, Value) + Send + Sync;
 #[derive(Clone)]
 struct Shared {
     log: Arc<Mutex<Vec<Recorded>>>,
+    health_log: Arc<Mutex<Vec<Recorded>>>,
     script: Arc<Script>,
 }
 
@@ -54,6 +59,7 @@ struct Shared {
 pub struct FakeApi {
     pub addr: SocketAddr,
     log: Arc<Mutex<Vec<Recorded>>>,
+    health_log: Arc<Mutex<Vec<Recorded>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -62,8 +68,10 @@ impl FakeApi {
     /// Starts the fake; `script` answers every request with a status and a JSON body.
     pub fn start(script: impl Fn(&Recorded) -> (u16, Value) + Send + Sync + 'static) -> Self {
         let log = Arc::new(Mutex::new(Vec::new()));
+        let health_log = Arc::new(Mutex::new(Vec::new()));
         let shared = Shared {
             log: log.clone(),
+            health_log: health_log.clone(),
             script: Arc::new(script),
         };
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -92,14 +100,23 @@ impl FakeApi {
         Self {
             addr,
             log,
+            health_log,
             stop: Some(stop_tx),
             thread: Some(thread),
         }
     }
 
-    /// The requests received so far.
+    /// The requests received so far, health checks left out.
     pub fn requests(&self) -> Vec<Recorded> {
         self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// The health checks received so far.
+    pub fn health_checks(&self) -> Vec<Recorded> {
+        self.health_log
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
     }
 
     /// A data directory for `COLONYCTL_HOME` pointing at this fake: `colonyctl.toml`
@@ -161,6 +178,20 @@ async fn handle(
             .map(str::to_owned),
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     };
+    if recorded.path == routes::HEALTH {
+        if let Ok(mut log) = shared.health_log.lock() {
+            log.push(recorded.clone());
+        }
+        let proof = recorded
+            .query("challenge")
+            .and_then(|c| c.parse::<HubChallenge>().ok())
+            .and_then(|c| hub_proof(TOKEN, &c).ok());
+        let body = match proof {
+            Some(proof) => serde_json::json!({"status": "ok", "proof": proof}),
+            None => serde_json::json!({"status": "ok"}),
+        };
+        return (StatusCode::OK, axum::Json(body));
+    }
     if let Ok(mut log) = shared.log.lock() {
         log.push(recorded.clone());
     }

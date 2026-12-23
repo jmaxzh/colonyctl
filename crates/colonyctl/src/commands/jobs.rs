@@ -382,67 +382,33 @@ fn print<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-
-    /// Reads one HTTP request (headers and a body of `Content-Length` bytes).
-    async fn read_request(stream: &mut tokio::net::TcpStream) {
-        let mut data = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let Ok(n) = stream.read(&mut buf).await else {
-                return;
-            };
-            if n == 0 {
-                return;
-            }
-            data.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&data);
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if data.len() >= end + 4 + length {
-                    return;
-                }
-            }
-        }
-    }
+    use crate::client::fake;
 
     /// A hub that takes the first wait and goes away (a restart), then answers: the
     /// wait goes on, also when the very first call was the one interrupted.
     #[tokio::test]
     async fn wait_survives_a_hub_restart_during_its_first_call() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-        let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-        let server = tokio::spawn(async move {
-            // The first request is read, then the connection drops without an answer.
-            let (mut first, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
-            read_request(&mut first).await;
-            drop(first);
-            let (mut second, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
-            read_request(&mut second).await;
-            let body = r#"{"finished":[],"pending":[],"timedOut":false,"retryAfterS":null}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = second.write_all(response.as_bytes()).await;
-        });
-        let client = ApiClient::new(
-            url::Url::parse(&format!("http://{addr}")).unwrap_or_else(|e| panic!("{e}")),
-            "token",
-        )
-        .unwrap_or_else(|e| panic!("{}", e.error.message));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&waits);
+        let api = fake::start(move |request, _| {
+            if request.starts_with("get /api/v1/health") {
+                return Some(fake::health_with_proof(request, fake::TOKEN));
+            }
+            // The first wait is read, then the connection drops without an answer.
+            (seen.fetch_add(1, Ordering::SeqCst) > 0).then(|| {
+                fake::json(
+                    200,
+                    r#"{"finished":[],"pending":[],"timedOut":false,"retryAfterS":null}"#,
+                )
+            })
+        })
+        .await;
+        let client = ApiClient::new(api.url.clone(), fake::TOKEN)
+            .unwrap_or_else(|e| panic!("{}", e.error.message));
         let args = WaitArgs {
             jobs: vec![JobId::new(1)],
             task: None,
@@ -456,7 +422,7 @@ mod tests {
             "{:?}",
             code.err().map(|f| f.error.message)
         );
-        server.await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waits.load(Ordering::SeqCst), 2);
     }
 
     /// Nothing listening is no restart: the first call fails at once.

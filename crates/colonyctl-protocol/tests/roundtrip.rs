@@ -1101,6 +1101,7 @@ fn api_errors_round_trip_and_tolerate_unknown_codes() {
         ErrorDetail::Unavailable,
         ErrorDetail::DispatchInsideJob,
         ErrorDetail::HubUnreachable,
+        ErrorDetail::HubUnverified,
         ErrorDetail::Internal,
     ];
     for detail in errors {
@@ -1116,6 +1117,9 @@ fn api_errors_round_trip_and_tolerate_unknown_codes() {
         "x",
     ));
     assert_eq!(value["code"], "unsatisfiable_requirements");
+    let unverified = ApiError::new(ErrorDetail::HubUnverified, "x");
+    assert_eq!(round_trip(&unverified)["code"], "hub_unverified");
+    assert_eq!(unverified.detail.cli_exit_code(), 8);
     let future: ApiError = serde_json::from_value(json!({
         "code": "added_in_a_later_version",
         "message": "something new",

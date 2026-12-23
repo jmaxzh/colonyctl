@@ -44,7 +44,7 @@ pub enum AuthError {
 /// A malformed token, key, nonce or proof.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("malformed {0}")]
-pub struct ParseAuthError(&'static str);
+pub struct ParseAuthError(pub(crate) &'static str);
 
 macro_rules! hex32 {
     ($(#[$meta:meta])* $name:ident, $what:literal, redacted = $redacted:literal) => {
@@ -120,6 +120,9 @@ macro_rules! hex32 {
         }
     };
 }
+
+/// Also used for the API's hub proof (`crate::api::HubChallenge`, `crate::api::HubProof`).
+pub(crate) use hex32;
 
 hex32! {
     /// A 32-byte random value chosen by one side for one handshake.

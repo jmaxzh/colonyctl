@@ -3,8 +3,9 @@
 //! Every tool maps onto one API route; parameters are the `colonyctl_protocol::api::mcp`
 //! types and results the API's JSON, as text. A failed call is a tool result with
 //! `isError: true` whose text is the `ApiError` JSON, also for the local codes
-//! `dispatch_inside_job` and `hub_unreachable`; it is never a JSON-RPC error. The API
-//! client is created for every call, so the server can start before the hub.
+//! `dispatch_inside_job`, `hub_unreachable` and `hub_unverified`; it is never a JSON-RPC
+//! error. The API client is created for every call, so the server can start before the
+//! hub, and checks the hub's proof before every request that carries the token.
 
 use std::sync::Arc;
 
@@ -441,5 +442,39 @@ mod tests {
             .unwrap_or_else(|| panic!());
         assert_eq!(failure.code(), "invalid_request");
         assert_eq!(failure.to_json()["field"], "colour");
+    }
+
+    /// A tool call against something on the API port that cannot prove it is the hub:
+    /// an error result carrying the `hub_unverified` `ApiError`, and the token is never
+    /// sent.
+    #[tokio::test]
+    async fn an_unverified_hub_is_a_tool_error_and_gets_no_token() {
+        use crate::client::fake;
+        let api = fake::start(|_, _| Some(fake::json(200, r#"{"status":"ok"}"#))).await;
+        let url = api.url.clone();
+        let clients: ClientSource = Arc::new(move || ApiClient::new(url.clone(), fake::TOKEN));
+        let server = ColonyMcp::new(
+            clients,
+            Environment {
+                claude_code_session: None,
+                job_id: None,
+            },
+        );
+        let result = tool_result(
+            server
+                .call(tools::LIST_AGENTS, JsonObject::new(), &Map::new())
+                .await,
+        );
+        let value = serde_json::to_value(&result).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(value["isError"], true, "{value}");
+        let text = value["content"][0]["text"].as_str().unwrap_or_default();
+        let error: Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(error["code"], "hub_unverified", "{error}");
+        let requests = api.requests();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|r| !fake::has_authorization(r)),
+            "{requests:?}"
+        );
     }
 }

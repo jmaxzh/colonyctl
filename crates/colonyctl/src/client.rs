@@ -1,13 +1,20 @@
 //! The HTTP client of the CLI and the MCP server: the API on `127.0.0.1` with the token
 //! from the data directory (`docs/api.md` §2, §3).
 //!
+//! Before every request that carries the token the client checks that what answers on the
+//! API port is the hub of this data directory ([`ApiClient::health`]): while the hub is
+//! down, another program, possibly of another user, can listen on the port, and must not
+//! receive the token.
+//!
 //! Responses are returned as JSON values, exactly as the hub sent them, so `--json` output
 //! and MCP results pass on fields this version does not know. Callers that need typed
 //! values decode them with [`decode`].
 
 use std::time::Duration;
 
-use colonyctl_protocol::api::{ApiError, ErrorDetail};
+use colonyctl_protocol::api::{
+    ApiError, ErrorDetail, HEALTH_CHALLENGE_PARAM, HubChallenge, HubProof,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -21,6 +28,9 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How much longer than its own `timeoutS` a wait request may take before the client
 /// gives up on it.
 pub const WAIT_MARGIN: Duration = Duration::from_secs(30);
+
+/// How long the check of the hub before a request may take.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A client of the hub's API.
 #[derive(Debug, Clone)]
@@ -66,12 +76,13 @@ impl ApiClient {
         url
     }
 
-    /// `GET` with the token.
+    /// `GET` with the token, once the hub proved itself ([`Self::health`]).
     pub async fn get<S: AsRef<str>>(
         &self,
         path: &[S],
         query: &[(String, String)],
     ) -> Result<Value, Failure> {
+        self.health().await?;
         let request = self
             .http
             .get(self.url(path, query))
@@ -80,13 +91,15 @@ impl ApiClient {
         self.send(request).await
     }
 
-    /// `POST` of a JSON body with the token; the request may take `timeout`.
+    /// `POST` of a JSON body with the token, once the hub proved itself
+    /// ([`Self::health`]); the request may take `timeout`.
     pub async fn post<S: AsRef<str>, B: Serialize + ?Sized>(
         &self,
         path: &[S],
         body: &B,
         timeout: Duration,
     ) -> Result<Value, Failure> {
+        self.health().await?;
         let request = self
             .http
             .post(self.url(path, &[]))
@@ -96,24 +109,37 @@ impl ApiClient {
         self.send(request).await
     }
 
-    /// `GET /api/v1/health`, which needs no token.
+    /// `GET /api/v1/health?challenge=<fresh random challenge>`, which needs no token: checks
+    /// in constant time that the answer carries the proof that only a hub holding this data
+    /// directory's token can compute (`docs/api.md` §2). [`Self::get`] and [`Self::post`]
+    /// call it before every request, so a hub that restarted meanwhile is checked again.
+    /// Fails with `hub_unverified` when the proof is missing or wrong, and with
+    /// `hub_unreachable` when nothing answers.
     pub async fn health(&self) -> Result<(), Failure> {
+        let challenge = HubChallenge::random();
+        let query = [(HEALTH_CHALLENGE_PARAM.to_owned(), challenge.to_hex())];
         let request = self
             .http
-            .get(self.url(&["api", "v1", "health"], &[]))
-            .timeout(Duration::from_secs(5));
+            .get(self.url(&["api", "v1", "health"], &query))
+            .timeout(HEALTH_TIMEOUT);
         let response = request.send().await.map_err(|e| self.transport_error(&e))?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Failure::new(
-                ErrorDetail::Unavailable,
-                format!(
-                    "the API answered its health check with {}",
-                    response.status()
-                ),
-            ))
-        }
+        let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| self.transport_error(&e))?;
+        let proof = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("proof").and_then(Value::as_str).map(str::to_owned));
+        let why = match proof {
+            Some(proof) => match proof.parse::<HubProof>() {
+                Ok(proof) if proof.verify(&self.token, &challenge) => return Ok(()),
+                _ => "its proof does not match the token".to_owned(),
+            },
+            None if status.is_success() => "it answered without a proof".to_owned(),
+            None => format!("it answered HTTP {status} without a proof"),
+        };
+        Err(Failure::unverified(self.base.as_str(), &why))
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, Failure> {
@@ -243,6 +269,124 @@ pub fn query_pairs<T: Serialize>(query: &T) -> Result<Vec<(String, String)>, Fai
         .collect())
 }
 
+/// A fake HTTP server standing in for whatever listens on the API port, for tests.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::sync::{Arc, Mutex};
+
+    use colonyctl_protocol::api::{HubChallenge, hub_proof};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use url::Url;
+
+    /// A token of the right form.
+    pub(crate) const TOKEN: &str =
+        "5f0e2d4c6b8a19375f0e2d4c6b8a19375f0e2d4c6b8a19375f0e2d4c6b8a1937";
+
+    /// The server's address and every request it received (request line and headers,
+    /// lowercased, then the body).
+    pub(crate) struct FakeApi {
+        pub url: Url,
+        pub received: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeApi {
+        /// The requests received so far.
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.received.lock().map(|r| r.clone()).unwrap_or_default()
+        }
+    }
+
+    /// Starts a server that reads one request per connection and answers with
+    /// `respond(request, how many requests came before it)`: `None` drops the connection
+    /// without an answer.
+    pub(crate) async fn start(
+        respond: impl Fn(&str, usize) -> Option<String> + Send + Sync + 'static,
+    ) -> FakeApi {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let request = read_request(&mut stream).await;
+                let index = log
+                    .lock()
+                    .map(|mut r: std::sync::MutexGuard<'_, Vec<String>>| {
+                        r.push(request.clone());
+                        r.len() - 1
+                    })
+                    .unwrap_or(0);
+                if let Some(response) = respond(&request, index) {
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+        FakeApi {
+            url: Url::parse(&format!("http://{addr}")).unwrap_or_else(|e| panic!("{e}")),
+            received,
+        }
+    }
+
+    /// An HTTP response with a JSON body; the connection closes after it.
+    pub(crate) fn json(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// The health answer a hub holding `token` gives to the challenge in `request`.
+    pub(crate) fn health_with_proof(request: &str, token: &str) -> String {
+        let challenge: HubChallenge = request
+            .split("challenge=")
+            .nth(1)
+            .and_then(|rest| rest.get(..64))
+            .and_then(|hex| hex.parse().ok())
+            .unwrap_or_else(|| panic!("no challenge in {request}"));
+        let proof = hub_proof(token, &challenge).unwrap_or_else(|e| panic!("{e}"));
+        json(
+            200,
+            &format!(r#"{{"status":"ok","proof":"{}"}}"#, proof.to_hex()),
+        )
+    }
+
+    /// Whether a recorded request carried an `Authorization` header.
+    pub(crate) fn has_authorization(request: &str) -> bool {
+        request.lines().any(|l| l.starts_with("authorization:"))
+    }
+
+    /// Reads one HTTP request (headers and a body of `Content-Length` bytes); returns the
+    /// request line and headers lowercased, then the body.
+    async fn read_request(stream: &mut TcpStream) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&data);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let head = text[..end].to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    return format!("{head}\r\n\r\n{}", &text[end + 4..]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&data).to_ascii_lowercase()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use colonyctl_protocol::api::{ListJobsQuery, StepKindList, StepsQuery};
@@ -332,5 +476,107 @@ mod tests {
         let elsewhere = text(&dir.path().join("missing"));
         assert_eq!(local_workspace_form(&elsewhere), elsewhere);
         assert_eq!(local_workspace_form("relative/dir"), "relative/dir");
+    }
+
+    /// Something on the API port that cannot prove it is the hub (an older hub without a
+    /// proof, another program with a wrong one, an error page): the token is never sent.
+    #[tokio::test]
+    async fn the_token_is_not_sent_without_the_hub_proof() {
+        let other_token = "11".repeat(32);
+        type Answer = Box<dyn Fn(&str) -> String + Send + Sync>;
+        let answers: [(&str, Answer); 4] = [
+            (
+                "no proof",
+                Box::new(|_| fake::json(200, r#"{"status":"ok"}"#)),
+            ),
+            (
+                "wrong proof",
+                Box::new(|_| {
+                    fake::json(
+                        200,
+                        &format!(r#"{{"status":"ok","proof":"{}"}}"#, "0".repeat(64)),
+                    )
+                }),
+            ),
+            (
+                "proof for another token",
+                Box::new(move |r| fake::health_with_proof(r, &other_token)),
+            ),
+            (
+                "error page",
+                Box::new(|_| fake::json(404, r#"{"nope":true}"#)),
+            ),
+        ];
+        for (case, answer) in answers {
+            let api = fake::start(move |request, _| Some(answer(request))).await;
+            let client =
+                ApiClient::new(api.url.clone(), fake::TOKEN).unwrap_or_else(|e| panic!("{e}"));
+            let failure = client
+                .get(&["api", "v1", "agents"], &[])
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the request succeeded"));
+            assert_eq!(failure.code(), "hub_unverified", "{case}: {failure}");
+            assert_eq!(failure.exit_code(), 8, "{case}");
+            assert!(
+                failure.error.message.contains("api-token"),
+                "{case}: {failure}"
+            );
+            let failure = client
+                .post(
+                    &["api", "v1", "wait"],
+                    &serde_json::json!({}),
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the request succeeded"));
+            assert_eq!(failure.code(), "hub_unverified", "{case}: {failure}");
+            let requests = api.requests();
+            assert_eq!(requests.len(), 2, "{case}: {requests:?}");
+            for request in &requests {
+                assert!(
+                    request.starts_with("get /api/v1/health?challenge="),
+                    "{case}: {request}"
+                );
+                assert!(!fake::has_authorization(request), "{case}: {request}");
+                assert!(!request.contains(fake::TOKEN), "{case}: {request}");
+            }
+            // A fresh challenge every time.
+            assert_ne!(requests[0], requests[1], "{case}");
+        }
+    }
+
+    /// A hub that proves itself gets the request with the token; the health check before
+    /// it carries none.
+    #[tokio::test]
+    async fn the_token_is_sent_once_the_hub_proved_itself() {
+        let api = fake::start(|request, _| {
+            Some(if request.starts_with("get /api/v1/health") {
+                fake::health_with_proof(request, fake::TOKEN)
+            } else {
+                fake::json(200, "[]")
+            })
+        })
+        .await;
+        let client = ApiClient::new(api.url.clone(), fake::TOKEN).unwrap_or_else(|e| panic!("{e}"));
+        let value = client
+            .get(&["api", "v1", "agents"], &[])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(value, serde_json::json!([]));
+        let requests = api.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(!fake::has_authorization(&requests[0]), "{}", requests[0]);
+        assert!(
+            requests[1].starts_with("get /api/v1/agents"),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains(&format!("authorization: bearer {}", fake::TOKEN)),
+            "{}",
+            requests[1]
+        );
     }
 }

@@ -1,6 +1,8 @@
-//! The authentication transcript test vector published in `docs/protocol.md`. The
-//! expected values were computed with an independent implementation (Python `hmac`).
+//! The authentication transcript test vector published in `docs/protocol.md`, and the
+//! API's hub proof vector published in `docs/api.md` §2. The expected values were computed
+//! with an independent implementation (Python `hmac`).
 
+use colonyctl_protocol::api::{HUB_PROOF_DOMAIN, HubChallenge, HubProof, hub_proof};
 use colonyctl_protocol::ids::{BootId, Generation, InstanceId, StreamId};
 use colonyctl_protocol::node::ProtocolVersion;
 use colonyctl_protocol::node::auth::{
@@ -107,5 +109,24 @@ fn proofs_serialise_as_hex() {
     assert_eq!(
         serde_json::to_string(&proof).unwrap_or_default(),
         format!("\"{HUB_PROOF}\"")
+    );
+}
+
+/// `docs/api.md` §2: the API token, the challenge and the proof the hub answers with.
+const API_TOKEN: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+const API_CHALLENGE: &str = "4242424242424242424242424242424242424242424242424242424242424242";
+const API_HUB_PROOF: &str = "8478c58208046950ede3ca75bc54a28c350fc311f934b92387852ed083a1636f";
+
+#[test]
+fn the_api_hub_proof_matches_vector() {
+    assert_eq!(HUB_PROOF_DOMAIN, "colonyctl api hub proof v1");
+    let challenge: HubChallenge = parse(API_CHALLENGE);
+    assert_eq!(challenge, HubChallenge::from_bytes([0x42; 32]));
+    let proof = hub_proof(API_TOKEN, &challenge).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(proof.to_hex(), API_HUB_PROOF);
+    assert!(parse::<HubProof>(API_HUB_PROOF).verify(API_TOKEN, &challenge));
+    assert_eq!(
+        serde_json::to_value(proof).unwrap_or_default(),
+        serde_json::json!(API_HUB_PROOF)
     );
 }

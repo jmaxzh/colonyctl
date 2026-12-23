@@ -50,6 +50,22 @@ impl Failure {
         Self::new(ErrorDetail::HubUnreachable, message)
     }
 
+    /// `hub_unverified`: what answers at `base` could not prove that it is the hub of this
+    /// data directory (`why`), so the API token was not sent.
+    pub fn unverified(base: &str, why: &str) -> Self {
+        Self::new(
+            ErrorDetail::HubUnverified,
+            format!(
+                "what answers at {base} could not prove that it is the hub of this data \
+                 directory ({why}), so the API token was not sent. Another program, possibly \
+                 of another user of this machine, may be listening on the API port while the \
+                 hub is not running, or the hub is older than this colonyctl. If the token \
+                 may have leaked: stop the hub, delete `api-token` in the data directory, and \
+                 start the hub again with `colonyctl up`, which creates a new token."
+            ),
+        )
+    }
+
     /// `dispatch_inside_job`: the caller runs inside a job.
     pub fn inside_job(job: &str) -> Self {
         Self::new(
