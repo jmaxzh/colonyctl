@@ -13,6 +13,9 @@
 //! it receives to `FAKE_CODEX_LOG`, or `log` in `fake-codex.json`, or `fake-codex.log` in
 //! `CODEX_HOME`, one JSON object per line.
 //!
+//! The `success` scenario reports the account's quota (`account/rateLimits/updated`)
+//! after its last response, as Codex does.
+//!
 //! Like Codex, it refuses `-c` keys with quotes. Like Codex 0.180 without a thread,
 //! `mcpServerStatus/list` lists every MCP server of its `-c` overrides and of its
 //! configuration files, those switched off with `mcp_servers.<name>.enabled=false`
@@ -115,6 +118,17 @@ impl Scenario {
             _ => return None,
         })
     }
+}
+
+/// The account's quota as Codex reports it (`RateLimitSnapshot`), with the primary
+/// window `used_percent` used.
+fn rate_limits(used_percent: u32) -> Value {
+    json!({
+        "limitId": "codex",
+        "planType": "pro",
+        "primary": { "usedPercent": used_percent, "windowDurationMins": 300, "resetsAt": 1_798_018_000 },
+        "secondary": { "usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 1_798_600_000 }
+    })
 }
 
 fn main() -> ExitCode {
@@ -629,15 +643,7 @@ impl Fake {
             ),
             "account/rateLimits/read" => self.respond(
                 &id,
-                json!({
-                    "rateLimits": {
-                        "limitId": "codex",
-                        "planType": "pro",
-                        "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1_798_018_000 },
-                        "secondary": { "usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 1_798_600_000 }
-                    },
-                    "rateLimitsByLimitId": null
-                }),
+                json!({ "rateLimits": rate_limits(42), "rateLimitsByLimitId": null }),
             ),
             _ => self.send(&json!({
                 "jsonrpc": "2.0",
@@ -878,6 +884,11 @@ impl Fake {
                 );
                 self.send_raw("this line is not JSON");
                 self.usage(&turn, 2000, 500, 80, 20);
+                // Codex reports the account's quota after a response.
+                self.notify(
+                    "account/rateLimits/updated",
+                    json!({ "rateLimits": rate_limits(43) }),
+                );
                 final_message(self, "passed", "all good");
                 self.complete(&turn, "completed", None);
             }

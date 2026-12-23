@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use colonyctl_protocol::node::auth::AccountHmacKey;
 use colonyctl_testkit::{
-    FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, TEST_AGENT, TestCluster, TestResult, eventually,
-    fake_codex, write_fake_codex_scenario,
+    FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, FAKE_CODEX_VERSION, TEST_AGENT, TestCluster,
+    TestResult, eventually, fake_codex, write_fake_codex_scenario,
 };
 use serde_json::json;
 
@@ -199,5 +199,158 @@ async fn codex_telemetry_reaches_the_hub_without_personal_data() -> TestResult {
     )?;
     assert_eq!(account_hmac, Some(key.account_hmac(FAKE_CODEX_ACCOUNT_ID)?));
 
+    cluster.shutdown().await
+}
+
+/// A value in the user's Codex configuration that must not leave the node.
+const CONFIG_SECRET: &str = "tok-docs-5150";
+
+/// A Codex job's attempt records its environment fingerprint (without the test machine's
+/// paths or the configuration's secrets), its session's CLI version, model and billing
+/// mode, the quota fake-codex reports, and, once the account is known from telemetry,
+/// how many other jobs used the account meanwhile. The next job starts with that quota.
+#[tokio::test]
+async fn a_codex_job_records_its_environment_session_and_quota() -> TestResult {
+    let cluster = TestCluster::start(&fake_codex!()).await?;
+    write_fake_codex_scenario(&cluster.codex_home(), "success")?;
+    std::fs::write(
+        cluster.codex_home().join("config.toml"),
+        format!(
+            "[mcp_servers.docs]\ncommand = \"docs-mcp\"\nenv = {{ DOCS_TOKEN = \"{CONFIG_SECRET}\" }}\n"
+        ),
+    )?;
+    cluster.node_online().await?;
+    let api = cluster.api()?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .is_ok_and(|status| status.success());
+    let job = api
+        .dispatch(TEST_AGENT, "Run the tests.", &repo, json!({}))
+        .await?;
+    let view = api.finished(job).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+
+    let (fingerprint, parts, quota_end): (String, String, String) = cluster.hub_db()?.query_row(
+        "SELECT env_fingerprint, env_fingerprint_json, quota_end_json FROM attempts
+          WHERE job = ?1 AND attempt = 1",
+        [job as i64],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(fingerprint.len(), 64);
+    let json: serde_json::Value = serde_json::from_str(&parts)?;
+    assert_eq!(
+        colonyctl_protocol::node::SessionInfoEvent::fingerprint_of(
+            json.as_object().ok_or("not an object")?
+        )
+        .to_hex(),
+        fingerprint
+    );
+    assert_eq!(json["runtime"], "codex");
+    assert_eq!(json["cli"]["version"], FAKE_CODEX_VERSION);
+    let labels: Vec<&str> = json["inputs"]
+        .as_array()
+        .ok_or("no inputs")?
+        .iter()
+        .filter_map(|input| input["label"].as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "codex-home/config.toml",
+            "codex-home/AGENTS.md",
+            "codex-home/skills"
+        ]
+    );
+    assert!(json["inputs"][0]["sha256"].is_string(), "{json}");
+    let servers: Vec<&str> = json["report"]["mcpServers"]
+        .as_array()
+        .ok_or("no report")?
+        .iter()
+        .filter_map(|server| server["name"].as_str())
+        .collect();
+    assert_eq!(servers, ["docs"], "{json}");
+    assert!(
+        json["report"]["effectiveConfigSha256"].is_string(),
+        "{json}"
+    );
+    if git {
+        // A new repository: no commit yet, nothing changed.
+        assert_eq!(json["git"]["changed"], 0, "{json}");
+        assert_eq!(json["git"]["untracked"], 0, "{json}");
+        assert!(json["git"].get("commit").is_none(), "{json}");
+    }
+    // Nothing of the test machine's paths, nor the configuration's secret.
+    let root = cluster.codex_home();
+    let root = root.parent().ok_or("no cluster directory")?;
+    let mut private = vec![
+        root.to_string_lossy().into_owned(),
+        CONFIG_SECRET.to_owned(),
+    ];
+    if let Some(home) = std::env::home_dir() {
+        private.push(home.to_string_lossy().into_owned());
+    }
+    for path in private {
+        assert!(!parts.contains(&path), "{path} in {parts}");
+        assert!(
+            !parts.contains(&path.replace('\\', "\\\\")),
+            "{path} in {parts}"
+        );
+        assert!(
+            !parts.contains(&path.replace('\\', "/")),
+            "{path} in {parts}"
+        );
+    }
+
+    let (cli, model, billing): (String, String, String) = cluster.hub_db()?.query_row(
+        "SELECT cli_version, model, billing_mode FROM sessions WHERE job = ?1 AND attempt = 1",
+        [job as i64],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(
+        (cli.as_str(), model.as_str(), billing.as_str()),
+        (FAKE_CODEX_VERSION, "gpt-fake", "subscription")
+    );
+
+    let quota_end: serde_json::Value = serde_json::from_str(&quota_end)?;
+    let primary = quota_end
+        .as_array()
+        .ok_or("quota is no array")?
+        .iter()
+        .find(|window| window["limitId"] == "primary")
+        .ok_or("no primary window")?;
+    assert_eq!(primary["usedPercent"], 43.0, "{quota_end}");
+
+    // The account arrives with the telemetry; no other job used it meanwhile.
+    let concurrent = eventually(AFTER_CLOSE, || async {
+        cluster
+            .hub_db()
+            .ok()?
+            .query_row(
+                "SELECT concurrent_jobs FROM attempts WHERE job = ?1 AND attempt = 1",
+                [job as i64],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+    })
+    .await?;
+    assert_eq!(concurrent, 0);
+
+    // The next job starts with the quota the node holds.
+    let next = api
+        .dispatch(TEST_AGENT, "Run the tests again.", &repo, json!({}))
+        .await?;
+    api.finished(next).await?;
+    let quota_start: String = cluster.hub_db()?.query_row(
+        "SELECT quota_start_json FROM attempts WHERE job = ?1 AND attempt = 1",
+        [next as i64],
+        |row| row.get(0),
+    )?;
+    assert!(quota_start.contains("\"usedPercent\":43"), "{quota_start}");
     cluster.shutdown().await
 }
