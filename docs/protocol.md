@@ -361,7 +361,7 @@ backlog are applied first).
 | `heartbeat` | latest only | `nodeTime`, `bootId`, `running`, `resources` (state `free`/`held`/`busy`/`missing`/`unknown`, `heldBy`), `freeDiskBytes`, `rateLimits`, `outbox` statistics, `draining`. Sent every `heartbeatIntervalS`; the hub estimates clock skew from it. Heartbeats run no probe commands: a resource that has a probe is `unknown` unless an attempt holds it (`held`) or processes of an ended attempt still run (`busy`). |
 | `node_info` | latest only | OS, interactive session, detected runtimes, resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`) |
 | `event_batch` | from the outbox | §6 |
-| `probe_result` | latest only | the answer to `probe`. The hub keeps a `free`, `busy` or `missing` without `heldBy` from it until the node's second heartbeat after it: the first one's `unknown` for that resource does not replace it, since heartbeats run no probe commands. Any other state a heartbeat reports replaces it at once. |
+| `probe_result` | latest only | the answer to `probe`, which the M1a hub does not send yet (probes come with M2). The hub keeps a `free`, `busy` or `missing` without `heldBy` from it until the node's second heartbeat after it: the first one's `unknown` for that resource does not replace it, since heartbeats run no probe commands. Any other state a heartbeat reports replaces it at once. |
 
 ### 8.2 Hub → node
 

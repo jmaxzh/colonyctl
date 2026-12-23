@@ -12,8 +12,9 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
    using) got the job back at every heartbeat, about every 15 s: each round a new attempt, lease epoch, `start_job`,
    resource probe and `job_rejected` event, thousands of times a day per job. Separately, heartbeats run no probe
    commands, so they report a resource that has a probe as `unknown`; the hub replaced its resource states with every
-   heartbeat's, so the next heartbeat wiped the `busy` a probe had just reported, and a job that needs that device was
-   sent to the node anyway.
+   heartbeat's, so the next heartbeat would wipe the `busy` a probe had just reported, and a job that needs that device
+   would be sent to the node anyway. This cannot happen yet: the M1a hub sends no `probe` (probes come with M2,
+   architecture §15), so no probe result reaches it.
 2. In Windows session 0 (a node started over SSH or as a service) Codex's sandboxed commands time out (spike S1). Only
    `node_info` and `doctor` looked at the session, so such a node accepted `read-only` and `workspace-write` jobs whose
    every command then timed out, and the job ended as a confusing `agent_error`.
@@ -47,7 +48,9 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
 - **A heartbeat's `unknown` does not overwrite a probe result** (protocol §8.1). The hub keeps a `free`, `busy` or
   `missing` without `heldBy` that a probe result reported since the previous heartbeat; the heartbeat after that
   replaces it. Any state a heartbeat reports itself (`held`, the `busy` of an ended attempt's processes, `free`,
-  `missing`) replaces it at once.
+  `missing`) replaces it at once. The M1a hub sends no `probe`, so the rule is set now for the probes of M2 and does
+  not act in M1a: there the hub sees a resource that has a probe as `unknown`, and a busy device is found by the node,
+  which probes again at `start_job` and rejects the job with `resource_busy`, after which the backoff above applies.
 - **A Windows node in session 0 refuses Codex jobs that need the sandbox** (architecture §11). The Codex runtime
   decides which permissions use Codex's sandbox, so it also checks the session: before it starts anything it refuses
   `read-only` and `workspace-write` jobs, and the node rejects them with `runtime_unavailable` and a detail that says
