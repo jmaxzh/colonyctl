@@ -889,6 +889,27 @@ fn version_gating() {
     );
 }
 
+/// A `collect` naming an item of a later version is still read, so the node uploads the
+/// items it knows and skips the other.
+#[test]
+fn collect_reads_items_of_later_versions() {
+    let collect: Collect = serde_json::from_value(json!({
+        "job": 3, "attempt": 1, "leaseEpoch": 7,
+        "items": ["raw_output", "flight_recording", "otel"]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        collect.items,
+        vec![
+            CollectItem::RawOutput,
+            CollectItem::Unknown,
+            CollectItem::Otel
+        ]
+    );
+    assert!(!CollectItem::ALL.contains(&CollectItem::Unknown));
+    assert!(CollectItem::Unknown.introduced_in() > PROTOCOL_VERSION);
+}
+
 #[test]
 fn session_info_drops_an_oversized_fingerprint() {
     let mut info = session_info();

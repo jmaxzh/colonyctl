@@ -1520,7 +1520,8 @@ impl Executor {
                 CollectItem::Otel => {
                     tracing::debug!(job = %ids.job, "no telemetry archive to collect");
                 }
-                _ => {}
+                // An item of a later version: the others are still uploaded.
+                _ => tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped"),
             }
         }
     }

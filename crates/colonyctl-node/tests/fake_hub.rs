@@ -33,9 +33,8 @@ use colonyctl_protocol::node::auth::{
 };
 use colonyctl_protocol::node::blob::{BlobState, BlobStatus};
 use colonyctl_protocol::node::{
-    Ack, Authenticate, Challenge, Collect, CollectItem, ExitInfo, Hello, HubFrame,
-    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected, StartJob,
-    StopJob, StopReason, Welcome,
+    Ack, Authenticate, Challenge, ExitInfo, Hello, HubFrame, PROTOCOL_VERSION, ProcessEnd,
+    ProcessIdentity, ProtocolVersion, RejectCode, Rejected, StartJob, StopJob, StopReason, Welcome,
 };
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_protocol::{Sha256Digest, Timestamp};
@@ -989,12 +988,14 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
     conn.send_value(&setup.start_job(1, 1));
     conn.events_until(|e| has_kind(e, "job_finished")).await;
-    conn.send(&HubFrame::Collect(Collect {
-        job: JobId::new(1),
-        attempt: AttemptNo::FIRST,
-        lease_epoch: LeaseEpoch::new(1),
-        // `otel` has nothing to upload yet; it does not keep the raw output back.
-        items: vec![CollectItem::Otel, CollectItem::RawOutput],
+    // An item of a later version is skipped, not the whole frame; `otel` waits until the
+    // attempt's telemetry endpoint is closed and does not keep the raw output back.
+    conn.send_value(&serde_json::json!({
+        "type": "collect",
+        "job": 1,
+        "attempt": 1,
+        "leaseEpoch": 1,
+        "items": ["otel", "flight_recording", "raw_output"],
     }));
     let events = conn.events_until(|e| has_kind(e, "artifact")).await;
     let artifact = &events
