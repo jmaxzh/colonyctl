@@ -254,7 +254,15 @@ fn dispatch_sends_the_request_with_the_dispatcher() {
         json!({"kind": "claude-code", "sessionId": "s1", "turnId": null})
     );
     assert_eq!(body["workspace"]["kind"], "directory");
-    assert_eq!(body["workspace"]["path"], work_path.as_str());
+    // In the resolved form nodes report their roots in, whatever spelling was given (the
+    // system's temporary directory may be an 8.3 short name or a symbolic link).
+    let resolved = std::fs::canonicalize(work.path()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        body["workspace"]["path"],
+        colonyctl_platform::paths::plain(&resolved)
+            .to_string_lossy()
+            .as_ref()
+    );
     assert_eq!(body["requires"]["resources"], json!(["phone"]));
 
     // Without Claude Code: the CLI itself; the workspace defaults to the current directory.

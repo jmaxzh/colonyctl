@@ -72,6 +72,10 @@ impl Api {
 
     /// Dispatches `agent` with `prompt` in the directory `workspace` (CLI dispatcher)
     /// and returns the new job's id. `extra` fields are added to the request.
+    ///
+    /// Like the CLI and the MCP server, it sends an existing directory in its resolved
+    /// plain form, the form nodes report their roots in: the system's temporary directory
+    /// may be spelled with an 8.3 short name (Windows) or through a symbolic link (macOS).
     pub async fn dispatch(
         &self,
         agent: &str,
@@ -79,6 +83,10 @@ impl Api {
         workspace: &std::path::Path,
         extra: Value,
     ) -> TestResult<u64> {
+        let workspace = match std::fs::canonicalize(workspace) {
+            Ok(resolved) => colonyctl_platform::paths::plain(&resolved),
+            Err(_) => workspace.to_path_buf(),
+        };
         let mut body = json!({
             "agent": agent,
             "prompt": prompt,
