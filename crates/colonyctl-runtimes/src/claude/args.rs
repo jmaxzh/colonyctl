@@ -21,7 +21,10 @@
 //!   job has no MCP servers, so the user's, the project's and plugins' MCP servers are not
 //!   loaded. A secret in a server's `env` or `headers` is written as a `${CCTL_<SERVER>_<VAR>}`
 //!   reference, which Claude Code expands from its environment; the value goes into
-//!   [`LaunchPlan::mcp_env`], so it never reaches a file or an argument.
+//!   [`LaunchPlan::mcp_env`], so it never reaches a file or an argument. Any other value
+//!   holding `$` is passed the same way, as literal text, so that Claude Code's expansion
+//!   never reads the node's environment; `${` in `command`, `args` or `url` is refused
+//!   ([`mcp_config`]).
 //! - Permissions follow ADR 0023's table: a permission mode, an allow-list of built-in
 //!   tools (tools a later version adds stay unavailable), and for `workspace-write` on
 //!   macOS and Linux Claude Code's sandbox in the per-job settings file. Native Windows has
@@ -500,10 +503,23 @@ fn percent_encode(text: &str) -> String {
 pub(crate) type McpEnv = BTreeMap<String, BTreeMap<String, EnvValue>>;
 
 /// The `--mcp-config` file and the servers' variables: stdio servers with `command`,
-/// `args` and `env`, HTTP servers with `url` and `headers` (MCP page). A value holding a
-/// `${node:NAME}` secret becomes a `${CCTL_<SERVER>_<VAR>}` reference whose value (secrets
-/// still as references) goes into `mcp_env`; other values are written as they are. stdio
-/// servers also get the job id and the attempt marker from Claude Code's environment.
+/// `args` and `env`, HTTP servers with `url` and `headers` (MCP page).
+///
+/// Claude Code expands every `${VAR}` in these fields from its own environment, which is
+/// the node's, so a value written as it is could send any of the node's variables to an
+/// MCP server, secrets the node's policy does not list (`[policy] mcp_secrets`) and other
+/// servers' variables included. Therefore:
+///
+/// - an `env` or `headers` value holding a `${node:NAME}` secret, or any `$` at all,
+///   becomes a `${CCTL_<SERVER>_<VAR>}` reference whose value goes into `mcp_env`: the
+///   template with its secrets still as references, or the literal text. Claude Code
+///   expands the reference once, so the text it gets stays literal;
+/// - `${` in `command`, `args` or `url` is refused ([`RuntimeError::UnsupportedOption`]):
+///   there is no documented way to pass it literally;
+/// - other values are written as they are.
+///
+/// stdio servers also get the job id and the attempt marker from Claude Code's environment
+/// (references colonyctl writes itself).
 pub(crate) fn mcp_config(
     servers: &BTreeMap<String, SnapshotMcpServer>,
 ) -> Result<(Value, McpEnv), RuntimeError> {
@@ -522,19 +538,44 @@ pub(crate) fn mcp_config(
         for value in server.env.values().chain(server.headers.values()) {
             node_secret_refs(value).map_err(|e| RuntimeError::InvalidPlan(e.to_string()))?;
         }
+        let expanded = server
+            .command
+            .iter()
+            .map(|command| ("command", command))
+            .chain(server.args.iter().map(|arg| ("args", arg)))
+            .chain(server.url.iter().map(|url| ("url", url)))
+            .find(|(_, text)| text.contains("${"));
+        if let Some((field, _)) = expanded {
+            return Err(unsupported(
+                "mcp",
+                format!(
+                    "the `{field}` of MCP server `{name}` contains `${{`, which Claude Code would \
+                     expand from the node's environment and which colonyctl cannot pass \
+                     literally; remove it (a secret belongs in `env` or `headers` as \
+                     `${{node:NAME}}`)"
+                ),
+            ));
+        }
         let mut vars = BTreeMap::new();
         let mut values = |table: &BTreeMap<String, String>| -> Map<String, Value> {
             table
                 .iter()
                 .map(|(key, value)| {
-                    let written = match EnvValue::from_definition(value) {
-                        EnvValue::WithSecrets(template) => {
+                    let through_variable = match EnvValue::from_definition(value) {
+                        template @ EnvValue::WithSecrets(_) => Some(template),
+                        // Claude Code would expand it: passed through a variable, it stays
+                        // literal.
+                        literal if value.contains('$') => Some(literal),
+                        _ => None,
+                    };
+                    let written = match through_variable {
+                        Some(env_value) => {
                             let var = env_ref(name, key);
                             let reference = format!("${{{var}}}");
-                            vars.insert(var, EnvValue::WithSecrets(template));
+                            vars.insert(var, env_value);
                             reference
                         }
-                        _ => value.clone(),
+                        None => value.clone(),
                     };
                     (key.clone(), Value::String(written))
                 })
@@ -1019,6 +1060,113 @@ mod tests {
         later.lease_epoch = LeaseEpoch::new(58);
         later.marker = AttemptMarker::new("0b5c-node", 58);
         assert_ne!(session_id(&later), first);
+    }
+
+    /// Claude Code expands `${VAR}` in the MCP configuration from the node's environment:
+    /// a value with `$` reaches it only through a variable of its own, as literal text, and
+    /// `${` where no variable can stand in is refused.
+    #[test]
+    fn mcp_values_never_expand_the_nodes_environment() {
+        let mut definition = definition(Permissions::ReadOnly);
+        definition.mcp.insert(
+            "issues".into(),
+            SnapshotMcpServer {
+                url: Some("https://mcp.example.test/v1".into()),
+                headers: BTreeMap::from([
+                    ("X-Token".into(), "${GITHUB_TOKEN}".into()),
+                    ("X-Price".into(), "5$".into()),
+                    ("X-Team".into(), "qa".into()),
+                ]),
+                ..SnapshotMcpServer::default()
+            },
+        );
+        definition.mcp.insert(
+            "mobile".into(),
+            SnapshotMcpServer {
+                command: Some("mobile-mcp".into()),
+                env: BTreeMap::from([(
+                    "MIXED".into(),
+                    "${node:MOBILE_TOKEN}:${CCTL_ISSUES_X_TOKEN}".into(),
+                )]),
+                ..SnapshotMcpServer::default()
+            },
+        );
+        let plan = build(definition.clone(), Host::Unix).unwrap_or_else(|e| panic!("{e}"));
+        let mcp = json_file(&plan, MCP_CONFIG_FILE);
+        assert_eq!(
+            mcp["mcpServers"]["issues"]["headers"],
+            json!({
+                "X-Token": "${CCTL_ISSUES_X_TOKEN}",
+                "X-Price": "${CCTL_ISSUES_X_PRICE}",
+                "X-Team": "qa"
+            })
+        );
+        assert_eq!(
+            plan.mcp_env["issues"]["CCTL_ISSUES_X_TOKEN"],
+            EnvValue::Literal("${GITHUB_TOKEN}".into())
+        );
+        assert_eq!(
+            plan.mcp_env["issues"]["CCTL_ISSUES_X_PRICE"],
+            EnvValue::Literal("5$".into())
+        );
+        assert_eq!(
+            mcp["mcpServers"]["mobile"]["env"]["MIXED"],
+            "${CCTL_MOBILE_MIXED}"
+        );
+        assert_eq!(
+            plan.mcp_env["mobile"]["CCTL_MOBILE_MIXED"],
+            EnvValue::WithSecrets("${node:MOBILE_TOKEN}:${CCTL_ISSUES_X_TOKEN}".into())
+        );
+        // No `${` of the definition is left in the file for Claude Code to expand.
+        let text = file(&plan, MCP_CONFIG_FILE);
+        for reference in ["${GITHUB_TOKEN}", "${node:", "5$"] {
+            assert!(!text.contains(reference), "{reference} in {text}");
+        }
+        // The only secret is still the one the definition names.
+        assert_eq!(
+            plan.secret_names().ok(),
+            Some(vec!["MOBILE_TOKEN".to_owned()])
+        );
+
+        let server = |command: Option<&str>, args: &[&str], url: Option<&str>| {
+            let mut definition = definition.clone();
+            definition.mcp.clear();
+            definition.mcp.insert(
+                "x".into(),
+                SnapshotMcpServer {
+                    command: command.map(str::to_owned),
+                    args: args.iter().map(|a| (*a).to_owned()).collect(),
+                    url: url.map(str::to_owned),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+            build(definition, Host::Unix)
+        };
+        for (refused, field) in [
+            (server(Some("${HOME}/bin/mcp"), &[], None), "command"),
+            (
+                server(Some("mcp"), &["--key", "${AWS_SECRET_ACCESS_KEY}"], None),
+                "args",
+            ),
+            (
+                server(
+                    None,
+                    &[],
+                    Some("https://mcp.example.test/?k=${AWS_SECRET_ACCESS_KEY}"),
+                ),
+                "url",
+            ),
+        ] {
+            match refused {
+                Err(RuntimeError::UnsupportedOption { option, detail, .. }) => {
+                    assert_eq!(option, "mcp");
+                    assert!(detail.contains(&format!("`{field}`")), "{detail}");
+                }
+                other => panic!("{field}: {other:?}"),
+            }
+        }
+        // A `$` that is not `${` is no expansion there.
+        assert!(server(Some("mcp"), &["--price", "5$"], None).is_ok());
     }
 
     #[test]
