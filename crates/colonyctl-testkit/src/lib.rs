@@ -99,6 +99,14 @@ macro_rules! fake_codex {
 /// The version `fake-codex --version` reports (`codex-cli <version>`).
 pub const FAKE_CODEX_VERSION: &str = "0.179.0";
 
+/// The account id `fake-codex` puts on its telemetry records (`user.account_id`), like
+/// Codex does; it must never leave the node.
+pub const FAKE_CODEX_ACCOUNT_ID: &str = "fake-account-0001";
+
+/// The e-mail address `fake-codex` reports for its account and puts on its telemetry
+/// records (`user.email`); it must never leave the node.
+pub const FAKE_CODEX_EMAIL: &str = "user@example.test";
+
 /// The file in `CODEX_HOME` from which `fake-codex` reads its scenario.
 pub const FAKE_CODEX_SCENARIO_FILE_NAME: &str = "fake-codex.json";
 
