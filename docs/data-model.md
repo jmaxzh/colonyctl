@@ -1,6 +1,6 @@
 # Data model
 
-> Schema version 1. The hub's SQLite database is a **public contract** ([ADR 0016](adr/0016-data-model.md),
+> Schema version 2. The hub's SQLite database is a **public contract** ([ADR 0016](adr/0016-data-model.md),
 > [architecture §9](architecture.md#9-data)): analysts query it directly with DuckDB, pandas or Polars, and
 > `colonyctl reprocess` rebuilds the derived tables from the raw archive. The schema is defined in
 > [`crates/colonyctl-hub/migrations/`](../crates/colonyctl-hub/migrations/); this document explains it.
@@ -19,7 +19,12 @@
 - The data directory is created readable only by the user, and only one hub uses it at a time (`hub.lock`).
 - The database holds no credentials, so it can be copied and shared for analysis. The keys live next to it in
   user-only files: `secrets/node-keys` (the derived node keys `K`, [protocol §3](protocol.md#3-tokens-and-keys)) and
-  `secrets/account-hmac-key` (the key of `account_hmac`).
+  `secrets/account-hmac-key` (the key of `account_hmac`: 32 random bytes as 64 hexadecimal characters, created on the
+  hub's first start and kept, so the HMACs of one account stay the same; the hub sends it to nodes in `welcome` from
+  protocol 1.1 on, and nodes compute the HMACs). Deleting the key file makes later HMACs of the same account differ
+  from earlier ones.
+- Versions: schema 1 came with M1a (protocol 1.0); schema 2 (migration `0002_m1b.sql`) adds what protocol 1.1 carries:
+  `rate_limits.status`, `steps.parent_call_id` and the table `usage_sources`.
 
 ## 2. Conventions
 
@@ -42,31 +47,40 @@
 | `agent_defs` | definition content | The immutable snapshot a job ran with (`definition_json`: instructions text, skill bundle hashes, MCP servers with secrets still as `${node:NAME}`, the definition's own requirements), keyed by its `hash`: SHA-256 of the canonical JSON with the domain `colonyctl agent def v1` ([protocol §1.1](protocol.md#11-canonical-json)), equal to `AgentView.definitionHash` while the definition is unchanged. Dispatch overrides are not part of it (they are in `jobs.requires_json`), and a field added by a later version does not change the hash of definitions that do not use it. Append-only: the same content is stored once, however often it is used. `runtime`, `model`, `effort`, `permissions`, `verdict_mode` are copied out for queries. |
 | `jobs` | dispatch | One dispatch of one agent: `task`, `title`, `agent` (definition name) and `agent_def` (snapshot hash), `prompt`, `workspace_json`, merged `requires_json`, `timeout_s`, dispatcher identity. `state` is `queued`, `assigned`, `running`, `stopping` or `finished`; `outcome` is set exactly when finished (`completed`, `agent_error`, `infra_error`, `quota_exhausted`, `timeout`, `stopped`, `lost`) and does not change afterwards. `verdict` (`passed`, `failed`, `blocked`) is the agent's own report and independent of the outcome: a failed test is `completed` + `failed`. `quiet_since_ms` (hub clock) is set while a running job is quiet. |
 | `client_requests` | idempotency key | `clientRequestId` of a dispatch, the hash of the request (canonical JSON without `dispatcher.turnId`, [api §3.1](api.md#31-dispatch)) and the job it created. |
-| `attempts` | execution | One execution of a job on a node, with its `lease_epoch`. `phase`: `assigned` → `launching` (accepted) → `running` → `stopping` → `ended`, or `rejected` (with `reject_reason`) or `lost`. `outcome` is the hub's decision about the attempt; `node_outcome` is how the node reported it ended, also when that report came after the hub had decided `lost`. Also holds what the node reported in `job_started` and `job_finished` (session, process, exit, verdict, `tree_gone`), the usage reconciliation result (`usage_reconciled`, `usage_mismatch_json`, §4) and the confounders of architecture §9.6: `env_fingerprint` (+ `env_fingerprint_json`), `quota_start_json`, `quota_end_json`, `concurrent_jobs` on the same account (from protocol 1.1). A retry, and a new assignment after a rejection, is a new attempt with a new epoch. |
+| `attempts` | execution | One execution of a job on a node, with its `lease_epoch`. `phase`: `assigned` → `launching` (accepted) → `running` → `stopping` → `ended`, or `rejected` (with `reject_reason`) or `lost`. `outcome` is the hub's decision about the attempt; `node_outcome` is how the node reported it ended, also when that report came after the hub had decided `lost`. Also holds what the node reported in `job_started` and `job_finished` (session, process, exit, verdict, `tree_gone`), the usage reconciliation result (`usage_reconciled`, `usage_mismatch_json`, §4) and the confounders of architecture §9.6, from protocol 1.1: `env_fingerprint` (+ `env_fingerprint_json`, from `session_info`), `quota_start_json` and `quota_end_json` (JSON arrays of `RateLimitSnapshot`, from `job_started.quotaStart` and `job_finished.quotaEnd`), `concurrent_jobs` (computed by the hub when the attempt ends: how many other attempts, on any node, whose session has the same `account_hmac` overlapped it; NULL while the attempt's account is unknown, and computed when it becomes known later, which also counts again the ended attempts it overlapped). Overlap is judged on the hub's clock, from `accepted_at_ms` (when the hub applied `job_accepted`; `assigned_at_ms` if it never did) to `ended_at_ms` (when the hub decided the end), so events a node delivers late widen or shift the span. A retry, and a new assignment after a rejection, is a new attempt with a new epoch. |
 | `stop_requests` | stop or cancel | Who asked (`requested_by`), why, when it was sent and its `effect`. Kept separate from the outcome: when a stop and a finish race, the node's report wins and the request stays here. |
 
 ### 3.2 What happened inside an attempt
 
 | Table | One row per | Meaning |
 |---|---|---|
-| `sessions` | agent session | Codex thread, Claude Code session or ACP session: `cli_version`, `billing_mode`, `account_hmac`, `model`, `transcript_path`. `origin` is `dispatched` (belongs to an attempt) or `observed` (collected with the opt-in switches of architecture §9.7; no job). Which protocol field fills which column, and from which version: [protocol §8.4](protocol.md#84-where-the-hubs-columns-come-from). |
+| `sessions` | agent session | Codex thread, Claude Code session or ACP session: `cli_version`, `billing_mode`, `account_hmac`, `model`, `transcript_path`. `job_started` creates the row; `session_info` (protocol 1.1) fills `cli_version`, `model` (the model that serves the session), `billing_mode` and `account_hmac`, later non-null values replacing earlier ones and replacing what `job_started` reported, and creates the row when `job_started` had no session id (`job_started` then adds `transcript_path` and its start time to it). A `session_info` that arrives before the row exists keeps its fields in its stored body (`node_events`) until the row is created, and they are applied then, in the order they arrived. The active MCP servers `session_info` reports stay in the event's body (`node_events`). `origin` is `dispatched` (belongs to an attempt) or `observed` (collected with the opt-in switches of architecture §9.7; no job). Which protocol field fills which column, and from which version: [protocol §8.4](protocol.md#84-where-the-hubs-columns-come-from). |
 | `turns` | turn | Turns of a session in order (`turn_index`), with the vendor's `turn_id` and how the turn ended (`turn_ended` events; steps carry the `turnId`). |
-| `steps` | step | The normalised records of an attempt, numbered from 1 without gaps: `kind` (`thinking`, `message`, `tool_call`, `tool_result`, `file_change`, `plan`, `usage`, `error`, `lifecycle`) and `payload_json`. `node_time_ms` is when the node received the output. `source_offset`/`source_length` point into the attempt's raw archive and `parser_version` names the parser, so steps can be rebuilt. `truncated` marks text cut to 64 KiB (the full text is in the raw archive). |
+| `steps` | step | The normalised records of an attempt, numbered from 1 without gaps: `kind` (`thinking`, `message`, `tool_call`, `tool_result`, `file_change`, `plan`, `usage`, `error`, `lifecycle`) and `payload_json`. `node_time_ms` is when the node received the output. `source_offset`/`source_length` point into the attempt's raw archive and `parser_version` names the parser, so steps can be rebuilt. `truncated` marks text cut to 64 KiB (the full text is in the raw archive). `parent_call_id` (schema 2) is the `callId` of the `tool_call` step that started the subagent the step belongs to; NULL for the main agent's steps. |
 | `artifacts` | uploaded file | Raw archives (`raw_output`), transcripts, telemetry and files of an attempt, by content hash (`sha256`, see `blobs`). `name` is a display name (one path component); files are stored and exported under their `sha256`. |
 
 The raw archive (`protocol.ndjson`, format `colonyctl-raw/1`) is not in the database: it is uploaded as a
 `raw_output` artifact. Its first line is a header; every further line is
 `{"at": <node time>, "dir": "recv" | "sent" | "stderr", "text": <line>}` (or `"base64"` for lines that are not UTF-8),
-holding every line read from or written to the agent byte for byte except masked secrets.
+holding every line read from or written to the agent byte for byte except masked secrets and the account's e-mail address.
+
+The telemetry archive (`otlp.bin`, uploaded as an `otel` artifact) is not in the database either. It holds the OTLP
+requests the attempt's telemetry endpoint accepted, in the order they arrived, each as a 4-byte big-endian header
+length, a JSON header (`signal`: `logs`, `metrics` or `traces`; `receivedAt`, node time; `contentType`:
+`application/x-protobuf` or `application/json`; `gzip`: whether the request was compressed), a 4-byte big-endian body
+length and the body, decompressed. The values of personal attributes (§3.3) and known secrets are masked byte for
+byte with `*`, which keeps every length, so the bodies still decode. It grows to at most 256 MiB per attempt; the node
+archives no later request and sends a `telemetry_archive_full` notice, while the records still become events.
 
 ### 3.3 Usage, quota and telemetry
 
 | Table | One row per | Meaning |
 |---|---|---|
 | `usage_requests` | API request and source | Token usage of one request, normalised (§4). |
-| `usage_totals` | report | Cumulative totals a runtime reported (Codex protocol totals). For reconciliation only. |
-| `rate_limits` | quota observation | One window of an agent account's quota as seen on a node: `limit_id`, `window_minutes`, `used`/`limit_units` or `used_percent`, `resets_at_ms`. Account history: purging a job keeps these rows. |
-| `otel_events` | telemetry record | An agent's OpenTelemetry log, metric or span, attributed to a job by its per-job receiver endpoint, with allow-listed `attributes_json`. |
+| `usage_totals` | report | Cumulative totals a runtime reported (Codex protocol totals, Claude Code's `modelUsage` summed over models). For reconciliation only. |
+| `usage_sources` | attempt and source | Schema 2. A usage source the node reported complete for the attempt (`usage_summary`): it sent `records` usage records of the `source` and had to drop `dropped` more (backlog pressure). A repeated report replaces the row. The report overtakes the records, so `usage_requests` may hold fewer rows of the source for a while (§4). |
+| `rate_limits` | quota observation | One window of an agent account's quota as seen on a node: `limit_id`, `window_minutes`, `used`/`limit_units` or `used_percent`, `resets_at_ms`, and `status` (schema 2: `allowed`, `allowed_warning` or `rejected`, as Claude Code reports it; NULL when not reported). Account history: purging a job keeps these rows. |
+| `otel_events` | telemetry record | An agent's OpenTelemetry log record, metric data point or span (one row per record of an `otel` event): `signal`, `name` (the log record's event name, the metric's or the span's name), `node_at_ms` (the record's own time, else the event's node time), the allow-listed `attributes_json`, and `body_json` holding `{"value": ..., "body": ...}` with whichever the record has (NULL when neither). Attributed to an attempt by its per-attempt receiver endpoint; `job` is NULL for records that belong to none. The raw requests are the attempt's `otel` artifact. Attributes are the resource's and the record's that the runtime's allow-list names, filtered on the node; strings are cut to 4 KiB. Never stored, whatever the runtime: `user.email`, `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*` (the account appears as `sessions.account_hmac`). Codex's allow-list: `event.name`, `event.kind`, `event.timestamp`, `conversation.id`, `app.version`, `auth_mode`, `terminal.type`, `model`, `slug`, `provider_name`, `reasoning_effort`, `reasoning_summaries`, `context_window`, `max_output_tokens`, `auto_compact_token_limit`, `approval_policy`, `sandbox_policy`, `mcp_servers`, `active_profile`, `attempt`, `duration_ms`, `http.response.status_code`, `error.message`, the token counts `input_token_count`, `output_token_count`, `cached_token_count`, `reasoning_token_count`, `tool_token_count`, and `prompt_length`, `tool_name`, `call_id`, `decision`, `source`, `success` (not prompts, tool arguments or tool output). Claude Code's allow-list: `event.name`, `event.timestamp`, `event.sequence`, `session.id`, `prompt.id`, `model`, the token counts `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `cache_creation_5m_tokens`, `cache_creation_1h_tokens`, and `cost_usd`, `cost_usd_micros`, `duration_ms`, `ttft_ms`, `request_id`, `request_status`, `tool_name`, `success`, `decision`, `decision_type`, `decision_source`, `error`, `error_type`, `status_code`, `attempt` (not `workspace.host_paths`, `vcs.*`, prompts, responses, tool parameters or API bodies). A log record's body is kept only where the runtime allows it (Codex, Claude Code: never). |
 
 ### 3.4 Evaluation and experiments
 
@@ -85,11 +99,11 @@ These tables keep the hub running. They are documented so they can be inspected;
 
 | Table | Meaning |
 |---|---|
-| `hub_meta` | Facts about this installation: its `instance_id`, and `state_lost_at_ms` when it last found it had lost state (a node reported more than it knew; [protocol §7.1](protocol.md#71-on-every-connection)), which also replaces the instance id. |
+| `hub_meta` | Facts about this installation: its `instance_id`, and `state_lost_at_ms` when it last found it had lost state (a node reported more than it knew; [protocol §7.1](protocol.md#71-on-every-connection)), which also replaces the instance id. `reconcile_pending` holds the nodes that showed the loss and that the hub has not reconciled with yet, as a JSON array of `{"node": ..., "sinceMs": ..., "running": [...], "highestLeaseEpoch": ...}` (`sinceMs` on the hub clock; `running` and `highestLeaseEpoch` as the node reported them in that `authenticate`, kept so that the jobs it reported end as `lost` should it go away before the reconciliation), in the order they showed it; absent when there are none. While it is not empty the hub assigns no new work to any node. |
 | `hub_counters` | The next job id and the next lease epoch (one counter for all jobs), raised above what nodes report after a restore. |
 | `nodes` | Known nodes: name, whether it is the hub's own machine (`local`), the instance and boot last seen, whether it takes new work, the latest `node_info`, estimated clock skew, when it was last seen. |
 | `node_tokens` | Which token id belongs to which node, when it was created and revoked. The derived key `K` is not here but in `secrets/node-keys` (§1). |
-| `node_snapshots` | What a node offered (OS, runtimes and versions, resources, labels, policy including MCP commands and workspace roots) each time it changed. |
+| `node_snapshots` | What a node offered (OS, runtimes with their versions and capabilities, resources, labels, policy including MCP commands, URLs and secret names and workspace roots) each time it changed. |
 | `node_streams` | Per node event stream: the highest generation seen, the highest seq received and the cumulative ack (`acked_seq`). |
 | `node_events` | Every event received from a node, unique by `(node, stream_id, seq)`, with its content hash, committed with the state it changes before the ack. Unknown kinds are kept with their body; events that could not be read or applied are kept unapplied with their body and `error`. |
 | `node_stream_gaps` | Sequence numbers lost for good: the node had already deleted them after an acknowledgement this hub no longer has (for example after the hub was restored from a backup). |
@@ -105,18 +119,19 @@ record that arrives twice (resent events, `reprocess`) is stored once.
 
 | `source` | `request_id` | Role |
 |---|---|---|
-| `codex_rollout` | `response_id` of a `token_usage_record` in the Codex rollout file | authoritative for Codex |
-| `otel` | Codex telemetry has no request id; the node derives one from the conversation id and the record's position | `cross_check` when matched to a rollout record by conversation, order and token values (latency, checking); `auxiliary` otherwise |
-| `claude_stream`, `claude_transcript` | the API `request_id` / `requestId` | Claude Code (M1b) |
+| `codex_rollout` | `response_id` of a `token_usage_record` line in the Codex rollout file; `raw_usage_json` holds the line's `usage`, `turn_token_usage` and `thread_token_usage` objects | authoritative for Codex |
+| `otel`, Claude Code | the `request_id` of a `claude_code.api_request` event; without one, an id the node derives from the session and the record's position (`<session id>:<n>`, `requestIdDerived`); `model_served` is the event's `model`, `raw_usage_json` its allow-listed attributes | authoritative ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)); `auxiliary` when the id was derived. The cumulative total they must add up to is the `result` message's `modelUsage`, summed over models (subagents included) |
+| `otel`, Codex | Codex telemetry has no request id; the node derives one from the conversation id and the record's position (`<conversation id>:<n>`) | `cross_check` once reconciliation matched it to a rollout record by conversation, order and token values (`matches` names that row; for latency and checking); `auxiliary` otherwise, for example spike S4's 2-token background request, and until both sources are complete |
+| `claude_stream`, `claude_transcript` | the API `request_id` / `requestId` | defined, not written: Claude Code's transcripts are collected as artifacts, not parsed (ADR 0023) |
 | `acp` | as reported by the agent | ACP agents (M3); ACP itself reports only context use, so per-request usage comes from the agent's own telemetry or transcripts where it has them |
 
 Token classes are normalised so that vendors' different definitions of "input" add up the same way:
 
 | Column | Meaning |
 |---|---|
-| `input_uncached` | input tokens not served from the prompt cache. For Codex, whose `input_tokens` include cached tokens: `input_tokens - cached_input_tokens`. |
-| `cache_read` | input tokens read from the cache |
-| `cache_write` | input tokens written to the cache |
+| `input_uncached` | input tokens not served from the prompt cache. For Codex, whose `input_tokens` include cached tokens: `input_tokens - cached_input_tokens`. For Claude Code, whose `input_tokens` (the Anthropic API's) exclude cache reads and writes: `input_tokens` of the `api_request` event, `inputTokens` of `modelUsage`. |
+| `cache_read` | input tokens read from the cache (Claude Code: `cache_read_tokens`, `cacheReadInputTokens`) |
+| `cache_write` | input tokens written to the cache (Claude Code: `cache_creation_tokens`, `cacheCreationInputTokens`) |
 | `output` | output tokens, **including** reasoning |
 | `reasoning` | reasoning tokens when reported (nullable, never more than `output`) |
 | `model_requested`, `model_served` | the model asked for and the model that answered |
@@ -126,16 +141,49 @@ Token classes are normalised so that vendors' different definitions of "input" a
 costs. `cross_check` rows point to the authoritative row they matched (`matches`); `auxiliary` rows (for example a
 2-token background request seen only in telemetry) are not billed to the job.
 
-**Reconciliation** (measured in spike S4): for each attempt, the latest `usage_totals` row must equal the sum of the
-attempt's `authoritative` rows exactly, class by class; matched `cross_check` rows must equal their authoritative
-rows. The result is stored on the attempt: `usage_reconciled` is 1 when they agree, 0 when they do not (the
-differences in `usage_mismatch_json`), NULL when not checked yet. A mismatch means a record was lost or
-double-counted and is reported, not corrected silently; filter on `usage_reconciled` to exclude such attempts.
+**Reconciliation** (measured in spike S4). The hub checks each attempt against the source of usage of record its
+runtime needs: Codex `codex_rollout`, Claude Code `otel`. It recomputes the result from what is stored whenever the
+attempt's `usage`, `usage_totals`, `usage_summary`, `job_finished` or a `dropped` marker of a `usage` event arrives,
+so the order of arrival does not matter, and it never corrects anything.
 
-**M1a.** Codex `authoritative` rows come from the rollout file, which is read from M1b on. Attempts of M1a therefore
-only have `usage_totals`; the API's `JobView.tokens` falls back to them ([api §3.2](api.md#32-jobs-and-outcomes)).
-The rollout path is recorded (`sessions.transcript_path`) and the node keeps `session.json`, so M1b can collect the
-rollout files of earlier attempts and `colonyctl reprocess` can add their `codex_rollout` rows.
+- **When.** The attempt has ended, it has `usage_totals`, and the needed source is complete: it has a `usage_sources`
+  row and as many `usage_requests` rows of the source as the row's `records`. The report overtakes the records
+  (lifecycle events go first), and under backlog pressure the node replaces unsent `usage` events with `dropped`
+  markers, also after it reported the source; markers beyond the reported `dropped` counts stand in for the missing
+  rows, so a dropped record ends the wait. Until then `usage_reconciled` is NULL. It stays NULL when the needed source
+  reported no record at all (Claude Code without telemetry, a rollout without usage lines): there is nothing per
+  request to check, and the job's tokens are its totals.
+- **Rule.** A record of the needed source that never became a row (dropped before or after the report) makes the
+  attempt a mismatch. Otherwise, class by class (`input_uncached`, `cache_read`, `cache_write`, `output`), the sum of
+  the attempt's `authoritative` rows must equal its latest `usage_totals` exactly. For Codex the rollout records must
+  add up exactly to the last record's `thread_token_usage` (the rollout's own running total), and the protocol totals
+  must equal either that sum or the sum of the first records in order: a turn that is stopped can leave the protocol
+  totals one request behind the rollout without anything being lost, so such a lag is recorded, not a mismatch. The
+  records' order is the rollout's, by their running totals, not the order their rows arrived in: a record dropped
+  under backlog pressure and sent again after a reconnect arrives after the records that followed it.
+  `thread_token_usage` counts the whole thread: an attempt that resumes an earlier attempt's thread (M3) must have the
+  earlier attempts' records subtracted first.
+- **Result.** `usage_reconciled` is 1 when the rule holds and 0 otherwise. `usage_mismatch_json` holds the details
+  either way: `classes` (per class `authoritative`, `totals` and `difference`, authoritative minus totals), `sources`
+  (per needed source the `records` and `dropped` the node reported and the `rows` that arrived), `missingSources`
+  (needed sources without rows), `droppedRecords` (`usage` records dropped for the attempt, any source),
+  `auxiliaryRows` (rows not counted); for Codex also `rolloutTotals` (the last record's `thread_token_usage`,
+  normalised; `null` when it has none), `rolloutAddsUp` and `totalsLag` (how many records the protocol totals lag;
+  `null` when they match no prefix), and, once matched, `telemetry` (`matched` and `unmatched` telemetry requests).
+- **Codex telemetry.** Once `codex_rollout` and `otel` are both complete, each `otel` row of the attempt, in the order
+  of its position, is matched to the next rollout record (in the rollout's order) of the same conversation with
+  equal token values; matched rows become `cross_check`, the others stay `auxiliary`. A rollout record without a
+  telemetry request is no mismatch: telemetry may be off.
+
+A mismatch means a record was lost or double-counted and is reported, not corrected silently; filter on
+`usage_reconciled = 1` to keep only attempts whose per-request rows are complete.
+
+**M1a.** Codex attempts of M1a only had their raw archive collected, so they have only `usage_totals`; the API's
+`JobView.tokens` falls back to them ([api §3.2](api.md#32-jobs-and-outcomes)). The node keeps `session.json`, which
+names the rollout file, and from M1b the hub asks a node on every new connection for the transcripts of its attempts
+that ended in the last 7 days, have a session and have none (the newest 100 per connection): the node uploads those rollouts and reads their `codex_rollout` rows,
+and the attempts are reconciled then. Older attempts, and rollouts Codex has meanwhile compressed (`.jsonl.zst`, after
+seven days; not read), keep only their totals until `colonyctl reprocess` adds their rows.
 
 ## 5. Querying with DuckDB
 

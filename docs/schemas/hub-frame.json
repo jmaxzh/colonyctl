@@ -294,7 +294,7 @@
       ]
     },
     "CollectItem": {
-      "description": "Something `collect` can ask for.",
+      "description": "Something `collect` can ask for. A node skips items it does not know\n([`CollectItem::Unknown`]) and uploads the others.",
       "oneOf": [
         {
           "description": "The raw output archive (`protocol.ndjson`).",
@@ -305,6 +305,16 @@
           "description": "The agent's native transcript (M1b). The node only uploads a file inside the\nruntime's session directory that is not a credential file.",
           "type": "string",
           "const": "transcript"
+        },
+        {
+          "description": "The raw OpenTelemetry requests the node's receiver archived for the attempt\n(protocol 1.1), uploaded as an `otel` artifact.",
+          "type": "string",
+          "const": "otel"
+        },
+        {
+          "description": "An item of a later version. Only received, never sent: the node skips it and\nstill uploads the items it knows.",
+          "type": "string",
+          "const": "unknown"
         }
       ]
     },
@@ -889,7 +899,7 @@
           "type": "boolean"
         },
         "accountHmacKey": {
-          "description": "The installation's key for account HMACs, when the negotiated version uses it\n(M1b): the node turns agent account ids into `HMAC-SHA256(key, id)` before they\nleave it. `None` when the hub does not send it.",
+          "description": "The installation's key for account HMACs, sent from protocol 1.1 on: the node\nturns agent account ids into `HMAC-SHA256(key, id)` before they leave it. `None`\nwhen the negotiated version is 1.0 (or the majors differ).",
           "anyOf": [
             {
               "$ref": "#/$defs/AccountHmacKey"

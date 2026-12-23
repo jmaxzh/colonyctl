@@ -18,10 +18,12 @@ use url::Url;
 
 use crate::NodeError;
 use crate::blob::BlobClient;
+use crate::bundle;
 use crate::connection::Connector;
 use crate::context::Context;
 use crate::db;
 use crate::executor::Executor;
+use crate::otlp;
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{OutboxLimits, Store};
 use crate::writer::EventQueue;
@@ -82,8 +84,10 @@ impl Node {
     ///    holds it;
     /// 2. opens `node.db`, increments the stream generation and recovers attempts left
     ///    over from a crash (protocol §7.3: their process trees are ended and they are
-    ///    reported `lost`);
-    /// 3. detects the runtimes and starts, in background tasks on the current Tokio
+    ///    reported `lost`), and removes cached skill bundles no job directory uses;
+    /// 3. starts the telemetry receiver on `127.0.0.1` unless `[node] telemetry = false`
+    ///    (if it cannot bind, jobs run without telemetry);
+    /// 4. detects the runtimes and starts, in background tasks on the current Tokio
     ///    runtime, the hub connection (handshake, outbox, heartbeats, reconnects with
     ///    backoff) and job execution.
     ///
@@ -141,11 +145,26 @@ impl Node {
         let store = Arc::new(Store::open(conn, BootId::new(boot_id), redactor, limits)?);
         let (events, writer) = EventQueue::start(store.clone());
         let blobs = BlobClient::new(&url);
-        let ctx = Arc::new(Context::new(
-            store, events, config, data_dir, runtimes, blobs,
-        ));
+        let telemetry = config.node.telemetry;
+        let mut ctx = Context::new(store.clone(), events, config, data_dir, runtimes, blobs);
+        if telemetry {
+            match otlp::Receiver::start(ctx.events.clone(), store, ctx.account_hmac_key.clone())
+                .await
+            {
+                Ok(receiver) => ctx = ctx.with_telemetry(receiver),
+                // Jobs run without telemetry, as with `telemetry = false`.
+                Err(e) => tracing::warn!(error = %e, "the telemetry receiver cannot start"),
+            }
+        }
+        let ctx = Arc::new(ctx);
         let executor = Executor::new(ctx.clone());
         executor.recover().await;
+        // Before any attempt is prepared, so no bundle is in use yet.
+        match bundle::prune(&ctx.data_dir) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed skill bundles no job directory uses"),
+            Err(e) => tracing::warn!(error = %e, "cannot clean the skill bundle cache"),
+        }
 
         let (shutdown, shutdown_rx) = watch::channel(false);
         let connector = Connector::new(ctx.clone(), executor.clone(), url, token);
@@ -177,7 +196,7 @@ pub struct NodeHandle {
 impl NodeHandle {
     /// Stops the node program: closes the hub connection, ends the process trees of
     /// running attempts (which are then reported like after a crash, on the next start),
-    /// commits the outbox and releases the lock.
+    /// stops the telemetry receiver, commits the outbox and releases the lock.
     pub async fn shutdown(mut self) -> Result<(), NodeError> {
         self.shutdown.send_replace(true);
         if let Some(connection) = self.connection.take() {
@@ -187,6 +206,9 @@ impl NodeHandle {
             executor.shutdown();
         }
         if let Some(ctx) = self.ctx.take() {
+            if let Some(telemetry) = &ctx.telemetry {
+                telemetry.shutdown();
+            }
             ctx.events.flush().await;
         }
         // The writer ends once the last queue clone is gone (attempt tasks were aborted).
@@ -207,6 +229,9 @@ impl Drop for NodeHandle {
         }
         if let Some(executor) = self.executor.take() {
             executor.shutdown();
+        }
+        if let Some(telemetry) = self.ctx.as_ref().and_then(|ctx| ctx.telemetry.as_ref()) {
+            telemetry.shutdown();
         }
         if let Some(writer) = self.writer.take() {
             writer.abort();

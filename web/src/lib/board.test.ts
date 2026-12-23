@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { BoardSnapshot } from '../api/types';
+import type { BoardSnapshot, RuntimeView } from '../api/types';
 import {
   applyEvent,
   applySnapshot,
@@ -12,6 +12,8 @@ import {
   matchesCount,
   needsAttention,
   nextMatch,
+  pauseNotice,
+  runtimeSummary,
   visibleJobs,
 } from './board';
 import { finishedJob, makeJob, makeTask } from './testing';
@@ -155,6 +157,7 @@ describe('board state', () => {
     tasks: [makeTask('t1', hoursAgo(0), { active: 1, total: 1 })],
     jobs,
     nodes: [],
+    hubPaused: null,
   });
 
   it('replaces jobs, tasks and counts from events', () => {
@@ -183,6 +186,14 @@ describe('board state', () => {
     expect(data.receivedAt.get(9)).toBe(2);
   });
 
+  it('takes the hub pause from every snapshot', () => {
+    const paused = { nodes: ['node-a'], since: hoursAgo(1) };
+    let data = applySnapshot(emptyBoard(), { ...snapshot(), hubPaused: paused }, 1);
+    expect(data.hubPaused).toEqual(paused);
+    data = applyEvent(data, { type: 'snapshot', snapshot: snapshot() }, 2);
+    expect(data.hubPaused).toBeNull();
+  });
+
   it('ignores step events', () => {
     const data = applySnapshot(emptyBoard(), snapshot(), 1);
     const step = {
@@ -190,5 +201,34 @@ describe('board state', () => {
       step: { job: 1, attempt: 1, seq: 1, nodeTime: hoursAgo(0), truncated: false, untrusted: { kind: 'thinking' as const, text: 'x' } },
     };
     expect(applyEvent(data, step, 2)).toBe(data);
+  });
+});
+
+describe('pauseNotice', () => {
+  it('says nothing while the hub assigns work', () => {
+    expect(pauseNotice(null)).toBeNull();
+    expect(pauseNotice({ nodes: [], since: hoursAgo(0) })).toBeNull();
+  });
+
+  it('names the nodes the hub waits for, and counts the rest beyond three', () => {
+    expect(pauseNotice({ nodes: ['node-a'], since: hoursAgo(0) })).toBe('New work paused: reconciling with node-a');
+    expect(pauseNotice({ nodes: ['a', 'b', 'c', 'd', 'e'], since: hoursAgo(0) })).toBe(
+      'New work paused: reconciling with a, b, c and 2 more',
+    );
+  });
+});
+
+describe('runtimeSummary', () => {
+  const claude: RuntimeView = { runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: null };
+
+  it('names the runtime, its version and how it is billed', () => {
+    expect(runtimeSummary(claude)).toBe('Claude 2.1.357');
+    expect(runtimeSummary({ ...claude, billingMode: 'subscription' })).toBe('Claude 2.1.357 · subscription');
+    expect(runtimeSummary({ ...claude, billingMode: 'api' })).toBe('Claude 2.1.357 · API billing');
+    expect(runtimeSummary({ ...claude, runtime: 'codex', version: null })).toBe('Codex');
+  });
+
+  it('says when it is not logged in instead', () => {
+    expect(runtimeSummary({ ...claude, loggedIn: false, billingMode: 'api' })).toBe('Claude 2.1.357 · not logged in');
   });
 });

@@ -36,8 +36,8 @@ impl ApiError {
 ///
 /// The same body is what `colonyctl` prints on stderr when a command fails and what an
 /// MCP tool returns as its error result; [`ErrorDetail::cli_exit_code`] gives the CLI's
-/// exit code. `dispatch_inside_job` and `hub_unreachable` are produced by the CLI and the
-/// MCP server themselves, never by the hub.
+/// exit code. `dispatch_inside_job`, `hub_unreachable` and `hub_unverified` are produced
+/// by the CLI and the MCP server themselves, never by the hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     tag = "code",
@@ -108,6 +108,10 @@ pub enum ErrorDetail {
     DispatchInsideJob,
     /// The CLI or the MCP server could not reach the hub's API.
     HubUnreachable,
+    /// The CLI or the MCP server did not send the API token: what answers on the API port
+    /// could not prove that it is the hub of this data directory (the health endpoint's
+    /// answer to a challenge, [`super::hub_proof`]).
+    HubUnverified,
     /// An unexpected error (HTTP 500).
     Internal,
     /// A code this version does not know.
@@ -127,7 +131,7 @@ impl ErrorDetail {
             Self::PayloadTooLarge { .. } => 413,
             Self::UnsatisfiableRequirements { .. } => 422,
             Self::TaskJobLimit { .. } | Self::JobLimit { .. } => 429,
-            Self::Unavailable | Self::HubUnreachable => 503,
+            Self::Unavailable | Self::HubUnreachable | Self::HubUnverified => 503,
             Self::Internal | Self::Other => 500,
         }
     }
@@ -144,7 +148,7 @@ impl ErrorDetail {
             Self::UnsatisfiableRequirements { .. } => 5,
             Self::TaskJobLimit { .. } | Self::JobLimit { .. } => 6,
             Self::Unauthorized | Self::Forbidden | Self::DispatchInsideJob => 7,
-            Self::Unavailable | Self::HubUnreachable => 8,
+            Self::Unavailable | Self::HubUnreachable | Self::HubUnverified => 8,
         }
     }
 }
@@ -164,7 +168,8 @@ pub struct MissingRequirement {
     pub nodes_with_it: Vec<NodeName>,
 }
 
-/// A kind of requirement.
+/// A kind of requirement. Clients read a kind they do not know (one a later hub
+/// produces) as [`RequirementKind::Other`] and rely on the value and the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -183,4 +188,14 @@ pub enum RequirementKind {
     McpCommand,
     /// The workspace (no node allows the directory in its `workspace_roots`).
     Workspace,
+    /// The definition's skills (no node runs skills for its runtime; protocol 1.1).
+    Skills,
+    /// The URL of one of the definition's MCP servers (not under any node's `mcp_urls`).
+    McpUrl,
+    /// A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any
+    /// node's `mcp_secrets`).
+    McpSecret,
+    /// A kind this version does not know. Read only; the hub never produces it.
+    #[serde(other)]
+    Other,
 }

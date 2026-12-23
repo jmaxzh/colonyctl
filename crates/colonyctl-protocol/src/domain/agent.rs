@@ -268,6 +268,24 @@ pub struct SnapshotMcpServer {
     pub headers: BTreeMap<String, String>,
 }
 
+impl SnapshotMcpServer {
+    /// The names of the `${node:NAME}` secrets its `env` and `headers` refer to, sorted,
+    /// each once. A malformed reference is left out (the hub refuses such definitions, and
+    /// the node cannot resolve it).
+    pub fn secret_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .env
+            .values()
+            .chain(self.headers.values())
+            .filter_map(|value| node_secret_refs(value).ok())
+            .flatten()
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+}
+
 impl From<&McpServerDef> for SnapshotMcpServer {
     fn from(d: &McpServerDef) -> Self {
         Self {

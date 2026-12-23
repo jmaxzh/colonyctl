@@ -255,6 +255,19 @@
       ]
     },
     {
+      "description": "The CLI or the MCP server did not send the API token: what answers on the API port\ncould not prove that it is the hub of this data directory (the health endpoint's\nanswer to a challenge, [`super::hub_proof`]).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "hub_unverified"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
       "description": "An unexpected error (HTTP 500).",
       "type": "object",
       "properties": {
@@ -326,7 +339,7 @@
       "type": "string"
     },
     "RequirementKind": {
-      "description": "A kind of requirement.",
+      "description": "A kind of requirement. Clients read a kind they do not know (one a later hub\nproduces) as [`RequirementKind::Other`] and rely on the value and the message.",
       "oneOf": [
         {
           "description": "The agent's runtime (installed and allowed).",
@@ -362,6 +375,26 @@
           "description": "The workspace (no node allows the directory in its `workspace_roots`).",
           "type": "string",
           "const": "workspace"
+        },
+        {
+          "description": "The definition's skills (no node runs skills for its runtime; protocol 1.1).",
+          "type": "string",
+          "const": "skills"
+        },
+        {
+          "description": "The URL of one of the definition's MCP servers (not under any node's `mcp_urls`).",
+          "type": "string",
+          "const": "mcp_url"
+        },
+        {
+          "description": "A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any\nnode's `mcp_secrets`).",
+          "type": "string",
+          "const": "mcp_secret"
+        },
+        {
+          "description": "A kind this version does not know. Read only; the hub never produces it.",
+          "type": "string",
+          "const": "other"
         }
       ]
     },

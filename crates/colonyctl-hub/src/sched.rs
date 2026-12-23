@@ -8,15 +8,17 @@
 use std::collections::{HashMap, HashSet};
 
 use colonyctl_protocol::api::{MissingRequirement, RequirementKind, WaitReason, WaitingFor};
+use colonyctl_protocol::config::mcp_url_allowed;
 use colonyctl_protocol::domain::{
     JobState, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, WorkspaceSpec,
 };
 use colonyctl_protocol::ids::{JobId, Label, NodeName, ResourceName};
 use colonyctl_protocol::node::{NodeInfo, RejectHandling, RejectReason, ResourceState, StopReason};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::LOCAL_NODE_NAME;
 use crate::core::{Core, Effects, Fail};
+use crate::node::reconcile;
 use crate::store::{self, JobCore};
 use crate::util::{enum_str, i64_of, now_ms, parse_enum, u64_of};
 
@@ -57,8 +59,16 @@ pub(crate) struct Needs {
     pub permissions: Permissions,
     /// The merged requirements.
     pub requires: Requirements,
-    /// Commands of the definition's stdio MCP servers.
+    /// Commands of the definition's stdio MCP servers, each once.
     pub mcp_commands: Vec<String>,
+    /// The definition's stdio MCP servers: command and arguments.
+    pub mcp_servers: Vec<(String, Vec<String>)>,
+    /// URLs of the definition's streamable HTTP MCP servers, each once.
+    pub mcp_urls: Vec<String>,
+    /// The `${node:NAME}` secrets the definition's MCP servers refer to, each once.
+    pub mcp_secrets: Vec<String>,
+    /// The definition's skills, by name.
+    pub skills: Vec<String>,
     /// The directory of a directory workspace.
     pub directory: Option<String>,
 }
@@ -70,18 +80,39 @@ impl Needs {
         requires: Requirements,
         workspace: &WorkspaceSpec,
     ) -> Self {
-        let mut mcp_commands: Vec<String> = def
+        let mcp_servers: Vec<(String, Vec<String>)> = def
             .mcp
             .values()
-            .filter_map(|server| server.command.clone())
+            .filter_map(|server| {
+                server
+                    .command
+                    .clone()
+                    .map(|command| (command, server.args.clone()))
+            })
             .collect();
+        let mut mcp_commands: Vec<String> = mcp_servers.iter().map(|(c, _)| c.clone()).collect();
         mcp_commands.sort();
         mcp_commands.dedup();
+        let mut mcp_urls: Vec<String> = def.mcp.values().filter_map(|s| s.url.clone()).collect();
+        mcp_urls.sort();
+        mcp_urls.dedup();
+        let mut mcp_secrets: Vec<String> = def
+            .mcp
+            .values()
+            .flat_map(|server| server.secret_names())
+            .map(str::to_owned)
+            .collect();
+        mcp_secrets.sort();
+        mcp_secrets.dedup();
         Self {
             runtime: def.runtime.clone(),
             permissions: def.permissions,
             requires,
             mcp_commands,
+            mcp_servers,
+            mcp_urls,
+            mcp_secrets,
+            skills: def.skills.iter().map(|skill| skill.name.clone()).collect(),
             directory: match workspace {
                 WorkspaceSpec::Directory { path } => Some(path.clone()),
                 _ => None,
@@ -104,6 +135,15 @@ impl Needs {
         all.push((RequirementKind::Permissions, enum_str(&self.permissions)));
         for command in &self.mcp_commands {
             all.push((RequirementKind::McpCommand, command.clone()));
+        }
+        for url in &self.mcp_urls {
+            all.push((RequirementKind::McpUrl, url.clone()));
+        }
+        for secret in &self.mcp_secrets {
+            all.push((RequirementKind::McpSecret, secret.clone()));
+        }
+        for skill in &self.skills {
+            all.push((RequirementKind::Skills, skill.clone()));
         }
         if let Some(directory) = &self.directory {
             all.push((RequirementKind::Workspace, directory.clone()));
@@ -130,7 +170,21 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         RequirementKind::Platform => info.os.platform.is_some_and(|p| enum_str(&p) == value),
         RequirementKind::Label => node.labels.iter().any(|l| l.as_str() == value),
         RequirementKind::Permissions => needs.permissions.within(info.max_permissions),
-        RequirementKind::McpCommand => info.mcp_commands.iter().any(|c| c == value),
+        // Every server started with this command, with its arguments, must be allowed.
+        RequirementKind::McpCommand => needs
+            .mcp_servers
+            .iter()
+            .filter(|(command, _)| command == value)
+            .all(|(command, args)| info.mcp_commands.iter().any(|e| e.allows(command, args))),
+        // Compared after parsing, as the node does: text that only starts the same fails.
+        RequirementKind::McpUrl => mcp_url_allowed(&info.mcp_urls, value),
+        RequirementKind::McpSecret => info.mcp_secrets.iter().any(|s| s == value),
+        // The node runs skills for the runtime; a node of protocol 1.0 reports no
+        // capabilities and runs none.
+        RequirementKind::Skills => info
+            .runtimes
+            .iter()
+            .any(|r| r.runtime == needs.runtime && r.capabilities.is_some_and(|c| c.skills)),
         RequirementKind::Workspace => {
             let insensitive = matches!(info.os.platform, Some(Platform::Windows | Platform::Macos));
             info.workspace_roots
@@ -299,6 +353,83 @@ pub(crate) fn awaiting_reconciliation<'a>(
                     .is_none_or(|state| excluded_by(r, state, now))
         })
         .map(|r| r.node.as_str())
+}
+
+/// Whether `node` rejected the job with `stale_epoch` after the hub last reconciled the
+/// attempts it reports (at `reconciled_at_ms`, hub clock): one of the signs that the hub
+/// lost state, without which it adopts no attempt it does not know (protocol §7.2). The
+/// same rejection keeps the job from every node until then ([`awaiting_reconciliation`]).
+pub(crate) fn stale_epoch_since(
+    rejections: &[PastRejection],
+    node: &str,
+    reconciled_at_ms: i64,
+) -> bool {
+    rejections.iter().any(|r| {
+        r.node == node
+            && r.reason.handling() == RejectHandling::Reconcile
+            && reconciled_at_ms <= r.at_ms
+    })
+}
+
+/// Whom a check of lasting requirements ([`meets_lasting_requirements`]) is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeNow {
+    /// A connected node reporting its attempts: an attempt the check refuses is revoked,
+    /// so the node stops it. The node must be enabled, and its labels count.
+    Connected,
+    /// A node that showed lost state and stayed offline beyond `lost_after_s`: the
+    /// attempts it reported are recorded so that they end as `lost`, and one the check
+    /// refuses goes to another node while this one may still run it. So the check asks
+    /// only what the node's latest `node_info` lets it run: whether it is enabled now, and
+    /// labels, which only steer where the scheduler sends jobs and may have changed since
+    /// the node took the job, do not count.
+    Gone,
+}
+
+/// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
+/// requirements of `job` that do not change from moment to moment: the scheduler's
+/// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
+/// permissions, MCP commands, URLs and secrets, skills, workspace roots) without free
+/// capacity, busy or leased resources, login state and past rejections; for a node that
+/// is gone, without labels and whether it is enabled ([`NodeNow::Gone`]). A node that
+/// never reported its information meets nothing here. The check bounds which queued
+/// jobs a node's report can take over or end.
+pub(crate) fn meets_lasting_requirements(
+    core: &Core,
+    conn: &Connection,
+    node: &str,
+    job: &JobCore,
+    now: NodeNow,
+) -> Result<bool, Fail> {
+    let row: Option<(bool, bool, Option<String>)> = conn
+        .query_row(
+            "SELECT local, enabled, info_json FROM nodes WHERE name = ?1",
+            [node],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((local, enabled, Some(info_json))) = row else {
+        return Ok(false);
+    };
+    if now == NodeNow::Connected && !enabled {
+        return Ok(false);
+    }
+    let Ok(info) = serde_json::from_str::<NodeInfo>(&info_json) else {
+        return Ok(false);
+    };
+    let Some(needs) = job_needs(conn, job)? else {
+        return Ok(false);
+    };
+    let caps = node_caps(core, node.to_owned(), local, Some(info));
+    Ok(failed_requirements(&caps, &needs)
+        .iter()
+        .all(|(kind, _)| now == NodeNow::Gone && *kind == RequirementKind::Label))
 }
 
 /// Whether a lasting rejection keeps the node away from the job.
@@ -551,10 +682,16 @@ pub(crate) fn node_states(
 }
 
 /// One assignment pass: offers every queued job, in dispatch order, to the best node that
-/// can take it now.
+/// can take it now. Assigns nothing while the hub waits to reconcile with a node that
+/// showed it lost state ([`store::reconcile_pending`]): that node may still run jobs that
+/// are queued in the hub's records, and another node would run them a second time
+/// (protocol §7.1).
 pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
     let now = now_ms();
     let waiting = core.write(|tx, fx| {
+        if !store::reconcile_pending(tx)?.is_empty() {
+            return Ok(HashMap::new());
+        }
         let caps = load_caps(core, tx)?;
         let mut states = node_states(core, tx)?;
         let mut waiting = HashMap::new();
@@ -705,7 +842,8 @@ pub(crate) fn any_eligible_node(core: &Core, tx: &Connection, job: &JobCore) -> 
     }))
 }
 
-/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`,
+/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`
+/// (and such a node no longer holds up new work if the hub waited to reconcile with it),
 /// running jobs become quiet, and jobs past their timeout are stopped.
 pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     let now = now_ms();
@@ -725,15 +863,39 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     let known_live: HashSet<String> = core.live().keys().cloned().collect();
     core.write(|tx, fx| {
         // Nodes that never connected since the hub started count from the hub's start.
+        let gone = |node: &str| {
+            offline.iter().any(|n| n == node)
+                || (!known_live.contains(node) && now - core.started_ms >= lost_after_ms)
+        };
+        // A node that showed the hub lost state and then stayed offline beyond
+        // `lost_after_s`, before the hub reconciled with it, may still run the attempts it
+        // reported in that `authenticate`: their jobs are queued in the hub's records. They
+        // are recorded now, under the adoption rules (ADRs 0022, 0024), so that they end as
+        // `lost` below with the node's other attempts and are never assigned again.
+        for pending in store::reconcile_pending(tx)? {
+            if !gone(&pending.node) {
+                continue;
+            }
+            let facts = reconcile::ConnFacts {
+                lost_state_sign: true,
+                highest_lease_epoch: pending.highest_lease_epoch,
+                reconciled_at_ms: 0,
+                node_now: NodeNow::Gone,
+            };
+            for reported in &pending.running {
+                let epoch = reported.lease_epoch.get();
+                if store::attempt_by_epoch(tx, &pending.node, epoch)?.is_none() {
+                    reconcile::adopt(core, tx, fx, &pending.node, reported, &facts, now)?;
+                }
+            }
+        }
         let mut stmt = tx.prepare("SELECT DISTINCT node FROM attempts WHERE phase IN ('assigned', 'launching', 'running', 'stopping')")?;
         let busy: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
         drop(stmt);
         for node in busy {
-            let gone = offline.contains(&node)
-                || (!known_live.contains(&node) && now - core.started_ms >= lost_after_ms);
-            if !gone {
+            if !gone(&node) {
                 continue;
             }
             for attempt in store::live_attempts(tx, &node)? {
@@ -744,6 +906,21 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
                     store::Unreported::NodeUnreachable,
                     now,
                 )?;
+            }
+        }
+        // A node that showed the hub lost state and then stayed offline beyond
+        // `lost_after_s` no longer holds up new work: its attempts, those the hub knew and
+        // those it reported, ended as `lost` above and are never assigned again; without
+        // this, one node that never returns would stop all work.
+        for pending in store::reconcile_pending(tx)? {
+            if gone(&pending.node) && store::remove_reconcile_pending(tx, &pending.node)? {
+                tracing::warn!(
+                    node = %pending.node,
+                    "a node that showed lost state stayed offline beyond lost_after_s: \
+                     no longer waiting to reconcile with it"
+                );
+                fx.hub_paused = true;
+                fx.kick = true;
             }
         }
         quiet(core, tx, fx, now)?;
@@ -905,6 +1082,7 @@ mod tests {
                 logged_in: Some(true),
                 billing_mode: None,
                 warnings: vec![],
+                capabilities: None,
             }],
             resources: resources
                 .iter()
@@ -919,6 +1097,8 @@ mod tests {
             max_permissions: Permissions::WorkspaceWrite,
             accepts_inline_definitions: false,
             mcp_commands: vec!["mobile-mcp".into()],
+            mcp_urls: vec![],
+            mcp_secrets: vec![],
             workspace_roots: roots.iter().map(|r| (*r).to_owned()).collect(),
         }
     }
@@ -1018,6 +1198,161 @@ mod tests {
         assert_eq!(missing[0].requirement, RequirementKind::Workspace);
         // No node at all.
         assert!(unsatisfiable(&[], &needs(&[], None, "C:/work")).is_some());
+    }
+
+    /// A node's array entry allows an MCP command only with its argument prefix (protocol
+    /// 1.1); a string entry with any arguments.
+    #[test]
+    fn mcp_commands_match_argument_prefixes() {
+        use colonyctl_protocol::config::McpCommandRule;
+        let with_args = |args: &[&str]| {
+            let mut needs = needs(&[], None, "C:/work/repo");
+            needs.mcp_servers = vec![(
+                "mobile-mcp".to_owned(),
+                args.iter().map(|a| (*a).to_owned()).collect(),
+            )];
+            needs
+        };
+        let mut prefixed = info(Platform::Windows, &[], &["C:/work"]);
+        prefixed.mcp_commands = vec![McpCommandRule::Prefix(vec![
+            "mobile-mcp".into(),
+            "--serial".into(),
+        ])];
+        let nodes = [caps("win-laptop", prefixed, 0)];
+        assert!(unsatisfiable(&nodes, &with_args(&["--serial", "emulator-5554"])).is_none());
+        let missing = unsatisfiable(&nodes, &with_args(&["--other"])).unwrap_or_default();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].requirement, RequirementKind::McpCommand);
+        assert_eq!(missing[0].value, "mobile-mcp");
+        // The plain entry of `info` allows any arguments.
+        let plain = [caps(
+            "win-laptop",
+            info(Platform::Windows, &[], &["C:/work"]),
+            0,
+        )];
+        assert!(unsatisfiable(&plain, &with_args(&["--other"])).is_none());
+    }
+
+    /// A URL server needs a node whose `mcpUrls` has a prefix of it (compared after
+    /// parsing), and every secret a node whose `mcpSecrets` lists it; both are empty on a
+    /// node that does not report them.
+    #[test]
+    fn mcp_urls_and_secrets_need_a_node_that_lists_them() {
+        let job = {
+            let mut def = ResolvedAgentDef {
+                runtime: RuntimeId::Codex,
+                model: None,
+                effort: None,
+                instructions: None,
+                skills: vec![],
+                mcp: BTreeMap::new(),
+                permissions: Permissions::WorkspaceWrite,
+                requires: SnapshotRequirements::default(),
+                verdict: VerdictMode::Off,
+            };
+            def.mcp.insert(
+                "issues".into(),
+                SnapshotMcpServer {
+                    url: Some("https://issues.example.com/mcp".into()),
+                    headers: BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer ${node:ISSUES_TOKEN}".into(),
+                    )]),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+            def.mcp.insert(
+                "mobile".into(),
+                SnapshotMcpServer {
+                    command: Some("mobile-mcp".into()),
+                    env: BTreeMap::from([("TOKEN".into(), "${node:ISSUES_TOKEN}".into())]),
+                    ..SnapshotMcpServer::default()
+                },
+            );
+            Needs::new(
+                &def,
+                Requirements::default(),
+                &WorkspaceSpec::Directory {
+                    path: "C:/work/repo".into(),
+                },
+            )
+        };
+        assert_eq!(job.mcp_urls, vec!["https://issues.example.com/mcp"]);
+        assert_eq!(job.mcp_secrets, vec!["ISSUES_TOKEN"], "each secret once");
+        let bare = caps("bare", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let missing = unsatisfiable(std::slice::from_ref(&bare), &job).unwrap_or_default();
+        let kinds: Vec<_> = missing
+            .iter()
+            .map(|m| (m.requirement, m.value.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (RequirementKind::McpUrl, "https://issues.example.com/mcp"),
+                (RequirementKind::McpSecret, "ISSUES_TOKEN")
+            ]
+        );
+        let mut tricked = info(Platform::Windows, &[], &["C:/work"]);
+        tricked.mcp_urls = vec!["https://issues.example.com.evil.example/".into()];
+        tricked.mcp_secrets = vec!["ISSUES_TOKEN".into()];
+        let tricked = caps("tricked", tricked, 0);
+        assert_eq!(failed_requirements(&tricked, &job).len(), 1);
+        let mut listing = info(Platform::Windows, &[], &["C:/work"]);
+        listing.mcp_urls = vec!["https://issues.example.com/".into()];
+        listing.mcp_secrets = vec!["ISSUES_TOKEN".into()];
+        let listing = caps("listing", listing, 0);
+        assert!(failed_requirements(&listing, &job).is_empty());
+        let missing = unsatisfiable(&[bare, listing], &job);
+        assert!(missing.is_none());
+    }
+
+    /// A job whose agent has skills goes only to a node whose runtime reports skills; a
+    /// node of protocol 1.0 reports no capabilities and gets none.
+    #[test]
+    fn skills_need_a_node_that_runs_them() {
+        use colonyctl_protocol::node::RuntimeCapabilities;
+        let skilled = |mut needs: Needs| {
+            needs.skills = vec!["api-kit".into(), "mobile-kit".into()];
+            needs
+        };
+        let older = caps("old-node", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let mut current_info = info(Platform::Windows, &[], &["C:/work"]);
+        current_info.runtimes[0].capabilities = Some(RuntimeCapabilities {
+            skills: true,
+            ..RuntimeCapabilities::default()
+        });
+        let current = caps("new-node", current_info, 0);
+        let job = skilled(needs(&[], None, "C:/work/repo"));
+        assert!(unsatisfiable(std::slice::from_ref(&current), &job).is_none());
+        assert!(failed_requirements(&current, &job).is_empty());
+        let missing = unsatisfiable(std::slice::from_ref(&older), &job).unwrap_or_default();
+        let kinds: Vec<_> = missing
+            .iter()
+            .map(|m| (m.requirement, m.value.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (RequirementKind::Skills, "api-kit"),
+                (RequirementKind::Skills, "mobile-kit")
+            ]
+        );
+        // With both nodes the job can run, but only on the newer one.
+        assert!(unsatisfiable(&[older.clone(), current], &job).is_none());
+        assert_eq!(failed_requirements(&older, &job).len(), 2);
+        // Skills of another runtime do not count, and a job without skills needs none.
+        let mut other_runtime = info(Platform::Windows, &[], &["C:/work"]);
+        other_runtime.runtimes[0].runtime = RuntimeId::ClaudeCode;
+        other_runtime.runtimes[0].capabilities = Some(RuntimeCapabilities {
+            skills: true,
+            ..RuntimeCapabilities::default()
+        });
+        other_runtime
+            .runtimes
+            .push(info(Platform::Windows, &[], &[]).runtimes[0].clone());
+        let other = caps("other-node", other_runtime, 0);
+        assert_eq!(failed_requirements(&other, &job).len(), 2);
+        assert!(failed_requirements(&older, &needs(&[], None, "C:/work/repo")).is_empty());
     }
 
     #[test]

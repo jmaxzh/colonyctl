@@ -10,21 +10,24 @@ mod board;
 mod dispatch;
 mod error;
 pub mod mcp;
+mod proof;
 mod views;
 mod wait;
 
 pub use board::{
     BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardEvent, BoardLoginLink,
-    BoardSnapshot,
+    BoardSnapshot, HubPause,
 };
 pub use dispatch::{
     DISPATCH_HASH_DOMAIN, DispatchRequest, DispatchResponse, JobActionResponse, JobList,
     ListJobsQuery, ListTasksQuery, StepKindList, StepList, StepsQuery, StopRequest, TaskList,
 };
 pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
+pub use proof::{HEALTH_CHALLENGE_PARAM, HUB_PROOF_DOMAIN, HubChallenge, HubProof, hub_proof};
 pub use views::{
-    AgentView, JobUntrusted, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView,
-    RuntimeView, StepView, StopInfo, TaskCounts, TaskView, WaitReason, WaitingFor,
+    AgentView, JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView,
+    Rejection, ResourceView, RuntimeView, StepView, StopInfo, TaskCounts, TaskView, WaitReason,
+    WaitingFor,
 };
 pub use wait::{MAX_WAIT_TIMEOUT_S, WaitMode, WaitRequest, WaitRequestError, WaitResponse};
 
@@ -33,7 +36,9 @@ pub const DEFAULT_API_PORT: u16 = 7600;
 
 /// Route paths (axum syntax for path parameters).
 pub mod routes {
-    /// `GET`: liveness, no authentication.
+    /// `GET`: liveness, no authentication. With `?challenge=<64 hex>`
+    /// ([`super::HubChallenge`]) the answer also carries the hub's proof
+    /// ([`super::hub_proof`]), which clients check before they send the token.
     pub const HEALTH: &str = "/api/v1/health";
     /// `GET`: [`super::AgentView`] list.
     pub const AGENTS: &str = "/api/v1/agents";

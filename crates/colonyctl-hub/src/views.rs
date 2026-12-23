@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use colonyctl_protocol::api::{
-    AgentView, BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardSnapshot,
-    JobUntrusted, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView, RuntimeView,
-    StepView, StopInfo, TaskCounts, TaskView,
+    AgentView, BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardSnapshot, HubPause,
+    JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection,
+    ResourceView, RuntimeView, StepView, StopInfo, TaskCounts, TaskView,
 };
 use colonyctl_protocol::domain::{
     Dispatcher, DispatcherKind, JobState, Outcome, RuntimeId, Verdict,
@@ -14,7 +14,7 @@ use colonyctl_protocol::domain::{
 use colonyctl_protocol::ids::{
     AgentName, AttemptNo, JobId, NodeName, ResourceName, SessionId, TaskId, TurnId,
 };
-use colonyctl_protocol::node::{NodeInfo, RejectReason, ResourceState};
+use colonyctl_protocol::node::{NodeInfo, PauseReason, RejectReason, ResourceState};
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_protocol::usage::TokenCounts;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::agents;
 use crate::core::{Core, Fail};
 use crate::sched;
+use crate::store;
 use crate::util::{cut, i64_of, now_ms, parse_enum, ts, u32_of, u64_of};
 
 const NOW_DOING_BYTES: usize = 200;
@@ -29,7 +30,7 @@ const NOW_DOING_BYTES: usize = 200;
 const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.model, j.state, j.outcome, j.verdict,
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
-        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node)
+        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -56,6 +57,7 @@ struct JobRow {
     attempt_error: Option<String>,
     attempt: Option<u32>,
     skew_ms: Option<i64>,
+    usage_reconciled: Option<bool>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -84,6 +86,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         attempt_error: row.get(20)?,
         attempt: row.get::<_, Option<i64>>(21)?.map(u32_of),
         skew_ms: row.get(22)?,
+        usage_reconciled: row.get(23)?,
     })
 }
 
@@ -148,6 +151,13 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         last_activity_at: r.last_activity_ms.map(ts),
         quiet_since: r.quiet_since_ms.map(ts),
         tokens: tokens(conn, r.id)?,
+        usage: JobUsage {
+            source: match r.attempt {
+                Some(attempt) => usage_source(conn, r.id, attempt)?,
+                None => JobUsageSource::None,
+            },
+            reconciled: r.usage_reconciled,
+        },
         waiting_for,
         last_rejection: last_rejection(conn, r.id)?,
         stop: stop_info(conn, r.id)?,
@@ -258,6 +268,25 @@ fn tokens(conn: &Connection, job: u64) -> Result<Option<TokenCounts>, Fail> {
         }
     }
     Ok(total)
+}
+
+/// What an attempt's usage is made of: authoritative per-request records, else
+/// cumulative totals, else nothing.
+fn usage_source(conn: &Connection, job: u64, attempt: u32) -> Result<JobUsageSource, Fail> {
+    let (per_request, totals): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM usage_requests
+                         WHERE job = ?1 AND attempt = ?2 AND role = 'authoritative'),
+                EXISTS (SELECT 1 FROM usage_totals WHERE job = ?1 AND attempt = ?2)",
+        params![i64_of(job), attempt],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if per_request {
+        JobUsageSource::PerRequest
+    } else if totals {
+        JobUsageSource::TotalsOnly
+    } else {
+        JobUsageSource::None
+    })
 }
 
 fn last_rejection(conn: &Connection, job: u64) -> Result<Option<Rejection>, Fail> {
@@ -431,13 +460,14 @@ pub(crate) fn tasks_page(
 
 /// Every node's view.
 pub(crate) fn nodes(core: &Core, conn: &Connection) -> Result<Vec<NodeView>, Fail> {
+    let hub_paused = !store::reconcile_pending(conn)?.is_empty();
     let mut stmt = conn.prepare("SELECT name FROM nodes ORDER BY name")?;
     let names: Vec<String> = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for name in names {
-        if let Some(view) = node(core, conn, &name)? {
+        if let Some(view) = node_view(core, conn, &name, hub_paused)? {
             out.push(view);
         }
     }
@@ -446,10 +476,22 @@ pub(crate) fn nodes(core: &Core, conn: &Connection) -> Result<Vec<NodeView>, Fai
 
 /// One node's view.
 pub(crate) fn node(core: &Core, conn: &Connection, name: &str) -> Result<Option<NodeView>, Fail> {
-    type NodeRow = (bool, bool, Option<String>, Option<i64>, i64);
+    let hub_paused = !store::reconcile_pending(conn)?.is_empty();
+    node_view(core, conn, name, hub_paused)
+}
+
+/// One node's view; `hub_paused` while the hub waits to reconcile with nodes that showed it
+/// lost state, when no node takes new work.
+fn node_view(
+    core: &Core,
+    conn: &Connection,
+    name: &str,
+    hub_paused: bool,
+) -> Result<Option<NodeView>, Fail> {
+    type NodeRow = (bool, bool, Option<String>, Option<String>, Option<i64>, i64);
     let row: Option<NodeRow> = conn
         .query_row(
-            "SELECT local, accepts_new_work, info_json, last_seen_at_ms,
+            "SELECT local, accepts_new_work, paused_reason, info_json, last_seen_at_ms,
                     (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping'))
              FROM nodes n WHERE name = ?1",
             [name],
@@ -460,11 +502,12 @@ pub(crate) fn node(core: &Core, conn: &Connection, name: &str) -> Result<Option<
                     r.get(2)?,
                     r.get(3)?,
                     r.get(4)?,
+                    r.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((local, accepts, info_json, last_seen, running)) = row else {
+    let Some((local, accepts, own_pause, info_json, last_seen, running)) = row else {
         return Ok(None);
     };
     let info: Option<NodeInfo> = info_json.and_then(|j| serde_json::from_str(&j).ok());
@@ -511,7 +554,14 @@ pub(crate) fn node(core: &Core, conn: &Connection, name: &str) -> Result<Option<
         priority: caps.priority,
         max_parallel: info.as_ref().map_or(0, |i| i.max_parallel),
         running: u32_of(running),
-        accepts_new_work: online && accepts,
+        accepts_new_work: online && accepts && !hub_paused,
+        paused_reason: if hub_paused {
+            Some(PauseReason::Reconciling)
+        } else if online {
+            own_pause.and_then(|p| parse_enum(&p))
+        } else {
+            None
+        },
         labels: caps.labels,
         resources,
         runtimes: info
@@ -524,6 +574,7 @@ pub(crate) fn node(core: &Core, conn: &Connection, name: &str) -> Result<Option<
                         installed: r.installed,
                         version: r.version.clone(),
                         logged_in: r.logged_in,
+                        billing_mode: r.billing_mode.clone(),
                     })
                     .collect()
             })
@@ -723,5 +774,18 @@ pub(crate) fn board(core: &Core, conn: &Connection) -> Result<BoardSnapshot, Fai
         tasks,
         jobs,
         nodes: nodes(core, conn)?,
+        hub_paused: hub_pause(conn)?,
     })
+}
+
+/// The hub's pause, while it waits to reconcile with nodes that showed it lost state.
+pub(crate) fn hub_pause(conn: &Connection) -> Result<Option<HubPause>, Fail> {
+    let pending = store::reconcile_pending(conn)?;
+    let Some(since) = pending.iter().map(|p| p.since_ms).min() else {
+        return Ok(None);
+    };
+    Ok(Some(HubPause {
+        nodes: pending.into_iter().map(|p| NodeName::new(p.node)).collect(),
+        since: ts(since),
+    }))
 }

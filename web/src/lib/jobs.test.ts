@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { currentActivity, displayStatus, elapsedMs, isFailure, jobAction, quietForMs } from './jobs';
+import { currentActivity, displayStatus, elapsedMs, isFailure, jobAction, quietForMs, usageNote } from './jobs';
 import { buildLog } from './steps';
 import { finishedJob, makeJob } from './testing';
 
@@ -112,5 +112,22 @@ describe('buildLog', () => {
     expect(log.map((item) => item.kind)).toEqual(['tool', 'step', 'tool']);
     expect(log[0]?.kind === 'tool' && log[0].result?.seq).toBe(3);
     expect(log[2]?.kind === 'tool' && log[2].call).toBeNull();
+  });
+});
+
+describe('usageNote', () => {
+  it('says where the counts come from and whether they were reconciled', () => {
+    expect(usageNote({ source: 'per_request', reconciled: true })).toEqual({ text: 'Per request · reconciled', mismatch: false });
+    expect(usageNote({ source: 'per_request', reconciled: false })).toEqual({
+      text: 'Per request · does not reconcile',
+      mismatch: true,
+    });
+    expect(usageNote({ source: 'per_request', reconciled: null })).toEqual({ text: 'Per request · not reconciled', mismatch: false });
+    expect(usageNote({ source: 'totals_only', reconciled: null })).toEqual({ text: 'Totals only · not reconciled', mismatch: false });
+  });
+
+  it('says nothing without usage or for sources it does not know', () => {
+    expect(usageNote({ source: 'none', reconciled: null })).toBeNull();
+    expect(usageNote({ source: 'later_source' as 'none', reconciled: null })).toBeNull();
   });
 });

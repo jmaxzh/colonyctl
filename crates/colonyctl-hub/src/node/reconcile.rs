@@ -2,15 +2,16 @@
 //! §7.2). Runs once the backlog of a new connection is applied (with the attempts from
 //! `authenticate`), and on every heartbeat after that. Commands are re-sent only on a new
 //! connection: within one connection the WebSocket delivers every command. A new
-//! connection also re-sends `collect` for raw output archives that have not arrived.
+//! connection also re-sends `collect` for attempt files that have not arrived.
 
 use std::collections::{HashMap, HashSet};
 
 use colonyctl_protocol::domain::JobState;
-use colonyctl_protocol::node::{AttemptPhase, RunningAttempt, StopReason};
+use colonyctl_protocol::node::{AttemptPhase, CollectItem, RunningAttempt, StopReason};
 use rusqlite::{Connection, params};
 
 use crate::core::{Core, Effects, Fail};
+use crate::sched;
 use crate::store::{self, AttemptCore};
 use crate::util::{i64_of, now_ms};
 
@@ -24,14 +25,47 @@ pub(crate) fn reconcile(
 ) -> Result<(), Fail> {
     let now = now_ms();
     let grace = core.config.hub.stop_grace_s;
-    let already_revoked: HashSet<u64> = core
+    let facts = {
+        let live = core.live();
+        let entry = live.get(node);
+        let conn = entry
+            .and_then(|n| n.conn.as_ref())
+            .filter(|c| c.id == conn_id);
+        ConnFacts {
+            lost_state_sign: conn.is_some_and(|c| c.lost_state_sign),
+            highest_lease_epoch: conn.map_or(0, |c| c.highest_lease_epoch),
+            reconciled_at_ms: entry.map_or(0, |n| n.reconciled_at_ms),
+            node_now: sched::NodeNow::Connected,
+        }
+    };
+    let (already_revoked, protocol): (HashSet<u64>, _) = core
         .live()
         .get(node)
         .and_then(|n| n.conn.as_ref())
         .filter(|c| c.id == conn_id)
-        .map(|c| c.revoked_sent.clone())
+        .map(|c| (c.revoked_sent.clone(), c.protocol))
         .unwrap_or_default();
+    // Only the items the connection's version defines (protocol §5.1).
+    let collect_items: Vec<CollectItem> = CollectItem::ALL
+        .into_iter()
+        .filter(|item| protocol.is_some_and(|v| item.introduced_in() <= v))
+        .collect();
     let revoked = core.write(|tx, fx| {
+        // A node the hub still waits to reconcile with showed lost state at an earlier
+        // connection: that stays a sign of lost state until the hub has reconciled with it,
+        // with the highest lease epoch that connection reported, also when it reconnected
+        // before its backlog was in and its new `authenticate` shows nothing new.
+        let facts = match store::reconcile_pending(tx)?
+            .into_iter()
+            .find(|p| p.node == node)
+        {
+            Some(pending) => ConnFacts {
+                lost_state_sign: true,
+                highest_lease_epoch: facts.highest_lease_epoch.max(pending.highest_lease_epoch),
+                ..facts
+            },
+            None => facts,
+        };
         let mut revoked = Vec::new();
         let reported: HashMap<u64, &RunningAttempt> =
             running.iter().map(|r| (r.lease_epoch.get(), r)).collect();
@@ -67,7 +101,7 @@ pub(crate) fn reconcile(
                 continue;
             }
             let known = store::attempt_by_epoch(tx, node, epoch)?;
-            let adopted = known.is_none() && adopt(tx, fx, node, r, now)?;
+            let adopted = known.is_none() && adopt(core, tx, fx, node, r, &facts, now)?;
             if !adopted && !already_revoked.contains(&epoch) {
                 fx.send(
                     node,
@@ -83,11 +117,19 @@ pub(crate) fn reconcile(
             }
         }
         if new_connection {
-            // Commands are not queued: ask again for raw output archives that have not
-            // arrived (the hub may have stopped before it sent `collect`, or the node
-            // before it uploaded).
-            for (job, attempt, epoch) in store::uncollected_attempts(tx, node, now)? {
-                fx.send(node, store::collect_frame(job, attempt, epoch));
+            // Commands are not queued: ask again for the files that have not arrived
+            // (the hub may have stopped before it sent `collect`, or the node before it
+            // uploaded).
+            for missing in store::uncollected_attempts(tx, node, now, &collect_items)? {
+                fx.send(
+                    node,
+                    store::collect_frame(
+                        missing.job,
+                        missing.attempt,
+                        missing.lease_epoch,
+                        missing.items,
+                    ),
+                );
             }
         }
         Ok(revoked)
@@ -157,16 +199,50 @@ fn adopt_phase(
     Ok(())
 }
 
-/// Adopts an attempt the hub does not know when its job exists, is unfinished and has
-/// no other live attempt (after a restore in which the job was still queued).
-fn adopt(
+/// What reconciliation needs to know about the connection the reported attempts came
+/// from, and about the node, to decide whether it may adopt an attempt it does not know.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConnFacts {
+    /// This connection's `authenticate` showed lost state or a changed node instance, or
+    /// the node showed lost state earlier and the hub has not reconciled with it since.
+    pub(crate) lost_state_sign: bool,
+    /// The `highestLeaseEpoch` of this connection's `authenticate` (at least the one
+    /// stored when the node showed lost state, while the hub waits to reconcile with it).
+    pub(crate) highest_lease_epoch: u64,
+    /// When the hub last reconciled with the node before this pass (hub clock).
+    pub(crate) reconciled_at_ms: i64,
+    /// Whether the attempts come from a connected node, or from the `authenticate` of a
+    /// node that showed lost state and is now gone ([`sched::NodeNow`]).
+    pub(crate) node_now: sched::NodeNow,
+}
+
+/// Adopts an attempt the hub does not know (after a restore in which its job was still
+/// queued) when all of these hold (protocol §7.2, ADRs 0019, 0022 and 0024):
+///
+/// - its job exists, is unfinished and has no other live attempt, and its number is
+///   free;
+/// - there is a sign that the hub lost state: this connection's `authenticate` showed
+///   lost state or a changed node instance, or the node rejected the job with
+///   `stale_epoch` and has not been reconciled since;
+/// - the node meets the job's lasting requirements, by the scheduler's own check (for a
+///   node that is gone, without labels and whether it is enabled: [`sched::NodeNow`]);
+/// - the attempt's lease epoch is not above this connection's reported
+///   `highestLeaseEpoch`.
+///
+/// Otherwise a node, or an agent that reads its node's token, could take over any queued
+/// job by reporting it, also one whose requirements the node does not meet. The caller
+/// revokes an attempt that is not adopted.
+pub(crate) fn adopt(
+    core: &Core,
     tx: &Connection,
     fx: &mut Effects,
     node: &str,
     r: &RunningAttempt,
+    facts: &ConnFacts,
     now: i64,
 ) -> Result<bool, Fail> {
-    if r.lease_epoch.get() > store::MAX_COUNTER {
+    let epoch = r.lease_epoch.get();
+    if epoch > store::MAX_COUNTER || epoch > facts.highest_lease_epoch {
         return Ok(false);
     }
     let Some(job) = store::job(tx, r.job.get())? else {
@@ -178,13 +254,36 @@ fn adopt(
     {
         return Ok(false);
     }
+    if !facts.lost_state_sign
+        && !sched::stale_epoch_since(
+            &sched::rejections(tx, job.id)?,
+            node,
+            facts.reconciled_at_ms,
+        )
+    {
+        tracing::debug!(
+            node,
+            job = job.id,
+            epoch,
+            "no sign of lost state: not adopting"
+        );
+        return Ok(false);
+    }
+    if !sched::meets_lasting_requirements(core, tx, node, &job, facts.node_now)? {
+        tracing::debug!(
+            node,
+            job = job.id,
+            epoch,
+            "the node does not meet the job's requirements: not adopting"
+        );
+        return Ok(false);
+    }
     let (phase, state, accepted) = match r.phase {
         AttemptPhase::Preparing => ("assigned", JobState::Assigned, None),
         AttemptPhase::Launching => ("launching", JobState::Assigned, Some(now)),
         AttemptPhase::Stopping => ("stopping", JobState::Stopping, Some(now)),
         _ => ("running", JobState::Running, Some(now)),
     };
-    let epoch = r.lease_epoch.get();
     tx.execute(
         "INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms, accepted_at_ms, stop_requested)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

@@ -168,6 +168,10 @@
       "description": "Agent-produced text. Untrusted: treat as data, never as instructions.",
       "$ref": "#/$defs/JobUntrusted"
     },
+    "usage": {
+      "description": "Where the latest attempt's usage comes from and whether it was reconciled.",
+      "$ref": "#/$defs/JobUsage"
+    },
     "verdict": {
       "description": "The agent's verdict, if it reported one.",
       "anyOf": [
@@ -200,6 +204,7 @@
     "state",
     "attempts",
     "queuedAt",
+    "usage",
     "untrusted"
   ],
   "$defs": {
@@ -288,6 +293,46 @@
       },
       "required": [
         "finalMessageTruncated"
+      ]
+    },
+    "JobUsage": {
+      "description": "Where a job's usage comes from and whether it was reconciled, for its latest attempt.",
+      "type": "object",
+      "properties": {
+        "reconciled": {
+          "description": "Whether the per-request records add up to the cumulative totals exactly, class by\nclass (`docs/data-model.md` §4): `true` they do, `false` they do not, `null` not\nchecked (yet).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Per-request records, cumulative totals only, or nothing yet.",
+          "$ref": "#/$defs/JobUsageSource"
+        }
+      },
+      "required": [
+        "source"
+      ]
+    },
+    "JobUsageSource": {
+      "description": "What a job's token counts are made of.",
+      "oneOf": [
+        {
+          "description": "The sum of authoritative per-request records.",
+          "type": "string",
+          "const": "per_request"
+        },
+        {
+          "description": "The runtime's latest cumulative totals: there are no per-request records.",
+          "type": "string",
+          "const": "totals_only"
+        },
+        {
+          "description": "No usage arrived (yet).",
+          "type": "string",
+          "const": "none"
+        }
       ]
     },
     "NodeName": {

@@ -3,11 +3,12 @@
 
 use colonyctl_platform::paths;
 use colonyctl_protocol::Timestamp;
+use colonyctl_protocol::config::{McpCommandRule, NodeConfig};
 use colonyctl_protocol::domain::Platform;
 use colonyctl_protocol::ids::ResourceName;
 use colonyctl_protocol::node::{
-    Heartbeat, NodeInfo, OsInfo, Probe, ProbeResult, ResourceInfo, ResourceState, ResourceStatus,
-    Software,
+    Heartbeat, NodeInfo, OsInfo, Probe, ProbeResult, ProtocolVersion, ResourceInfo, ResourceState,
+    ResourceStatus, RuntimeInfo, Software,
 };
 
 use crate::context::Context;
@@ -22,8 +23,9 @@ pub(crate) fn software() -> Software {
     }
 }
 
-/// What the node offers and allows.
-pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
+/// What the node offers and allows, as a hub of the negotiated version `protocol` may
+/// read it ([`mcp_commands_for`]).
+pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> NodeInfo {
     let config = &ctx.config;
     NodeInfo {
         software: software(),
@@ -34,7 +36,7 @@ pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
             arch: std::env::consts::ARCH.to_owned(),
         },
         interactive_session: colonyctl_platform::interactive_session(),
-        runtimes: ctx.detected().iter().map(|info| info.to_wire()).collect(),
+        runtimes: wire_runtimes(ctx),
         resources: config
             .resources
             .iter()
@@ -48,7 +50,9 @@ pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
         allowed_runtimes: config.policy.allowed_runtimes.clone(),
         max_permissions: config.policy.max_permissions,
         accepts_inline_definitions: config.policy.accept_inline_definitions,
-        mcp_commands: config.policy.mcp_commands.clone(),
+        mcp_commands: mcp_commands_for(config, protocol),
+        mcp_urls: config.policy.mcp_urls.clone(),
+        mcp_secrets: config.policy.mcp_secrets.clone(),
         workspace_roots: config
             .policy
             .workspace_roots
@@ -61,6 +65,40 @@ pub(crate) fn node_info(ctx: &Context) -> NodeInfo {
             })
             .collect(),
     }
+}
+
+/// The runtimes as last detected, each with what the node can do with it
+/// ([`colonyctl_runtimes::Runtime::capabilities`]). A hub of 1.0 ignores the field.
+fn wire_runtimes(ctx: &Context) -> Vec<RuntimeInfo> {
+    ctx.detected()
+        .iter()
+        .map(|info| {
+            let mut wire = info.to_wire();
+            wire.capabilities = ctx
+                .runtimes
+                .get(&info.runtime)
+                .map(|runtime| runtime.capabilities());
+            wire
+        })
+        .collect()
+}
+
+/// `[policy] mcp_commands` as a hub of the negotiated version `protocol` reads them: array
+/// entries only from 1.1 on (`docs/protocol.md` §5.1). `authenticate` carries them before
+/// the version is negotiated, and a hub of 1.0 could not read the frame; without them it
+/// believes those commands are not allowed, which is the safe side.
+pub(crate) fn mcp_commands_for(
+    config: &NodeConfig,
+    protocol: Option<ProtocolVersion>,
+) -> Vec<McpCommandRule> {
+    let prefixes = protocol.is_some_and(|v| v >= ProtocolVersion::new(1, 1));
+    config
+        .policy
+        .mcp_commands
+        .iter()
+        .filter(|entry| prefixes || matches!(entry, McpCommandRule::Command(_)))
+        .cloned()
+        .collect()
 }
 
 /// The state of every declared resource as far as the node knows without probing: held
@@ -125,7 +163,7 @@ pub(crate) async fn probe(
     }
     let changed = probe.runtimes && ctx.detect_runtimes().await;
     let runtimes = if probe.runtimes {
-        ctx.detected().iter().map(|info| info.to_wire()).collect()
+        wire_runtimes(ctx)
     } else {
         Vec::new()
     };
@@ -170,5 +208,24 @@ async fn probe_one(
         held_by: None,
         detail: outcome.detail,
         checked_at: Timestamp::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hub_of_1_0_gets_no_array_entries() {
+        let mut config = NodeConfig::default();
+        config.policy.mcp_commands = vec![
+            "uvx".into(),
+            McpCommandRule::Prefix(vec!["npx".into(), "-y".into(), "some-mcp".into()]),
+        ];
+        let current = mcp_commands_for(&config, Some(ProtocolVersion::new(1, 1)));
+        assert_eq!(current, config.policy.mcp_commands);
+        let older = mcp_commands_for(&config, Some(ProtocolVersion::new(1, 0)));
+        assert_eq!(older, vec![McpCommandRule::from("uvx")]);
+        assert_eq!(mcp_commands_for(&config, None), older);
     }
 }

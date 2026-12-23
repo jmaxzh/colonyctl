@@ -5,8 +5,9 @@ shared, and every step and token is recorded.**
 
 [简体中文](README.zh-CN.md)
 
-> **Status: pre-release (M1a).** One machine, Codex only; the quickstart has been checked by hand with a real Codex on
-> Windows and macOS (see the [quickstart](#quickstart-m1a-pre-release)). The architecture is written down in
+> **Status: pre-release (M1b).** One machine, Codex and Claude Code. The quickstart was checked by hand with a real
+> Codex on Windows and macOS for M1a; Claude Code support is tested without the real CLI
+> ([how](#claude-code-support-and-how-it-is-tested)). The architecture is written down in
 > [docs/architecture.md](docs/architecture.md) and the [decision records](docs/adr/); see the roadmap below.
 
 ![Board design mock with fictional data](docs/assets/board-design-mock.png)
@@ -47,17 +48,42 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 - Not a login broker. colonyctl launches the agent CLIs you installed and logged in to; it never handles your
   credentials.
 
-## Quickstart (M1a, pre-release)
+## Claude Code support and how it is tested
 
-> **M1a is a pre-release.** It runs Codex jobs on one machine. Its end-to-end tests drive the hub, the node and the
-> Codex runtime with `fake-codex`, a test double that speaks Codex's `app-server` protocol. The quickstart has been
-> checked by hand with a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS):
-> read-only and writing jobs, the sandbox, stopping a job and recovery after `up` was killed; not on Linux yet.
-> Expect rough edges, and keep the data directory separate from anything you care about.
+colonyctl drives the `claude` CLI you installed and logged in to, in headless stream-json mode (`claude -p`); it does
+not use the Agent SDK ([ADR 0007](docs/adr/0007-launch-users-claude-cli.md)). Each job gets its own MCP servers
+(`--mcp-config` with `--strict-mcp-config`), its skills as a plugin, a session id chosen up front, and permissions
+narrowed to its definition. Claude Code's sandbox does not run on native Windows, so there `workspace-write` jobs can
+edit files but get no shell tool. If your Claude Code settings would let a `workspace-write` job edit outside its
+workspace, the node refuses such jobs and says which file and key to change. That is `permissions.additionalDirectories`;
+an allow rule for `Edit` or `Write` without a path, or with an absolute path, `~` or `..`; and on macOS and Linux also
+`sandbox.excludedCommands` and `sandbox.filesystem.allowWrite` paths outside the workspace. `colonyctl doctor` lists
+them for your own settings and for the directories in `workspace_roots`, not for repositories below those. On Windows,
+install the native build (`claude.exe`): npm's `claude.cmd` runs through `cmd.exe`, and `colonyctl doctor` warns
+about it.
+
+colonyctl's tests never run the real `claude` CLI
+([ADR 0018](docs/adr/0018-claude-code-without-real-cli.md)). The runtime follows Claude Code's documentation and the
+Agent SDK's published TypeScript types (the version and the date they were checked are in
+[docs/validation.md](docs/validation.md#claude-code-documentation-check-2026-12-23) and in `colonyctl doctor`), and is
+tested with hand-written stream-json fixtures and `fake-claude`, a test double that accepts only the CLI's documented
+flags. Apart from an early spike that confirmed a few flags (S5), the real CLI has not been part of the project's
+checks. If a job misbehaves, its raw output archive shows exactly what Claude Code sent.
+
+## Quickstart (M1b, pre-release)
+
+> **M1b is a pre-release.** It runs Codex and Claude Code jobs on one machine. Its end-to-end tests drive the hub, the
+> node and the runtimes with test doubles: `fake-codex`, which speaks Codex's `app-server` protocol, and
+> `fake-claude`. With a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS)
+> the quickstart was checked by hand for M1a: read-only and writing jobs, the sandbox, stopping a job and recovery
+> after `up` was killed. What M1b added for Codex (skills, telemetry, per-request usage) was checked with
+> the same version: on macOS with a real model, on Windows with a stand-in for the model API
+> ([validation log](docs/validation.md)). Nothing has been checked with a real Codex on Linux. Expect rough edges, and keep the data directory separate from anything you care about.
 
 You need [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 22 or later with
 [pnpm](https://pnpm.io) 10 (for the board), and the [Codex CLI](https://github.com/openai/codex), installed and logged
-in (`codex login`). Windows comes first below; macOS and Linux differ only where noted.
+in (`codex login`); to run Claude Code jobs, also [Claude Code](https://code.claude.com/docs), installed and logged in
+([below](#run-claude-code-jobs)). Windows comes first below; macOS and Linux differ only where noted.
 
 **1. Build and install from source.** The board is embedded at build time, so build it first:
 
@@ -138,8 +164,38 @@ other commands print the API's JSON. `colonyctl stop 1` stops a job.
   Codex starts MCP servers with only a few of its own environment variables: if you set `COLONYCTL_HOME`, add it to
   the table as well, for example `env = { COLONYCTL_HOME = 'D:\colonyctl' }`.
 
-Jobs a Codex session dispatches are grouped on the board under its thread. The CLI and the MCP server refuse to
+Jobs are grouped on the board under the Codex thread or Claude Code session that dispatched them. The CLI and the MCP server refuse to
 dispatch from inside a job that colonyctl runs, so an agent does not start jobs by accident.
+
+### Run Claude Code jobs
+
+Allow the runtime in `node.toml` (next to the ones already listed), and add an agent to `colonyctl.toml`; then restart
+`colonyctl up`:
+
+```toml
+# node.toml
+[policy]
+allowed_runtimes = ["codex", "claude-code"]
+```
+
+```toml
+# colonyctl.toml
+[agents.claude-coder]
+runtime = "claude-code"
+permissions = "workspace-write"
+```
+
+`colonyctl doctor` shows which `claude` is used, whether it is logged in and how it is billed, and settings of yours
+that would make the node refuse a job ([above](#claude-code-support-and-how-it-is-tested)). If `ANTHROPIC_API_KEY` is set, Claude Code bills jobs to that key rather than to your
+subscription.
+
+### Skills and MCP servers
+
+Put a skill in `skills/<name>/` in the data directory (with its `SKILL.md`) and name it in the agent's `skills`. A
+job loads only the MCP servers its agent names, not your own. The node's owner decides what those may be, in
+`node.toml`: `mcp_commands` (a command, or a command with the arguments it must start with), `mcp_urls` and
+`mcp_secrets`. All three allow nothing until you fill them; `colonyctl doctor` names the entry each server needs
+([docs/development.md §4](docs/development.md#4-data-directory)).
 
 ## How it works
 
@@ -180,7 +236,7 @@ Checked on 2026-12-22 against each project's documentation.
 |---|---|
 | Spikes | Validate the riskiest assumptions first (Codex per-job MCP and skills, slow-disk throughput, Windows autostart, telemetry egress, Claude flags, tunnels) |
 | M1a | One machine, Codex: hub, node, reliable delivery, CLI, MCP, live board |
-| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills; stricter rules for taking back running jobs after a hub restore, clients that verify the hub before sending the token ([ADR 0022](docs/adr/0022-m1a-review-decisions.md)) |
+| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills; stricter rules for taking back running jobs after a hub restore, clients that verify the hub before sending the token ([ADR 0024](docs/adr/0024-m1b-hub-hardening.md)) |
 | M2 | Multiple machines: autostart on Windows/macOS/Linux, device leases, probes, quotas, upgrades |
 | M3 | ACP agents, experiments, evaluations, metrics catalogue |
 | v0.1.0 | Docs site, release pipeline, quickstart verified on Windows, macOS and Linux |

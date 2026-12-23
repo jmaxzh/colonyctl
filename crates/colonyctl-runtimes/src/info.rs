@@ -61,6 +61,7 @@ impl RuntimeInfo {
             },
             billing_mode: self.billing.as_wire().map(str::to_owned),
             warnings: self.warnings.clone(),
+            capabilities: None,
         }
     }
 }
@@ -126,9 +127,14 @@ impl QuotaSnapshot {
             .reduce(f64::max)
     }
 
-    /// Whether any window is used up.
+    /// Whether any window is used up: at 100 percent, or refusing requests (Claude Code's
+    /// `rejected` status).
     pub fn is_exhausted(&self) -> bool {
         self.highest_used_percent().is_some_and(|p| p >= 100.0)
+            || self
+                .windows
+                .iter()
+                .any(|w| w.status == Some(colonyctl_protocol::usage::RateLimitStatus::Rejected))
     }
 }
 
@@ -160,6 +166,7 @@ mod tests {
             used_percent,
             resets_at: None,
             observed_at: Timestamp::now(),
+            status: None,
         }
     }
 
@@ -178,6 +185,11 @@ mod tests {
         assert_eq!(quota.highest_used_percent(), Some(50.0));
         assert!(!quota.is_exhausted());
         quota.windows.push(window(None, Some(10), Some(10)));
+        assert!(quota.is_exhausted());
+        quota.windows = vec![RateLimitSnapshot {
+            status: Some(colonyctl_protocol::usage::RateLimitStatus::Rejected),
+            ..window(None, None, None)
+        }];
         assert!(quota.is_exhausted());
     }
 

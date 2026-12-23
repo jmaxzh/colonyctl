@@ -3,12 +3,15 @@
 //! event that cannot be read or applied is stored unapplied with its error and the
 //! stream goes on. The cumulative ack covers every `seq` without a gap below it.
 
-use colonyctl_protocol::domain::{JobState, Outcome};
+use std::collections::BTreeSet;
+
+use colonyctl_protocol::domain::{JobState, Outcome, RuntimeId};
 use colonyctl_protocol::ids::StreamId;
 use colonyctl_protocol::node::{
-    EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo, ProcessEnd, StopReason,
+    CollectItem, EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo,
+    ProcessEnd, SessionInfoEvent, StopReason,
 };
-use colonyctl_protocol::usage::UsageSource;
+use colonyctl_protocol::usage::{BillingMode, RateLimitStatus, UsageSource};
 use colonyctl_protocol::{Sha256Digest, canonical_json};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -50,6 +53,8 @@ pub(crate) fn ingest(
     core.write(|tx, fx| {
         let mut result = Ingested::default();
         let mut highest = 0u64;
+        // Attempts whose usage changed: reconciled once the batch is applied.
+        let mut usage_changed = BTreeSet::new();
         for envelope in &batch.events {
             let value = serde_json::to_value(&envelope.event)?;
             let sha = Sha256Digest::of(canonical_json(&value)).to_hex();
@@ -86,7 +91,16 @@ pub(crate) fn ingest(
             } else {
                 apply_in_savepoint(core, tx, fx, node, envelope, now)?
             };
+            if applied
+                && error.is_none()
+                && let Some(attempt) = usage_attempt(&envelope.event)
+            {
+                usage_changed.insert(attempt);
+            }
             insert_event(tx, node, batch, envelope, &value, &sha, applied, error, now)?;
+        }
+        for (job, attempt) in usage_changed {
+            reconcile_usage(tx, fx, node, job, attempt)?;
         }
         tx.execute(
             "UPDATE node_streams SET highest_seq = max(highest_seq, ?3), updated_at_ms = ?4
@@ -96,6 +110,50 @@ pub(crate) fn ingest(
         result.acked = advance_ack(tx, node, &stream)?;
         Ok(result)
     })
+}
+
+/// The attempt whose usage reconciliation an applied event may change
+/// ([`crate::usage`]): its `usage`, `usage_totals`, `usage_summary` and `job_finished`,
+/// and `dropped` markers of `usage` events.
+fn usage_attempt(event: &NodeEvent) -> Option<(u64, u32)> {
+    let NodeEvent::Known(event) = event else {
+        return None;
+    };
+    match event {
+        KnownEvent::Usage(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::UsageTotals(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::UsageSummary(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::JobFinished(e) => Some((e.job.get(), e.attempt.get())),
+        KnownEvent::Dropped(e) if e.original_kind == "usage" => {
+            Some((e.job?.get(), e.attempt?.get()))
+        }
+        _ => None,
+    }
+}
+
+/// Reconciles an attempt's usage in a savepoint: a failure is logged and leaves the
+/// attempt as it was, without holding back the batch.
+fn reconcile_usage(
+    tx: &Connection,
+    fx: &mut Effects,
+    node: &str,
+    job: u64,
+    attempt: u32,
+) -> Result<(), Fail> {
+    tx.execute_batch("SAVEPOINT usage")?;
+    match crate::usage::reconcile_attempt(tx, node, job, attempt) {
+        Ok(changed) => {
+            tx.execute_batch("RELEASE usage")?;
+            if changed {
+                fx.job(job);
+            }
+        }
+        Err(e) => {
+            tx.execute_batch("ROLLBACK TO usage; RELEASE usage")?;
+            tracing::warn!(node, job, attempt, error = %e, "cannot reconcile the attempt's usage");
+        }
+    }
+    Ok(())
 }
 
 /// Applies one event in a savepoint; a failure rolls back that event only.
@@ -434,10 +492,16 @@ fn apply(
                 );
                 return Ok(false);
             }
+            let quota_start = e
+                .quota_start
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             tx.execute(
                 "UPDATE attempts SET session_id = ?3, pid = ?4, process_start_time = ?5, runtime_version = ?6,
                         working_directory = ?7, node_started_at_ms = ?8,
                         accepted_at_ms = coalesce(accepted_at_ms, ?9),
+                        quota_start_json = coalesce(?10, quota_start_json),
                         phase = CASE WHEN phase IN ('assigned', 'launching') THEN 'running' ELSE phase END
                  WHERE job = ?1 AND attempt = ?2",
                 params![
@@ -449,7 +513,8 @@ fn apply(
                     e.runtime_version,
                     e.working_directory,
                     node_time,
-                    now
+                    now,
+                    quota_start
                 ],
             )?;
             let job = store::job(tx, a.job)?;
@@ -465,11 +530,19 @@ fn apply(
                 }
             }
             if let (Some(session), Some(job)) = (&e.session_id, &job) {
+                let existed = has_session(tx, &a)?;
+                // A `session_info` may have created the row: what it set stays, what
+                // only job_started knows is added.
                 tx.execute(
                     "INSERT INTO sessions (runtime, session_id, origin, node, job, attempt, cli_version, model,
                                            transcript_path, node_started_at_ms)
                      VALUES (?1, ?2, 'dispatched', ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT (runtime, session_id) DO NOTHING",
+                     ON CONFLICT (runtime, session_id) DO UPDATE SET
+                         cli_version = coalesce(sessions.cli_version, excluded.cli_version),
+                         model = coalesce(sessions.model, excluded.model),
+                         transcript_path = coalesce(sessions.transcript_path, excluded.transcript_path),
+                         node_started_at_ms = coalesce(sessions.node_started_at_ms, excluded.node_started_at_ms)
+                     WHERE sessions.job = excluded.job AND sessions.attempt = excluded.attempt",
                     params![
                         job.runtime,
                         session.as_str(),
@@ -482,6 +555,9 @@ fn apply(
                         node_time
                     ],
                 )?;
+                if !existed && apply_pending_session_info(tx, &a)? {
+                    store::account_known(tx, a.job, a.attempt)?;
+                }
             }
             fx.job(a.job);
             Ok(true)
@@ -498,8 +574,8 @@ fn apply(
             };
             let inserted = tx.execute(
                 "INSERT INTO steps (job, attempt, seq, turn, kind, node_time_ms, received_at_ms, source_offset,
-                                    source_length, parser_version, truncated, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                    source_length, parser_version, truncated, payload_json, parent_call_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (job, attempt, seq) DO NOTHING",
                 params![
                     i64_of(a.job),
@@ -513,7 +589,8 @@ fn apply(
                     e.step.source.map(|s| i64_of(s.length)),
                     e.step.parser_version,
                     i64::from(e.step.truncated),
-                    payload
+                    payload,
+                    e.step.parent_call_id
                 ],
             )?;
             if inserted == 0 {
@@ -535,10 +612,7 @@ fn apply(
                 return Ok(false);
             };
             let r = &e.record;
-            let role = match r.source {
-                UsageSource::Otel => "auxiliary",
-                _ => "authoritative",
-            };
+            let role = usage_role(r.source, r.request_id_derived, &job_runtime(tx, a.job)?);
             tx.execute(
                 "INSERT INTO usage_requests (source, request_id, role, job, attempt, node, session_id, turn_id,
                                              node_at_ms, model_requested, model_served, input_uncached, cache_read,
@@ -574,11 +648,7 @@ fn apply(
             else {
                 return Ok(false);
             };
-            let runtime: String = tx.query_row(
-                "SELECT runtime FROM jobs WHERE id = ?1",
-                [i64_of(a.job)],
-                |r| r.get(0),
-            )?;
+            let runtime = job_runtime(tx, a.job)?;
             let t = &e.totals;
             tx.execute(
                 "INSERT INTO usage_totals (job, attempt, runtime, session_id, node_at_ms, input_uncached, cache_read,
@@ -612,8 +682,9 @@ fn apply(
             let s = &e.snapshot;
             tx.execute(
                 "INSERT INTO rate_limits (node, runtime, limit_id, plan, window_minutes, used, limit_units,
-                                          used_percent, resets_at_ms, node_observed_at_ms, received_at_ms, job, attempt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                          used_percent, resets_at_ms, node_observed_at_ms, received_at_ms, job, attempt,
+                                          status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     node,
                     s.runtime.to_string(),
@@ -627,31 +698,53 @@ fn apply(
                     ms_of(&s.observed_at),
                     now,
                     attempt.as_ref().map(|a| i64_of(a.job)),
-                    attempt.as_ref().map(|a| a.attempt)
+                    attempt.as_ref().map(|a| a.attempt),
+                    // A status of a later version is not stored (the column's CHECK).
+                    s.status
+                        .filter(|status| *status != RateLimitStatus::Unknown)
+                        .map(|status| enum_str(&status))
                 ],
             )?;
             Ok(true)
         }
         KnownEvent::Otel(e) => {
+            // Records that name an attempt belong to it; an attempt this node does not run
+            // changes nothing. Records without one are the node's own (unattributed).
             let attempt = match (e.job, e.attempt, e.lease_epoch) {
                 (Some(job), Some(attempt), Some(epoch)) => {
-                    owned(tx, node, job.get(), attempt.get(), epoch.get())?
+                    match owned(tx, node, job.get(), attempt.get(), epoch.get())? {
+                        Some(a) => Some(a),
+                        None => return Ok(false),
+                    }
                 }
                 _ => None,
             };
-            tx.execute(
-                "INSERT INTO otel_events (job, attempt, node, signal, node_at_ms, attributes_json, body_json, received_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6, ?7)",
-                params![
-                    attempt.as_ref().map(|a| i64_of(a.job)),
-                    attempt.as_ref().map(|a| a.attempt),
-                    node,
-                    e.signal,
-                    node_time,
-                    e.body.to_string(),
-                    now
-                ],
-            )?;
+            let signal = enum_str(&e.signal);
+            for record in &e.records {
+                let mut body = serde_json::Map::new();
+                if let Some(value) = &record.value {
+                    body.insert("value".to_owned(), serde_json::Value::Number(value.clone()));
+                }
+                if let Some(content) = &record.body {
+                    body.insert("body".to_owned(), content.clone());
+                }
+                tx.execute(
+                    "INSERT INTO otel_events (job, attempt, node, signal, name, node_at_ms, attributes_json, body_json,
+                                              received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        attempt.as_ref().map(|a| i64_of(a.job)),
+                        attempt.as_ref().map(|a| a.attempt),
+                        node,
+                        signal,
+                        record.name,
+                        record.time.as_ref().map_or(node_time, ms_of),
+                        serde_json::Value::Object(record.attributes.clone()).to_string(),
+                        (!body.is_empty()).then(|| serde_json::Value::Object(body).to_string()),
+                        now
+                    ],
+                )?;
+            }
             Ok(true)
         }
         KnownEvent::Artifact(e) => {
@@ -682,13 +775,22 @@ fn apply(
             else {
                 return Ok(false);
             };
-            // The process ran: ask for its raw output archive (protocol §8.2).
+            // The process ran: ask for its files (protocol §8.2); the items the node's
+            // version does not define are left out when the frame is sent.
             let started = e
                 .exit
                 .as_ref()
                 .is_none_or(|exit| exit.end != ProcessEnd::NotStarted);
             if started {
-                fx.send(node, store::collect_frame(a.job, a.attempt, a.lease_epoch));
+                fx.send(
+                    node,
+                    store::collect_frame(
+                        a.job,
+                        a.attempt,
+                        a.lease_epoch,
+                        CollectItem::ALL.to_vec(),
+                    ),
+                );
             }
             if !a.is_live() {
                 // The hub already decided this attempt's end (for example `lost`): record
@@ -747,8 +849,181 @@ fn apply(
             )?;
             Ok(true)
         }
+        KnownEvent::SessionInfo(e) => {
+            let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?
+            else {
+                return Ok(false);
+            };
+            // Facts about the attempt: recorded also when the hub already ended it.
+            apply_session_info(tx, node, &a, e)?;
+            fx.job(a.job);
+            Ok(true)
+        }
+        KnownEvent::UsageSummary(e) => {
+            let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?
+            else {
+                return Ok(false);
+            };
+            tx.execute(
+                "INSERT INTO usage_sources (job, attempt, source, records, dropped, received_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (job, attempt, source) DO UPDATE SET
+                     records = excluded.records, dropped = excluded.dropped,
+                     received_at_ms = excluded.received_at_ms",
+                params![
+                    i64_of(a.job),
+                    a.attempt,
+                    enum_str(&e.source),
+                    i64_of(e.records),
+                    i64_of(e.dropped),
+                    now
+                ],
+            )?;
+            fx.job(a.job);
+            Ok(true)
+        }
         _ => Ok(false),
     }
+}
+
+/// The runtime of a job, as configured in its definition (`jobs.runtime`).
+fn job_runtime(tx: &Connection, job: u64) -> Result<String, Fail> {
+    Ok(tx.query_row(
+        "SELECT runtime FROM jobs WHERE id = ?1",
+        [i64_of(job)],
+        |r| r.get(0),
+    )?)
+}
+
+/// How a usage record counts when it is stored (data model §4, ADR 0023): every source is
+/// the usage of record except telemetry, which is for Claude Code only, and only when the
+/// vendor gave the request id; Codex telemetry is `auxiliary` until reconciliation
+/// matches it to a rollout record ([`crate::usage`]).
+fn usage_role(source: UsageSource, request_id_derived: bool, runtime: &str) -> &'static str {
+    match source {
+        UsageSource::Otel
+            if runtime.parse::<RuntimeId>().ok() == Some(RuntimeId::ClaudeCode)
+                && !request_id_derived =>
+        {
+            "authoritative"
+        }
+        UsageSource::Otel => "auxiliary",
+        _ => "authoritative",
+    }
+}
+
+/// Applies `session_info` to the attempt and its session: later non-null fields replace
+/// earlier ones. The session row is created if `job_started` did not create it (it had no
+/// session id yet). Without a session id and before the row exists, the event's session
+/// fields wait in its stored body (`node_events`) and are applied when the row is created
+/// ([`apply_pending_session_info`]). An account HMAC updates the concurrent job counts
+/// ([`store::account_known`]).
+fn apply_session_info(
+    tx: &Connection,
+    node: &str,
+    a: &AttemptCore,
+    e: &SessionInfoEvent,
+) -> Result<(), Fail> {
+    let fingerprint_json = e
+        .env_fingerprint_json
+        .as_ref()
+        .map(|parts| serde_json::Value::Object(parts.clone()).to_string());
+    tx.execute(
+        "UPDATE attempts SET session_id = coalesce(?3, session_id),
+                env_fingerprint = coalesce(?4, env_fingerprint),
+                env_fingerprint_json = coalesce(?5, env_fingerprint_json)
+         WHERE job = ?1 AND attempt = ?2",
+        params![
+            i64_of(a.job),
+            a.attempt,
+            e.session_id.as_ref().map(|s| s.as_str()),
+            e.env_fingerprint.map(|d| d.to_hex()),
+            fingerprint_json
+        ],
+    )?;
+    let mut account = e.account_hmac.is_some();
+    if let Some(session) = &e.session_id {
+        let existed = has_session(tx, a)?;
+        tx.execute(
+            "INSERT INTO sessions (runtime, session_id, origin, node, job, attempt, node_started_at_ms)
+             VALUES ((SELECT runtime FROM jobs WHERE id = ?3), ?1, 'dispatched', ?2, ?3, ?4,
+                     (SELECT node_started_at_ms FROM attempts WHERE job = ?3 AND attempt = ?4))
+             ON CONFLICT (runtime, session_id) DO NOTHING",
+            params![session.as_str(), node, i64_of(a.job), a.attempt],
+        )?;
+        // Earlier events first, so that this one's fields win.
+        if !existed {
+            account |= apply_pending_session_info(tx, a)?;
+        }
+    }
+    update_session(tx, a, e)?;
+    if account {
+        store::account_known(tx, a.job, a.attempt)?;
+    }
+    Ok(())
+}
+
+/// Sets the session fields `e` carries on the attempt's session row, if there is one.
+fn update_session(tx: &Connection, a: &AttemptCore, e: &SessionInfoEvent) -> Result<(), Fail> {
+    // A billing mode of a later version is not stored (the column's CHECK).
+    let billing = e
+        .billing_mode
+        .filter(|mode| *mode != BillingMode::Unknown)
+        .map(|mode| enum_str(&mode));
+    tx.execute(
+        "UPDATE sessions SET cli_version = coalesce(?3, cli_version), model = coalesce(?4, model),
+                billing_mode = coalesce(?5, billing_mode), account_hmac = coalesce(?6, account_hmac)
+         WHERE job = ?1 AND attempt = ?2",
+        params![
+            i64_of(a.job),
+            a.attempt,
+            e.cli_version,
+            e.model,
+            billing,
+            e.account_hmac.map(|hmac| hmac.to_hex())
+        ],
+    )?;
+    Ok(())
+}
+
+/// Whether the attempt has a session row.
+fn has_session(tx: &Connection, a: &AttemptCore) -> Result<bool, Fail> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM sessions WHERE job = ?1 AND attempt = ?2",
+            params![i64_of(a.job), a.attempt],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Applies, in the order they arrived, the `session_info` events of the attempt that came
+/// before its session row existed (their session fields had nowhere to go). Returns
+/// whether one carried an account HMAC.
+fn apply_pending_session_info(tx: &Connection, a: &AttemptCore) -> Result<bool, Fail> {
+    let bodies: Vec<String> = {
+        let mut select = tx.prepare(
+            "SELECT body_json FROM node_events
+              WHERE job = ?1 AND attempt = ?2 AND lease_epoch = ?3 AND kind = 'session_info'
+                AND applied = 1 AND body_json IS NOT NULL
+              ORDER BY id",
+        )?;
+        select
+            .query_map(
+                params![i64_of(a.job), a.attempt, i64_of(a.lease_epoch)],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_, _>>()?
+    };
+    let mut account = false;
+    for body in bodies {
+        if let Ok(KnownEvent::SessionInfo(e)) = serde_json::from_str::<KnownEvent>(&body) {
+            account |= e.account_hmac.is_some();
+            update_session(tx, a, &e)?;
+        }
+    }
+    Ok(account)
 }
 
 /// Whether the job's latest stop request was the hub's own timeout.
@@ -770,10 +1045,15 @@ fn record_report(
     e: &JobFinished,
     node_time: i64,
 ) -> Result<(), Fail> {
+    let quota_end = e
+        .quota_end
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     tx.execute(
         "UPDATE attempts SET node_outcome = ?3, tree_gone = ?4, verdict = ?5, verdict_summary = ?6, exit_code = ?7,
                 exit_signal = ?8, process_end = ?9, error = ?10, stop_requested = ?11, duration_ms = ?12,
-                node_ended_at_ms = ?13
+                node_ended_at_ms = ?13, quota_end_json = coalesce(?14, quota_end_json)
          WHERE job = ?1 AND attempt = ?2",
         params![
             i64_of(a.job),
@@ -788,7 +1068,8 @@ fn record_report(
             e.error,
             i64::from(e.stop_requested),
             e.duration_ms.map(i64_of),
-            node_time
+            node_time,
+            quota_end
         ],
     )?;
     tx.execute(
@@ -827,6 +1108,7 @@ fn finish_attempt(
         "finished"
     };
     store::release_leases(tx, a.job, a.attempt, reason, now)?;
+    store::record_concurrent_jobs(tx, a.job, a.attempt)?;
     if let Some(job) = store::job(tx, a.job)?
         && job.attempts == a.attempt
     {

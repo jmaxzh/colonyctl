@@ -21,6 +21,7 @@ export function makeJob(overrides: Partial<JobView> & { id: number }): JobView {
     lastActivityAt: null,
     quietSince: null,
     tokens: null,
+    usage: { source: 'none', reconciled: null },
     waitingFor: null,
     lastRejection: null,
     stop: null,

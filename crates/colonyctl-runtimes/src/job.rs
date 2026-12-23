@@ -44,7 +44,9 @@ pub struct JobSpec {
     /// resolved plain form as the node passes it: the agent runs there and reports paths
     /// in that form, and the runtime shows paths inside it relative to it.
     pub working_dir: PathBuf,
-    /// Where the agent sends OpenTelemetry for this job (M1b); `None` disables it.
+    /// Where the agent sends OpenTelemetry for this attempt. `None`: the runtime points the
+    /// agent at no endpoint of colonyctl's (Codex: its exporters off; Claude Code: no
+    /// OpenTelemetry variables of colonyctl's, so the user's own settings apply).
     pub telemetry: Option<TelemetryEndpoint>,
     /// The job's timeout, counted by the node from process start.
     pub timeout: Option<Duration>,
@@ -103,14 +105,15 @@ impl JobSpec {
     }
 }
 
-/// An OpenTelemetry receiver endpoint on the node, one per job, so that data is
-/// attributed by endpoint (architecture §9.1).
+/// An OpenTelemetry receiver endpoint on the node, one per attempt, so that data is
+/// attributed by endpoint (architecture §9.1). The node fills it while it prepares the
+/// attempt, unless `[node] telemetry = false`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelemetryEndpoint {
-    /// The base URL, for example `http://127.0.0.1:43117`; signals go to `/v1/logs`,
+    /// The base URL, `http://127.0.0.1:<port>/otlp/<token>`; signals go to `/v1/logs`,
     /// `/v1/metrics` and `/v1/traces` below it.
     pub base_url: String,
-    /// The resource attributes to attach, for example `colonyctl.job_id`.
+    /// The resource attributes to attach: `colonyctl.job_id` and `colonyctl.attempt`.
     pub resource_attributes: Vec<(String, String)>,
 }
 
@@ -126,7 +129,8 @@ pub struct TelemetryEndpoint {
 /// | `session.json` | the [`crate::SessionRef`] once the session started |
 /// | `skills/<name>/` | skill bundles, unpacked by the node before `prepare` |
 /// | `config/` | files the runtime generates (MCP configuration, output schemas) |
-/// | `otel/` | telemetry received for the job (M1b) |
+/// | `plugin/` | Claude Code: the job's skills as a plugin (`--plugin-dir`), copied from `skills/` |
+/// | `otel/` | telemetry the attempt's endpoint received (`otlp.bin`) |
 /// | `artifacts/` | files collected for upload |
 ///
 /// The working directory is separate (the dispatched directory or a git worktree).
@@ -191,7 +195,9 @@ impl JobDir {
         self.root.join("skills")
     }
 
-    /// `skills/<name>/`, or `None` if `name` is not a single plain path component.
+    /// `skills/<name>/`, or `None` if `name` is not a single plain path component that
+    /// names the same file on every platform
+    /// ([`colonyctl_platform::paths::portable_name_problem`]).
     pub fn skill_dir(&self, name: &str) -> Option<PathBuf> {
         is_plain_component(name).then(|| self.skills_dir().join(name))
     }
@@ -241,8 +247,9 @@ impl JobDir {
         Ok(self.root.join(relative))
     }
 
-    /// Writes the plan's files and the plan itself (`launch.json`). Secrets are still
-    /// references at this point; a plan with resolved secrets cannot be serialised.
+    /// Writes the plan's files, makes its copies ([`crate::PlannedCopy`]) and writes the
+    /// plan itself (`launch.json`). Secrets are still references at this point; a plan
+    /// with resolved secrets cannot be serialised.
     pub fn write_plan(&self, plan: &LaunchPlan) -> Result<(), RuntimeError> {
         for file in &plan.files {
             let path = self.resolve(&file.path)?;
@@ -256,6 +263,11 @@ impl JobDir {
                 std::fs::write(&path, &file.contents)
                     .map_err(|e| RuntimeError::io("write", &path, e))?;
             }
+        }
+        for copy in &plan.copies {
+            let from = self.resolve(&copy.from)?;
+            let to = self.resolve(&copy.to)?;
+            copy_tree(&from, &to)?;
         }
         let json = serde_json::to_vec_pretty(plan)
             .map_err(|e| RuntimeError::InvalidPlan(format!("cannot serialise the plan: {e}")))?;
@@ -273,10 +285,44 @@ impl JobDir {
     }
 }
 
+/// Copies the directory `from` to `to`, regular files and directories only: anything else
+/// (a symbolic link, which could point outside the job directory) refuses the copy.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), RuntimeError> {
+    let meta = std::fs::symlink_metadata(from).map_err(|e| RuntimeError::io("read", from, e))?;
+    if !meta.is_dir() {
+        return Err(RuntimeError::InvalidPlan(format!(
+            "{} is not a directory",
+            from.display()
+        )));
+    }
+    std::fs::create_dir_all(to).map_err(|e| RuntimeError::io("create directory", to, e))?;
+    let entries = std::fs::read_dir(from).map_err(|e| RuntimeError::io("read", from, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| RuntimeError::io("read", from, e))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .map_err(|e| RuntimeError::io("read", &source, e))?;
+        if kind.is_dir() {
+            copy_tree(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target).map_err(|e| RuntimeError::io("copy", &source, e))?;
+        } else {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "{} is neither a regular file nor a directory",
+                source.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn is_plain_component(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(c)) if c == name)
         && components.next().is_none()
+        && colonyctl_platform::paths::is_portable_name(name)
 }
 
 #[cfg(test)]
@@ -296,8 +342,67 @@ mod tests {
         assert!(dir.skill_dir("api-test-kit").is_some());
         assert!(dir.skill_dir("../x").is_none());
         assert!(dir.skill_dir("a/b").is_none());
+        // Names that mean another file on Windows, refused on every platform.
+        for name in ["CON", "nul.md", "com1", "kit.", "kit ", "kit:x"] {
+            assert!(dir.skill_dir(name).is_none(), "{name}");
+        }
         assert!(dir.resolve(Path::new("config/mcp.json")).is_ok());
         assert!(dir.resolve(Path::new("../escape")).is_err());
         assert!(dir.resolve(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn plans_copy_directories_inside_the_job_directory() {
+        use crate::plan::{PlannedCopy, PlannedFile};
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = JobDir::new(temp.path().join("12-1-57"));
+        dir.create().unwrap_or_else(|e| panic!("{e}"));
+        let skill = dir.skill_dir("kit").unwrap_or_else(|| panic!("bad name"));
+        std::fs::create_dir_all(skill.join("scripts")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(skill.join("SKILL.md"), "# Kit\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(skill.join("scripts").join("run.sh"), "echo\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut plan = LaunchPlan {
+            runtime: RuntimeId::ClaudeCode,
+            program: PathBuf::from("claude"),
+            args: vec![],
+            env: Default::default(),
+            mcp_env: Default::default(),
+            env_remove: vec![],
+            cwd: PathBuf::from("."),
+            files: vec![PlannedFile {
+                path: PathBuf::from("plugin/.claude-plugin/plugin.json"),
+                contents: "{}".into(),
+                private: false,
+            }],
+            copies: vec![PlannedCopy {
+                from: PathBuf::from("skills/kit"),
+                to: PathBuf::from("plugin/skills/kit"),
+            }],
+            session: serde_json::Value::Null,
+        };
+        dir.write_plan(&plan).unwrap_or_else(|e| panic!("{e}"));
+        let copied = dir.path().join("plugin").join("skills").join("kit");
+        assert_eq!(
+            std::fs::read_to_string(copied.join("scripts").join("run.sh"))
+                .ok()
+                .as_deref(),
+            Some("echo\n")
+        );
+        assert!(copied.join("SKILL.md").is_file());
+        assert!(dir.read_plan().is_ok_and(|read| read.copies == plan.copies));
+
+        // Nothing outside the job directory, and only directories.
+        for (from, to) in [
+            ("../x", "plugin/x"),
+            ("skills/kit", "../../x"),
+            ("launch.json", "x"),
+        ] {
+            plan.copies = vec![PlannedCopy {
+                from: PathBuf::from(from),
+                to: PathBuf::from(to),
+            }];
+            assert!(dir.write_plan(&plan).is_err(), "{from} -> {to}");
+        }
     }
 }

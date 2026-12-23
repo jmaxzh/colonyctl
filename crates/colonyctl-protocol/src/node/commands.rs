@@ -7,6 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::ProtocolVersion;
 use super::blob::BlobRef;
 use super::handshake::PauseReason;
 use crate::domain::{AgentDefSnapshot, WorkspaceSpec};
@@ -100,7 +101,8 @@ pub struct Collect {
     pub items: Vec<CollectItem>,
 }
 
-/// Something `collect` can ask for.
+/// Something `collect` can ask for. A node skips items it does not know
+/// ([`CollectItem::Unknown`]) and uploads the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -110,6 +112,41 @@ pub enum CollectItem {
     /// The agent's native transcript (M1b). The node only uploads a file inside the
     /// runtime's session directory that is not a credential file.
     Transcript,
+    /// The raw OpenTelemetry requests the node's receiver archived for the attempt
+    /// (protocol 1.1), uploaded as an `otel` artifact.
+    Otel,
+    /// An item of a later version. Only received, never sent: the node skips it and
+    /// still uploads the items it knows.
+    #[serde(other)]
+    Unknown,
+}
+
+impl CollectItem {
+    /// Every item, in the order the hub asks for them.
+    pub const ALL: [CollectItem; 3] = [Self::RawOutput, Self::Transcript, Self::Otel];
+
+    /// The protocol version that introduced the item. The hub asks a node only for items
+    /// the negotiated version defines. [`CollectItem::Unknown`], which is never sent, gets
+    /// a version above every real one.
+    pub const fn introduced_in(self) -> ProtocolVersion {
+        match self {
+            Self::RawOutput | Self::Transcript => ProtocolVersion::new(1, 0),
+            Self::Otel => ProtocolVersion::new(1, 1),
+            Self::Unknown => ProtocolVersion::new(u16::MAX, u16::MAX),
+        }
+    }
+
+    /// The artifact kind the node reports for the item. [`CollectItem::Unknown`] is never
+    /// sent and has no artifact of its own; it maps to [`super::ArtifactKind::File`] only so
+    /// that the function is total.
+    pub const fn artifact_kind(self) -> super::ArtifactKind {
+        match self {
+            Self::RawOutput => super::ArtifactKind::RawOutput,
+            Self::Transcript => super::ArtifactKind::Transcript,
+            Self::Otel => super::ArtifactKind::Otel,
+            Self::Unknown => super::ArtifactKind::File,
+        }
+    }
 }
 
 /// Re-probe resources and runtimes now. Answered with a `probe_result` frame.

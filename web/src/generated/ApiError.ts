@@ -56,4 +56,4 @@ limit: number, } | { "code": "payload_too_large",
 /**
  * The limit in bytes.
  */
-limit: number, } | { "code": "unavailable" } | { "code": "dispatch_inside_job" } | { "code": "hub_unreachable" } | { "code": "internal" } | { "code": "other" });
+limit: number, } | { "code": "unavailable" } | { "code": "dispatch_inside_job" } | { "code": "hub_unreachable" } | { "code": "hub_unverified" } | { "code": "internal" } | { "code": "other" });

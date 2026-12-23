@@ -54,6 +54,11 @@ pub struct LaunchPlan {
     /// Files the node writes into the job directory before starting the agent.
     #[serde(default)]
     pub files: Vec<PlannedFile>,
+    /// Directories the node copies inside the job directory before starting the agent,
+    /// after writing [`LaunchPlan::files`] (for example a skill the node unpacked into
+    /// `skills/<name>/`, copied into the plugin directory a Claude Code job loads).
+    #[serde(default)]
+    pub copies: Vec<PlannedCopy>,
     /// Settings `start` needs that are not part of the command line (for Codex: the
     /// `thread/start` and `turn/start` parameters, skill paths, the MCP servers expected
     /// to be active). Owned by the runtime; the node stores it with the plan and does not
@@ -131,6 +136,20 @@ pub struct PlannedFile {
     /// Whether only the current user may read it.
     #[serde(default)]
     pub private: bool,
+}
+
+/// A directory the node copies inside the job directory before the agent starts
+/// ([`crate::JobDir::write_plan`]). Both paths are relative to the job directory and may
+/// not leave it; only regular files and directories are copied (a symbolic link or any
+/// other kind of file refuses the plan), and existing files at the destination are
+/// replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedCopy {
+    /// The directory to copy, relative to the job directory.
+    pub from: PathBuf,
+    /// Where to copy it, relative to the job directory.
+    pub to: PathBuf,
 }
 
 /// Where the node gets secret values from (the OS credential store, or a user-only file
@@ -267,6 +286,29 @@ impl LaunchPlan {
     }
 }
 
+/// The prefix of OpenTelemetry's environment variables, removed from an agent's
+/// environment so that the job's telemetry goes only to its endpoint.
+pub(crate) const OTEL_ENV_PREFIX: &str = "OTEL_";
+
+/// Whether `name` is an OpenTelemetry variable (`OTEL_*`), compared without regard to case
+/// as Windows compares environment variable names (on Unix a lower-case name is not read by
+/// the exporters, and removing it is harmless).
+pub(crate) fn is_otel_var(name: &str) -> bool {
+    name.get(..OTEL_ENV_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OTEL_ENV_PREFIX))
+}
+
+/// The names of the `OTEL_*` variables in `vars` (the node's environment), compared
+/// without regard to case ([`is_otel_var`]).
+pub(crate) fn inherited_otel_vars<K: AsRef<std::ffi::OsStr>>(
+    vars: impl IntoIterator<Item = K>,
+) -> Vec<String> {
+    vars.into_iter()
+        .filter_map(|name| name.as_ref().to_str().map(str::to_owned))
+        .filter(|name| is_otel_var(name))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +329,7 @@ mod tests {
             env_remove: vec![],
             cwd: PathBuf::from("."),
             files: vec![],
+            copies: vec![],
             session: serde_json::Value::Null,
         }
     }

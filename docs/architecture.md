@@ -98,13 +98,19 @@ How a definition is applied per job (items marked *spike* are verified before im
 |---|---|---|---|
 | Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option`, if the agent offers the option |
 | Instructions | `developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` if the agent advertises it, otherwise prepended to the first prompt |
-| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | `--mcp-config <job file> --strict-mcp-config` | `session/new.mcpServers` |
-| Skills | `skills/extraRoots/set` plus a `skill` input item | packaged as a plugin dir, `--plugin-dir` (skills are namespaced `<plugin>:<skill>`) | placed where the agent looks in the working dir |
-| Session id | from `thread/start` | chosen up front with `--session-id` | `sessionId` |
+| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | always `--mcp-config <job file> --strict-mcp-config` (an empty table without servers), so the user's, the project's and plugins' servers stay off; secrets as `${CCTL_<SERVER>_<VAR>}` references that Claude Code expands from its environment, and every other `env` or `headers` value holding `$` passed the same way as literal text, so that Claude Code's `${VAR}` expansion never reads the node's environment (a `${` in `command`, `args` or `url` is refused); the job's servers pre-approved with `--allowedTools mcp__<server>__*` | `session/new.mcpServers` |
+| Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`colonyctl-job`), `--plugin-dir` (skills are named `colonyctl-job:<skill>`) | placed where the agent looks in the working dir |
+| Session id | from `thread/start` | chosen up front with `--session-id` (UUID v5 of the node instance and the lease epoch) | `sessionId` |
 | Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
-| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
+| Usage | per request: the rollout's `token_usage_record` lines (read after the job); total: the protocol's token totals; telemetry for cross-checking | per request: the `claude_code.api_request` telemetry events, keyed by `request_id`; total: the `result` message's `modelUsage`; transcripts are uploaded, not parsed ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)) | `usage_update` (context only); per request from the agent's own telemetry where it has it |
+| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode` and an allow-list of built-in tools (`--tools`), [ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md): `dontAsk` with reading, planning and subagent tools; `acceptEdits` adds file edits, and Bash in Claude Code's sandbox on macOS and Linux (none on native Windows, which has no sandbox); `bypassPermissions` for `full-access`; no network tools below it; `system/init` is checked; a `workspace-write` job is refused (`policy_denied`) when the settings Claude Code would load (managed, user, the workspace's project and local) list `permissions.additionalDirectories` or allow file edits outside the workspace | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
+- Skills reach the node as bundles (blobs the hub packs from `skills/<name>/` in its data directory). The node fetches
+  them while preparing the attempt, caches them by digest and unpacks each into the job directory's
+  `skills/<name>/`, refusing links, paths that leave the directory, names that mean another file on Windows (device
+  names such as `CON`, a trailing dot or space, `:`) on every platform, more than 64 MiB or 4096 files, a missing
+  `SKILL.md` and, on Windows, paths too long for programs (development §4); the runtime takes them from there.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
   own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
@@ -112,10 +118,39 @@ How a definition is applied per job (items marked *spike* are verified before im
   `config/read` in the job's Codex says `enabled = false`.
 - Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
   trailing positional prompt.
-- The Claude Code column is verified in part: spike S5 confirmed `--session-id`, `--mcp-config` with
-  `--strict-mcp-config`, `--plugin-dir` loading, prompts on stdin and `is_error` against the real CLI. The rest follows
-  the CLI reference and the types documented for Anthropic's Agent SDK. The project's spikes and tests do not run the
-  `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- The Claude Code column follows the CLI reference and the TypeScript declarations of Anthropic's Agent SDK
+  (`@anthropic-ai/claude-agent-sdk` 0.3.357, which bundles Claude Code 2.1.357), checked on 2026-12-23
+  ([validation.md](validation.md#claude-code-documentation-check-2026-12-23)); spike S5 confirmed `--session-id`,
+  `--mcp-config` with `--strict-mcp-config`, `--plugin-dir` loading, prompts on stdin and `is_error` against the real
+  CLI. The project's spikes and tests do not run the `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- A Claude Code job gets a settings file of its own (`--settings`, which ranks above user, project and local settings
+  and below managed ones) whose `env` sets `DISABLE_AUTOUPDATER=1`, `DISABLE_ERROR_REPORTING=1` and the job's
+  telemetry variables, including every signal's own endpoint, protocol and headers (settings merge `env` by key, and a
+  per-signal variable in the user's settings would otherwise win over the generic one and send the job's telemetry
+  elsewhere; Claude Code ignores these variables in project and local settings); the same variables are set in its process, where inherited `OTEL_*` variables (compared
+  without regard to case) are removed. For
+  `workspace-write` on macOS and Linux it also switches on the sandbox (`enabled`, `autoAllowBashIfSandboxed`,
+  `allowUnsandboxedCommands = false`, `failIfUnavailable`) without network domains.
+- In `acceptEdits` mode Claude Code approves edits in the working directory and in `permissions.additionalDirectories`
+  by itself, and allow rules from every settings layer apply. So while preparing a `workspace-write` job the runtime
+  reads the settings files Claude Code would load (the platform's managed settings, `settings.json` in the
+  configuration directory, the workspace's `.claude/settings.json` and `.claude/settings.local.json`, on macOS and
+  Linux also the repository root's; never credential files) and refuses the job with `policy_denied`, naming the file
+  and the key, when one lists additional directories or an allow rule for `Edit`, `Write`, `NotebookEdit` or
+  `MultiEdit` that names no path, an absolute path (`//path`, a drive or UNC path), the home directory (`~`), a `..`
+  component, or, in user or managed settings, a `/path` (which starts at the configuration directory there, not at the
+  workspace). On macOS and Linux, where its Bash runs in Claude Code's sandbox, it is also refused when a layer lists
+  `sandbox.excludedCommands` (those commands run outside the sandbox), a `sandbox.filesystem.allowWrite` entry outside
+  the workspace (absolute, `~`, a `..` component, or, in user or managed settings, a relative path, which starts at the
+  configuration directory there), or, in user or managed settings, `sandbox.filesystem.disabled`. A settings file
+  that cannot be read as JSON refuses it too. Rules relative to the workspace are fine;
+  `read-only` (`dontAsk` without edit tools) and `full-access` jobs are not checked. Managed settings delivered by
+  other means (MDM, the registry, the server) are not read. `doctor` reports the same findings for the local node's
+  workspace roots.
+- Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime reports it
+  (`session_info`, §8) and checks it whenever it arrives: a permission mode other than the one asked for (managed
+  settings can force one), or an active MCP server that is not the job's, interrupts the turn and ends the attempt as
+  `infra_error`.
 - The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before M3.
 - Every dispatch stores an immutable snapshot (full prompt, definition, content hashes of skills and MCP config) and an
   environment fingerprint (§9.6).
@@ -124,8 +159,9 @@ How a definition is applied per job (items marked *spike* are verified before im
 
 ## 5. Scheduling
 
-- Filter nodes: online; runtime installed and logged in; platform and labels match; resources present; under the
-  concurrency limit; quota not exhausted. Order by priority (the hub's own machine is lowest), then by fewest running jobs.
+- Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
+  has any; platform and labels match; resources present; under the concurrency limit; quota not exhausted. Order by
+  priority (the hub's own machine is lowest), then by fewest running jobs.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
@@ -150,7 +186,8 @@ cc-connect or Orca) speak this protocol.
   (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely
   on its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest
   job id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new
-  instance id and reconciles. Lease epochs come from one hub-wide counter, so an epoch identifies an attempt on a node
+  instance id and reconciles, assigning no new work to any node until it has reconciled with the node that showed the
+  loss (or that node is lost). Lease epochs come from one hub-wide counter, so an epoch identifies an attempt on a node
   even when a restored hub hands out a job id again.
 - **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
   events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.
@@ -172,7 +209,7 @@ cc-connect or Orca) speak this protocol.
 
 | Hub → node | Node → hub |
 |---|---|
-| `start_job` (attempt, lease epoch, definition snapshot, bundle refs), `stop_job`, `collect`, `probe`, `config` | `job_accepted`, `job_rejected` (reason), `job_started` (session id, process info), `step`, `usage`, `rate_limit`, `otel`, `artifact`, `job_finished` (outcome, verdict) |
+| `start_job` (attempt, lease epoch, definition snapshot, bundle refs), `stop_job`, `collect` (raw output, transcript, telemetry archive), `probe`, `config` | `job_accepted`, `job_rejected` (reason), `job_started` (session id, process info, quota at start), `session_info` (CLI version, served model, billing mode, account HMAC, environment fingerprint, active MCP servers), `step`, `usage`, `usage_totals`, `usage_summary` (a usage source is complete), `rate_limit`, `otel`, `artifact`, `job_finished` (outcome, verdict, quota at end) |
 
 ## 7. Execution semantics
 
@@ -225,6 +262,7 @@ See [ADR 0012](adr/0012-write-runtimes-directly.md).
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn id(&self) -> RuntimeId;                                   // may carry a parameter, e.g. acp:gemini
+    fn capabilities(&self) -> RuntimeCapabilities;               // skills, telemetry, structured verdict; default none
     async fn detect(&self) -> RuntimeInfo;                       // installed, version, login, billing mode
     async fn quota(&self) -> Option<QuotaSnapshot>;
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan>;
@@ -232,6 +270,10 @@ pub trait Runtime: Send + Sync {
     async fn resume(&self, plan: LaunchPlan, previous: &SessionRef, io: SessionIo)
         -> Result<Box<dyn AgentSession>>;                         // a new attempt continuing a session (M3)
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>>;
+    fn transcript_usage(&self, session: &SessionRef, artifact: &Artifact, bytes: &[u8])
+        -> Option<TranscriptUsage> { None }                       // per-request usage in a collected file (§9.2)
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> { None } // reads the agent's OTel (§9.1)
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> { vec![] } // hashed files (§9.6)
 }
 
 #[async_trait]
@@ -244,6 +286,25 @@ pub trait AgentSession: Send {
 }
 ```
 
+`capabilities` says what the node can do with the runtime; the node reports it per runtime in `node_info` (protocol
+§8.1), and the hub offers a job whose agent has skills only to a node whose runtime reports skills (§5). Codex reports
+skills and a structured verdict.
+
+Once a session knows its details, it sends `SessionEvent::SessionInfo`: the CLI version, the model that serves it, the
+billing mode, the account id (which the node turns into an HMAC and never sends) and a report of what the agent says it
+loaded. Codex sends it after `mcpServerStatus/list` while starting: every listed MCP server with its status and tool
+names, and a digest of the effective configuration `config/read` returned while preparing, secrets masked. Claude
+Code sends one as soon as it started (the CLI version and the billing mode detection found: `claude auth status` and
+the API key variables), and another when its `system/init` message arrives: the version, the model, the MCP servers
+that are not switched off, and a report of its tools, MCP servers with status, plugins, skills and subagents (names
+only, sorted), model, permission mode, output style and API key source. Its account id comes with its telemetry. `fingerprint_inputs` names the agent's configuration files
+for the environment fingerprint (§9.6), each with a label instead of its path and the format it is masked in: for
+Codex `CODEX_HOME`'s `config.toml` (without its `projects` table, which lists every folder the user trusts; its
+effect on the job is in the effective configuration), `AGENTS.md` and `skills/`; for Claude Code its configuration directory's
+`settings.json`, `CLAUDE.md`, `rules/`, `skills/` and `agents/`, the platform's managed settings
+(`managed-settings.json`, `managed-settings.d/`, `managed-mcp.json`) and the workspace's `.claude/settings.json`,
+`.claude/settings.local.json`, `CLAUDE.md` and `.mcp.json`. Never credential files.
+
 Every runtime does two things:
 
 1. **Archive the agent's raw output** byte for byte (`protocol.ndjson`, with node receive time) and upload it as an
@@ -254,7 +315,7 @@ Every runtime does two things:
 | | End of turn | Interrupt | Versions |
 |---|---|---|---|
 | Codex | `turn/completed` (`interrupted` when stopped) | `turn/interrupt`, then close stdin and wait for exit (killing loses the final telemetry flush); end the tree only after a grace period | Types written from the JSON Schema published in openai/codex, only the fields we need; `doctor` compares with the installed CLI's `generate-json-schema`; unknown versions warn, never refuse. The node must find the Codex the user actually runs (on Windows inside the Codex app package, not on `PATH`; on macOS bundled with the ChatGPT app, possibly next to a stale copy in `~/.local/bin`); older versions sharing `~/.codex` with newer ones fail, so the newest is used and `doctor` warns about duplicates |
-| Claude Code | `type: "result"`; success from `is_error` | stream-json control request `interrupt` (all platforms; streaming input mode only, which is the mode used); if the turn has not ended after a grace period, the node ends the process tree | version check, plus the Agent SDK type version the runtime follows; warn when `ANTHROPIC_API_KEY` would switch to API billing |
+| Claude Code | `type: "result"`; success from `is_error` (`subtype` can be `success` while it is `true`); a rejected `rate_limit_event` in the turn makes it `quota_exhausted`; usage totals from `modelUsage` summed over models | stream-json control request `interrupt` (`{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"}}`, from the SDK declarations; streaming input mode only, which is the mode used); the turn ends with `error_during_execution`; if it has not ended after a grace period, the node closes stdin and ends the process tree | the `claude` the user installed: on `PATH` (on Windows `claude.exe` before `claude.cmd`), in `~/.local/bin` or in npm's global directory, the newest wins and duplicates warn, never the desktop app's own copy; `--version` (older than the followed CLI version warns) and `claude auth status` (cached for a minute); `doctor` shows the Agent SDK type version followed; warn when `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` switches to API billing |
 | ACP | `stopReason` of `session/prompt` (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`) | `session/cancel` notification; the turn ends with `cancelled`, or the process tree is ended after a grace period | official Rust SDK, current major version |
 
 The crates.io packages named `codex-app-server-protocol` and `codex-protocol` are published by a third party and are
@@ -274,21 +335,67 @@ See [ADR 0016](adr/0016-data-model.md).
 | Native transcripts | collected by the node; read incrementally by file offset because resumed sessions append |
 
 Keys: job, attempt, agent session id (chosen up front for Claude), node, definition hash, environment fingerprint hash.
-Claude telemetry gets the resource attribute `colonyctl.job_id` with `OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES=false`.
-Codex gets it through the `OTEL_RESOURCE_ATTRIBUTES` environment variable (Codex 0.179 rejects `otel.resource_attributes`
-via `-c`). The receiver accepts protobuf: JSON-encoded metrics from a single short turn reached 845 KB.
+Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.attempt` through
+`OTEL_RESOURCE_ATTRIBUTES`, set in its environment and in the `env` of its per-job settings file
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Codex gets both through the same environment variable
+(Codex 0.179 rejects `otel.resource_attributes` via `-c`). Its exporters are set per job:
+`-c otel.exporter={otlp-http={endpoint="<endpoint>/v1/logs",protocol="binary"}}`, the same for
+`otel.metrics_exporter` with `/v1/metrics`, `otel.trace_exporter="none"` and `otel.log_user_prompt=false`; analytics
+stay off. Spike S1 verified this shape with `protocol="json"`; `binary` (protobuf) is to be confirmed with a real
+Codex at the end of M1b. Without an endpoint (`[node] telemetry = false`, or a receiver that could not start) all
+three Codex exporters are `none`, while a Claude Code job gets no OpenTelemetry variables of colonyctl's own: its
+telemetry follows the user's own Claude Code settings, which colonyctl leaves as configured
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Either way the `OTEL_*` variables the node inherited
+are removed from the agent's environment, so that a per-signal endpoint from the user's environment cannot send the
+job's data elsewhere.
+
+**Telemetry receiver.** The node serves OTLP over HTTP on `127.0.0.1` (any free port), unless `[node] telemetry =
+false` in `node.toml`. While it prepares an attempt it opens an endpoint for it, `http://127.0.0.1:<port>/otlp/<token>`
+with a random 32-byte token (`JobSpec.telemetry`), and the runtime points the agent's exporters there; they add
+`/v1/logs`, `/v1/metrics` and `/v1/traces`. Records belong to the attempt whose endpoint they arrive on, whatever they
+say. The receiver takes protobuf (JSON-encoded metrics from a single short turn reached 845 KB) and tolerates JSON,
+decompresses `Content-Encoding: gzip`, refuses bodies above 4 MiB (also once decompressed) and answers an unknown
+token with 404; otherwise it answers like a collector, with an empty `Export*ServiceResponse`. There is no gRPC. Each
+request is
+
+1. appended to the attempt's `otel/otlp.bin`, decompressed, with the values of personal attributes and known secrets
+   masked (format in [data model §3.2](data-model.md#32-what-happened-inside-an-attempt)), up to 256 MiB per attempt;
+   beyond, requests are no longer archived (one notice) but still read;
+2. sent as `otel` events with the attributes the runtime allows (§9.7, [protocol §8.3](protocol.md#83-events-event_batch-envelopes-tagged-by-kind));
+3. read by the runtime (`Runtime::telemetry`): API requests become `usage` records of source `otel`, and an account id
+   becomes `session_info.accountHmac`, sent when the endpoint closes; when the attempt's records name different account
+   ids, none is sent, but a `telemetry_accounts_differ` notice (§10). Codex: `codex.sse_event` records of completed
+   responses, with ids derived from `conversation.id` and the position, and `user.account_id`. Claude Code:
+   `claude_code.api_request` events keyed by their `request_id` (derived from `session.id` and the position when
+   missing), and `user.account_uuid`.
+
+The endpoint is closed 10 seconds after the attempt ended, so that the agent's last export still arrives (Codex sends
+its last metrics only when it exits gracefully). Then the node reports the source complete (`usage_summary`) and
+`collect {otel}` uploads the archive as an `otel` artifact.
 
 ### 9.2 Usage: one row per API request
 
-Deduplicated by `(source, request_id)` (Claude `request_id`/`requestId`; for Codex the rollout's `token_usage_record`, which
-carries `response_id`, is authoritative — Codex telemetry has no request id and is matched by conversation id, order and
-token values, for cross-checking and latency only). Normalised columns:
+Deduplicated by `(source, request_id)`. The usage of record is, for Codex, the rollout's `token_usage_record` lines,
+keyed by `response_id`, which the node reads after it uploaded the rollout (`Runtime::transcript_usage`); for Claude
+Code, its `claude_code.api_request` telemetry events, keyed by `request_id`
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Codex telemetry has no request id and is matched to
+rollout records by conversation id, order and token values, for cross-checking and latency only. Normalised columns:
 `input_uncached`, `cache_read`, `cache_write`, `output`, `reasoning` (nullable, part of output), `model_requested`,
-`model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Codex
-cumulative totals are stored separately for reconciliation only. Reconciliation (measured in spike S4): protocol
-totals must equal the sum of transcript records exactly; matched telemetry requests must equal too; unmatched small
-telemetry requests are auxiliary and not billed to the job. Codex `input_tokens` include cached tokens, so
-`input_uncached = input - cached`. ACP itself reports only `usage_update` (context used and size, optionally cost);
+`model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Cumulative
+totals (Codex protocol totals, Claude Code's `modelUsage`) are stored separately for reconciliation only. Codex
+`input_tokens` include cached tokens, so `input_uncached = input - cached`; the Anthropic API's `input_tokens` exclude
+cache reads and writes, so for Claude Code `input_uncached = input_tokens`, `cache_read = cache_read_tokens` and
+`cache_write = cache_creation_tokens`.
+
+Reconciliation (measured in spike S4; [data model §4](data-model.md#4-usage-one-row-per-api-request)) is a pure
+function of what the hub stored for an attempt, recomputed whenever its usage, totals, source reports
+(`usage_summary`), end or dropped usage markers arrive, so arrival order does not matter. Once the attempt ended and
+its source of record is complete, the authoritative rows must equal the cumulative totals exactly, class by class.
+For Codex, the rollout records must add up to the rollout's own running total (the last record's
+`thread_token_usage`), and the protocol totals must equal that sum or lag it by whole records, as a stopped turn
+leaves them. A dropped record is a mismatch. Matched telemetry requests become `cross_check`; unmatched ones, such as
+the small background request S4 found, stay auxiliary and are not billed to the job. A mismatch is recorded on the
+attempt (`usage_reconciled = 0` with the details), never corrected. ACP itself reports only `usage_update` (context used and size, optionally cost);
 per-request usage for an ACP agent comes from its own telemetry or transcripts where it has them.
 
 ### 9.3 Tables
@@ -317,17 +424,38 @@ health (planned vs valid per arm, deviation rate, error rate).
 
 ### 9.6 Confounders
 
-Each attempt records an environment fingerprint: hashes of user-level agent configuration (with secrets removed), visible
-skills and plugins, MCP inventory, worktree commit and dirtiness, and Claude's `system/init` message. Experiment mode
-disables Codex cross-session memory and loads only project settings for Claude, and records that it did.
+Each attempt records an environment fingerprint ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)): a JSON
+object of labels, digests, sizes, counts and names, never file contents or the user's paths, and its SHA-256 digest
+under the domain `colonyctl env fingerprint v1` ([protocol §1.1](protocol.md#11-canonical-json)). The node gathers it
+while the agent starts and sends it in `session_info` once the session reported what it loaded (§8):
+
+| Part | Content |
+|---|---|
+| `colonyctl`, `os`, `runtime` | colonyctl's version, the platform and architecture, the runtime |
+| `cli` | the CLI version and `executablePathHmac`, `HMAC-SHA256(welcome.accountHmacKey, the executable's path)`, computed like an account's HMAC: the same on every node of the installation, and not reversible by trying user names as a plain digest of a path such as `C:\Users\<name>\...\claude.exe` would be; left out when the node has no key (a hub of protocol 1.0) |
+| `git` | the workspace's commit and branch, read from its git directory without running git (`HEAD`, loose refs, `packed-refs`, a worktree's `.git` file and `commondir`; left out for refs in the reftable format), and the numbers of changed and untracked files (`git status --porcelain=v2`, 10 s timeout, left out when `git` fails or does not answer); the part is left out when the workspace is not in a repository. `git status` runs in the workspace with the repository's configuration, as the node's user and outside the agent's sandbox, also for `read-only` jobs; it runs with `core.fsmonitor` and the untracked cache switched off and without optional locks (§10) |
+| `inputs` | the runtime's `fingerprint_inputs` (§8): a file as `{label, sha256, size}`; a directory as `{label, sha256, files, entries}`, its files' relative names with digests and sizes (sorted, at most 200 listed, the digest covers all; links are named, never followed); `missing`, or an `error` (`unparsable`, `unreadable`, `too_large` above 8 MiB) without a digest |
+| `report` | what the agent says it loaded (§8) |
+
+Secrets are masked before anything is hashed, so that changing a secret does not change the fingerprint and no digest
+of a secret leaves the node: TOML and JSON files are parsed, every value under a key named `env`, `headers` or
+`http_headers`, or a key containing `token`, `key`, `secret` or `password` (without regard to case), becomes
+`<masked>`, known secret values are masked, and the canonical JSON is hashed. A file that does not parse gets no
+digest. Plain text is hashed with known secret values masked. Credential files (`auth.json`, `.credentials.json`) and
+`.env` files are never read. Experiment mode disables Codex cross-session memory and loads only project settings for
+Claude, and records that it did.
 
 ### 9.7 Scope and privacy
 
 - By default only jobs dispatched by colonyctl are captured. Per node, two opt-in switches collect *all* agent sessions:
   metadata and usage, and full text. Non-dispatched sessions are stored separately with their origin. Only session
   directories are read; credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`) never are.
-- Telemetry attributes are allow-listed; accounts are stored as HMACs with a per-installation key. Known secret values are
-  replaced before data leaves the node. Retention is configurable; `colonyctl purge` deletes by age or job.
+- Telemetry attributes are allow-listed per runtime ([data model §3.3](data-model.md#33-usage-quota-and-telemetry)), and
+  log record bodies leave the node only where the runtime allows. Attributes that identify people (`user.email`,
+  `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*`) never leave it, whatever a runtime
+  allows; in the uploaded telemetry archive their values are masked. Accounts are stored as HMACs with a
+  per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Retention
+  is configurable; `colonyctl purge` deletes by age or job.
 - Reported costs are client-side estimates; for subscription users the real cost is quota.
 
 ### 9.8 Analysis
@@ -343,17 +471,20 @@ See [ADR 0014](adr/0014-security-boundary.md).
 |---|---|
 | Processes on a remote node (including prompt-injected agents) calling the API | API on loopback 7600 only, never tunnelled; token required (file readable only by the user) |
 | Agents on the hub's machine calling the API | not prevented: they run as the user who can read the API token (`COLONYCTL_JOB_ID` only prevents accidental recursion). Documented; recommended: no `full-access` agents on the hub's machine, or the hub under a separate system user |
-| Agents reading their node's token | not prevented: an agent can impersonate its own node (forge events for its node's attempts, report false resources). The hub only accepts events for attempts assigned to that node; documented. Until M1b a forged heartbeat can also make the hub adopt an attempt of any queued job on that node; M1b requires a sign that the hub lost state, requirements the node meets and an epoch not above the node's reported highest ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
-| Another system user listening on the API port while the hub is down, receiving the token from the CLI or the MCP server | not prevented in M1a: clients do not authenticate the hub (port 7601 has mutual authentication, 7600 does not). Documented (api §2): on machines shared with other users run the hub as a separate system user; after a suspected leak delete `api-token`, which the next start replaces. In M1b clients check the hub with a challenge on the health endpoint before they send the token ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
+| Agents reading their node's token | not prevented: an agent can impersonate its own node (forge events for its node's attempts, report false resources). The hub only accepts events for attempts assigned to that node; documented. A heartbeat alone does not make the hub adopt an attempt of a queued job: it adopts an attempt it does not know only with a sign that it lost state (at that connection, or at an earlier one while it still waits to reconcile with the node), when the node meets the job's lasting requirements and when the epoch is not above the highest the node reported then (protocol §7.2, [ADR 0024](adr/0024-m1b-hub-hardening.md)). An agent that connects with the token can still report values that make the hub find it lost state (recorded in `hub_meta` and logged) and then take over a queued job that its node could run anyway |
+| Another system user listening on the API port while the hub is down, receiving the token from the CLI or the MCP server | before every request that carries the token, the CLI, the MCP server and `doctor` send a fresh challenge to the health endpoint and send the token only when the answer is the HMAC that only a holder of the token can compute; otherwise they fail with `hub_unverified` (api §2, [ADR 0024](adr/0024-m1b-hub-hardening.md)). Such a program can still answer requests that need no token (the health check) and make commands fail. After a suspected leak (for example to a client of M1a, which did not check) delete `api-token`, which the next start replaces |
 | Another system user's server on `127.0.0.1` or `localhost` receiving the board's cookie (browsers do not separate cookies by port) | not prevented: such a server can read jobs and stop or cancel them until the session ends (24 hours after login, or when the hub restarts, since sessions are kept in memory). Documented (api §2); the `HttpOnly; SameSite=Strict` cookie is kept ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
 | Cross-site requests, DNS rebinding | Host allow-list and Origin checks; the board exchanges a one-time link printed by `up` for a `SameSite=Strict` cookie |
 | Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
 | Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
 | Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn |
-| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP command allow-list, whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` allows any code (MCP servers run outside the agent's sandbox); M1b adds argument prefixes and allow-lists for MCP URLs and secret names |
+| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `colonyctl init` writes the URL and secret lists empty, with a comment; `colonyctl doctor` lists every agent MCP server the local node would refuse and the entry that would allow it; Claude Code settings that would let a `workspace-write` job edit outside its workspace refuse the job (§4) |
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
-| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files) |
+| Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint; a Claude Code job's settings set every signal's own endpoint, protocol and headers too, so that user settings cannot send its telemetry elsewhere (Claude Code ignores these variables in a repository's settings; managed settings can, `doctor` warns) |
+| Other system users sending telemetry to an attempt's endpoint | not prevented: Codex gets the endpoint, token included, on its command line, which other users can read (`ps` on Unix); any local process that has it can send records there, which the node attributes to the attempt (`otel` events; `usage` records, for Claude Code the usage of record, so forged ones show as a reconciliation mismatch). The damage is bounded: requests are limited to 4 MiB, the attempt's archive to 256 MiB (then it stops growing, with a notice), events by the node's backlog limits, and when the records name different account ids no account HMAC is sent, but a notice, so another user cannot attribute the attempt to an account of their choice once the agent reports its own |
+| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files); values of a Claude Code job's MCP configuration that Claude Code would expand (`${VAR}`) reach it only through variables of their own, as literal text, so a definition cannot read the node's environment |
+| A workspace's repository naming commands for git to run | the node runs `git status` in the workspace for the environment fingerprint (§9.6), with the repository's configuration, as the node's user and outside any sandbox, also for `read-only` jobs. It switches `core.fsmonitor` and the untracked cache off and takes no optional locks, so no file system monitor starts and nothing is written; commit and branch are read from the git directory without running git. Other configured commands, such as a clean filter for a file whose timestamps changed, can still run: workspace roots are directories the node's owner lists, trusted like a project whose hooks Claude Code runs |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
 | Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |
 | Disk exhaustion | byte limits per frame, event, attachment, job and node (blob uploads name their attempt and are counted per job and node); backlog limit and disk watermark on the node |
@@ -366,7 +497,18 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Process tree | Job Object with kill-on-close (`process-wrap`) | process group | process group |
 
 `doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
-Windows sandbox readiness, `ANTHROPIC_API_KEY`, free disk space and data-directory location. A node outside the
+Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files
+that matter for jobs: managed settings that set telemetry variables, user, project or local settings (of the local
+node's workspace roots) that set telemetry variables a job's settings do not replace and Claude Code takes from them,
+and sandbox network domains), free disk space and data-directory location.
+Claude Code's sandbox runs on macOS, Linux and WSL2, not on native Windows, where `workspace-write` Claude Code jobs
+edit files but get no shell tool. On Windows the node prefers the native `claude.exe` to npm's `claude.cmd`: a batch
+file runs through `cmd.exe`, which parses its command line again, and whether the verdict's JSON Schema
+(`--json-schema`) reaches Claude Code intact cannot be checked without the real CLI. When the `claude` the node runs
+is a batch file, its detection and `doctor` warn and suggest the native installer; a start the standard library
+refuses because an argument cannot be passed to a batch file safely (for example a line break) ends the attempt as
+`infra_error` with that explanation. A node outside the
 interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's
 sandbox (`read-only`, `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail
 that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox
@@ -387,8 +529,11 @@ already colonyctl's: an existing directory of other files is refused rather than
   or all, `timeout_s` ≤ 280 because Codex's default MCP tool timeout is 300 s; returns finished, pending and a retry
   hint), `stop_job`, `cancel_job`. For hour-long waits, run `colonyctl wait --any` in the background. The dispatching
   session is identified from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs (CLI dispatch),
-  and from `_meta.x-codex-turn-metadata.thread_id`, which Codex attaches to every MCP tool call. Whether a Claude Code
-  MCP server process sees the current session id is checked in M1a; without an id, the orchestrator passes `task`.
+  and from `_meta.x-codex-turn-metadata.thread_id`, which Codex attaches to every MCP tool call. Claude Code also sets
+  `CLAUDE_CODE_SESSION_ID` for the stdio MCP servers it starts
+  ([environment variables](https://code.claude.com/docs/en/env-vars.md)), but a server keeps the id it was started
+  with, so after `/clear` or `--continue` it may name an earlier session (api.md §6). When unsure (for example after
+  `/clear`), or without an id, the orchestrator passes `task`.
 - **Board** (approved look; browsing rules added): each task shows unfinished jobs plus the latest three finished ones;
   tasks idle for 6 h collapse; older than 3 days move to "Earlier"; tasks with quiet or failed jobs sort first; top-bar
   counts jump to the matching row; queued jobs can be cancelled; the status column shows the outcome and a separate
@@ -405,8 +550,8 @@ colonyctl            CLI, MCP server, wiring
 └─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
 
 colonyctl-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
-                     the fake-codex test double, end-to-end tests; may depend on every crate, nothing
-                     depends on it
+                     the fake-codex and fake-claude test doubles, end-to-end tests; may depend on every
+                     crate, nothing depends on it
 ```
 
 Entry points, the data directory layout and the test setup: [development.md](development.md) and
@@ -417,12 +562,16 @@ Entry points, the data directory layout and the test setup: [development.md](dev
 - Unit tests (`cargo nextest`).
 - Runtime contract tests, replayed with `insta` snapshots of steps, usage and end-of-turn decisions. Codex and ACP
   agents: raw output recorded from the real CLIs in a clean HOME against a fictional repository, scanned before
-  commit. Claude Code: hand-written stream-json fixtures based on the CLI reference and the Agent SDK types (init,
-  assistant and tool messages, results with and without `structured_output`, `subtype: success` with
-  `is_error: true`, error endings) ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
-- `fake-claude`, a scripted test double that accepts the real CLI's arguments, checks what the runtime passes
-  (including the prompt on stdin), emits stream-json, answers the interrupt control request and can also hang or
-  ignore it. CI runs it on all three platforms. No spike or test runs the real `claude` CLI.
+  commit. Claude Code: hand-written stream-json fixtures (`crates/colonyctl-runtimes/tests/fixtures/claude/`), each
+  naming the documentation page and Agent SDK type version it follows (text, thinking, tools and subagents, results
+  with and without `structured_output`, `subtype: success` with `is_error: true`, `error_max_turns`,
+  `error_max_structured_output_retries`, an interrupt, a rejected rate limit, retries and compaction, denials,
+  unknown messages and non-JSON lines, a crash without result) ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- `fake-claude`, a scripted test double that accepts only the CLI reference's flags, refuses a prompt on the command
+  line, checks what the runtime passes (including the prompt on stdin), emits stream-json, writes a transcript, sends
+  OTLP telemetry, answers the interrupt control request and can also hang or ignore it
+  ([development.md](development.md) §5.2). CI runs it on all three platforms. No spike or test runs the real
+  `claude` CLI.
 - Node-protocol conformance suite, reused by any future bridge.
 - Delivery and execution tests: kill the hub, drop the network, kill the node, swap the data directory, restore the hub
   from backup, restart the hub while lifecycle events overtook output, start a second node program — events agree, no
@@ -451,8 +600,10 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 | Risk | Mitigation |
 |---|---|
 | Codex app-server is experimental and changes quickly | only the fields we need, unknown fields kept, unknown versions warn; raw output archived and re-processable |
-| Claude Code transcripts use an internal format | archived raw; parse errors never fail a job; contract tests |
-| The project does not run the real `claude` CLI | flags confirmed in S5 are used as tested; the rest follows the CLI reference and SDK types; raw output is archived so reports can be reproduced with `reprocess`; an interrupt that does not take effect falls back to ending the process tree; the README states how Claude Code support is tested |
+| Claude Code transcripts use an internal format | collected and uploaded as they are, not parsed ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)); usage comes from telemetry and the result's `modelUsage` |
+| The project does not run the real `claude` CLI | flags confirmed in S5 are used as tested; the rest follows the CLI reference and SDK types, with the version and date recorded (validation.md); unknown messages are kept; raw output is archived so reports can be reproduced with `reprocess`; an interrupt that does not take effect falls back to ending the process tree; the README states how Claude Code support is tested |
+| Claude Code behaviour the documentation leaves open: whether `system/init` precedes the first prompt, whether `--mcp-config` files expand `${VAR}` (remote servers' headers read credential variables as empty), whether `--settings` can set OTel variables, whether subagents inherit `--tools`, the unit of `rate_limit_event`'s `resetsAt` and `utilization` | each fails visibly or safely: `init` is checked whenever it arrives; an unexpanded secret fails the MCP server's authentication without leaking; OTel variables are also set in the process; subagents' tool calls are recorded with their parent; `resetsAt` is read as seconds or milliseconds by size, `utilization` is kept in the raw archive only |
+| Claude Code's sandbox merges array settings across scopes | network domains allowed in the user's or managed settings also apply to `workspace-write` jobs; `doctor` warns about them |
 | A spike fails | each spike has a documented fallback |
 | Slow disks | spike S2 first; batched commits; backlog limits and disk watermarks |
 | Vendor login terms | only the user's own unmodified CLIs; credentials are never handled; documented in the README |

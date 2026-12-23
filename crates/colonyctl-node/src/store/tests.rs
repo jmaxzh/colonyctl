@@ -51,6 +51,7 @@ fn output(text: &str) -> NewEvent {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: None,
+            parent_call_id: None,
             payload: StepPayload::Message {
                 markdown: text.to_owned(),
             },
@@ -72,6 +73,7 @@ fn finished(error: &str) -> NewEvent {
         error: Some(error.to_owned()),
         tree_gone: true,
         truncated: false,
+        quota_end: None,
     })
     .into()
 }
@@ -174,6 +176,7 @@ fn job_finished_waits_for_the_jobs_earlier_events() {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: None,
+            parent_call_id: None,
             payload: StepPayload::Message {
                 markdown: "other".to_owned(),
             },
@@ -287,6 +290,54 @@ fn backlog_drops_telemetry_first_then_cuts_output_never_lifecycle() {
     assert_eq!(store.stats().map(|s| s.dropped_events).ok(), Some(2));
 }
 
+fn usage(epoch: u64, request: &str) -> NewEvent {
+    KnownEvent::Usage(colonyctl_protocol::node::UsageEvent {
+        job: JobId::new(1),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(epoch),
+        record: colonyctl_protocol::usage::UsageRecord {
+            source: colonyctl_protocol::usage::UsageSource::Otel,
+            request_id: request.to_owned(),
+            session_id: None,
+            turn_id: None,
+            at: None,
+            model_requested: None,
+            model_served: None,
+            tokens: colonyctl_protocol::usage::TokenCounts::default(),
+            raw_usage_json: serde_json::json!({ "pad": "u".repeat(1024) }),
+            request_id_derived: true,
+        },
+    })
+    .into()
+}
+
+/// The `usage_summary` of a source reports how many of its records were dropped: the
+/// store counts the `usage` events it replaced by markers, per attempt and source.
+#[test]
+fn dropped_usage_is_counted_per_attempt_and_source() {
+    let limits = OutboxLimits {
+        max_bytes: 4 * 1024,
+        ..OutboxLimits::default()
+    };
+    let store = store_with(limits, Redactor::default());
+    store
+        .append(vec![usage(7, "a"), usage(7, "b"), usage(8, "c")])
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A lifecycle event alone over the limit: every usage event is replaced.
+    let text = "z".repeat(4 * 1024);
+    store
+        .append(vec![finished(&text)])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(stored(&store, 1)["kind"], "dropped");
+    assert_eq!(stored(&store, 1)["originalKind"], "usage");
+    use colonyctl_protocol::usage::UsageSource::{CodexRollout, Otel};
+    let take = |epoch, source| store.take_dropped_usage(LeaseEpoch::new(epoch), source);
+    assert_eq!(take(7, Otel), 2);
+    assert_eq!(take(7, Otel), 0, "taken");
+    assert_eq!(take(8, CodexRollout), 0);
+    assert_eq!(take(8, Otel), 1);
+}
+
 #[test]
 fn sent_events_are_never_rewritten() {
     let limits = OutboxLimits {
@@ -397,12 +448,53 @@ fn secrets_are_masked_in_strings_and_keys() {
         job: None,
         attempt: None,
         lease_epoch: None,
-        signal: "logs".into(),
-        body: serde_json::json!({ "s3cr3t-token": 1 }),
+        signal: colonyctl_protocol::node::OtelSignal::Logs,
+        records: vec![colonyctl_protocol::node::OtelRecord {
+            name: "event".into(),
+            time: None,
+            attributes: serde_json::json!({ "s3cr3t-token": 1 })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            value: None,
+            body: None,
+        }],
+        truncated: false,
     });
     store.append(vec![event.into()]).unwrap_or_default();
     assert!(!stored(&store, 1).to_string().contains("s3cr3t"));
     assert!(!stored(&store, 2).to_string().contains("s3cr3t"));
+}
+
+/// `session_info.envFingerprintJson` above its limit is left out and the event marked
+/// `truncated`; the rest of the event is kept (protocol §6.3, §10).
+#[test]
+fn an_oversized_fingerprint_is_left_out_of_session_info() {
+    let store = store();
+    let big = "x".repeat(colonyctl_protocol::node::limits::MAX_ENV_FINGERPRINT_JSON_BYTES);
+    let event = KnownEvent::SessionInfo(colonyctl_protocol::node::SessionInfoEvent {
+        job: JobId::new(1),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(1),
+        session_id: None,
+        cli_version: Some("2.3.4".into()),
+        model: None,
+        billing_mode: None,
+        account_hmac: None,
+        env_fingerprint: Some(colonyctl_protocol::Sha256Digest::of(b"env")),
+        env_fingerprint_json: serde_json::json!({ "big": big }).as_object().cloned(),
+        active_mcp: None,
+        truncated: false,
+    });
+    store
+        .append(vec![event.into()])
+        .unwrap_or_else(|e| panic!("{e}"));
+    let value = stored(&store, 1);
+    assert_eq!(value["kind"], "session_info");
+    assert!(value["envFingerprintJson"].is_null());
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["cliVersion"], "2.3.4");
+    assert!(value["envFingerprint"].is_string());
 }
 
 #[test]

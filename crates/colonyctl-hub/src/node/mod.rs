@@ -3,7 +3,7 @@
 //! heartbeats and reconciliation, next to the blob endpoint ([`crate::blobs`]).
 
 mod ingest;
-mod reconcile;
+pub(crate) mod reconcile;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,7 +153,10 @@ struct Session {
     compatible: bool,
     backlog_upto: u64,
     auth_running: Vec<RunningAttempt>,
+    /// The backlog from before the connection is applied, so the hub may reconcile.
     reconciled: bool,
+    /// The first reconciliation after that succeeded and its end is recorded.
+    settled: bool,
     unpause_after_reconcile: bool,
 }
 
@@ -347,9 +350,12 @@ async fn handshake(
             tx,
             blob_token,
             compatible: negotiated.is_some(),
+            protocol: negotiated,
             ready: false,
             online_since_ms: now_ms(),
             revoked_sent: Default::default(),
+            lost_state_sign: welcome_state.lost_state || welcome_state.instance_changed,
+            highest_lease_epoch: auth.highest_lease_epoch.map_or(0, |e| e.get()),
         });
     }
     let welcome = HubFrame::Welcome(Welcome {
@@ -361,7 +367,10 @@ async fn handshake(
         heartbeat_interval_s: HEARTBEAT_INTERVAL_S,
         hub_time: colonyctl_protocol::Timestamp::now(),
         blob_token,
-        account_hmac_key: None,
+        // Defined from 1.1 on (protocol §4).
+        account_hmac_key: negotiated
+            .filter(|v| *v >= ProtocolVersion::new(1, 1))
+            .map(|_| core.account_hmac_key),
     });
     if !send(socket, &welcome).await {
         // The connection is registered (and the node recorded online): undo that, or the
@@ -379,6 +388,7 @@ async fn handshake(
         backlog_upto: auth.highest_seq.map_or(0, Seq::get),
         auth_running: auth.running,
         reconciled: false,
+        settled: false,
         unpause_after_reconcile: welcome_state.paused == Some(PauseReason::Reconciling),
     })
 }
@@ -407,6 +417,10 @@ pub(crate) fn hub_instance(conn: &Connection) -> Result<InstanceId, Fail> {
 struct WelcomeState {
     last_acked: u64,
     paused: Option<PauseReason>,
+    /// The node reported more than the hub knows (protocol §7.1).
+    lost_state: bool,
+    /// The node's instance differs from the one the hub knew.
+    instance_changed: bool,
 }
 
 enum AuthOutcome {
@@ -534,7 +548,16 @@ fn authenticated(
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 [now.to_string()],
             )?;
-            tracing::warn!(node, "a node reported more than the hub knows: the hub lost state");
+            // No new work for any node until the hub has reconciled with this one: it may
+            // still run jobs that are queued in the hub's records (protocol §7.1). What it
+            // reports running is kept, in case it goes away before the reconciliation.
+            fx.hub_paused |=
+                store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
+            tracing::warn!(
+                node,
+                "a node reported more than the hub knows: the hub lost state and assigns no \
+                 new work until it has reconciled with this node"
+            );
         }
         let paused = if !compatible {
             Some(PauseReason::IncompatibleVersion)
@@ -564,6 +587,8 @@ fn authenticated(
         Ok(AuthOutcome::Welcome(WelcomeState {
             last_acked: acked,
             paused,
+            lost_state,
+            instance_changed,
         }))
     })
 }
@@ -723,23 +748,23 @@ fn finish_backlog(core: &Arc<Core>, session: &mut Session) {
         return;
     }
     let running = std::mem::take(&mut session.auth_running);
-    if let Err(e) = reconcile::reconcile(core, &session.node, session.conn_id, &running, true) {
-        tracing::warn!(node = %session.node, error = %e, "reconciliation failed");
+    settle(core, session, &running);
+}
+
+/// The first reconciliation of a connection, with the attempts `running` the node
+/// reports; when it succeeded, the node takes new work and no longer holds up the others'
+/// (protocol §7.1). If the database fails meanwhile (a full disk), nothing is settled and
+/// the next heartbeat tries again, with what it reports: otherwise every node would wait
+/// until this one reconnects.
+fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
+    if let Err(e) = reconcile::reconcile(core, &session.node, session.conn_id, running, true) {
+        tracing::warn!(node = %session.node, error = %e, "reconciliation failed; trying again at the next heartbeat");
+        return;
     }
-    {
-        let mut live = core.live();
-        if let Some(conn) = live
-            .get_mut(&session.node)
-            .and_then(|n| n.conn.as_mut())
-            .filter(|c| c.id == session.conn_id)
-        {
-            conn.ready = true;
-        }
-    }
-    if session.unpause_after_reconcile {
-        session.unpause_after_reconcile = false;
-        let node = session.node.clone();
-        let _ = core.write(|tx, fx| {
+    let unpause = session.unpause_after_reconcile;
+    let node = session.node.clone();
+    let result = core.write(|tx, fx| {
+        if unpause {
             tx.execute(
                 "UPDATE nodes SET accepts_new_work = 1, paused_reason = NULL WHERE name = ?1",
                 [&node],
@@ -753,13 +778,34 @@ fn finish_backlog(core: &Arc<Core>, session: &mut Session) {
                     heartbeat_interval_s: HEARTBEAT_INTERVAL_S,
                 }),
             );
-            Ok(())
-        });
+        }
+        // The hub has reconciled with a node that showed it lost state: new work may go
+        // to every node again once no other such node is pending (protocol §7.1).
+        if store::remove_reconcile_pending(tx, &node)? {
+            tracing::info!(node = %node, "reconciled with a node that showed lost state");
+            fx.hub_paused = true;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        tracing::warn!(node = %node, error = %e, "cannot record the end of reconciliation; trying again at the next heartbeat");
+        return;
+    }
+    session.settled = true;
+    {
+        let mut live = core.live();
+        if let Some(conn) = live
+            .get_mut(&session.node)
+            .and_then(|n| n.conn.as_mut())
+            .filter(|c| c.id == session.conn_id)
+        {
+            conn.ready = true;
+        }
     }
     core.kick.notify_one();
 }
 
-fn on_heartbeat(core: &Arc<Core>, session: &Session, heartbeat: Heartbeat) {
+fn on_heartbeat(core: &Arc<Core>, session: &mut Session, heartbeat: Heartbeat) {
     let now = now_ms();
     let resources_changed = {
         let mut live = core.live();
@@ -784,16 +830,18 @@ fn on_heartbeat(core: &Arc<Core>, session: &Session, heartbeat: Heartbeat) {
         fx.kick = true;
         Ok(())
     });
-    if session.reconciled
-        && session.compatible
-        && let Err(e) = reconcile::reconcile(
-            core,
-            &session.node,
-            session.conn_id,
-            &heartbeat.running,
-            false,
-        )
-    {
+    if !session.reconciled || !session.compatible {
+        return;
+    }
+    if !session.settled {
+        settle(core, session, &heartbeat.running);
+    } else if let Err(e) = reconcile::reconcile(
+        core,
+        &session.node,
+        session.conn_id,
+        &heartbeat.running,
+        false,
+    ) {
         tracing::warn!(node = %session.node, error = %e, "reconciliation failed");
     }
 }

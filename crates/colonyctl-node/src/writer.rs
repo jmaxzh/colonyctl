@@ -7,11 +7,16 @@
 //! `launching`, `job_finished` with the end of the launch record) are committed directly
 //! through [`crate::store::Store::commit`] after a [`EventQueue::flush`], so that they
 //! follow the attempt's earlier output in sequence order.
+//!
+//! Only event kinds the protocol version negotiated with the hub defines are committed
+//! (`docs/protocol.md` §5.1): a kind of a later version is left out while the hub is
+//! older. Events already in the outbox are sent as they were committed.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use colonyctl_protocol::node::limits::MAX_EVENTS_PER_BATCH;
+use colonyctl_protocol::node::{KnownEvent, NodeEvent, ProtocolVersion};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -32,6 +37,8 @@ enum Queued {
 #[derive(Debug, Clone)]
 pub(crate) struct EventQueue {
     sender: mpsc::Sender<Queued>,
+    /// The version negotiated on the latest connection; `None` before the first one.
+    negotiated: Arc<RwLock<Option<ProtocolVersion>>>,
 }
 
 impl std::fmt::Debug for Queued {
@@ -49,12 +56,44 @@ impl EventQueue {
     pub fn start(store: Arc<Store>) -> (Self, JoinHandle<()>) {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let task = tokio::spawn(run(store, receiver));
-        (Self { sender }, task)
+        let negotiated = Arc::new(RwLock::new(None));
+        (Self { sender, negotiated }, task)
     }
 
-    /// Queues an event; waits while the queue is full. Events queued after the writer
-    /// stopped are lost (the node is shutting down).
+    /// Records the version negotiated with the hub (`welcome.protocol`). It stays when
+    /// the connection closes: the next hub is most likely the same one.
+    pub fn set_negotiated(&self, version: ProtocolVersion) {
+        *self
+            .negotiated
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(version);
+    }
+
+    /// Whether the version negotiated last defines the event's kind; before the first
+    /// connection every kind counts as defined (a hub that does not know one stores it
+    /// raw, protocol §6.4).
+    pub fn hub_defines(&self, event: &NodeEvent) -> bool {
+        let negotiated = *self
+            .negotiated
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (KnownEvent::version_of(event.kind()), negotiated) {
+            (Some(needed), Some(version)) => needed <= version,
+            _ => true,
+        }
+    }
+
+    /// Queues an event; waits while the queue is full. An event whose kind the
+    /// negotiated version does not define is left out ([`EventQueue::hub_defines`]).
+    /// Events queued after the writer stopped are lost (the node is shutting down).
     pub async fn push(&self, event: NewEvent) {
+        if !self.hub_defines(&event.event) {
+            tracing::debug!(
+                kind = event.event.kind(),
+                "the hub's protocol version does not define this event kind; not committed"
+            );
+            return;
+        }
         if self
             .sender
             .send(Queued::Event(Box::new(event)))
@@ -172,6 +211,39 @@ mod tests {
         assert_eq!(store.commits(), 3);
         drop(queue);
         assert!(task.await.is_ok());
+    }
+
+    fn usage_summary() -> NewEvent {
+        KnownEvent::UsageSummary(colonyctl_protocol::node::UsageSummaryEvent {
+            job: colonyctl_protocol::ids::JobId::new(1),
+            attempt: colonyctl_protocol::ids::AttemptNo::FIRST,
+            lease_epoch: colonyctl_protocol::ids::LeaseEpoch::new(1),
+            source: colonyctl_protocol::usage::UsageSource::Otel,
+            records: 0,
+            dropped: 0,
+        })
+        .into()
+    }
+
+    /// Kinds of protocol 1.1 are committed before the first connection and with a hub of
+    /// 1.1, not while the hub speaks 1.0; kinds of 1.0 always are.
+    #[tokio::test]
+    async fn kinds_the_hub_does_not_define_are_not_committed() {
+        let store = store();
+        let (queue, _task) = EventQueue::start(store.clone());
+        let pending = |store: &Store| store.stats().map(|s| s.pending_events).unwrap_or(0);
+        queue.push(usage_summary()).await;
+        queue.flush().await;
+        assert_eq!(pending(&store), 1, "before the first connection");
+        queue.set_negotiated(ProtocolVersion::new(1, 0));
+        queue.push(usage_summary()).await;
+        queue.push(notice(1)).await;
+        queue.flush().await;
+        assert_eq!(pending(&store), 2, "only the notice with a hub of 1.0");
+        queue.set_negotiated(ProtocolVersion::new(1, 1));
+        queue.push(usage_summary()).await;
+        queue.flush().await;
+        assert_eq!(pending(&store), 3);
     }
 
     #[tokio::test]

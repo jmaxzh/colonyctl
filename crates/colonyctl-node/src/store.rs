@@ -14,6 +14,7 @@
 //! The store is used from async code but its operations are synchronous and short (spike
 //! S2: a batch commit takes 2 to 35 ms at p99 on the default data directory).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -26,6 +27,7 @@ use colonyctl_protocol::node::{
     StreamPosition,
 };
 use colonyctl_protocol::steps::truncate_text;
+use colonyctl_protocol::usage::UsageSource;
 use colonyctl_runtimes::Redactor;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -174,6 +176,10 @@ struct Inner {
     /// watermark then.
     disk_checked: Option<(std::time::Instant, bool)>,
     dropped_events: u64,
+    /// `usage` events replaced by `dropped` markers under backlog pressure, by lease epoch
+    /// and usage source, until a `usage_summary` reports them
+    /// ([`Store::take_dropped_usage`]).
+    dropped_usage: HashMap<(u64, String), u64>,
     commits: u64,
 }
 
@@ -305,6 +311,7 @@ impl Store {
                 bytes,
                 disk_checked: None,
                 dropped_events: 0,
+                dropped_usage: HashMap::new(),
                 commits: 0,
             }),
             instance_id,
@@ -535,6 +542,7 @@ impl Store {
         let Inner {
             conn,
             dropped_events,
+            dropped_usage,
             ..
         } = &mut *inner;
         let tx = conn.transaction()?;
@@ -585,6 +593,16 @@ impl Store {
                 )?;
                 bytes = bytes.saturating_sub(to_u64(old_bytes)) + new_json.len() as u64;
                 dropped += u64::from(is_dropped);
+                if is_dropped && kind == "usage" {
+                    let epoch = value.get("leaseEpoch").and_then(Value::as_u64);
+                    let source = value
+                        .pointer("/record/source")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let (Some(epoch), Some(source)) = (epoch, source) {
+                        *dropped_usage.entry((epoch, source)).or_default() += 1;
+                    }
+                }
             }
         }
         if dropped > 0 {
@@ -603,6 +621,22 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    /// How many `usage` events of `source` for the attempt with lease epoch `epoch` were
+    /// replaced by `dropped` markers under backlog pressure so far; the count starts again
+    /// from zero.
+    pub fn take_dropped_usage(&self, epoch: LeaseEpoch, source: UsageSource) -> u64 {
+        let Some(source) = serde_json::to_value(source)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+        else {
+            return 0;
+        };
+        self.lock()
+            .dropped_usage
+            .remove(&(epoch.get(), source))
+            .unwrap_or(0)
     }
 
     /// A cursor that resends every event after `last_acked` (the hub's `lastAckedSeq`).
@@ -1009,7 +1043,10 @@ struct Prepared {
 /// Masks known secrets in every string and key, then fits the event to
 /// [`MAX_EVENT_BYTES`]: output is cut step by step (and dropped if that is not enough),
 /// telemetry becomes a `dropped` marker, lifecycle free text is cut.
-fn prepare(event: NewEvent, redactor: &Redactor) -> Result<Prepared, DbError> {
+fn prepare(mut event: NewEvent, redactor: &Redactor) -> Result<Prepared, DbError> {
+    if let NodeEvent::Known(KnownEvent::SessionInfo(info)) = &mut event.event {
+        info.limit_fingerprint_json();
+    }
     let class = event.event.class();
     let priority = priority(class);
     let mut kind = event.event.kind().to_owned();

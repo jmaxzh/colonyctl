@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use colonyctl_platform::paths::portable_name_problem;
 use colonyctl_protocol::Sha256Digest;
 use colonyctl_protocol::config::HubConfig;
 use colonyctl_protocol::domain::{
@@ -16,6 +17,7 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::AgentName;
 use colonyctl_protocol::node::blob::BlobRef;
+use colonyctl_protocol::node::limits;
 
 /// The directory of skill bundles in the hub's data directory.
 pub(crate) const SKILLS_DIR_NAME: &str = "skills";
@@ -90,8 +92,11 @@ fn build_def(
     let mut skills = Vec::new();
     let mut bundles = Vec::new();
     for skill in &def.skills {
-        if !is_plain_name(skill) {
-            return Err(format!("agent `{name}`: invalid skill name `{skill}`"));
+        if let Some(why) = skill_name_problem(skill) {
+            return Err(format!(
+                "agent `{name}`: invalid skill name `{}`: it {why}",
+                skill.escape_debug()
+            ));
         }
         let dir = data_dir.join(SKILLS_DIR_NAME).join(skill);
         let bytes = pack_dir(&dir).map_err(|e| format!("agent `{name}`, skill `{skill}`: {e}"))?;
@@ -145,22 +150,43 @@ fn resolve(data_dir: &Path, path: &str) -> PathBuf {
     }
 }
 
-fn is_plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':', '\0'])
-        && name.len() <= 100
+/// Why `name` cannot name a skill, if it cannot: it must be one directory name that means
+/// the same directory on every node's platform, as nodes check
+/// ([`colonyctl_platform::paths::portable_name_problem`]), of at most 100 bytes.
+fn skill_name_problem(name: &str) -> Option<&'static str> {
+    if let Some(why) = portable_name_problem(name) {
+        return Some(why);
+    }
+    (name.len() > 100).then_some("is longer than 100 bytes")
 }
 
-/// Packs the regular files under `dir` into a deterministic ustar archive.
+/// Packs the regular files under `dir` into a deterministic ustar archive, refusing a
+/// bundle that nodes would refuse to unpack (protocol §10): more than
+/// [`limits::MAX_SKILL_BUNDLE_FILES`] files or more than [`limits::MAX_SKILL_BUNDLE_BYTES`]
+/// bytes packed. The agent's configuration then fails at start and at dispatch, instead of
+/// every job of the agent ending as `infra_error` on the node.
 pub(crate) fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
+    pack_dir_within(
+        dir,
+        limits::MAX_SKILL_BUNDLE_BYTES,
+        limits::MAX_SKILL_BUNDLE_FILES,
+    )
+}
+
+fn pack_dir_within(dir: &Path, max_bytes: u64, max_files: usize) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
     let mut files = Vec::new();
     collect(dir, "", &mut files)?;
+    if files.len() > max_files {
+        return Err(format!(
+            "{} holds {} files; a skill may hold at most {max_files}",
+            dir.display(),
+            files.len()
+        ));
+    }
     files.sort();
     let mut out = Vec::new();
     for relative in files {
@@ -170,8 +196,20 @@ pub(crate) fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&data);
         let pad = (512 - data.len() % 512) % 512;
         out.extend(std::iter::repeat_n(0u8, pad));
+        if out.len() as u64 > max_bytes {
+            return Err(format!(
+                "{} packs to more than {max_bytes} bytes, the most a node unpacks",
+                dir.display()
+            ));
+        }
     }
     out.extend(std::iter::repeat_n(0u8, 1024));
+    if out.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} packs to more than {max_bytes} bytes, the most a node unpacks",
+            dir.display()
+        ));
+    }
     Ok(out)
 }
 
@@ -183,6 +221,14 @@ fn collect(dir: &Path, prefix: &str, files: &mut Vec<String>) -> Result<(), Stri
             .file_name()
             .into_string()
             .map_err(|_| format!("{}: a file name is not valid UTF-8", dir.display()))?;
+        // Nodes refuse such a path in a bundle (protocol §9): refused here, at start.
+        if let Some(why) = portable_name_problem(&name) {
+            return Err(format!(
+                "{}: the name `{}` {why}, which a node refuses in a skill",
+                entry.path().display(),
+                name.escape_debug()
+            ));
+        }
         let relative = if prefix.is_empty() {
             name.clone()
         } else {
@@ -250,6 +296,68 @@ fn write_octal(field: &mut [u8], value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundles_nodes_would_refuse_are_not_packed() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let skill = dir.path().join("s");
+        std::fs::create_dir_all(&skill).unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..3 {
+            std::fs::write(skill.join(format!("f{i}.md")), "x".repeat(600))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(pack_dir_within(&skill, 1 << 20, 3).is_ok());
+        let files = pack_dir_within(&skill, 1 << 20, 2).unwrap_err();
+        assert!(files.contains("holds 3 files"), "{files}");
+        let bytes = pack_dir_within(&skill, 4096, 3).unwrap_err();
+        assert!(bytes.contains("more than 4096 bytes"), "{bytes}");
+    }
+
+    /// Skill names a node would refuse, because they name another directory on Windows,
+    /// fail when the agent is built (at start and at dispatch), on every platform.
+    #[test]
+    fn skill_names_that_mean_another_directory_on_windows_are_refused() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        for (skill, why) in [
+            ("CON", "is a Windows device name"),
+            ("nul.kit", "is a Windows device name"),
+            ("com3", "is a Windows device name"),
+            ("kit.", "ends in a dot or a space"),
+            ("kit ", "ends in a dot or a space"),
+            ("kit:x", "contains `:`"),
+            ("a/b", "contains a path separator"),
+        ] {
+            let config = HubConfig::from_toml_str(&format!(
+                "[agents.t]\nruntime = \"codex\"\nskills = [\"{skill}\"]\n"
+            ))
+            .unwrap_or_else(|e| panic!("{e}"));
+            let error = build(&config, dir.path(), &AgentName::new("t"))
+                .err()
+                .unwrap_or_else(|| panic!("{skill:?} was accepted"));
+            assert!(error.contains("invalid skill name"), "{skill:?}: {error}");
+            assert!(error.contains(why), "{skill:?}: {error}");
+        }
+    }
+
+    /// A file in a skill directory whose name a node would refuse is not packed. Such names
+    /// can only be created where they are ordinary names.
+    #[cfg(unix)]
+    #[test]
+    fn file_names_that_mean_another_file_on_windows_are_not_packed() {
+        for (file, why) in [
+            ("aux.md", "is a Windows device name"),
+            ("notes.", "ends in a dot or a space"),
+            ("a:b", "contains `:`"),
+        ] {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+            let skill = dir.path().join("kit");
+            std::fs::create_dir_all(skill.join("docs")).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(skill.join("SKILL.md"), "x").unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(skill.join("docs").join(file), "x").unwrap_or_else(|e| panic!("{e}"));
+            let error = pack_dir(&skill).unwrap_err();
+            assert!(error.contains(why), "{file}: {error}");
+        }
+    }
 
     #[test]
     fn bundles_are_deterministic_ustar() {

@@ -4,6 +4,7 @@ use ts_rs::TS;
 
 use super::views::{JobView, NodeView, StepView, TaskView};
 use crate::Timestamp;
+use crate::ids::NodeName;
 
 /// A fresh one-time board login link: `POST /api/v1/board/login-links` (API token only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -41,6 +42,23 @@ pub struct BoardSnapshot {
     pub jobs: Vec<JobView>,
     /// All nodes.
     pub nodes: Vec<NodeView>,
+    /// Set while the hub assigns no new work to any node because it waits to reconcile
+    /// with nodes that showed that it lost state (for example after a restore from a
+    /// backup); `null` otherwise.
+    pub hub_paused: Option<HubPause>,
+}
+
+/// Why the hub assigns no new work to any node: these nodes showed at their connection that
+/// the hub lost state (`docs/protocol.md` §7.1), and it has not reconciled with them yet.
+/// The hub stops waiting for a node once it has reconciled with it, or once the node
+/// stayed offline beyond `[hub] lost_after_s` and its running attempts ended as `lost`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct HubPause {
+    /// The nodes the hub waits for, in the order they showed the loss.
+    pub nodes: Vec<NodeName>,
+    /// Since when the hub pauses: when the first of them showed the loss (hub clock).
+    pub since: Timestamp,
 }
 
 /// Counts for the board's top bar, over all jobs (not only those in the snapshot).

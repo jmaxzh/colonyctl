@@ -20,10 +20,12 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0013](0013-sqlite-outbox-and-reconciliation.md) | SQLite outbox for node events; state reconciliation for hub commands | Amended by 0019 |
 | [0014](0014-security-boundary.md) | Security boundary: separate ports, API tokens, mutual auth, node policy | Amended by 0019 |
 | [0015](0015-execution-semantics.md) | Execution semantics: at most once per attempt; the node owns execution facts | Amended by 0019 |
-| [0016](0016-data-model.md) | Data model for analysis: request-grain usage, raw archive, experiments | Accepted |
+| [0016](0016-data-model.md) | Data model for analysis: request-grain usage, raw archive, experiments | Amended by 0023 |
 | [0017](0017-adapter-points.md) | Adapter points: the node protocol and ACP | Accepted |
-| [0018](0018-claude-code-without-real-cli.md) | Cover the Claude Code runtime without running the `claude` CLI | Accepted |
+| [0018](0018-claude-code-without-real-cli.md) | Cover the Claude Code runtime without running the `claude` CLI | Amended by 0023 |
 | [0019](0019-m1a-interface-review.md) | Interface review before M1a: restores, idempotent starts, bounded events, same-user trust | Amended by 0022 |
 | [0020](0020-m1a-integration-contract.md) | M1a integration contract: entry points, data directory layout, secrets file, testkit | Amended by 0021 |
 | [0021](0021-m1a-integration-findings.md) | M1a integration findings: stale epochs, skills, raw output collection, stopping `up` | Accepted |
-| [0022](0022-m1a-review-decisions.md) | M1a review decisions: rejection backoff, Windows session 0, killing the hub; adoption and hub checks in M1b | Accepted |
+| [0022](0022-m1a-review-decisions.md) | M1a review decisions: rejection backoff, Windows session 0, killing the hub; adoption and hub checks in M1b | Amended by 0024 |
+| [0023](0023-m1b-claude-code-telemetry-and-usage.md) | M1b: Claude Code runtime, telemetry receiver and usage of record | Accepted |
+| [0024](0024-m1b-hub-hardening.md) | M1b hub hardening: adoption preconditions, pausing every node, a proof for API clients | Accepted |

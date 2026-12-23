@@ -7,7 +7,9 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::blob::BlobRef;
-use colonyctl_protocol::node::{Collect, CollectItem, HubFrame, StartJob, StopJob, StopReason};
+use colonyctl_protocol::node::{
+    Collect, CollectItem, HubFrame, RunningAttempt, StartJob, StopJob, StopReason,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
@@ -363,6 +365,7 @@ pub(crate) fn end_attempt_unreported(
         },
         now,
     )?;
+    record_concurrent_jobs(conn, attempt.job, attempt.attempt)?;
     if let Some(job) = job
         && job.attempts == attempt.attempt
         && job.state != JobState::Finished
@@ -372,6 +375,114 @@ pub(crate) fn end_attempt_unreported(
     fx.job(attempt.job);
     fx.nodes.insert(attempt.node.clone());
     fx.kick = true;
+    Ok(())
+}
+
+/// The account HMAC of an attempt's session, if known.
+fn account_of(conn: &Connection, job: u64, attempt: u32) -> Result<Option<String>, Fail> {
+    Ok(conn
+        .query_row(
+            "SELECT account_hmac FROM sessions
+              WHERE job = ?1 AND attempt = ?2 AND account_hmac IS NOT NULL ORDER BY id LIMIT 1",
+            params![i64_of(job), attempt],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// An attempt's time span on the hub's clock: from when the hub applied its
+/// `job_accepted` (when it was assigned, if never accepted) to when the hub decided its
+/// end (`i64::MAX` while it runs), and whether it ended.
+fn attempt_span(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+) -> Result<Option<(i64, i64, bool)>, Fail> {
+    Ok(conn
+        .query_row(
+            "SELECT coalesce(accepted_at_ms, assigned_at_ms), ended_at_ms, phase IN ('ended', 'lost')
+               FROM attempts WHERE job = ?1 AND attempt = ?2",
+            params![i64_of(job), attempt],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?.unwrap_or(i64::MAX),
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
+/// The other attempts, on any node, whose session used `account` and whose span
+/// overlaps `start..=end` (rejected attempts never ran).
+fn overlapping_attempts(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+    account: &str,
+    (start, end): (i64, i64),
+) -> Result<Vec<(u64, u32, bool)>, Fail> {
+    let mut select = conn.prepare(
+        "SELECT o.job, o.attempt, o.phase IN ('ended', 'lost') FROM attempts o
+          WHERE NOT (o.job = ?1 AND o.attempt = ?2) AND o.phase <> 'rejected'
+            AND coalesce(o.accepted_at_ms, o.assigned_at_ms) <= ?4
+            AND (o.ended_at_ms IS NULL OR o.ended_at_ms >= ?3)
+            AND EXISTS (SELECT 1 FROM sessions s
+                         WHERE s.job = o.job AND s.attempt = o.attempt AND s.account_hmac = ?5)",
+    )?;
+    let rows = select
+        .query_map(params![i64_of(job), attempt, start, end, account], |r| {
+            Ok((u64_of(r.get(0)?), u32_of(r.get(1)?), r.get::<_, bool>(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Sets `attempts.concurrent_jobs` of an ended attempt: how many other attempts, on any
+/// node, used the same agent account (`sessions.account_hmac`) while it ran, by the
+/// hub's clock ([`attempt_span`]). Left `NULL` while the attempt's account is unknown or
+/// it has not ended.
+pub(crate) fn record_concurrent_jobs(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+) -> Result<(), Fail> {
+    let Some(account) = account_of(conn, job, attempt)? else {
+        return Ok(());
+    };
+    let Some((start, end, ended)) = attempt_span(conn, job, attempt)? else {
+        return Ok(());
+    };
+    if !ended {
+        return Ok(());
+    }
+    let others = overlapping_attempts(conn, job, attempt, &account, (start, end))?;
+    conn.execute(
+        "UPDATE attempts SET concurrent_jobs = ?3 WHERE job = ?1 AND attempt = ?2",
+        params![i64_of(job), attempt, i64_of(others.len() as u64)],
+    )?;
+    Ok(())
+}
+
+/// An attempt's account became known (`session_info.accountHmac`): counts it, if it
+/// ended, and counts again the ended attempts of the same account that overlapped it,
+/// which could not see it when they ended.
+pub(crate) fn account_known(conn: &Connection, job: u64, attempt: u32) -> Result<(), Fail> {
+    record_concurrent_jobs(conn, job, attempt)?;
+    let (Some(account), Some((start, end, _))) = (
+        account_of(conn, job, attempt)?,
+        attempt_span(conn, job, attempt)?,
+    ) else {
+        return Ok(());
+    };
+    for (other_job, other_attempt, ended) in
+        overlapping_attempts(conn, job, attempt, &account, (start, end))?
+    {
+        if ended {
+            record_concurrent_jobs(conn, other_job, other_attempt)?;
+        }
+    }
     Ok(())
 }
 
@@ -440,49 +551,97 @@ pub(crate) fn stop_job_frame(
     })
 }
 
-/// `collect` of an attempt's raw output archive (protocol §8.2). The hub asks for it
-/// when it applies the `job_finished` of an attempt whose process started, and again on
-/// every new connection of the node until the `raw_output` artifact has arrived
-/// ([`uncollected_attempts`]).
-pub(crate) fn collect_frame(job: u64, attempt: u32, lease_epoch: u64) -> HubFrame {
+/// `collect` of an attempt's files (protocol §8.2): the raw output archive, the agent's
+/// transcript and the archived telemetry. The hub asks for every item when it applies
+/// the `job_finished` of an attempt whose process started, and again on every new
+/// connection of the node for the items that have not arrived ([`uncollected_attempts`]).
+/// [`crate::core::Core::send_frame`] leaves out items the node's protocol version does not
+/// define.
+pub(crate) fn collect_frame(
+    job: u64,
+    attempt: u32,
+    lease_epoch: u64,
+    items: Vec<CollectItem>,
+) -> HubFrame {
     HubFrame::Collect(Collect {
         job: JobId::new(job),
         attempt: AttemptNo::new(attempt),
         lease_epoch: LeaseEpoch::new(lease_epoch),
-        items: vec![CollectItem::RawOutput],
+        items,
     })
 }
 
-/// How long after its end the hub keeps asking a node for an attempt's raw output.
+/// How long after its end the hub keeps asking a node for an attempt's files.
 pub(crate) const COLLECT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// The most attempts [`uncollected_attempts`] returns per item.
+const UNCOLLECTED_PER_ITEM: i64 = 100;
+
+/// An attempt with the `collect` items whose artifact has not arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Uncollected {
+    pub job: u64,
+    pub attempt: u32,
+    pub lease_epoch: u64,
+    pub items: Vec<CollectItem>,
+}
+
 /// The attempts of `node` that the node reported ended after their process started,
-/// within [`COLLECT_WINDOW_MS`] before `now`, and whose raw output has not arrived:
-/// `(job, attempt, lease_epoch)`, at most 100, oldest first.
+/// within [`COLLECT_WINDOW_MS`] before `now`, with those of `items` whose artifact has not
+/// arrived, oldest first. A transcript is asked for only when the attempt has a session.
+/// Each item is looked up on its own, for at most the [`UNCOLLECTED_PER_ITEM`] newest
+/// attempts: attempts that never get an item (telemetry off, a transcript the runtime
+/// cannot collect) then never keep a recent attempt, whose `collect` was missed, from
+/// being asked again.
 pub(crate) fn uncollected_attempts(
     conn: &Connection,
     node: &str,
     now: i64,
-) -> Result<Vec<(u64, u32, u64)>, Fail> {
+    items: &[CollectItem],
+) -> Result<Vec<Uncollected>, Fail> {
     let mut stmt = conn.prepare(
         "SELECT a.job, a.attempt, a.lease_epoch FROM attempts a
           WHERE a.node = ?1 AND a.node_outcome IS NOT NULL
             AND coalesce(a.process_end, 'unknown') <> 'not_started'
             AND coalesce(a.ended_at_ms, a.assigned_at_ms) >= ?2
+            AND (?3 <> 'transcript' OR a.session_id IS NOT NULL)
             AND NOT EXISTS (SELECT 1 FROM artifacts f
-                             WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = 'raw_output')
-          ORDER BY a.lease_epoch LIMIT 100",
+                             WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = ?3)
+          ORDER BY a.lease_epoch DESC LIMIT ?4",
     )?;
-    let rows = stmt
-        .query_map(params![node, now - COLLECT_WINDOW_MS], |r| {
-            Ok((
-                u64_of(r.get::<_, i64>(0)?),
-                u32_of(r.get::<_, i64>(1)?),
-                u64_of(r.get::<_, i64>(2)?),
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut missing: std::collections::BTreeMap<u64, (u64, u32, Vec<CollectItem>)> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        let kind = enum_str(&item.artifact_kind());
+        let rows = stmt
+            .query_map(
+                params![node, now - COLLECT_WINDOW_MS, kind, UNCOLLECTED_PER_ITEM],
+                |r| {
+                    Ok((
+                        u64_of(r.get::<_, i64>(0)?),
+                        u32_of(r.get::<_, i64>(1)?),
+                        u64_of(r.get::<_, i64>(2)?),
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (job, attempt, epoch) in rows {
+            missing
+                .entry(epoch)
+                .or_insert_with(|| (job, attempt, Vec::new()))
+                .2
+                .push(*item);
+        }
+    }
+    Ok(missing
+        .into_iter()
+        .map(|(lease_epoch, (job, attempt, items))| Uncollected {
+            job,
+            attempt,
+            lease_epoch,
+            items,
+        })
+        .collect())
 }
 
 /// Takes the next value of a hub counter (`job` or `lease_epoch`).
@@ -526,4 +685,199 @@ pub(crate) fn counter_highest(conn: &Connection, name: &str) -> Result<u64, Fail
         |r| r.get(0),
     )?;
     Ok(u64_of(next - 1))
+}
+
+/// The `hub_meta` key of the nodes the hub waits to reconcile with after they showed that
+/// it lost state (data model §3.5): a JSON array of [`PendingNode`]. Absent means none.
+pub(crate) const RECONCILE_PENDING_KEY: &str = "reconcile_pending";
+
+/// A node whose `authenticate` showed that the hub lost state, and which the hub has not
+/// reconciled with yet. While any is pending the scheduler assigns no new work to any node
+/// (protocol §7.1).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingNode {
+    /// The node.
+    pub node: String,
+    /// When it showed the loss (hub clock).
+    pub since_ms: i64,
+    /// The attempts it reported in that `authenticate` (`running`). Should it stay offline
+    /// beyond `lost_after_s` before the hub reconciled with it, they are recorded and end
+    /// as `lost` with its other attempts, so that their jobs, still queued in the hub's
+    /// records, do not go to another node while it may still run them.
+    #[serde(default)]
+    pub running: Vec<RunningAttempt>,
+    /// The `highestLeaseEpoch` of that `authenticate`.
+    #[serde(default)]
+    pub highest_lease_epoch: u64,
+}
+
+/// The nodes the hub waits to reconcile with, in the order they showed the loss. A value
+/// the hub cannot read is an error: treating it as empty would assign work during a
+/// reconciliation.
+pub(crate) fn reconcile_pending(conn: &Connection) -> Result<Vec<PendingNode>, Fail> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT value FROM hub_meta WHERE key = ?1",
+            [RECONCILE_PENDING_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match text {
+        None => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            Fail::Other(format!(
+                "hub_meta.{RECONCILE_PENDING_KEY} is not a list of pending nodes: {e}"
+            ))
+        }),
+    }
+}
+
+fn store_reconcile_pending(conn: &Connection, pending: &[PendingNode]) -> Result<(), Fail> {
+    if pending.is_empty() {
+        conn.execute(
+            "DELETE FROM hub_meta WHERE key = ?1",
+            [RECONCILE_PENDING_KEY],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![RECONCILE_PENDING_KEY, serde_json::to_string(pending)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// Adds `node` to the nodes the hub waits to reconcile with, with the attempts and the
+/// highest lease epoch its `authenticate` reported; a node already there keeps its time
+/// and takes the latest report. Returns whether it was added.
+pub(crate) fn add_reconcile_pending(
+    conn: &Connection,
+    node: &str,
+    now: i64,
+    running: &[RunningAttempt],
+    highest_lease_epoch: u64,
+) -> Result<bool, Fail> {
+    let mut pending = reconcile_pending(conn)?;
+    let added = match pending.iter_mut().find(|p| p.node == node) {
+        Some(known) => {
+            known.running = running.to_vec();
+            known.highest_lease_epoch = known.highest_lease_epoch.max(highest_lease_epoch);
+            false
+        }
+        None => {
+            pending.push(PendingNode {
+                node: node.to_owned(),
+                since_ms: now,
+                running: running.to_vec(),
+                highest_lease_epoch,
+            });
+            true
+        }
+    };
+    store_reconcile_pending(conn, &pending)?;
+    Ok(added)
+}
+
+/// Removes `node` from the nodes the hub waits to reconcile with. Returns whether it was
+/// there.
+pub(crate) fn remove_reconcile_pending(conn: &Connection, node: &str) -> Result<bool, Fail> {
+    let mut pending = reconcile_pending(conn)?;
+    let before = pending.len();
+    pending.retain(|p| p.node != node);
+    if pending.len() == before {
+        return Ok(false);
+    }
+    store_reconcile_pending(conn, &pending)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        crate::db::open_in_memory().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn exec(conn: &Connection, sql: &str) {
+        conn.execute_batch(sql)
+            .unwrap_or_else(|e| panic!("{e}: {sql}"));
+    }
+
+    /// `count` ended attempts of node `n`, one per job, with lease epochs `first..`, and
+    /// with a session when `session` is set.
+    fn ended_attempts(conn: &Connection, first: u64, count: u64, session: bool) {
+        let session = if session { "'thr-' || e" } else { "NULL" };
+        exec(
+            conn,
+            &format!(
+                "WITH RECURSIVE e(e) AS (SELECT {first} UNION ALL SELECT e + 1 FROM e
+                                          WHERE e < {first} + {count} - 1)
+                 INSERT INTO jobs (id, task, title, agent, agent_def, runtime, prompt,
+                                   workspace_json, requires_json, state, outcome, attempts,
+                                   queued_at_ms, finished_at_ms)
+                 SELECT e, 't', 'x', 'tester', '{def}', 'codex', 'x', '{{}}', '{{}}',
+                        'finished', 'completed', 1, 1000, 2000 FROM e;
+                 WITH RECURSIVE e(e) AS (SELECT {first} UNION ALL SELECT e + 1 FROM e
+                                          WHERE e < {first} + {count} - 1)
+                 INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms,
+                                       ended_at_ms, outcome, node_outcome, process_end,
+                                       session_id)
+                 SELECT e, 1, 'n', e, 'ended', 1000, 2000, 'completed', 'completed', 'exited',
+                        {session} FROM e;",
+                def = "0".repeat(64)
+            ),
+        );
+    }
+
+    /// Attempts that never get an item (here no telemetry, and no session for a
+    /// transcript) do not keep the newest attempt from being asked again, however many
+    /// there are; a transcript is asked for only when the attempt has a session.
+    #[test]
+    fn uncollected_attempts_prefer_the_newest_and_skip_transcripts_without_a_session() {
+        let conn = db();
+        exec(
+            &conn,
+            &format!(
+                "INSERT INTO nodes (name, created_at_ms) VALUES ('n', 1);
+                 INSERT INTO tasks (id, created_at_ms) VALUES ('t', 1);
+                 INSERT INTO agent_defs (hash, runtime, permissions, verdict_mode,
+                                         definition_json, first_used_at_ms)
+                 VALUES ('{}', 'codex', 'read-only', 'none', '{{}}', 1);",
+                "0".repeat(64)
+            ),
+        );
+        let stale = UNCOLLECTED_PER_ITEM.unsigned_abs() + 50;
+        ended_attempts(&conn, 1, stale, false);
+        ended_attempts(&conn, stale + 1, 1, true);
+        // Every raw output arrived; telemetry and transcripts never do.
+        exec(
+            &conn,
+            &format!(
+                "INSERT INTO blobs (sha256, size, created_at_ms) VALUES ('{0}', 1, 1);
+                 INSERT INTO artifacts (job, attempt, node, kind, name, sha256, size,
+                                        created_at_ms)
+                 SELECT job, attempt, node, 'raw_output', 'raw', '{0}', 1, 1 FROM attempts;",
+                "1".repeat(64)
+            ),
+        );
+        let missing = uncollected_attempts(&conn, "n", 3000, &CollectItem::ALL)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let newest = missing.last().unwrap_or_else(|| panic!("nothing missing"));
+        assert_eq!(newest.lease_epoch, stale + 1);
+        assert_eq!(
+            newest.items,
+            vec![CollectItem::Transcript, CollectItem::Otel]
+        );
+        assert_eq!(missing.len(), 100);
+        assert_eq!(missing[0].lease_epoch, stale + 2 - 100);
+        assert!(
+            missing[..99]
+                .iter()
+                .all(|m| m.items == vec![CollectItem::Otel]),
+            "{missing:?}"
+        );
+    }
 }

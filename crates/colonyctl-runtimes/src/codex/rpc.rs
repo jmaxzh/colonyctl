@@ -9,8 +9,10 @@
 //! [`RuntimeError::SessionEnded`] and the channel closes, so nothing waits forever.
 //!
 //! Every line in both directions, and every line of the agent's stderr, is appended to the
-//! raw archive when one is given.
+//! raw archive when one is given. The account's e-mail address, which Codex names when asked
+//! for the account, is masked there: the archive is uploaded to the hub (ADR 0008).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,16 +21,14 @@ use std::time::Duration;
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::steps::RawSpan;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::RuntimeError;
 use crate::archive::{Direction, RawArchive};
-
-/// The longest line accepted from the agent. Longer lines end the session: the agent's
-/// output cannot be followed any more.
-pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+use crate::lines::read_line;
+use crate::redact::Redactor;
 
 /// How long one write to the agent's stdin may take. An agent that stopped reading its
 /// input is treated as gone ([`RuntimeError::SessionEnded`]): nothing may wait on it
@@ -356,32 +356,22 @@ impl RpcClient {
     }
 }
 
-/// Reads one line without its `\n`, at most [`MAX_LINE_BYTES`]. `None` at the end of
-/// the stream; a final line without `\n` is returned.
-async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
-        }
-        let (chunk, found) = match available.iter().position(|&b| b == b'\n') {
-            Some(i) => (&available[..i], Some(i + 1)),
-            None => (available, None),
-        };
-        if line.len() + chunk.len() > MAX_LINE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "the agent wrote a line longer than the limit",
-            ));
-        }
-        line.extend_from_slice(chunk);
-        let consumed = found.unwrap_or(available.len());
-        reader.consume(consumed);
-        if found.is_some() {
-            return Ok(Some(line));
-        }
+/// `line` with the account's e-mail address masked, if it is Codex's answer to
+/// `account/read`; any other line as it is. The address is replaced by as many `*`.
+fn without_account_email(line: &[u8]) -> Cow<'_, [u8]> {
+    const KEY: &[u8] = b"\"email\"";
+    if !line.windows(KEY.len()).any(|window| window == KEY) {
+        return Cow::Borrowed(line);
     }
+    let Ok(message) = serde_json::from_slice::<Value>(line) else {
+        return Cow::Borrowed(line);
+    };
+    let Some(email) = message["result"]["account"]["email"].as_str() else {
+        return Cow::Borrowed(line);
+    };
+    let redactor = Redactor::default();
+    redactor.add(email);
+    Cow::Owned(redactor.redact(line).into_owned())
 }
 
 async fn read_loop<R: AsyncBufRead + Unpin>(
@@ -392,9 +382,11 @@ async fn read_loop<R: AsyncBufRead + Unpin>(
 ) {
     while let Ok(Some(line)) = read_line(&mut reader).await {
         let at = Timestamp::now();
-        let span = archive
-            .as_ref()
-            .and_then(|archive| archive.append(Direction::Recv, &line).ok());
+        let span = archive.as_ref().and_then(|archive| {
+            archive
+                .append(Direction::Recv, &without_account_email(&line))
+                .ok()
+        });
         let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
@@ -777,9 +769,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_accounts_email_address_is_masked_in_the_archive() {
+        use crate::archive::{RawHeader, RawRecord, read_archive};
+        use colonyctl_protocol::domain::RuntimeId;
+        use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("protocol.ndjson");
+        let header = RawHeader::new(
+            JobId::new(1),
+            AttemptNo::FIRST,
+            LeaseEpoch::new(1),
+            RuntimeId::Codex,
+        );
+        let archive = RawArchive::create(&path, &header, Redactor::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (client, _incoming, mut server) = pair(Some(archive));
+        let request = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.request("account/read", json!({}), SECOND).await })
+        };
+        let sent = server.next().await;
+        let answer = format!(
+            r#"{{"id":{},"result":{{"account":{{"type":"chatgpt","email":"user@example.test","planType":"pro"}}}}}}"#,
+            sent["id"]
+        );
+        server.send(&answer).await;
+        // The caller gets the answer as it was sent.
+        let result = request
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(result["account"]["email"], "user@example.test");
+
+        let entries = read_archive(&path).unwrap_or_else(|e| panic!("{e}"));
+        let received: Vec<String> = entries
+            .iter()
+            .filter_map(|e| match &e.record {
+                Ok(RawRecord::Line(line)) if line.dir == Direction::Recv => line.text.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            received,
+            [answer.replace("user@example.test", &"*".repeat("user@example.test".len()))]
+        );
+    }
+
+    #[tokio::test]
     async fn every_line_is_archived_in_both_directions() {
         use crate::archive::{RawHeader, RawRecord, read_archive};
-        use crate::redact::Redactor;
         use colonyctl_protocol::domain::RuntimeId;
         use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
 

@@ -1,7 +1,7 @@
 //! The node program against a scripted fake hub: a WebSocket server on
 //! `127.0.0.1:0` that speaks the hub's side of `docs/protocol.md` frame by frame, as each
-//! test tells it, plus a minimal blob endpoint. The runtime is a test double; no process
-//! is started.
+//! test tells it, plus a minimal blob endpoint (uploads, and downloads of the blobs a
+//! test serves). The runtime is a test double; no process is started.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -20,22 +20,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use colonyctl_node::{Node, NodeError, NodeHandle, NodeOptions};
 use colonyctl_platform::PlatformError;
-use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::config::{McpCommandRule, NodeConfig};
 use colonyctl_protocol::domain::{
-    AgentDefSnapshot, Permissions, ResolvedAgentDef, RuntimeId, SnapshotRequirements, VerdictMode,
-    WorkspaceSpec,
+    AgentDefSnapshot, Permissions, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotRequirements,
+    VerdictMode, WorkspaceSpec,
 };
 use colonyctl_protocol::ids::{
-    AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, NodeName, Seq, SessionId, TaskId,
+    AgentName, ArtifactName, AttemptNo, InstanceId, JobId, LeaseEpoch, NodeName, Seq, SessionId,
+    TaskId,
 };
 use colonyctl_protocol::node::auth::{
     AuthRole, AuthTranscript, BlobToken, NodeAuthKey, NodeToken, Nonce,
 };
-use colonyctl_protocol::node::blob::{BlobState, BlobStatus};
+use colonyctl_protocol::node::blob::{BlobRef, BlobState, BlobStatus};
 use colonyctl_protocol::node::{
-    Ack, Authenticate, Challenge, Collect, CollectItem, ExitInfo, Hello, HubFrame,
-    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, RejectCode, Rejected, StartJob, StopJob,
-    StopReason, Welcome,
+    Ack, ArtifactKind, Authenticate, Challenge, ExitInfo, Hello, HubFrame, PROTOCOL_VERSION,
+    ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected, RuntimeCapabilities,
+    StartJob, StopJob, StopReason, Welcome,
 };
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_protocol::{Sha256Digest, Timestamp};
@@ -43,7 +44,7 @@ use colonyctl_runtimes::io::VerdictOutcome;
 use colonyctl_runtimes::{
     AgentRequest, AgentSession, Artifact, Decision, JobDir, JobSpec, LaunchPlan, LoginState,
     QuotaSnapshot, Runtime, RuntimeError, RuntimeInfo, RuntimeRegistry, SessionEvent, SessionExit,
-    SessionIo, SessionRef, TurnEnd, TurnStatus,
+    SessionIo, SessionRef, TranscriptUsage, TurnEnd, TurnStatus,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -61,6 +62,10 @@ const WAIT: Duration = Duration::from_secs(15);
 struct Blobs {
     data: HashMap<String, Vec<u8>>,
     complete: HashMap<String, bool>,
+    /// Blobs the hub serves for download (skill bundles), by digest.
+    served: HashMap<String, Vec<u8>>,
+    /// How many downloads were answered.
+    downloads: usize,
 }
 
 struct Shared {
@@ -80,6 +85,8 @@ struct FakeHub {
     connections: mpsc::UnboundedReceiver<HubConn>,
     shared: Arc<Shared>,
     instance: InstanceId,
+    /// The version the hub announces in `challenge`.
+    version: ProtocolVersion,
 }
 
 impl FakeHub {
@@ -93,7 +100,7 @@ impl FakeHub {
         let app = Router::new()
             .route("/v1/node", get(ws_handler))
             .route("/v1/blobs/{sha}/status", get(blob_status))
-            .route("/v1/blobs/{sha}", put(blob_put))
+            .route("/v1/blobs/{sha}", put(blob_put).get(blob_get))
             .with_state(shared.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -105,6 +112,7 @@ impl FakeHub {
             connections,
             shared,
             instance: InstanceId::new_random(),
+            version: PROTOCOL_VERSION,
         })
     }
 
@@ -130,12 +138,12 @@ impl FakeHub {
     ) -> (Hello, Authenticate) {
         let hello: Hello = conn.expect("hello").await;
         let hub_nonce = Nonce::random();
-        let transcript = transcript(&hello, hub_nonce, self.instance);
+        let transcript = transcript(&hello, hub_nonce, self.instance, self.version);
         let hub_proof = transcript
             .prove(key, AuthRole::Hub)
             .unwrap_or_else(|e| panic!("{e}"));
         conn.send(&HubFrame::Challenge(Challenge {
-            protocol: PROTOCOL_VERSION,
+            protocol: self.version,
             hub_instance: self.instance,
             hub_nonce,
             hub_proof,
@@ -149,7 +157,7 @@ impl FakeHub {
         );
         let mut answer = Welcome {
             node: NodeName::new("local"),
-            protocol: Some(PROTOCOL_VERSION),
+            protocol: ProtocolVersion::negotiate(self.version, hello.protocol),
             last_acked_seq: authenticate.acked_seq,
             accepts_new_work: true,
             paused_reason: None,
@@ -164,11 +172,16 @@ impl FakeHub {
     }
 }
 
-fn transcript(hello: &Hello, hub_nonce: Nonce, hub_instance: InstanceId) -> AuthTranscript {
+fn transcript(
+    hello: &Hello,
+    hub_nonce: Nonce,
+    hub_instance: InstanceId,
+    hub_version: ProtocolVersion,
+) -> AuthTranscript {
     AuthTranscript {
         token_id: hello.token_id.clone(),
         node_version: hello.protocol,
-        hub_version: PROTOCOL_VERSION,
+        hub_version,
         node_nonce: hello.node_nonce,
         hub_nonce,
         node_instance: hello.node_instance,
@@ -360,6 +373,62 @@ async fn blob_put(
     axum::Json(status_of(&blobs, &sha, Some(size))).into_response()
 }
 
+async fn blob_get(
+    State(shared): State<Arc<Shared>>,
+    UrlPath(sha): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&shared, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut blobs = shared.blobs.lock().unwrap_or_else(|e| e.into_inner());
+    match blobs.served.get(&sha).cloned() {
+        Some(bytes) => {
+            blobs.downloads += 1;
+            bytes.into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            axum::Json(
+                serde_json::json!({"code": "not_found", "message": "no such blob", "status": null}),
+            ),
+        )
+            .into_response(),
+    }
+}
+
+/// A skill bundle as the hub packs it: a ustar archive of regular files.
+fn bundle(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let octal = |field: &mut [u8], value: u64| {
+        let digits = field.len() - 1;
+        let text = format!("{value:0digits$o}");
+        field[..digits].copy_from_slice(&text.as_bytes()[text.len() - digits..]);
+        field[digits] = 0;
+    };
+    let mut out = Vec::new();
+    for (path, data) in files {
+        let mut header = [0u8; 512];
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        octal(&mut header[100..108], 0o644);
+        octal(&mut header[108..116], 0);
+        octal(&mut header[116..124], 0);
+        octal(&mut header[124..136], data.len() as u64);
+        octal(&mut header[136..148], 0);
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+        octal(&mut header[148..155], sum);
+        header[155] = b' ';
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
 // ---------------------------------------------------------------------------------------
 // A runtime test double
 
@@ -387,6 +456,14 @@ impl Runtime for FakeRuntime {
         RuntimeId::Codex
     }
 
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            skills: true,
+            telemetry: false,
+            structured_verdict: true,
+        }
+    }
+
     async fn detect(&self) -> RuntimeInfo {
         RuntimeInfo {
             installed: true,
@@ -404,6 +481,16 @@ impl Runtime for FakeRuntime {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
+        // Like Codex: the node has unpacked every skill before this.
+        for skill in &job.definition().skills {
+            let file = dir.skill_dir(&skill.name).map(|d| d.join("SKILL.md"));
+            if !file.is_some_and(|f| f.is_file()) {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "skill `{}` is not unpacked",
+                    skill.name
+                )));
+            }
+        }
         Ok(LaunchPlan {
             runtime: self.id(),
             program: PathBuf::from("fake-agent"),
@@ -413,6 +500,7 @@ impl Runtime for FakeRuntime {
             env_remove: vec![],
             cwd: job.working_dir.clone(),
             files: vec![],
+            copies: vec![],
             session: serde_json::json!({ "jobDir": dir.path() }),
         })
     }
@@ -467,10 +555,36 @@ impl Runtime for FakeRuntime {
         Err(RuntimeError::NotImplemented("resume"))
     }
 
-    async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
-        Ok(Vec::new())
+    /// `rollout.jsonl` in the job directory, once a test wrote it.
+    async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
+        let path = session.job_dir.join(ROLLOUT_FILE_NAME);
+        Ok(if path.is_file() {
+            vec![Artifact {
+                kind: ArtifactKind::Transcript,
+                name: ArtifactName::new(ROLLOUT_FILE_NAME),
+                path,
+                media_type: Some("application/x-ndjson".into()),
+            }]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn transcript_usage(
+        &self,
+        session: &SessionRef,
+        _artifact: &Artifact,
+        bytes: &[u8],
+    ) -> Option<TranscriptUsage> {
+        Some(colonyctl_runtimes::codex::rollout_usage(
+            bytes,
+            Some(&session.session_id),
+        ))
     }
 }
+
+/// The transcript the fake runtime collects, when a test writes it into the job directory.
+const ROLLOUT_FILE_NAME: &str = "rollout.jsonl";
 
 #[async_trait]
 impl AgentSession for FakeSession {
@@ -552,6 +666,8 @@ struct Setup {
     dir: tempfile::TempDir,
     token: NodeToken,
     runtime: Arc<FakeRuntime>,
+    /// `[policy] mcp_commands`.
+    mcp_commands: Vec<McpCommandRule>,
 }
 
 impl Setup {
@@ -566,6 +682,7 @@ impl Setup {
                 gate,
                 starts: AtomicUsize::new(0),
             }),
+            mcp_commands: Vec::new(),
         })
     }
 
@@ -586,6 +703,7 @@ impl Setup {
         config.policy.allowed_runtimes = vec![RuntimeId::Codex];
         config.policy.max_permissions = Permissions::WorkspaceWrite;
         config.policy.workspace_roots = vec![self.work()];
+        config.policy.mcp_commands = self.mcp_commands.clone();
         config.node.min_free_disk_bytes = 0;
         let mut runtimes = RuntimeRegistry::new();
         runtimes.register(self.runtime.clone());
@@ -600,17 +718,38 @@ impl Setup {
     }
 
     fn start_job(&self, job: u64, epoch: u64) -> Value {
-        start_job(&self.work(), job, epoch)
+        start_job(&self.work(), job, epoch, &[])
+    }
+
+    /// A `start_job` whose agent has skill `name` packed as `bundle`.
+    fn start_job_with_skill(&self, job: u64, epoch: u64, name: &str, bundle: &[u8]) -> Value {
+        start_job(&self.work(), job, epoch, &[(name, bundle)])
     }
 }
 
-fn start_job(work: &Path, job: u64, epoch: u64) -> Value {
+fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Value {
+    let skill_refs: Vec<SkillRef> = skills
+        .iter()
+        .map(|(name, bundle)| SkillRef {
+            name: (*name).to_owned(),
+            sha256: Sha256Digest::of(bundle),
+            size: bundle.len() as u64,
+        })
+        .collect();
+    let bundles = skill_refs
+        .iter()
+        .map(|skill| BlobRef {
+            sha256: skill.sha256,
+            size: skill.size,
+            media_type: Some("application/x-tar".into()),
+        })
+        .collect();
     let definition = ResolvedAgentDef {
         runtime: RuntimeId::Codex,
         model: None,
         effort: None,
         instructions: None,
-        skills: vec![],
+        skills: skill_refs,
         mcp: BTreeMap::new(),
         permissions: Permissions::WorkspaceWrite,
         requires: SnapshotRequirements::default(),
@@ -627,7 +766,7 @@ fn start_job(work: &Path, job: u64, epoch: u64) -> Value {
             path: work.to_string_lossy().into_owned(),
         },
         prompt: "Check the login page.".into(),
-        bundles: vec![],
+        bundles,
         resources: vec![],
         timeout_s: None,
     };
@@ -671,6 +810,15 @@ async fn handshake_run_and_acknowledge() -> TestResult {
     assert!(authenticate.running.is_empty());
     assert_eq!(authenticate.info.max_parallel, 1);
     assert_eq!(authenticate.info.runtimes.len(), 1);
+    // What the runtime says it can do reaches the hub with it (protocol 1.1).
+    assert_eq!(
+        authenticate.info.runtimes[0].capabilities,
+        Some(RuntimeCapabilities {
+            skills: true,
+            telemetry: false,
+            structured_verdict: true,
+        })
+    );
 
     conn.send_value(&setup.start_job(1, 1));
     let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
@@ -720,7 +868,7 @@ async fn a_forged_hub_proof_gets_no_answer() -> TestResult {
     let mut conn = hub.connection().await;
     let hello: Hello = conn.expect("hello").await;
     // A party without K: a proof over the right transcript with another key.
-    let forged = transcript(&hello, Nonce::random(), hub.instance)
+    let forged = transcript(&hello, Nonce::random(), hub.instance, hub.version)
         .prove(&NodeAuthKey::from_bytes([7; 32]), AuthRole::Hub)?;
     conn.send(&HubFrame::Challenge(Challenge {
         protocol: PROTOCOL_VERSION,
@@ -836,7 +984,7 @@ async fn a_stale_stream_moves_unsent_events_to_a_new_stream() -> TestResult {
     let mut conn = hub.connection().await;
     let hello2: Hello = conn.expect("hello").await;
     let nonce = Nonce::random();
-    let t = transcript(&hello2, nonce, hub.instance);
+    let t = transcript(&hello2, nonce, hub.instance, hub.version);
     conn.send(&HubFrame::Challenge(Challenge {
         protocol: PROTOCOL_VERSION,
         hub_instance: hub.instance,
@@ -977,11 +1125,14 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
     conn.send_value(&setup.start_job(1, 1));
     conn.events_until(|e| has_kind(e, "job_finished")).await;
-    conn.send(&HubFrame::Collect(Collect {
-        job: JobId::new(1),
-        attempt: AttemptNo::FIRST,
-        lease_epoch: LeaseEpoch::new(1),
-        items: vec![CollectItem::RawOutput],
+    // An item of a later version is skipped, not the whole frame; `otel` waits until the
+    // attempt's telemetry endpoint is closed and does not keep the raw output back.
+    conn.send_value(&serde_json::json!({
+        "type": "collect",
+        "job": 1,
+        "attempt": 1,
+        "leaseEpoch": 1,
+        "items": ["otel", "flight_recording", "raw_output"],
     }));
     let events = conn.events_until(|e| has_kind(e, "artifact")).await;
     let artifact = &events
@@ -1014,6 +1165,116 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     Ok(())
 }
 
+/// `collect {transcript}` uploads the runtime's transcript and sends the usage the runtime
+/// reads from it: the records, a summary of the source and, last, the artifact, so that a
+/// node stopping in between is asked again. An unreadable line becomes a notice.
+#[tokio::test]
+async fn collect_sends_the_usage_of_a_transcript() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let record = |id: &str, input: u64| {
+        serde_json::json!({
+            "timestamp": "2026-12-22T10:00:00Z", "type": "token_usage_record",
+            "payload": { "thread_id": "thread-1", "response_id": id,
+                         "usage": { "input_tokens": input, "cached_input_tokens": 0, "output_tokens": 3 } }
+        })
+        .to_string()
+    };
+    let rollout = [
+        record("resp_a", 10),
+        "not json".to_owned(),
+        record("resp_b", 20),
+    ]
+    .join("\n");
+    let dir = JobDir::for_attempt(
+        &setup.node_dir(),
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    std::fs::write(dir.path().join(ROLLOUT_FILE_NAME), rollout)?;
+    conn.send_value(&serde_json::json!({
+        "type": "collect", "job": 1, "attempt": 1, "leaseEpoch": 1, "items": ["transcript"],
+    }));
+    let events = conn
+        .events_until(|e| has_kind(e, "artifact") && count_kind(e, "usage") == 2)
+        .await;
+    let seq_of = |kind: &str| -> Vec<u64> {
+        events
+            .iter()
+            .filter(|e| e["event"]["kind"] == kind)
+            .filter_map(|e| e["seq"].as_u64())
+            .collect()
+    };
+    let usage: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "usage")
+        .map(|e| &e["event"]["record"])
+        .collect();
+    assert_eq!(usage[0]["source"], "codex_rollout");
+    assert_eq!(usage[0]["requestId"], "resp_a");
+    assert_eq!(usage[1]["inputUncached"], 20);
+    let summary = events
+        .iter()
+        .find(|e| e["event"]["kind"] == "usage_summary")
+        .map(|e| e["event"].clone())
+        .unwrap_or_default();
+    assert_eq!(summary["source"], "codex_rollout");
+    assert_eq!(
+        (summary["records"].as_u64(), summary["dropped"].as_u64()),
+        (Some(2), Some(0))
+    );
+    let (usage_seqs, summary_seq, artifact_seq) =
+        (seq_of("usage"), seq_of("usage_summary"), seq_of("artifact"));
+    assert!(
+        usage_seqs.iter().all(|s| summary_seq.iter().all(|t| s < t))
+            && summary_seq
+                .iter()
+                .all(|s| artifact_seq.iter().all(|t| s < t)),
+        "usage {usage_seqs:?}, summary {summary_seq:?}, artifact {artifact_seq:?}"
+    );
+    let notice = events
+        .iter()
+        .find(|e| e["event"]["code"] == "transcript_unreadable")
+        .map(|e| {
+            e["event"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap_or_default();
+    assert!(notice.contains("line 2"), "{notice}");
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// `authenticate` reaches the hub before the version is negotiated: a hub of 1.0 gets no
+/// `mcp_commands` entry it could not read (protocol §5.1), a hub of 1.1 gets them all.
+#[tokio::test]
+async fn node_info_follows_the_hubs_version() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    hub.version = ProtocolVersion::new(1, 0);
+    let mut setup = Setup::new(Script::Complete, None)?;
+    let prefix = McpCommandRule::Prefix(vec!["npx".into(), "-y".into(), "some-mcp".into()]);
+    setup.mcp_commands = vec!["uvx".into(), prefix.clone()];
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (_, older) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(older.info.mcp_commands, vec![McpCommandRule::from("uvx")]);
+    conn.close();
+    hub.version = PROTOCOL_VERSION;
+    let mut conn = hub.connection().await;
+    let (_, current) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(current.info.mcp_commands, vec!["uvx".into(), prefix]);
+    node.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_second_node_program_is_refused() -> TestResult {
     let hub = FakeHub::start().await?;
@@ -1031,5 +1292,81 @@ async fn a_second_node_program_is_refused() -> TestResult {
     // Released on shutdown.
     let again = setup.start(&hub).await?;
     again.shutdown().await?;
+    Ok(())
+}
+
+/// Skill bundles are fetched from the hub's blob endpoint while the attempt is prepared,
+/// once per bundle however many attempts use it, and unpacked into each job directory's
+/// `skills/<name>/` before the runtime prepares the launch plan. A bundle the hub does
+/// not hold is a lasting rejection that names the skill.
+#[tokio::test]
+async fn skill_bundles_are_fetched_once_and_unpacked() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let kit = bundle(&[("SKILL.md", b"# Kit\n"), ("scripts/run.sh", b"echo hi\n")]);
+    let sha = Sha256Digest::of(&kit);
+    hub.shared
+        .blobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .served
+        .insert(sha.to_hex(), kit.clone());
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    for (job, epoch) in [(1, 1), (2, 2)] {
+        conn.send_value(&setup.start_job_with_skill(job, epoch, "kit", &kit));
+        let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+        let finished = events
+            .iter()
+            .find(|e| e["event"]["kind"] == "job_finished")
+            .map(|e| e["event"].clone())
+            .unwrap_or_default();
+        assert_eq!(finished["outcome"], "completed", "{events:?}");
+        let dir = JobDir::for_attempt(
+            &setup.node_dir(),
+            JobId::new(job),
+            AttemptNo::FIRST,
+            LeaseEpoch::new(epoch),
+        );
+        let skill = dir.skill_dir("kit").ok_or("bad skill name")?;
+        assert_eq!(std::fs::read_to_string(skill.join("SKILL.md"))?, "# Kit\n");
+        assert_eq!(
+            std::fs::read_to_string(skill.join("scripts").join("run.sh"))?,
+            "echo hi\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("bundles.txt"))?,
+            format!("{}\n", sha.to_hex())
+        );
+    }
+    let downloads = hub
+        .shared
+        .blobs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .downloads;
+    assert_eq!(downloads, 1, "the second attempt used the cached bundle");
+    let cached = setup
+        .node_dir()
+        .join("bundles")
+        .join(format!("{}.tar", sha.to_hex()));
+    assert_eq!(std::fs::read(&cached)?, kit);
+
+    conn.send_value(&setup.start_job_with_skill(3, 3, "gone", b"not on the hub"));
+    let events = conn.events_until(|e| has_kind(e, "job_rejected")).await;
+    let rejected = events
+        .iter()
+        .find(|e| e["event"]["kind"] == "job_rejected")
+        .map(|e| e["event"].clone())
+        .unwrap_or_default();
+    assert_eq!(rejected["reason"], "invalid_request", "{rejected}");
+    let detail = rejected["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("skill `gone`") && detail.contains("404"),
+        "{detail}"
+    );
+    assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 2);
+    node.shutdown().await?;
     Ok(())
 }

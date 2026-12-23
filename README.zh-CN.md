@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **状态：预发布（M1a）。** 只支持一台机器、只支持 Codex，已在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手（见下方[快速上手](#快速上手m1a预发布)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
+> **状态：预发布（M1b）。** 只支持一台机器，支持 Codex 和 Claude Code。M1a 时在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手；Claude Code 的支持没有用真命令行测过（[怎么测的](#claude-code-的支持和测试方式)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
 
 ![看板设计稿（虚构数据）](docs/assets/board-design-mock.png)
 
@@ -38,11 +38,23 @@
 - 不是托管服务。所有东西都跑在你自己的机器上，数据也留在那里；colonyctl 不为自己收集任何遥测。
 - 不经手登录。colonyctl 启动的是你自己装好、登录好的 agent 命令行，从不接触你的登录凭据。
 
-## 快速上手（M1a，预发布）
+## Claude Code 的支持和测试方式
 
-> **M1a 是预发布版本。** 它在一台机器上运行 Codex 任务。端到端测试驱动的是真实的调度端、节点程序和 Codex 运行时，但 Codex 本身换成了 `fake-codex`：一个讲 Codex `app-server` 协议的替身程序。快速上手的步骤已经用真的 Codex 手工验证过（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复；Linux 还没有验证。可能有不少毛糙的地方，数据目录请和重要的东西分开。
+colonyctl 启动的是你自己装好、登录好的 `claude` 命令行（无界面的 stream-json 模式，`claude -p`），不用 Agent SDK（[ADR 0007](docs/adr/0007-launch-users-claude-cli.md)）。每个任务有自己的 MCP（`--mcp-config` 加 `--strict-mcp-config`）、打包成插件的技能、事先定好的会话 id，权限按定义收窄。
 
-需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
+- **原生 Windows**：Claude Code 的沙箱不支持原生 Windows，所以 `workspace-write` 任务能改文件，但没有命令行工具。请装原生版（`claude.exe`）：npm 装的 `claude.cmd` 要经过 `cmd.exe`，`colonyctl doctor` 会提醒。
+- **你自己的 Claude Code 设置**：如果它会让 `workspace-write` 任务改到工作区外面，节点会拒绝这个任务，并说明要改哪个文件、哪个键。`colonyctl doctor` 会查你自己的设置和 `workspace_roots` 里列出的目录，但不查这些目录下面的各个仓库。涉及的设置有：
+  - `permissions.additionalDirectories`；
+  - 不带路径，或者路径是绝对路径、`~`、含 `..` 的 `Edit`、`Write` 允许规则；
+  - macOS 和 Linux 上还有 `sandbox.excludedCommands`，以及指向工作区外的 `sandbox.filesystem.allowWrite`。
+
+colonyctl 的测试从不运行真的 `claude` 命令行（[ADR 0018](docs/adr/0018-claude-code-without-real-cli.md)）。运行时照 Claude Code 的官方文档和 Agent SDK 公开的 TypeScript 类型来写，核对的版本和日期见 [docs/validation.md](docs/validation.md#claude-code-documentation-check-2026-12-23) 和 `colonyctl doctor`。测试用手写的 stream-json 样例，加一个只接受官方文档所列参数的替身程序 `fake-claude`。除了早期一次小验证（S5）确认过几个参数，项目没有用真命令行检查过。任务表现不对时，可以看它的原始输出存档，里面是 Claude Code 实际发来的内容。
+
+## 快速上手（M1b，预发布）
+
+> **M1b 是预发布版本。** 它在一台机器上运行 Codex 和 Claude Code 任务。端到端测试驱动的是真实的调度端、节点程序和运行时，但 agent 本身换成了替身程序：讲 Codex `app-server` 协议的 `fake-codex`，和 `fake-claude`。M1a 时用真的 Codex 手工验证过快速上手的步骤（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复。M1b 给 Codex 新加的部分（技能、遥测、每次请求的用量）用同一个版本验证过：macOS 上用真的模型，Windows 上模型接口换成了替身（[验证记录](docs/validation.md)）。Linux 上还没有用真的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
+
+需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)；要跑 Claude Code 任务，还需要装好并已登录的 [Claude Code](https://code.claude.com/docs)（见[下文](#运行-claude-code-任务)）。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
 
 **1. 从源码构建并安装。** 看板在构建时嵌入二进制，所以先构建看板：
 
@@ -110,7 +122,30 @@ colonyctl logs 1 --tail 20
 
   Codex 每次调用这些工具都要你批准。在没人批准的场合（比如 `codex exec`），要在这一节里加上 `default_tools_approval_mode = "approve"` 预先批准，否则调用会失败。Codex 启动 MCP 服务时只传给它少数几个环境变量：如果设置了 `COLONYCTL_HOME`，也要写进这一节，比如 `env = { COLONYCTL_HOME = 'D:\colonyctl' }`。
 
-Codex 会话派出的任务在看板上按它的对话线程归组。在 colonyctl 运行的任务里，命令行和 MCP 服务会拒绝再派任务，免得 agent 误派。
+任务在看板上按派出它的 Codex 对话线程或 Claude Code 会话归组。在 colonyctl 运行的任务里，命令行和 MCP 服务会拒绝再派任务，免得 agent 误派。
+
+### 运行 Claude Code 任务
+
+在 `node.toml` 里允许这个运行时（加在已有的后面），在 `colonyctl.toml` 里加一个 agent，然后重启 `colonyctl up`：
+
+```toml
+# node.toml
+[policy]
+allowed_runtimes = ["codex", "claude-code"]
+```
+
+```toml
+# colonyctl.toml
+[agents.claude-coder]
+runtime = "claude-code"
+permissions = "workspace-write"
+```
+
+`colonyctl doctor` 会显示用的是哪个 `claude`、登录了没有、怎么计费，以及你的哪些设置会让节点拒绝任务（见[上文](#claude-code-的支持和测试方式)）。设置了 `ANTHROPIC_API_KEY` 时，Claude Code 会把任务记在这个 key 的账上，而不走你的订阅。
+
+### 技能和 MCP
+
+把技能放进数据目录的 `skills/<名字>/`（里面要有 `SKILL.md`），再写进 agent 的 `skills`。任务只加载它的 agent 点名的 MCP，不会加载你自己的。哪些 MCP 可以用，由节点主人在 `node.toml` 里决定：`mcp_commands`（一个命令，或者命令加上参数必须以什么开头）、`mcp_urls`、`mcp_secrets`。三项默认都是空的，也就是都不允许；`colonyctl doctor` 会指出每个 MCP 需要加哪一项（见 [docs/development.md §4](docs/development.md#4-data-directory)）。
 
 ## 路线图
 
@@ -118,7 +153,7 @@ Codex 会话派出的任务在看板上按它的对话线程归组。在 colonyc
 |---|---|
 | 小验证 | 先验证风险最大的几个前提：Codex 能否按任务加载 MCP 和技能、慢盘吞吐、Windows 自启、遥测会不会外发、Claude 的命令行参数、隧道 |
 | M1a | 在一台机器上跑通 Codex：调度端、节点程序、可靠投递、命令行、MCP、实时看板 |
-| M1b | 接入 Claude Code（用手写样例和替身程序测试，不调用真命令行）；收集遥测和会话记录；三个来源的用量对账；按任务加载 MCP 和技能；收紧调度端从备份恢复后接回任务的规则，命令行和 MCP 服务先确认对方是调度端再发令牌（[ADR 0022](docs/adr/0022-m1a-review-decisions.md)） |
+| M1b | 接入 Claude Code（用手写样例和替身程序测试，不调用真命令行）；收集遥测和会话记录；三个来源的用量对账；按任务加载 MCP 和技能；收紧调度端从备份恢复后接回任务的规则，命令行和 MCP 服务先确认对方是调度端再发令牌（[ADR 0024](docs/adr/0024-m1b-hub-hardening.md)） |
 | M2 | 多台机器：Windows/macOS/Linux 开机自启、设备租约、空闲探测、额度、升级 |
 | M3 | 接入 ACP agent；实验、评估、指标目录 |
 | v0.1.0 | 文档站、发布流程，以及在 Windows、macOS、Linux 上验证快速上手步骤 |

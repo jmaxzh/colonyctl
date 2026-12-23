@@ -1,20 +1,24 @@
 //! The [`Runtime`] and [`AgentSession`] traits (architecture §8).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::{ArtifactName, AttemptNo, JobId, LeaseEpoch, SessionId};
-use colonyctl_protocol::node::ArtifactKind;
+use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
+use colonyctl_protocol::usage::{UsageRecord, UsageSource};
 use serde::{Deserialize, Serialize};
 
 use crate::RuntimeError;
 use crate::approval::{AgentRequest, Decision};
+use crate::fingerprint::FingerprintInput;
 use crate::info::{QuotaSnapshot, RuntimeInfo};
 use crate::io::{SessionExit, SessionIo};
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
+use crate::telemetry::TelemetryMapper;
 
 /// An agent CLI plus the code that drives it: Codex, Claude Code, or an ACP agent.
 ///
@@ -41,6 +45,15 @@ use crate::plan::LaunchPlan;
 pub trait Runtime: Send + Sync {
     /// The runtime's id; may carry a parameter, for example `acp:gemini`.
     fn id(&self) -> RuntimeId;
+
+    /// What the node can do with this runtime: run the definition's skills (the node
+    /// unpacks them into [`JobDir::skill_dir`] before [`Runtime::prepare`]), receive the
+    /// agent's telemetry, report a structured verdict. The node reports them in
+    /// `node_info` (protocol 1.1), and the hub gives the node no job that needs one it
+    /// lacks. The default is none of them.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::default()
+    }
 
     /// Finds the CLI the user actually runs and reports its version, login state and
     /// billing mode. Never fails: problems are reported in the result.
@@ -83,6 +96,45 @@ pub trait Runtime: Send + Sync {
     /// (`~/.codex/auth.json`, `~/.claude/.credentials.json`) are returned; the node checks
     /// the resolved paths again before uploading.
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError>;
+
+    /// Reads the per-request usage in a file [`Runtime::collect`] returned for `session`
+    /// (Codex: the `token_usage_record` lines of the rollout file). `bytes` is the copy the
+    /// node uploaded, with known secrets masked. The node calls this after the upload, also
+    /// for attempts that ended before it ran a version that reads transcripts, and sends
+    /// the records as `usage` events followed by one `usage_summary` per source. Pure: no
+    /// I/O, so that `colonyctl reprocess` can call it on an uploaded artifact. A line it
+    /// cannot read is counted in [`TranscriptUsage::unreadable`] and never fails anything.
+    ///
+    /// `None` (the default): the runtime reads no usage from this file, and the node
+    /// reports no transcript source for it.
+    fn transcript_usage(
+        &self,
+        _session: &SessionRef,
+        _artifact: &Artifact,
+        _bytes: &[u8],
+    ) -> Option<TranscriptUsage> {
+        None
+    }
+
+    /// How to read the agent's OpenTelemetry, if the runtime knows it: which attributes
+    /// may leave the node, and which records are API requests or name the account
+    /// ([`crate::telemetry`]). `None` (the default): the node still archives what the
+    /// agent sends to the attempt's endpoint, but forwards no attributes and maps no usage.
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        None
+    }
+
+    /// The agent's configuration files and directories whose content goes into the
+    /// attempt's environment fingerprint ([`crate::fingerprint`]), each with a label that
+    /// does not contain the user's path and the format it is masked in (Codex:
+    /// `CODEX_HOME/config.toml`, `AGENTS.md` and `skills/`; Claude Code:
+    /// [`crate::fingerprint::claude_code_inputs`]). Never credential files. The node
+    /// hashes them while the agent starts; a missing file is recorded as missing. The
+    /// default is none.
+    fn fingerprint_inputs(&self, job: &JobSpec) -> Vec<FingerprintInput> {
+        let _ = job;
+        Vec::new()
+    }
 }
 
 /// A running agent session.
@@ -169,4 +221,39 @@ pub struct Artifact {
     pub path: PathBuf,
     /// The media type, if known.
     pub media_type: Option<String>,
+}
+
+/// The per-request usage a runtime read from one file of a session
+/// ([`Runtime::transcript_usage`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptUsage {
+    /// The source of every record (Codex: [`UsageSource::CodexRollout`]).
+    pub source: UsageSource,
+    /// One record per API request, in the file's order; a request id appears once.
+    pub records: Vec<UsageRecord>,
+    /// How many lines could not be read: not JSON, or a usage line without the fields a
+    /// record needs. Lines of other kinds are skipped without being counted.
+    pub unreadable: u64,
+    /// What was wrong with the first unreadable line, for a notice.
+    pub problem: Option<String>,
+}
+
+impl TranscriptUsage {
+    /// Nothing read yet from a file of `source`.
+    pub fn new(source: UsageSource) -> Self {
+        Self {
+            source,
+            records: Vec::new(),
+            unreadable: 0,
+            problem: None,
+        }
+    }
+
+    /// Counts an unreadable line; the first problem is kept.
+    pub fn skip(&mut self, problem: impl FnOnce() -> String) {
+        self.unreadable += 1;
+        if self.problem.is_none() {
+            self.problem = Some(problem());
+        }
+    }
 }

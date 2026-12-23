@@ -47,6 +47,86 @@ the CLI reference and the Agent SDK TypeScript reference on 2026-12-22):
   has not ended after a grace period is ended together with its process tree (see S3).
 - Tests: hand-written fixtures and the `fake-claude` test double ([architecture §14](architecture.md#14-testing)).
 
+## Claude Code documentation check (2026-12-23)
+
+The Claude Code runtime is built from Claude Code's documentation and the Agent SDK's published TypeScript
+declarations, never from runs of the real CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)). Every flag,
+field and value it uses was checked against these sources on 2026-12-23. The code records the SDK type version
+(`colonyctl_runtimes::claude::SDK_TYPES_VERSION`, shown by `colonyctl doctor`): `@anthropic-ai/claude-agent-sdk`
+0.3.357, whose `claudeCodeVersion` is 2.1.357 (the SDK's version tracks the CLI it bundles). Older CLIs get a warning.
+Pages are under `https://code.claude.com/docs/en/`.
+
+| What the runtime uses | Source |
+|---|---|
+| `-p`, `--input-format stream-json`, `--output-format stream-json`, `--verbose`; `--session-id` (a valid UUID); `--model`; `--effort` (`low`, `medium`, `high`, `xhigh`, `max`, `ultracode`); `--append-system-prompt-file`; `--mcp-config` (JSON files or strings) with `--strict-mcp-config`; `--plugin-dir` (one path per flag); `--json-schema` (inline JSON); `--permission-mode` (`default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`); `--tools` (comma-separated built-in tools; MCP tools are not affected); `--allowedTools`; `--settings` (a regular file of at most 2 MiB) | `cli-reference` |
+| `claude --version`; `claude auth status`: JSON, exit code 0 when logged in and 1 when not, `authMethod` one of `none`, `claude.ai`, `oauth_token`, `api_key`, `api_key_helper`, `third_party` | `cli-reference` |
+| `system/init` is the first event unless startup events come first; `is_error` can be `true` with `subtype: success`; denials as `permission_denied` messages and the result's `permission_denials`; `-p` shows no trust dialog and runs project hooks | `headless` |
+| what `dontAsk`, `acceptEdits` (edits inside the working directory) and `bypassPermissions` allow | `permission-modes` |
+| the built-in tools in the allow-lists: `Read`, `Glob`, `Grep`, `TodoWrite`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `Agent`, `TaskStop`, `Skill`, `ToolSearch`, `ListMcpResourcesTool`, `ReadMcpResourceTool`, `Edit`, `Write`, `NotebookEdit`, `Bash`; the network tools left out: `WebFetch`, `WebSearch` | `tools-reference` |
+| settings precedence (managed, `--settings`, local, project, user); a settings file's `env` replaces inherited variables; array settings merge across scopes; `sandbox.enabled`, `sandbox.autoAllowBashIfSandboxed`, `sandbox.allowUnsandboxedCommands` (`false` from `--settings` makes Claude Code ignore `dangerouslyDisableSandbox`), `sandbox.failIfUnavailable`; managed settings file locations | `settings`, `settings-reference` |
+| the sandbox runs on macOS, Linux and WSL2, not native Windows; it is not a security boundary | `sandboxing` |
+| `CLAUDE_CONFIG_DIR`; `DISABLE_AUTOUPDATER`, `DISABLE_ERROR_REPORTING`; `DISABLE_TELEMETRY` also turns off feature flags (so jobs do not set it); `CLAUDECODE` is set for the processes Claude Code starts | `env-vars` |
+| with `-p`, `ANTHROPIC_API_KEY` is always used when present; `ANTHROPIC_AUTH_TOKEN` | `authentication` |
+| `CLAUDE_CODE_ENABLE_TELEMETRY`, `OTEL_LOGS_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_EXPORTER_OTLP_PROTOCOL` (`http/protobuf`), `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_LOGS_EXPORT_INTERVAL`, `OTEL_METRIC_EXPORT_INTERVAL`; the `claude_code.api_request` event and its attributes (`model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `cost_usd`, `request_id` when the response carries a request id); standard attributes such as `session.id`, `user.account_uuid`, `user.email` | `monitoring-usage` |
+| transcripts at `projects/<project>/<session id>.jsonl` (long directory names are cut and hashed), subagents' under `projects/<project>/<session id>/subagents/`; the entry format is internal | `sessions`, `claude-directory` |
+| the MCP configuration format (`mcpServers`, stdio `command`/`args`/`env`, HTTP `type`/`url`/`headers`); `${VAR}` expansion in those fields | `mcp` |
+| `mcp__<server>__*` permission rules | `permissions` |
+| a plugin is `.claude-plugin/plugin.json` with a `name` and `skills/<name>/SKILL.md`; skills are named `<plugin>:<skill>` | `plugins/create` |
+| messages: `SDKUserMessage` (what the runtime writes); `SDKSystemMessage` (`init`: `permissionMode`, `mcp_servers`, `model`, `claude_code_version`, `apiKeySource`); `SDKAssistantMessage` (`parent_tool_use_id`, `error`); `SDKResultMessage` (`subtype`, `is_error`, `result`, `errors`, `usage`, `modelUsage` with `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens`, `thinkingTokens`, `total_cost_usd`, `permission_denials`, `structured_output`); `SDKRateLimitEvent` (`status` `allowed`, `allowed_warning`, `rejected`; `rateLimitType`; `resetsAt`); `system` subtypes `compact_boundary`, `status`, `api_retry`, `task_*`, `permission_denied`; tool inputs (`sdk-tools.d.ts`) | Agent SDK declarations 0.3.357 |
+| the interrupt: `SDKControlRequest` `{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"}}`, answered by `SDKControlResponse`; the interrupted turn ends with `error_during_execution` | Agent SDK declarations 0.3.357, `agent-sdk/typescript` |
+| the `claude_code.api_request` event's `event.name` (`api_request`), `event.timestamp`, `event.sequence`, `model`, `cost_usd`, `cost_usd_micros`, `duration_ms`, `ttft_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens` (and its `cache_creation_5m_tokens`, `cache_creation_1h_tokens` split), `request_id` (from the `request-id` response header, absent without one), `request_status`; other events' `tool_name`, `success`, `decision`, `decision_type`, `decision_source`, `error`, `error_type`, `status_code`, `attempt`; the standard attributes `session.id`, `prompt.id` (events only), `user.account_uuid`, `user.account_id`, `user.id`, `user.email`, `organization.id`, and `workspace.host_paths` and `vcs.*`, which hold paths and repository URLs (checked 2026-12-23, step 7d) | `monitoring-usage` |
+| permission rule paths: `//path` is absolute, `~/path` is in the home directory, `/path` starts at the settings source (the working directory for project and local settings, `~/.claude` for user settings, the file's directory for `--settings`; managed settings are not listed), other paths at the working directory; Windows paths are matched in POSIX form (`/c/...`); a bare tool name (and, before 2.1.317, `(*)`) allows a file tool on every path; `Edit` rules cover every built-in file-editing tool; `permissions.additionalDirectories` adds working directories, where `acceptEdits` approves edits; rules of every settings layer merge; project allow rules and additional directories apply only once the folder was trusted (never in a `-p` run of a folder that was not); `.claude/settings.json` loads from the working directory only, `.claude/settings.local.json` from the repository root except on Windows (checked 2026-12-23, step 7d) | `permissions`, `settings` |
+| sandbox settings: `sandbox.excludedCommands` (those commands run outside the sandbox; in `acceptEdits` some skip approval), `sandbox.filesystem.allowWrite` (adds writable paths; `/` and `//` are absolute, `~/` the home directory, other paths start at the project root in project settings and at `~/.claude` in user settings), `sandbox.filesystem.disabled` (turns filesystem isolation off; user or managed settings only); `Edit` allow rules and additional directories also widen sandboxed writes; arrays merge across scopes (checked 2026-12-23, step 7d) | `settings-reference`, `sandbox-reference`, `sandbox-admin-config` |
+| project and local settings cannot set the telemetry variables that switch telemetry on, choose where it goes or what it captures (`CLAUDE_CODE_ENABLE_TELEMETRY`, the exporter selectors, `OTEL_LOG_*` content variables, `OTEL_EXPORTER_OTLP_*` endpoints, headers, protocols and certificates, and others): Claude Code drops them, apart from values that turn something off, which a `--settings` file overrides (checked 2026-12-23, step 7d) | `settings-reference` ("Variables Claude Code ignores in `env`") |
+
+From these, the runtime (step 7d) maps `api_request` events to usage, forwards only an allow-list of these attributes
+(never the account, the organisation, paths or the repository), and refuses `workspace-write` jobs whose settings list
+additional directories or allow file edits outside the workspace; it also reads the project layer, although a `-p`
+run applies its allow rules only in a folder trusted earlier, since colonyctl cannot see that trust (Claude Code keeps
+it in its own state, which colonyctl does not read). Two
+things come from elsewhere: the OpenTelemetry exporters prefer a signal's own endpoint, protocol and headers
+(`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` and the like) to the generic ones, as the OpenTelemetry specification says, so a
+job's settings set all of them; and since Rust 1.77.2 the standard library refuses arguments it cannot pass to a batch
+file safely (a test sees it refuse a line break for a `.cmd`), which is why a `claude.cmd` gets a warning and such a
+refusal an explanation.
+
+Not documented, and handled so that a wrong guess fails visibly or safely: whether `system/init` precedes the first
+prompt (checked whenever it arrives), whether `--mcp-config` files expand `${VAR}` (an unexpanded secret fails the
+server's authentication, nothing leaks), whether `--settings` may set OTel variables (also set in the process), whether
+subagents inherit `--tools` (their tool calls are recorded with their parent), the values of `apiKeySource` (kept as
+reported), and the units of `rate_limit_event`'s `resetsAt` (read as seconds or milliseconds by size) and
+`utilization` (kept in the raw archive only), where a `/path` rule of managed settings starts (treated as outside the
+workspace), and whether Claude Code expands `${VAR}` once (values with `$` reach it through a variable of their own;
+were it expanded again, the text would come from colonyctl's own variables, never from a secret it did not list).
+
+## M1b with a real Codex (2026-12-23): passed on macOS and Windows, Linux open
+
+Codex 0.180.0-alpha.5, a demo repository, `colonyctl up` with a data directory of its own. On macOS (ChatGPT.app's
+Codex) five small jobs used a real model. On Windows 11 (the Codex app's Codex, `up` started in the desktop session) four
+jobs used a stand-in for the model API that answered from a script, through a `CODEX_HOME` of its own: Codex, its
+sandbox, telemetry and rollout files were real, the model was not.
+
+| Check | macOS | Windows |
+|---|---|---|
+| Skill bundle | the model read the skill and its asset and wrote the file they describe | Codex put the skill into the model's input |
+| Telemetry (`protocol = "binary"`) | logs and metrics arrive at the attempt's endpoint; every request's token counts are read | the same |
+| Usage | the rollout's records equal the protocol's totals in every class for all five jobs (2, 4, 5, 1 and 1 requests), and each request is matched by one telemetry request | the same (2, 4, 4 and 4 requests) |
+| Quota snapshots | at the end of every job; at the start only once the node holds one from an earlier job | none: the stand-in has no account |
+| Jobs on the same account at once | counted once each job's telemetry had named the account | not applicable |
+| Sandbox | not repeated (M1a) | a write in the workspace works, one outside it is refused |
+| Connections (sampled during the jobs) | colonyctl: loopback only; Codex: loopback and one address of `chatgpt.com` | both loopback only |
+| The same job at two efforts | low: 4 requests, 57,364 tokens, 16 s; medium: 5 requests, 73,326 tokens, 25 s; the same report | not run |
+
+What it found:
+
+- **Fixed: the account's e-mail address was in the raw archive.** A session asks Codex for the account to learn the
+  billing mode, and Codex's answer, which names the address, was archived as it came and uploaded to the hub. It is
+  masked now; a job run with the fix confirmed it. Neither the telemetry nor the rollout files contained the address.
+- With `analytics.enabled = false`, Codex still posts `analytics/codex/turn-costs` to its model provider. The one
+  request looked at held a turn id and nothing else.
+- On Windows, a workspace that the desktop user does not own (created by an administrator over SSH) cannot be written
+  to in Codex's unelevated sandbox. Commands fail with "access denied"; the job itself does not.
+
 ## S4 — Telemetry egress and token reconciliation (2026-12-22): passed, one limitation
 
 | Check | Result |

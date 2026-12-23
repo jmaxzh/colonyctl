@@ -156,3 +156,61 @@ async fn an_orchestrator_dispatches_waits_and_reads_steps_through_mcp() -> TestR
 
     cluster.shutdown().await
 }
+
+#[tokio::test]
+async fn the_claude_code_session_that_started_the_server_is_the_task() -> TestResult {
+    let fake_codex = workspace_binary(&colonyctl(), "fake-codex")?;
+    let cluster = TestCluster::start(&fake_codex).await?;
+    cluster.write_client_config()?;
+    cluster.node_online().await?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    // Claude Code sets CLAUDE_CODE_SESSION_ID in the stdio MCP servers it starts; its
+    // tool calls carry no Codex metadata.
+    let client = connect(
+        &cluster.data_dir(),
+        &[("CLAUDE_CODE_SESSION_ID", "8f2c-claude")],
+    )
+    .await?;
+    let (dispatched, is_error) = call(
+        &client,
+        tools::DISPATCH_JOB,
+        json!({
+            "agent": TEST_AGENT,
+            "prompt": "Run the tests.",
+            "workspace": {"kind": "directory", "path": repo},
+        }),
+        None,
+    )
+    .await?;
+    assert!(!is_error, "{dispatched}");
+    assert_eq!(
+        dispatched["task"], "claude-code:8f2c-claude",
+        "{dispatched}"
+    );
+    let job = dispatched["job"].as_u64().ok_or("no job id")?;
+
+    let (waited, is_error) = call(
+        &client,
+        tools::WAIT_JOBS,
+        json!({"task": "claude-code:8f2c-claude", "mode": "all", "timeout_s": 60}),
+        None,
+    )
+    .await?;
+    assert!(!is_error, "{waited}");
+    assert_eq!(waited["finished"][0]["id"], job, "{waited}");
+    assert_eq!(waited["finished"][0]["outcome"], "completed", "{waited}");
+    let _ = client.cancel().await;
+
+    let task = cluster
+        .api()?
+        .get("/api/v1/tasks/claude-code:8f2c-claude")
+        .await?;
+    assert_eq!(
+        task["dispatcher"],
+        json!({"kind": "claude-code", "sessionId": "8f2c-claude", "turnId": null}),
+        "{task}"
+    );
+
+    cluster.shutdown().await
+}

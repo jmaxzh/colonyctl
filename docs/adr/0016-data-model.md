@@ -1,6 +1,7 @@
 # 0016. Data model for analysis: request-grain usage, raw archive, experiments
 
-- Status: Accepted
+- Status: Accepted, amended by [0023](0023-m1b-claude-code-telemetry-and-usage.md) (telemetry is the usage of record
+  for Claude Code; its transcripts are archived, not parsed)
 - Date: 2026-12-22
 - Amends: [0008](0008-data-capture-and-storage.md)
 

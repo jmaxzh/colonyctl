@@ -1,13 +1,28 @@
 //! Attempt execution, at most once per attempt (`docs/protocol.md` §7.3, ADR 0015).
 //!
 //! `start_job` puts an attempt in phase `preparing`: the node checks its policy, the
-//! runtime, the workspace and the resources, creates the job directory, lets the runtime
-//! compute the launch plan and resolves `${node:NAME}` secrets from `secrets.toml`.
+//! runtime, the workspace and the resources, creates the job directory, fetches and
+//! unpacks the skill bundles into it, lets the runtime compute the launch plan and
+//! resolves `${node:NAME}` secrets from `secrets.toml`.
 //! Nothing runs yet; a failure answers `job_rejected` and a `stop_job` ends the attempt
 //! as `stopped` with `exit.end = not_started`. Then `launching` is committed together
 //! with `job_accepted`, and from there on the attempt ends with `job_finished` only. The
 //! agent's events are pumped into the outbox (masked and limited), and `job_finished`
 //! is committed with the end of the launch record once the process tree is gone.
+//!
+//! Unless `[node] telemetry = false`, preparing also opens the attempt's telemetry
+//! endpoint ([`crate::otlp`]), which the runtime points the agent at; it is closed 10
+//! seconds after the attempt ended, and `collect {otel}` uploads its archive after that.
+//!
+//! `collect {transcript}` uploads the files the runtime returns (Codex: the rollout) and
+//! sends the usage the runtime reads from them as `usage` events and a `usage_summary`
+//! per source, also for attempts that ended before this version ran.
+//!
+//! While the agent starts, the node gathers the environment fingerprint's parts
+//! ([`crate::fprint`]); when the session reports itself (`SessionEvent::SessionInfo`) it
+//! sends `session_info` with them, and tells the telemetry endpoint the session id once
+//! `job_started` is queued. `job_started.quotaStart` and `job_finished.quotaEnd` carry the
+//! latest quota snapshots the node holds for the runtime.
 //!
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
@@ -18,34 +33,40 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use colonyctl_platform::{AttemptMarker, PlatformError, RecordedLaunch, RecordedTree};
-use colonyctl_protocol::Timestamp;
-use colonyctl_protocol::domain::{AgentDefSnapshot, Outcome, VerdictReport};
+use colonyctl_protocol::domain::{AgentDefSnapshot, Outcome, RuntimeId, VerdictReport};
 use colonyctl_protocol::ids::{
     ArtifactName, AttemptNo, JobId, LeaseEpoch, ResourceName, SessionId,
 };
+use colonyctl_protocol::node::auth::AccountHmac;
 use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::limits::MAX_PATH_BYTES;
 use colonyctl_protocol::node::{
     ArtifactEvent, ArtifactKind, AttemptPhase, Collect, CollectItem, ExitInfo, JobAccepted,
     JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
-    ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, StartJob, StepEvent,
-    StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus, UsageEvent,
-    UsageTotalsEvent,
+    ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, SessionInfoEvent,
+    StartJob, StepEvent, StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus,
+    UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
 use colonyctl_protocol::steps::truncate_text;
+use colonyctl_protocol::usage::{BillingMode as WireBillingMode, RateLimitSnapshot};
+use colonyctl_protocol::{Sha256Digest, Timestamp};
 use colonyctl_runtimes::io::{VerdictOutcome, limit_event_text, limit_raw_usage};
 use colonyctl_runtimes::{
-    AgentSession, ApprovalPolicy, EventSink, JobDir, JobSpec, LaunchPlan, LoginState, RawArchive,
-    RawHeader, Runtime, RuntimeError, SessionEvent, SessionIo, SessionRef, TurnStatus,
+    AgentSession, ApprovalPolicy, BillingMode, EventSink, JobDir, JobSpec, LaunchPlan, LoginState,
+    RawArchive, RawHeader, Runtime, RuntimeError, SessionDetails, SessionEvent, SessionIo,
+    SessionRef, TranscriptUsage, TurnStatus,
 };
 use rusqlite::params;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::blob::{UploadOwner, digest_file};
+use crate::bundle;
 use crate::context::Context;
+use crate::fprint;
+use crate::otlp::{self, Registration, SessionLink};
 use crate::policy::{self, Rejection};
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{LaunchRow, NewEvent};
@@ -66,6 +87,9 @@ const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Capacity of a session's event channel.
 const SESSION_EVENT_CAPACITY: usize = 256;
+
+/// How long the node waits for the fingerprint's parts when the session reports itself.
+const FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StopRequest {
@@ -131,6 +155,8 @@ struct Prepared {
     spec: JobSpec,
     dir: JobDir,
     plan: LaunchPlan,
+    /// The attempt's telemetry endpoint; dropping it closes the endpoint.
+    telemetry: Option<Registration>,
 }
 
 enum PrepareEnd {
@@ -148,6 +174,16 @@ enum Signal {
     Exited(ExitInfo),
 }
 
+/// How an upload through the blob endpoint ended.
+enum Upload {
+    /// The hub has the file: its digest and size.
+    Done(Sha256Digest, u64),
+    /// The file could not be read, or the hub refused it; a notice says why.
+    Failed,
+    /// The node is shutting down before the file was uploaded.
+    Abandoned,
+}
+
 /// What the event pump collected.
 #[derive(Default)]
 struct PumpResult {
@@ -163,6 +199,8 @@ struct End {
     duration_ms: Option<u64>,
     error: Option<String>,
     tree_gone: bool,
+    /// The quota the node held for the runtime's account when the attempt ended.
+    quota_end: Option<Vec<RateLimitSnapshot>>,
 }
 
 impl End {
@@ -179,7 +217,60 @@ impl End {
             duration_ms: None,
             error,
             tree_gone: true,
+            quota_end: None,
         }
+    }
+}
+
+/// What the event pump of an attempt needs besides the session's events.
+struct PumpSetup {
+    ids: AttemptIds,
+    runtime: RuntimeId,
+    working_dir: PathBuf,
+    model: Option<String>,
+    /// The fingerprint's parts that do not depend on the agent, being gathered.
+    fingerprint: JoinHandle<Map<String, Value>>,
+    /// Tells the attempt's telemetry endpoint the session id.
+    telemetry: Option<SessionLink>,
+}
+
+/// The fingerprint's parts that do not depend on the agent: being gathered, or gathered
+/// (`None` when that failed or took too long).
+enum FingerprintBase {
+    Pending(JoinHandle<Map<String, Value>>),
+    Ready(Option<Map<String, Value>>),
+}
+
+impl FingerprintBase {
+    async fn get(&mut self) -> Option<&Map<String, Value>> {
+        if let Self::Pending(handle) = self {
+            let parts = match tokio::time::timeout(FINGERPRINT_TIMEOUT, &mut *handle).await {
+                Ok(Ok(parts)) => Some(parts),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "gathering the environment fingerprint failed");
+                    None
+                }
+                Err(_) => {
+                    handle.abort();
+                    tracing::warn!("gathering the environment fingerprint took too long");
+                    None
+                }
+            };
+            *self = Self::Ready(parts);
+        }
+        match self {
+            Self::Ready(parts) => parts.as_ref(),
+            Self::Pending(_) => None,
+        }
+    }
+}
+
+/// The protocol's billing mode of a runtime's; `None` when unknown.
+fn wire_billing(billing: BillingMode) -> Option<WireBillingMode> {
+    match billing {
+        BillingMode::Subscription => Some(WireBillingMode::Subscription),
+        BillingMode::Api => Some(WireBillingMode::Api),
+        _ => None,
     }
 }
 
@@ -596,7 +687,7 @@ impl Executor {
                 Err(rejection) => PrepareEnd::Rejected(rejection),
             },
         };
-        let prepared = match end {
+        let mut prepared = match end {
             PrepareEnd::Rejected(rejection) => {
                 tracing::info!(job = %ids.job, reason = ?rejection.reason, "attempt rejected");
                 let event = self.rejected(ids, &rejection);
@@ -610,11 +701,18 @@ impl Executor {
             }
             PrepareEnd::Ready(prepared) => prepared,
         };
+        // Kept open past the end, so that the agent's last export arrives; closed at once
+        // if the attempt is not accepted.
+        let telemetry = prepared.telemetry.take();
         if !self.accept(&command, &prepared).await {
             return;
         }
-        let end = self.run_launched(ids, *prepared, stop).await;
+        let link = telemetry.as_ref().map(Registration::session_link);
+        let end = self.run_launched(ids, *prepared, link, stop).await;
         self.finish(ids, end).await;
+        if let Some(telemetry) = telemetry {
+            self.spawn(telemetry.retire_after(otlp::RETIRE_DELAY));
+        }
         let pending = self
             .attempts()
             .get_mut(&ids.epoch.get())
@@ -655,20 +753,14 @@ impl Executor {
                 format!("runtime `{runtime_id}` is not logged in"),
             ));
         }
-        if !command.bundles.is_empty() || !command.agent.definition.skills.is_empty() {
-            // Skills (bundles fetched from the hub, `skills/extraRoots/set`) come with M1b.
-            let names: Vec<&str> = command
-                .agent
-                .definition
-                .skills
-                .iter()
-                .map(|skill| skill.name.as_str())
-                .collect();
+        let skills = &command.agent.definition.skills;
+        if !skills.is_empty() && !runtime.capabilities().skills {
+            // The hub offers such jobs only to nodes that report skills for the runtime.
+            let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
             return Err(Rejection::new(
                 RejectReason::UnsupportedOption,
                 format!(
-                    "skills are not supported by colonyctl M1a nodes (planned for M1b); \
-                     the agent uses: {}",
+                    "runtime `{runtime_id}` does not run skills on this node; the agent uses: {}",
                     names.join(", ")
                 ),
             ));
@@ -705,11 +797,22 @@ impl Executor {
                 format!("cannot record the job directory: {e}"),
             ));
         }
+        // Into `skills/<name>/`, where the runtime finds them.
+        bundle::install(&self.ctx, command, &dir).await?;
         let marker = AttemptMarker::new(
             &self.ctx.store.instance_id().to_string(),
             command.lease_epoch.get(),
         );
-        let spec = JobSpec::from_start_job(command, working_dir, None, marker);
+        let telemetry = self.ctx.telemetry.as_ref().map(|receiver| {
+            let owner = otlp::Owner {
+                job: command.job,
+                attempt: command.attempt,
+                epoch: command.lease_epoch,
+            };
+            receiver.register(owner, &dir, runtime.telemetry())
+        });
+        let endpoint = telemetry.as_ref().map(Registration::endpoint);
+        let spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
         let plan = runtime
             .prepare(&spec, &dir)
             .await
@@ -731,6 +834,7 @@ impl Executor {
             spec,
             dir,
             plan,
+            telemetry,
         })
     }
 
@@ -846,6 +950,7 @@ impl Executor {
         self: &Arc<Self>,
         ids: AttemptIds,
         prepared: Prepared,
+        telemetry: Option<SessionLink>,
         mut stop: watch::Receiver<Option<StopRequest>>,
     ) -> End {
         let Prepared {
@@ -853,6 +958,7 @@ impl Executor {
             spec,
             dir,
             plan,
+            telemetry: _,
         } = prepared;
         let stop_requested_now =
             |stop: &watch::Receiver<Option<StopRequest>>| stop.borrow().is_some();
@@ -870,13 +976,29 @@ impl Executor {
             };
         let (sink, receiver) = EventSink::channel(SESSION_EVENT_CAPACITY);
         let (signals, mut signal_rx) = mpsc::unbounded_channel();
-        let pump = tokio::spawn(Arc::clone(self).pump(
+        let runtime_id = runtime.id();
+        // Gathered while the agent starts; the session's report completes it.
+        let fingerprint = tokio::spawn(fprint::gather(fprint::Source {
+            runtime: runtime_id.clone(),
+            executable: plan.program.clone(),
+            working_dir: spec.working_dir.clone(),
+            inputs: runtime.fingerprint_inputs(&spec),
+            redactor: self.ctx.redactor().clone(),
+            key: *self
+                .ctx
+                .account_hmac_key
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        }));
+        let setup = PumpSetup {
             ids,
-            spec.working_dir.clone(),
-            spec.definition().model.clone(),
-            receiver,
-            signals,
-        ));
+            runtime: runtime_id.clone(),
+            working_dir: spec.working_dir.clone(),
+            model: spec.definition().model.clone(),
+            fingerprint,
+            telemetry,
+        };
+        let pump = tokio::spawn(Arc::clone(self).pump(setup, receiver, signals));
         let io = SessionIo {
             events: sink,
             archive: archive.clone(),
@@ -1017,6 +1139,13 @@ impl Executor {
             match &turn {
                 Some((TurnStatus::Completed, _)) => Outcome::Completed,
                 Some((TurnStatus::QuotaExhausted, _)) => Outcome::QuotaExhausted,
+                // The agent does not run as the job asked (Claude Code's `system/init`).
+                Some((TurnStatus::IsolationFailed, error)) => {
+                    if let Some(error) = error {
+                        errors.insert(0, error.clone());
+                    }
+                    Outcome::InfraError
+                }
                 Some((TurnStatus::Interrupted, _)) if stop_requested => Outcome::Stopped,
                 _ if stopped.is_some() => Outcome::Stopped,
                 Some((_, error)) => {
@@ -1048,6 +1177,7 @@ impl Executor {
             duration_ms,
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             tree_gone,
+            quota_end: self.ctx.rate_limits_of(&runtime_id),
         }
     }
 
@@ -1086,16 +1216,27 @@ impl Executor {
     /// Turns a session's events into outbox events until the session is gone.
     async fn pump(
         self: Arc<Self>,
-        ids: AttemptIds,
-        working_dir: PathBuf,
-        model: Option<String>,
+        setup: PumpSetup,
         mut receiver: mpsc::Receiver<SessionEvent>,
         signals: mpsc::UnboundedSender<Signal>,
     ) -> PumpResult {
+        let PumpSetup {
+            ids,
+            runtime,
+            working_dir,
+            model,
+            fingerprint,
+            telemetry,
+        } = setup;
         let redactor = self.ctx.redactor().clone();
         let mut result = PumpResult::default();
         let mut step_seq = 0u64;
         let mut process: Option<ProcessIdentity> = None;
+        let mut session: Option<SessionId> = None;
+        let mut cli_version: Option<String> = None;
+        let mut details = SessionDetails::default();
+        let mut base = FingerprintBase::Pending(fingerprint);
+        let mut last_info: Option<SessionInfoEvent> = None;
         while let Some(event) = receiver.recv().await {
             let known = match event {
                 SessionEvent::Spawned { process: spawned } => {
@@ -1113,11 +1254,13 @@ impl Executor {
                         let text = p.to_string_lossy();
                         truncate_text(&text, MAX_PATH_BYTES).0.to_owned()
                     };
-                    KnownEvent::JobStarted(JobStarted {
+                    session = Some(session_id.clone());
+                    cli_version.clone_from(&runtime_version);
+                    let started = KnownEvent::JobStarted(JobStarted {
                         job: ids.job,
                         attempt: ids.attempt,
                         lease_epoch: ids.epoch,
-                        session_id: Some(session_id),
+                        session_id: Some(session_id.clone()),
                         process: process.unwrap_or(ProcessIdentity {
                             pid: 0,
                             start_time: 0,
@@ -1126,7 +1269,44 @@ impl Executor {
                         working_directory: path(&working_dir),
                         transcript_path: transcript.as_deref().map(path),
                         model: model.clone(),
-                    })
+                        quota_start: self.ctx.rate_limits_of(&runtime),
+                    });
+                    self.ctx.events.push(started.into()).await;
+                    // After job_started, so the hub has the session when the account
+                    // HMAC arrives.
+                    if let Some(link) = &telemetry {
+                        link.set(session_id).await;
+                    }
+                    continue;
+                }
+                SessionEvent::SessionInfo(reported) => {
+                    details.merge(reported);
+                    let version = details.cli_version.clone().or_else(|| cli_version.clone());
+                    let parts = base.get().await.map(|base| {
+                        fprint::complete(base, version.as_deref(), details.report.as_ref())
+                    });
+                    let info = SessionInfoEvent {
+                        job: ids.job,
+                        attempt: ids.attempt,
+                        lease_epoch: ids.epoch,
+                        session_id: session.clone(),
+                        cli_version: version,
+                        model: details.model.clone(),
+                        billing_mode: details.billing.and_then(wire_billing),
+                        account_hmac: details
+                            .account_id
+                            .as_deref()
+                            .and_then(|id| self.account_hmac(id)),
+                        env_fingerprint: parts.as_ref().map(SessionInfoEvent::fingerprint_of),
+                        env_fingerprint_json: parts,
+                        active_mcp: details.active_mcp.clone(),
+                        truncated: false,
+                    };
+                    if last_info.as_ref() == Some(&info) {
+                        continue;
+                    }
+                    last_info = Some(info.clone());
+                    KnownEvent::SessionInfo(info)
                 }
                 SessionEvent::Step(draft) => {
                     step_seq += 1;
@@ -1217,7 +1397,21 @@ impl Executor {
             };
             self.ctx.events.push(known.into()).await;
         }
+        if let FingerprintBase::Pending(handle) = base {
+            handle.abort();
+        }
         result
+    }
+
+    /// `HMAC-SHA256(welcome.accountHmacKey, id)`; `None` before a hub of 1.1 sent its key.
+    fn account_hmac(&self, id: &str) -> Option<AccountHmac> {
+        let key = *self
+            .ctx
+            .account_hmac_key
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        key.and_then(|key| key.account_hmac(id).ok())
+            .and_then(|hex| hex.parse().ok())
     }
 
     fn record_spawn(&self, ids: AttemptIds, process: ProcessIdentity) {
@@ -1331,6 +1525,7 @@ impl Executor {
             error: error.clone(),
             tree_gone: end.tree_gone,
             truncated,
+            quota_end: end.quota_end.clone(),
         };
         let event = KnownEvent::JobFinished(finished);
         let mut finished_value = serde_json::to_value(&event).unwrap_or(Value::Null);
@@ -1498,7 +1693,11 @@ impl Executor {
             epoch: command.lease_epoch,
         };
         let dir = JobDir::for_attempt(&self.ctx.data_dir, ids.job, ids.attempt, ids.epoch);
-        for item in command.items {
+        // `otel` last: it waits until the attempt's telemetry endpoint is closed, which
+        // must not hold back the other items.
+        let mut items = command.items;
+        items.sort_by_key(|item| *item == CollectItem::Otel);
+        for item in items {
             match item {
                 CollectItem::RawOutput => {
                     let name = ArtifactName::new(JobDir::RAW_ARCHIVE_FILE_NAME);
@@ -1512,11 +1711,19 @@ impl Executor {
                     .await;
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
-                _ => {}
+                CollectItem::Otel => self.collect_telemetry(ids, &dir).await,
+                // An item of a later version: the others are still uploaded.
+                _ => tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped"),
             }
         }
     }
 
+    /// Uploads the files the runtime returns for the attempt's session, as masked copies,
+    /// and sends the usage the runtime reads from them ([`Runtime::transcript_usage`]):
+    /// the `usage` events, then one `usage_summary` per source, then the `artifact`
+    /// events. The summaries go before the artifacts because the hub asks for a
+    /// transcript again, on every new connection, until its artifact arrived: should the
+    /// node stop in between, the usage is read and sent again (the hub deduplicates it).
     async fn collect_transcripts(&self, ids: AttemptIds, dir: &JobDir) {
         let session: Option<SessionRef> = std::fs::read(dir.session_file())
             .ok()
@@ -1531,7 +1738,8 @@ impl Executor {
             self.ctx.events.push(notice).await;
             return;
         };
-        let artifacts = match self.ctx.runtimes.get(&session.runtime) {
+        let runtime = self.ctx.runtimes.get(&session.runtime);
+        let artifacts = match &runtime {
             Some(runtime) => runtime.collect(&session).await,
             None => Err(RuntimeError::UnknownRuntime(session.runtime.clone())),
         };
@@ -1548,36 +1756,165 @@ impl Executor {
                 return;
             }
         };
+        let mut uploaded = Vec::new();
+        let mut usage: Vec<TranscriptUsage> = Vec::new();
         for artifact in artifacts {
             // Masked copy in the job directory; the upload is of the copy.
             let copy = dir.artifacts_dir().join(artifact.name.as_str());
             let masked = std::fs::read(&artifact.path)
-                .map(|bytes| self.ctx.redactor().redact(&bytes).into_owned());
-            let written = masked.and_then(|bytes| std::fs::write(&copy, bytes));
-            if let Err(e) = written {
-                let notice = self.notice(
-                    NoticeLevel::Warning,
-                    "collect_failed",
-                    &format!("cannot read `{}`: {e}", artifact.name.as_str()),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
-                continue;
+                .map(|bytes| self.ctx.redactor().redact(&bytes).into_owned())
+                .and_then(|bytes| std::fs::write(&copy, &bytes).map(|()| bytes));
+            let masked = match masked {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let notice = self.notice(
+                        NoticeLevel::Warning,
+                        "collect_failed",
+                        &format!("cannot read `{}`: {e}", artifact.name.as_str()),
+                        Some(ids),
+                    );
+                    self.ctx.events.push(notice).await;
+                    continue;
+                }
+            };
+            let blob = match self
+                .upload_blob(ids, &copy, artifact.kind, &artifact.name)
+                .await
+            {
+                // The node is shutting down: the hub asks again on the next connection.
+                Upload::Abandoned => return,
+                Upload::Failed => None,
+                Upload::Done(sha256, size) => Some((sha256, size)),
+            };
+            // Read also when the hub refused the file: the usage stands on its own.
+            if let Some(read) = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.transcript_usage(&session, &artifact, &masked))
+            {
+                if read.unreadable > 0 {
+                    let notice = self.notice(
+                        NoticeLevel::Warning,
+                        "transcript_unreadable",
+                        &format!(
+                            "{} line(s) of `{}` could not be read for usage; the first: {}",
+                            read.unreadable,
+                            artifact.name.as_str(),
+                            read.problem.as_deref().unwrap_or("unknown")
+                        ),
+                        Some(ids),
+                    );
+                    self.ctx.events.push(notice).await;
+                }
+                match usage.iter_mut().find(|u| u.source == read.source) {
+                    Some(same) => same.records.extend(read.records),
+                    None => usage.push(read),
+                }
             }
-            self.upload_artifact(
+            if let Some((sha256, size)) = blob {
+                uploaded.push((artifact, sha256, size));
+            }
+        }
+        for read in usage {
+            self.send_transcript_usage(ids, read).await;
+        }
+        for (artifact, sha256, size) in uploaded {
+            self.report_artifact(
                 ids,
-                &copy,
                 artifact.kind,
                 artifact.name,
                 artifact.media_type,
+                sha256,
+                size,
             )
             .await;
         }
     }
 
-    /// Uploads a file through the blob endpoint, resuming and retrying on every new
-    /// connection until it succeeds or the hub refuses it, then reports it with an
-    /// `artifact` event.
+    /// Sends the usage read from an attempt's transcripts: one `usage` event per record
+    /// (a request id once), then `usage_summary` with how many were sent and how many
+    /// the outbox had to drop meanwhile.
+    async fn send_transcript_usage(&self, ids: AttemptIds, read: TranscriptUsage) {
+        let mut seen = HashSet::new();
+        let mut sent = 0u64;
+        for mut record in read.records {
+            if !seen.insert(record.request_id.clone()) {
+                continue;
+            }
+            record.raw_usage_json = limit_raw_usage(record.raw_usage_json, self.ctx.redactor());
+            let event = KnownEvent::Usage(UsageEvent {
+                job: ids.job,
+                attempt: ids.attempt,
+                lease_epoch: ids.epoch,
+                record,
+            });
+            self.ctx.events.push(event.into()).await;
+            sent += 1;
+        }
+        let dropped = self.ctx.store.take_dropped_usage(ids.epoch, read.source);
+        let summary = KnownEvent::UsageSummary(UsageSummaryEvent {
+            job: ids.job,
+            attempt: ids.attempt,
+            lease_epoch: ids.epoch,
+            source: read.source,
+            records: sent.saturating_sub(dropped),
+            dropped,
+        });
+        self.ctx.events.push(summary.into()).await;
+    }
+
+    /// Uploads the attempt's telemetry archive once its endpoint is closed, as a masked
+    /// copy (secrets registered since the requests arrived are masked too). Nothing when
+    /// the agent sent nothing; not a notice, since the hub asks again on every connection
+    /// for a week until an artifact arrives.
+    async fn collect_telemetry(&self, ids: AttemptIds, dir: &JobDir) {
+        if let Some(receiver) = &self.ctx.telemetry {
+            receiver.wait_closed(ids.epoch).await;
+        }
+        let archive = dir.telemetry_dir().join(otlp::ARCHIVE_FILE_NAME);
+        let bytes = match std::fs::read(&archive) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(_) => {
+                tracing::debug!(job = %ids.job, "no telemetry to collect");
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(job = %ids.job, "no telemetry to collect");
+                return;
+            }
+            Err(e) => {
+                let notice = self.notice(
+                    NoticeLevel::Warning,
+                    "collect_failed",
+                    &format!("cannot read `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
+                    Some(ids),
+                );
+                self.ctx.events.push(notice).await;
+                return;
+            }
+        };
+        let copy = dir.artifacts_dir().join(otlp::ARCHIVE_FILE_NAME);
+        if let Err(e) = std::fs::write(&copy, self.ctx.redactor().redact(&bytes)) {
+            let notice = self.notice(
+                NoticeLevel::Warning,
+                "collect_failed",
+                &format!("cannot copy `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
+                Some(ids),
+            );
+            self.ctx.events.push(notice).await;
+            return;
+        }
+        self.upload_artifact(
+            ids,
+            &copy,
+            ArtifactKind::Otel,
+            ArtifactName::new(otlp::ARCHIVE_FILE_NAME),
+            Some(otlp::ARCHIVE_MEDIA_TYPE.to_owned()),
+        )
+        .await;
+    }
+
+    /// Uploads a file through the blob endpoint and reports it with an `artifact` event
+    /// ([`Executor::upload_blob`], [`Executor::report_artifact`]).
     async fn upload_artifact(
         &self,
         ids: AttemptIds,
@@ -1586,6 +1923,21 @@ impl Executor {
         name: ArtifactName,
         media_type: Option<String>,
     ) {
+        if let Upload::Done(sha256, size) = self.upload_blob(ids, path, kind, &name).await {
+            self.report_artifact(ids, kind, name, media_type, sha256, size)
+                .await;
+        }
+    }
+
+    /// Uploads a file through the blob endpoint, resuming and retrying on every new
+    /// connection until it succeeds or the hub refuses it (a notice says so).
+    async fn upload_blob(
+        &self,
+        ids: AttemptIds,
+        path: &std::path::Path,
+        kind: ArtifactKind,
+        name: &ArtifactName,
+    ) -> Upload {
         let (sha256, size) = match digest_file(path).await {
             Ok(digest) => digest,
             Err(e) => {
@@ -1596,7 +1948,7 @@ impl Executor {
                     Some(ids),
                 );
                 self.ctx.events.push(notice).await;
-                return;
+                return Upload::Failed;
             }
         };
         let owner = UploadOwner {
@@ -1609,11 +1961,11 @@ impl Executor {
         loop {
             connections.borrow_and_update();
             match self.ctx.blobs.upload(path, &sha256, size, owner).await {
-                Ok(()) => break,
+                Ok(()) => return Upload::Done(sha256, size),
                 Err(e) if e.is_retryable() => {
                     tracing::info!(error = %e, "upload deferred to the next connection");
                     if connections.changed().await.is_err() {
-                        return;
+                        return Upload::Abandoned;
                     }
                 }
                 Err(e) => {
@@ -1624,10 +1976,23 @@ impl Executor {
                         Some(ids),
                     );
                     self.ctx.events.push(notice).await;
-                    return;
+                    return Upload::Failed;
                 }
             }
         }
+    }
+
+    /// Reports an uploaded file with an `artifact` event; for the raw archive, also
+    /// records its size and digest.
+    async fn report_artifact(
+        &self,
+        ids: AttemptIds,
+        kind: ArtifactKind,
+        name: ArtifactName,
+        media_type: Option<String>,
+        sha256: Sha256Digest,
+        size: u64,
+    ) {
         if kind == ArtifactKind::RawOutput {
             let _ = self.ctx.store.with_conn(|conn| {
                 conn.execute(
@@ -1794,6 +2159,8 @@ impl Executor {
                         .to_owned(),
                 ),
                 tree_gone,
+                // Recovered after a restart: the node holds no quota of that time.
+                quota_end: None,
             };
             self.commit_finished(ids, end, None, "lost").await;
         }

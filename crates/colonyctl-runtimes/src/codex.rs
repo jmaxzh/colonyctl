@@ -7,9 +7,9 @@
 //!   `[runtimes.codex] executable` in `node.toml`, through [`crate::default_registry`])
 //!   overrides it.
 //! - [`Runtime::prepare`] builds the command line validated in spike S1: per-job MCP
-//!   servers, every other configured MCP server switched off, apps, plugins, analytics and
-//!   telemetry exporters off, and the MCP servers' variables hidden from the agent's
-//!   commands.
+//!   servers, every other configured MCP server switched off, apps, plugins and analytics
+//!   off, the MCP servers' variables hidden from the agent's commands, and the log and
+//!   metric exporters sent to the job's telemetry endpoint (off without one).
 //! - Outside an interactive desktop session (Windows session 0, for example over SSH)
 //!   Codex's sandboxed commands time out (spike S1): [`Runtime::detect`] warns, and
 //!   [`Runtime::prepare`] refuses `read-only` and `workspace-write` jobs, before anything
@@ -23,8 +23,7 @@
 //!   leniently (parser `codex-app-server/1`); server requests are answered at once from
 //!   the [`crate::ApprovalPolicy`].
 //!
-//! `resume` (M3) is not implemented yet. Telemetry exporters stay off until M1b, when
-//! jobs get their own receiver.
+//! `resume` (M3) is not implemented yet.
 //!
 //! Tests point [`CodexOptions::executable`] at the `fake-codex` test double
 //! (`crates/colonyctl-testkit`) and [`CodexOptions::codex_home`] at a temporary
@@ -33,8 +32,13 @@
 mod args;
 mod discover;
 mod parse;
+mod rollout;
 mod rpc;
 mod session;
+mod telemetry;
+
+pub use rollout::{TOKEN_USAGE_RECORD, USAGE_OBJECTS, codex_token_counts, rollout_usage};
+pub use telemetry::CodexTelemetry;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,15 +47,17 @@ use async_trait::async_trait;
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::ArtifactName;
-use colonyctl_protocol::node::ArtifactKind;
+use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use serde_json::{Value, json};
 
 use crate::RuntimeError;
+use crate::fingerprint::{FingerprintInput, InputFormat};
 use crate::info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
 use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
-use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef, TranscriptUsage};
+use crate::telemetry::TelemetryMapper;
 
 /// The environment variable that names Codex's configuration directory (default
 /// `~/.codex`).
@@ -297,6 +303,16 @@ impl Runtime for CodexRuntime {
         RuntimeId::Codex
     }
 
+    /// Skills (`skills/extraRoots/set` and `skill` input items, spike S1) and a
+    /// structured verdict (`outputSchema`). No telemetry receiver yet.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            skills: true,
+            telemetry: true,
+            structured_verdict: true,
+        }
+    }
+
     async fn detect(&self) -> RuntimeInfo {
         let discovery = discover::discover(self.options.executable.as_deref()).await;
         let mut info = RuntimeInfo::not_installed(self.id());
@@ -369,12 +385,14 @@ impl Runtime for CodexRuntime {
                 )));
             }
         }
+        let inherited_otel = args::inherited_otel_vars(std::env::vars_os().map(|(name, _)| name));
         args::build_plan(
             job,
             dir,
             &program,
             self.options.codex_home.as_deref(),
             &user,
+            &inherited_otel,
         )
     }
 
@@ -437,6 +455,45 @@ impl Runtime for CodexRuntime {
             media_type: Some("application/x-ndjson".to_owned()),
         }])
     }
+
+    /// The rollout's `token_usage_record` lines, Codex's usage of record
+    /// ([`rollout_usage`]).
+    fn transcript_usage(
+        &self,
+        session: &SessionRef,
+        artifact: &Artifact,
+        bytes: &[u8],
+    ) -> Option<TranscriptUsage> {
+        (artifact.kind == ArtifactKind::Transcript)
+            .then(|| rollout_usage(bytes, Some(&session.session_id)))
+    }
+
+    /// Codex's completed responses as telemetry usage (cross-checking only; the rollout
+    /// is authoritative) and its account id ([`CodexTelemetry`]).
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        Some(Arc::new(CodexTelemetry))
+    }
+
+    /// `CODEX_HOME`'s `config.toml`, `AGENTS.md` and `skills/` (the user's skills),
+    /// never `auth.json`. The effective configuration, which adds the system, managed and
+    /// project layers, is in the session's report instead.
+    fn fingerprint_inputs(&self, _job: &JobSpec) -> Vec<FingerprintInput> {
+        self.codex_home()
+            .map(|home| codex_inputs(&home))
+            .unwrap_or_default()
+    }
+}
+
+/// What a Codex attempt's fingerprint hashes in `home` (`CODEX_HOME`).
+fn codex_inputs(home: &Path) -> Vec<FingerprintInput> {
+    let input = |name: &str, format| {
+        FingerprintInput::new(format!("codex-home/{name}"), home.join(name), format)
+    };
+    vec![
+        input(args::CONFIG_FILE_NAME, InputFormat::CodexConfig),
+        input("AGENTS.md", InputFormat::Plain),
+        input("skills", InputFormat::Plain),
+    ]
 }
 
 #[cfg(test)]
@@ -485,6 +542,67 @@ mod tests {
         assert!(quota_snapshot(json!({})).is_none());
     }
 
+    /// Usage is read from the rollout transcript only, with the session as the fallback
+    /// thread.
+    #[test]
+    fn usage_comes_from_the_transcript() {
+        use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, SessionId};
+        use colonyctl_protocol::usage::UsageSource;
+
+        let runtime = CodexRuntime::new(CodexOptions::new());
+        let session = SessionRef {
+            runtime: RuntimeId::Codex,
+            job: JobId::new(7),
+            attempt: AttemptNo::FIRST,
+            lease_epoch: LeaseEpoch::new(9),
+            session_id: SessionId::new("thr_7"),
+            job_dir: PathBuf::from("jobs/7-1-9"),
+            working_dir: PathBuf::from("/home/me/project"),
+            transcript: None,
+            runtime_version: None,
+        };
+        let artifact = |kind| Artifact {
+            kind,
+            name: ArtifactName::new("rollout.jsonl"),
+            path: PathBuf::from("rollout.jsonl"),
+            media_type: None,
+        };
+        let line = br#"{"type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":5,"output_tokens":1}}}"#;
+        let usage = runtime
+            .transcript_usage(&session, &artifact(ArtifactKind::Transcript), line)
+            .unwrap_or_else(|| panic!("no usage"));
+        assert_eq!(usage.source, UsageSource::CodexRollout);
+        assert_eq!(usage.records.len(), 1);
+        assert_eq!(usage.records[0].session_id, Some(SessionId::new("thr_7")));
+        assert!(
+            runtime
+                .transcript_usage(&session, &artifact(ArtifactKind::File), line)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fingerprint_inputs_are_codex_home_files() {
+        let runtime = CodexRuntime::new(CodexOptions::new().with_codex_home("/home/me/.codex"));
+        let inputs = codex_inputs(Path::new("/home/me/.codex"));
+        let labels: Vec<&str> = inputs.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "codex-home/config.toml",
+                "codex-home/AGENTS.md",
+                "codex-home/skills"
+            ]
+        );
+        assert_eq!(inputs[0].format, InputFormat::CodexConfig);
+        assert_eq!(
+            inputs[0].path,
+            Path::new("/home/me/.codex").join("config.toml")
+        );
+        assert!(inputs.iter().all(|i| !i.path.ends_with("auth.json")));
+        assert_eq!(runtime.codex_home().map(|h| codex_inputs(&h)), Some(inputs));
+    }
+
     #[test]
     fn options_build() {
         let options = CodexOptions::new()
@@ -492,6 +610,10 @@ mod tests {
             .with_codex_home("codex-home");
         let runtime = CodexRuntime::new(options);
         assert_eq!(runtime.id(), RuntimeId::Codex);
+        // Skills, telemetry and a structured verdict.
+        let capabilities = runtime.capabilities();
+        assert!(capabilities.skills && capabilities.structured_verdict);
+        assert!(capabilities.telemetry);
         assert_eq!(runtime.executable(), Some(Path::new("fake-codex")));
         assert_eq!(
             runtime.options().codex_home.as_deref(),

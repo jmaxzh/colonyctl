@@ -19,4 +19,8 @@ version: string | null,
 /**
  * Whether it is logged in, if known.
  */
-loggedIn: boolean | null, };
+loggedIn: boolean | null, 
+/**
+ * How its account is billed as the node reports it (`subscription` or `api`), if known.
+ */
+billingMode: string | null, };

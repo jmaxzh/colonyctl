@@ -13,22 +13,56 @@
 //! it receives to `FAKE_CODEX_LOG`, or `log` in `fake-codex.json`, or `fake-codex.log` in
 //! `CODEX_HOME`, one JSON object per line.
 //!
+//! The `success` scenario reports the account's quota (`account/rateLimits/updated`)
+//! after its last response, as Codex does.
+//!
 //! Like Codex, it refuses `-c` keys with quotes. Like Codex 0.180 without a thread,
 //! `mcpServerStatus/list` lists every MCP server of its `-c` overrides and of its
 //! configuration files, those switched off with `mcp_servers.<name>.enabled=false`
 //! included, with no `runtimeStatus`; `config/read` reports the files merged with the
 //! `-c` overrides of `mcp_servers.*`, so a switched-off server says `enabled = false`.
+//!
+//! When `-c otel.exporter` names an `otlp-http` endpoint, it sends OTLP/HTTP logs there
+//! (protobuf, or JSON for `protocol="json"`) when a turn ends, shaped like the Codex
+//! events spikes S1 and S4 saw: a `codex.user_prompt` record and one `codex.sse_event`
+//! record (`event.kind = response.completed`) per response, with token counts that add up
+//! to the turn's `thread/tokenUsage/updated` totals; the `success` scenario adds a first,
+//! 2-token response that the totals do not count (S4's background request). Every record
+//! carries `conversation.id` and, like Codex's, the account id ([`FAKE_CODEX_ACCOUNT_ID`])
+//! and e-mail address ([`FAKE_CODEX_EMAIL`]), so tests can check that neither leaves the
+//! node. The resource gets `OTEL_RESOURCE_ATTRIBUTES`. When its input closes, it sends one
+//! metric data point (`fake_codex.turns`, a made-up name) to `-c otel.metrics_exporter`,
+//! as Codex sends its last metrics only on a graceful exit.
+//!
+//! `thread/start` creates a rollout file of its own under `CODEX_HOME/sessions` (a file
+//! name unique to the process, so jobs never share one) with a `session_meta` line, and
+//! every usage update appends a `token_usage_record` line, shaped like Codex 0.180's, for
+//! the response that added the difference: the same token counts as that response's
+//! telemetry record, with a `response_id` unique to the process. The records add up to
+//! the protocol totals, except in the `rollout-mismatch` scenario; the background request
+//! of `success` is in the telemetry only, as spike S4 saw.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use colonyctl_testkit::{
-    FAKE_CODEX_LOG_FILE_NAME, FAKE_CODEX_SCENARIO_FILE_NAME, FAKE_CODEX_VERSION,
+    FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, FAKE_CODEX_LOG_FILE_NAME,
+    FAKE_CODEX_SCENARIO_FILE_NAME, FAKE_CODEX_VERSION,
 };
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::metrics::v1::{
+    Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, metric, number_data_point,
+};
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use prost::Message as _;
 use serde_json::{Value, json};
 
 /// The environment variable that names a scenario (overrides `fake-codex.json`).
@@ -43,6 +77,8 @@ const RELEASE_FILE: &str = "release";
 const LONG_MESSAGE_CHARS: usize = 10_000;
 /// The thread id fake-codex reports.
 const THREAD_ID: &str = "thr_fake";
+/// How many output tokens the `rollout-mismatch` scenario's last rollout record leaves out.
+const ROLLOUT_MISMATCH_OUTPUT: u64 = 7;
 
 /// What fake-codex does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +109,10 @@ enum Scenario {
     /// A turn that hangs once `turn/interrupt` arrives: never answers it, never ends the
     /// turn and ignores its input closing.
     Hang,
+    /// Like `success`, but the rollout's last `token_usage_record` reports
+    /// [`ROLLOUT_MISMATCH_OUTPUT`] fewer output tokens than the response had, so the
+    /// rollout does not add up to the protocol totals.
+    RolloutMismatch,
 }
 
 impl Scenario {
@@ -89,9 +129,21 @@ impl Scenario {
             "until-released" => Self::UntilReleased,
             "long-message" => Self::LongMessage,
             "hang" => Self::Hang,
+            "rollout-mismatch" => Self::RolloutMismatch,
             _ => return None,
         })
     }
+}
+
+/// The account's quota as Codex reports it (`RateLimitSnapshot`), with the primary
+/// window `used_percent` used.
+fn rate_limits(used_percent: u32) -> Value {
+    json!({
+        "limitId": "codex",
+        "planType": "pro",
+        "primary": { "usedPercent": used_percent, "windowDurationMins": 300, "resetsAt": 1_798_018_000 },
+        "secondary": { "usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 1_798_600_000 }
+    })
 }
 
 fn main() -> ExitCode {
@@ -166,10 +218,16 @@ fn app_server(args: &[String]) -> ExitCode {
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(1)
             .max(1),
+        otlp: Otlp::from_overrides(&overrides),
         log,
         overrides,
         input: spawn_reader(),
         turns: 0,
+        totals: Tokens::default(),
+        responses: Vec::new(),
+        run_id: run_id(),
+        rollout: None,
+        records: 0,
     };
     fake.log_start(args);
     if scenario == Scenario::ConfigError {
@@ -249,6 +307,141 @@ fn parse_overrides(args: &[String]) -> Result<Vec<(String, String)>, String> {
     Ok(overrides)
 }
 
+/// Token counts of a response, or a thread's totals: input (cached included), cached,
+/// output (reasoning included), reasoning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tokens {
+    input: u64,
+    cached: u64,
+    output: u64,
+    reasoning: u64,
+}
+
+/// An `otlp-http` exporter from a `-c otel.*` override.
+#[derive(Debug, Clone)]
+struct Exporter {
+    url: String,
+    json: bool,
+}
+
+/// Where fake-codex sends OpenTelemetry, and the resource it reports.
+#[derive(Debug, Clone, Default)]
+struct Otlp {
+    logs: Option<Exporter>,
+    metrics: Option<Exporter>,
+    resource: Vec<KeyValue>,
+}
+
+impl Otlp {
+    fn from_overrides(overrides: &[(String, String)]) -> Self {
+        let exporter = |key: &str| {
+            let (_, value) = overrides.iter().rev().find(|(k, _)| k == key)?;
+            let table = format!("v = {value}").parse::<toml::Table>().ok()?;
+            let http = table.get("v")?.get("otlp-http")?;
+            Some(Exporter {
+                url: http.get("endpoint")?.as_str()?.to_owned(),
+                json: http.get("protocol").and_then(|p| p.as_str()) == Some("json"),
+            })
+        };
+        let mut resource = vec![text_kv("service.name", "fake-codex")];
+        if let Ok(attributes) = std::env::var("OTEL_RESOURCE_ATTRIBUTES") {
+            for pair in attributes.split(',') {
+                if let Some((key, value)) = pair.split_once('=') {
+                    resource.push(text_kv(&percent_decode(key), &percent_decode(value)));
+                }
+            }
+        }
+        Self {
+            logs: exporter("otel.exporter"),
+            metrics: exporter("otel.metrics_exporter"),
+            resource,
+        }
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
+        match (bytes[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn kv(key: &str, value: any_value::Value) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue { value: Some(value) }),
+        ..KeyValue::default()
+    }
+}
+
+fn text_kv(key: &str, value: &str) -> KeyValue {
+    kv(key, any_value::Value::StringValue(value.to_owned()))
+}
+
+fn int_kv(key: &str, value: u64) -> KeyValue {
+    kv(
+        key,
+        any_value::Value::IntValue(i64::try_from(value).unwrap_or(i64::MAX)),
+    )
+}
+
+/// Nanoseconds since the Unix epoch.
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// POSTs `body` to an `http://host:port/path` URL; returns the status code.
+fn post(url: &str, content_type: &str, body: &[u8]) -> Result<u16, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("not an http URL: {url}"))?;
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, format!("/{path}")),
+        None => (rest, "/".to_owned()),
+    };
+    let mut stream = TcpStream::connect(host).map_err(|e| e.to_string())?;
+    let timeout = Some(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content_type}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| e.to_string())?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|e| e.to_string())?;
+    let response = String::from_utf8_lossy(&response);
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .ok_or_else(|| "no status line".to_owned())
+}
+
 fn spawn_reader() -> Receiver<Option<String>> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
@@ -291,6 +484,23 @@ struct Fake {
     overrides: Vec<(String, String)>,
     input: Receiver<Option<String>>,
     turns: u32,
+    /// Where telemetry goes (`-c otel.*`).
+    otlp: Otlp,
+    /// The thread's token totals so far.
+    totals: Tokens,
+    /// The responses of the current turn, sent as telemetry when it ends.
+    responses: Vec<Tokens>,
+    /// Unique to this process: names its rollout file and its response ids.
+    run_id: String,
+    /// The thread's rollout file, once `thread/start` created it.
+    rollout: Option<PathBuf>,
+    /// How many `token_usage_record` lines the rollout has.
+    records: u32,
+}
+
+/// An id unique to this process: its start time in nanoseconds and its pid.
+fn run_id() -> String {
+    format!("{:x}{:x}", now_nanos(), std::process::id())
 }
 
 impl Fake {
@@ -307,10 +517,15 @@ impl Fake {
     /// Logs the command line, the working directory and the environment variables the
     /// overrides name (`env_vars`, `env_http_headers`) plus colonyctl's own.
     fn log_start(&self, args: &[String]) {
-        let mut names: BTreeSet<String> = ["COLONYCTL_JOB_ID", "COLONYCTL_ATTEMPT", "CODEX_HOME"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let mut names: BTreeSet<String> = [
+            "COLONYCTL_JOB_ID",
+            "COLONYCTL_ATTEMPT",
+            "CODEX_HOME",
+            "OTEL_RESOURCE_ATTRIBUTES",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         for (key, value) in &self.overrides {
             let names_variables = key.ends_with(".env_vars") || key.ends_with(".env_http_headers");
             if names_variables && let Ok(table) = format!("v = {value}").parse::<toml::Table>() {
@@ -390,8 +605,11 @@ impl Fake {
         }
     }
 
-    /// stdin closed: exit, unless the scenario ignores it.
+    /// stdin closed: send the last metrics and exit, unless the scenario ignores it.
     fn input_closed(&self) -> ExitCode {
+        if self.scenario != Scenario::IgnoreStdin {
+            self.send_metrics();
+        }
         if self.scenario == Scenario::IgnoreStdin {
             loop {
                 std::thread::sleep(Duration::from_secs(60));
@@ -448,21 +666,13 @@ impl Fake {
             "account/read" => self.respond(
                 &id,
                 json!({
-                    "account": { "type": "chatgpt", "email": "user@example.test", "planType": "pro" },
+                    "account": { "type": "chatgpt", "email": FAKE_CODEX_EMAIL, "planType": "pro" },
                     "requiresOpenaiAuth": true
                 }),
             ),
             "account/rateLimits/read" => self.respond(
                 &id,
-                json!({
-                    "rateLimits": {
-                        "limitId": "codex",
-                        "planType": "pro",
-                        "primary": { "usedPercent": 42, "windowDurationMins": 300, "resetsAt": 1_798_018_000 },
-                        "secondary": { "usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 1_798_600_000 }
-                    },
-                    "rateLimitsByLimitId": null
-                }),
+                json!({ "rateLimits": rate_limits(42), "rateLimitsByLimitId": null }),
             ),
             _ => self.send(&json!({
                 "jsonrpc": "2.0",
@@ -473,7 +683,7 @@ impl Fake {
         None
     }
 
-    fn thread_start(&self, id: &Value, params: &Value) {
+    fn thread_start(&mut self, id: &Value, params: &Value) {
         let cwd = params["cwd"].as_str().unwrap_or(".").to_owned();
         let sessions = self
             .home
@@ -481,9 +691,18 @@ impl Fake {
             .join("2026")
             .join("12")
             .join("22");
-        let rollout = sessions.join(format!("rollout-2026-12-22T00-00-00-{THREAD_ID}.jsonl"));
+        let rollout = sessions.join(format!(
+            "rollout-2026-12-22T00-00-00-{THREAD_ID}-{}.jsonl",
+            self.run_id
+        ));
         let _ = std::fs::create_dir_all(&sessions);
-        let _ = std::fs::write(&rollout, "{\"type\":\"session_meta\"}\n");
+        let meta = json!({
+            "timestamp": "2026-12-22T00:00:00.000Z",
+            "type": "session_meta",
+            "payload": { "id": THREAD_ID, "session_id": THREAD_ID, "cwd": cwd, "cli_version": FAKE_CODEX_VERSION }
+        });
+        let _ = std::fs::write(&rollout, format!("{meta}\n"));
+        self.rollout = Some(rollout.clone());
         let thread = json!({
             "id": THREAD_ID,
             "sessionId": THREAD_ID,
@@ -670,7 +889,10 @@ impl Fake {
             );
         };
         match self.scenario {
-            Scenario::Success | Scenario::ExtraMcp | Scenario::IgnoreStdin => {
+            Scenario::Success
+            | Scenario::ExtraMcp
+            | Scenario::IgnoreStdin
+            | Scenario::RolloutMismatch => {
                 self.notify(
                     "item/completed",
                     item("item/completed", json!({ "type": "reasoning", "id": "rs_1", "summary": ["Thinking about the task."], "content": [] })),
@@ -691,6 +913,11 @@ impl Fake {
                 let mut done = change;
                 done["status"] = json!("completed");
                 self.notify("item/completed", item("item/completed", done));
+                // A background request seen only in telemetry (spike S4).
+                self.responses.push(Tokens {
+                    input: 2,
+                    ..Tokens::default()
+                });
                 self.usage(&turn, 1000, 200, 50, 10);
                 self.notify(
                     "thread/someFutureNotification",
@@ -698,6 +925,11 @@ impl Fake {
                 );
                 self.send_raw("this line is not JSON");
                 self.usage(&turn, 2000, 500, 80, 20);
+                // Codex reports the account's quota after a response.
+                self.notify(
+                    "account/rateLimits/updated",
+                    json!({ "rateLimits": rate_limits(43) }),
+                );
                 final_message(self, "passed", "all good");
                 self.complete(&turn, "completed", None);
             }
@@ -893,7 +1125,24 @@ impl Fake {
         }
     }
 
-    fn usage(&self, turn: &str, input: u64, cached: u64, output: u64, reasoning: u64) {
+    /// Reports the thread's new totals, and records the response that added the
+    /// difference for the turn's telemetry.
+    fn usage(&mut self, turn: &str, input: u64, cached: u64, output: u64, reasoning: u64) {
+        let totals = Tokens {
+            input,
+            cached,
+            output,
+            reasoning,
+        };
+        let response = Tokens {
+            input: input.saturating_sub(self.totals.input),
+            cached: cached.saturating_sub(self.totals.cached),
+            output: output.saturating_sub(self.totals.output),
+            reasoning: reasoning.saturating_sub(self.totals.reasoning),
+        };
+        self.responses.push(response);
+        self.totals = totals;
+        self.record_usage(turn, response);
         let total = json!({
             "inputTokens": input,
             "cachedInputTokens": cached,
@@ -907,7 +1156,187 @@ impl Fake {
         );
     }
 
-    fn complete(&self, turn: &str, status: &str, error: Option<Value>) {
+    /// Appends a response's `token_usage_record` to the rollout, as Codex 0.180 writes it,
+    /// with the thread's totals after it as the running totals. The `rollout-mismatch`
+    /// scenario's second record leaves some output tokens out of the response's usage
+    /// (not out of the running totals).
+    fn record_usage(&mut self, turn: &str, response: Tokens) {
+        let Some(rollout) = &self.rollout else {
+            return;
+        };
+        self.records += 1;
+        let mut output = response.output;
+        if self.scenario == Scenario::RolloutMismatch && self.records == 2 {
+            output = output.saturating_sub(ROLLOUT_MISMATCH_OUTPUT);
+        }
+        let usage = json!({
+            "input_tokens": response.input,
+            "cached_input_tokens": response.cached,
+            "cache_write_input_tokens": 0,
+            "output_tokens": output,
+            "reasoning_output_tokens": response.reasoning.min(output),
+            "total_tokens": response.input + output
+        });
+        // The thread's running totals after the response: what the protocol reports.
+        let thread = json!({
+            "input_tokens": self.totals.input,
+            "cached_input_tokens": self.totals.cached,
+            "cache_write_input_tokens": 0,
+            "output_tokens": self.totals.output,
+            "reasoning_output_tokens": self.totals.reasoning,
+            "total_tokens": self.totals.input + self.totals.output
+        });
+        let line = json!({
+            "timestamp": "2026-12-22T00:00:01.000Z",
+            "type": "token_usage_record",
+            "payload": {
+                "thread_id": THREAD_ID,
+                "turn_id": turn,
+                "session_id": THREAD_ID,
+                "root_turn_id": turn,
+                "response_id": format!("resp_{}_{}", self.run_id, self.records),
+                "model": "gpt-fake",
+                "usage": usage,
+                "turn_token_usage": thread,
+                "thread_token_usage": thread
+            }
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(rollout) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// Codex's attributes on every log record: the session, the version, the model and the
+    /// account.
+    fn common_attributes(&self, event: &str) -> Vec<KeyValue> {
+        vec![
+            text_kv("event.name", event),
+            text_kv("conversation.id", THREAD_ID),
+            text_kv("app.version", FAKE_CODEX_VERSION),
+            text_kv("auth_mode", "Chatgpt"),
+            text_kv("user.account_id", FAKE_CODEX_ACCOUNT_ID),
+            text_kv("user.email", FAKE_CODEX_EMAIL),
+            text_kv("terminal.type", "fake"),
+            text_kv("model", "gpt-fake"),
+            text_kv("slug", "gpt-fake"),
+        ]
+    }
+
+    /// Sends the turn's telemetry: its prompt and its responses.
+    fn send_turn_logs(&mut self) {
+        let responses = std::mem::take(&mut self.responses);
+        let Some(exporter) = self.otlp.logs.clone() else {
+            return;
+        };
+        let time = now_nanos();
+        let mut prompt = self.common_attributes("codex.user_prompt");
+        prompt.push(int_kv("prompt_length", 12));
+        let mut records = vec![LogRecord {
+            time_unix_nano: time,
+            attributes: prompt,
+            ..LogRecord::default()
+        }];
+        for response in responses {
+            let mut attributes = self.common_attributes("codex.sse_event");
+            attributes.extend([
+                text_kv("event.kind", "response.completed"),
+                int_kv("input_token_count", response.input),
+                int_kv("cached_token_count", response.cached),
+                int_kv("output_token_count", response.output),
+                int_kv("reasoning_token_count", response.reasoning),
+                int_kv("tool_token_count", 0),
+            ]);
+            records.push(LogRecord {
+                time_unix_nano: time,
+                attributes,
+                ..LogRecord::default()
+            });
+        }
+        let count = records.len();
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: self.otlp.resource.clone(),
+                    ..Resource::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: records,
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            }],
+        };
+        let body = if exporter.json {
+            serde_json::to_vec(&request).unwrap_or_default()
+        } else {
+            request.encode_to_vec()
+        };
+        self.export("logs", &exporter, body, count);
+    }
+
+    /// Sends the last metrics, as Codex does on a graceful exit.
+    fn send_metrics(&self) {
+        let Some(exporter) = self.otlp.metrics.clone() else {
+            return;
+        };
+        let point = NumberDataPoint {
+            time_unix_nano: now_nanos(),
+            value: Some(number_data_point::Value::AsInt(i64::from(self.turns))),
+            attributes: vec![
+                text_kv("model", "gpt-fake"),
+                text_kv("user.email", FAKE_CODEX_EMAIL),
+            ],
+            ..NumberDataPoint::default()
+        };
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: self.otlp.resource.clone(),
+                    ..Resource::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "fake_codex.turns".to_owned(),
+                        data: Some(metric::Data::Sum(Sum {
+                            data_points: vec![point],
+                            is_monotonic: true,
+                            ..Sum::default()
+                        })),
+                        ..Metric::default()
+                    }],
+                    ..ScopeMetrics::default()
+                }],
+                ..ResourceMetrics::default()
+            }],
+        };
+        let body = if exporter.json {
+            serde_json::to_vec(&request).unwrap_or_default()
+        } else {
+            request.encode_to_vec()
+        };
+        self.export("metrics", &exporter, body, 1);
+    }
+
+    /// POSTs an export request and logs the answer.
+    fn export(&self, signal: &str, exporter: &Exporter, body: Vec<u8>, records: usize) {
+        let content_type = if exporter.json {
+            "application/json"
+        } else {
+            "application/x-protobuf"
+        };
+        let status = post(&exporter.url, content_type, &body);
+        self.append_log(&json!({
+            "otlp": {
+                "signal": signal,
+                "records": records,
+                "status": status.as_ref().ok(),
+                "error": status.as_ref().err(),
+            }
+        }));
+    }
+
+    fn complete(&mut self, turn: &str, status: &str, error: Option<Value>) {
+        self.send_turn_logs();
         self.notify(
             "turn/completed",
             json!({ "threadId": THREAD_ID, "turn": { "id": turn, "items": [], "status": status, "error": error } }),

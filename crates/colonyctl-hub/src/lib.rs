@@ -28,6 +28,7 @@ mod node;
 mod sched;
 mod startup;
 mod store;
+mod usage;
 mod util;
 mod views;
 

@@ -358,11 +358,15 @@ async fn a_job_ending_while_the_hub_is_down_is_finished_with_its_final_message()
         .unwrap_or_default();
     assert!(message.contains("released after"), "{answer}");
     assert!(view["tokens"].is_object(), "{answer}");
-    // The hub applied every event of the job before its end.
+    // The hub applied every event the node committed for the job before its end ahead of
+    // the end (protocol §6.2). Events committed after it, such as the telemetry the agent
+    // flushes when it exits and the telemetry endpoint's `usage_summary`, may follow it.
     let hub = cluster.hub_db()?;
     let (finished_at, last_other): (i64, i64) = hub.query_row(
         "SELECT (SELECT id FROM node_events WHERE job = ?1 AND kind = 'job_finished'),
-                (SELECT max(id) FROM node_events WHERE job = ?1 AND kind <> 'job_finished')",
+                (SELECT max(id) FROM node_events
+                 WHERE job = ?1 AND kind <> 'job_finished'
+                   AND seq < (SELECT seq FROM node_events WHERE job = ?1 AND kind = 'job_finished'))",
         [job as i64],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;

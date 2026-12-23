@@ -158,6 +158,53 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
     is_within(a, b) || is_within(b, a)
 }
 
+/// Why `name` is not a file name that means the same file on every platform, or `None`
+/// when it is one. Refused, on every platform: an empty name, `.` and `..`, `/`, `\`,
+/// `:` and control characters, a name that ends in a dot or a space, and Windows device
+/// names (`CON`, `CONIN$`, `CONOUT$`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, also with
+/// superscript digits ¹ ² ³), in any case and also with an extension (`nul.txt`).
+/// Windows opens the device for such a name, drops the trailing dots and spaces (so two
+/// names give one file) and reads `name:stream` as a stream of `name`; elsewhere they are
+/// ordinary names, so a name accepted on one machine could write elsewhere on another.
+pub fn portable_name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("is empty");
+    }
+    if name == "." || name == ".." {
+        return Some("is `.` or `..`");
+    }
+    if name.contains(['/', '\\']) {
+        return Some("contains a path separator");
+    }
+    if name.contains(':') {
+        return Some("contains `:`");
+    }
+    if name.chars().any(char::is_control) {
+        return Some("contains a control character");
+    }
+    if name.ends_with(['.', ' ']) {
+        return Some("ends in a dot or a space");
+    }
+    let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = base.to_uppercase();
+    let device = match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => ["COM", "LPT"].iter().any(|prefix| {
+            upper.strip_prefix(prefix).is_some_and(|digit| {
+                matches!(digit, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                    || matches!(digit, "\u{b9}" | "\u{b2}" | "\u{b3}")
+            })
+        }),
+    };
+    device.then_some("is a Windows device name")
+}
+
+/// Whether `name` is a file name that means the same file on every platform
+/// ([`portable_name_problem`]).
+pub fn is_portable_name(name: &str) -> bool {
+    portable_name_problem(name).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +281,50 @@ mod tests {
             resolve_data_dir(None, None),
             Err(PlatformError::NoDataDir)
         ));
+    }
+
+    #[test]
+    fn names_that_mean_another_file_on_windows_are_not_portable() {
+        for name in [
+            "SKILL.md",
+            "api-test-kit",
+            ".hidden",
+            "con-tests",
+            "console.md",
+            "com10",
+            "lpt0.txt",
+            "a b",
+        ] {
+            assert_eq!(portable_name_problem(name), None, "{name}");
+        }
+        for (name, why) in [
+            ("", "is empty"),
+            (".", "is `.` or `..`"),
+            ("..", "is `.` or `..`"),
+            ("a/b", "contains a path separator"),
+            ("a\\b", "contains a path separator"),
+            ("notes:stream", "contains `:`"),
+            ("C:", "contains `:`"),
+            ("tab\there", "contains a control character"),
+            ("name.", "ends in a dot or a space"),
+            ("name ", "ends in a dot or a space"),
+            ("CON", "is a Windows device name"),
+            ("con", "is a Windows device name"),
+            ("Prn.txt", "is a Windows device name"),
+            ("aux.tar.gz", "is a Windows device name"),
+            ("NUL", "is a Windows device name"),
+            ("nul .md", "is a Windows device name"),
+            ("conin$", "is a Windows device name"),
+            ("CONOUT$.txt", "is a Windows device name"),
+            ("COM1", "is a Windows device name"),
+            ("com9.log", "is a Windows device name"),
+            ("LPT5", "is a Windows device name"),
+            ("lpt\u{b9}", "is a Windows device name"),
+            ("COM\u{b3}.txt", "is a Windows device name"),
+        ] {
+            assert_eq!(portable_name_problem(name), Some(why), "{name:?}");
+            assert!(!is_portable_name(name), "{name:?}");
+        }
     }
 
     #[test]

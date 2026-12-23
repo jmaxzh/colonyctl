@@ -11,7 +11,8 @@ run them. The design is in [architecture.md](architecture.md); the wiring descri
 - Windows: long paths are often not enabled, so paths must stay below 260 characters. Keep directory and file names
   short, in code (job directories are `jobs/<job>-<attempt>-<epoch>`) and in tests.
 - No agent CLI and no account is needed to build and test. Tests never run the real `codex` or `claude` CLI
-  ([ADR 0018](adr/0018-claude-code-without-real-cli.md)); `fake-codex` stands in for Codex (§5).
+  ([ADR 0018](adr/0018-claude-code-without-real-cli.md)); `fake-codex` stands in for Codex and `fake-claude` for
+  Claude Code (§5).
 
 ## 2. Crates
 
@@ -26,7 +27,7 @@ crates use `name.workspace = true`.
 | `colonyctl-runtimes` | The `Runtime` and `AgentSession` traits and their types (launch plans, job directories, raw archive, approvals, redaction), the runtime registry, and the runtimes themselves: `codex` (M1a), Claude Code (M1b), ACP (M3). |
 | `colonyctl-protocol` | Shared types: node protocol frames and events, HTTP API and MCP types, configuration files, domain types. Generates `docs/schemas/` and `web/src/generated/`. Depends on nothing in the workspace. |
 | `colonyctl-platform` | Platform differences: the data directory, user-only files, the data directory lock, interactive session checks, process trees. Depends on nothing in the workspace. |
-| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` test double, the `test-node` and `test-hub` binaries (the node and the hub programs in processes of their own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
+| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` and `fake-claude` test doubles, the `test-node` and `test-hub` binaries (the node and the hub programs in processes of their own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
 
 Conventions: `thiserror` in libraries, `anyhow` only in the binary and tests; no `unwrap()` or `expect()` in library
 code outside tests; doc comments on every public item; libraries log with `tracing`, only the binary installs a
@@ -51,6 +52,7 @@ hub.shutdown().await?;
 // colonyctl-runtimes
 let registry = default_registry(&node_config);              // the runtimes the node's policy allows
 let codex = CodexRuntime::new(CodexOptions::new().with_executable(path).with_codex_home(dir));
+let claude = ClaudeCodeRuntime::new(ClaudeOptions::new().with_executable(path).with_config_dir(dir));
 
 // colonyctl-node
 let node: NodeHandle = Node::start(NodeOptions::new(node_dir, hub.node_url(), token, node_config, registry)).await?;
@@ -59,6 +61,15 @@ node.shutdown().await?;
 
 - `default_registry` runs the Codex the node finds (the newest installation; on Windows inside the Codex app
   package), or the executable set in `node.toml` (`[runtimes.codex] executable`).
+- When the policy allows `claude-code`, `default_registry` adds the Claude Code runtime. It runs the `claude` the
+  node finds (the newest on `PATH`, in the native installer's `~/.local/bin` or in npm's global directory; never the
+  copy inside Claude's desktop app), or the executable set in `node.toml` (`[runtimes.claude-code] executable`).
+  `ClaudeOptions::with_config_dir` sets `CLAUDE_CONFIG_DIR` for it, where it keeps its transcripts. Building a
+  runtime runs nothing; `detect` and `prepare` run the CLI (tests point it at `fake-claude`, never at a real
+  `claude`).
+- A launch plan's `files` are text the node writes into the job directory; its `copies` are directories the node
+  copies inside the job directory (regular files and directories only, never out of it), for example a skill
+  unpacked into `skills/<name>/` into the plugin directory a Claude Code job loads (`plugin/`).
 - The Codex runtime asks the operating system whether it runs in the desktop session; in Windows session 0 it
   refuses `read-only` and `workspace-write` jobs (architecture §11). `CodexOptions::with_interactive_session` gives
   the answer instead: the test kit's runtimes (`colonyctl_testkit::fake_codex_options`) say `true`, so tests behave
@@ -113,13 +124,36 @@ subdirectory, on the hub's machine and elsewhere.
    ├─ node.lock              only one node program per directory
    ├─ node-token             user-only; written by `up` (local node) or `node install`
    ├─ secrets.toml           user-only: values of ${node:NAME} secrets (§4.1)
+   ├─ bundles/<sha256>.tar   skill bundles fetched from the hub, verified (below)
    ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (colonyctl_runtimes::JobDir)
+   │  ├─ skills/<name>/      the attempt's skills, unpacked from their bundles
+   │  └─ bundles.txt         digests of the bundles the attempt used, one per line
    └─ worktrees/             git worktrees for jobs (after M1a)
 ```
+
+An attempt directory holds, among others, the raw archive `protocol.ndjson` and `otel/otlp.bin`, the telemetry its
+endpoint received (§4.2).
 
 A skill bundle is the skill directory packed as a deterministic POSIX `ustar` archive (regular files only,
 sorted paths, mode 0644, time 0, media type `application/x-tar`), so the same content always has the same digest;
 the hub stores it as a blob and `start_job.bundles` refers to it.
+
+While it prepares an attempt (protocol §7.3), the node fetches every bundle of `start_job.bundles` from the hub's blob
+endpoint (protocol §9), checks its size and digest, and keeps it as `bundles/<sha256>.tar`, so a bundle is fetched
+once however many attempts use it; a cached copy is checked again before every use. It then unpacks each skill of the
+definition into the job directory's `skills/<name>/`, where the runtime finds it. It refuses with `invalid_request`,
+naming the skill and the problem, a bundle of more than 64 MiB or 4096 files, an entry that is not a regular file or
+a directory (links included), an absolute path, a `..` component, `\` or `:` in a path, a missing `SKILL.md` at the
+root and, on Windows, a full path longer than 259 characters (programs open no longer one without long path
+support). On every platform it also refuses skill names and path components that name another file on Windows: a
+device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any case, also with an extension such as
+`nul.txt`) and a name that ends in a dot or a space (`colonyctl_platform::paths::portable_name_problem`); the hub
+refuses the same in `skills` names and in the files of `skills/<name>/` when it builds the agent, at start and at
+dispatch. When writing a skill fails halfway (a full disk, a name the file system refuses), the node removes the
+partly written `skills/<name>/`, so the job directory matches the refusal. A bundle the hub cannot deliver now (no connection, an error of the hub) is a temporary rejection
+(`capacity`); one it does not hold or whose bytes do not match is lasting (`invalid_request`). Job directories are
+not removed yet; when the node starts, it removes the cached bundles that no job directory lists in its
+`bundles.txt`, so the cache is kept exactly as long as the job directories that used it.
 
 A machine that only runs a node has the same `node/` directory and nothing else. Because `up` and `node run` use
 the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.
@@ -141,6 +175,32 @@ MOBILE_TOKEN = "..."
   reference the file does not hold rejects the attempt with `invalid_request`.
 - Values reach MCP servers through environment variables only and are masked in everything that leaves the node
   (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+- A definition may refer only to the names `node.toml` lists in `[policy] mcp_secrets`; any other reference rejects
+  the attempt with `policy_denied` before the file is read. Likewise a URL MCP server must lie under a prefix in
+  `[policy] mcp_urls`, and a command server must match `[policy] mcp_commands` (a string allows the command with any
+  arguments, an array only with the arguments it starts with):
+
+  ```toml
+  [policy]
+  mcp_commands = ["uvx", ["npx", "-y", "some-mobile-mcp"]]
+  mcp_urls = ["https://mcp.example.com/"]
+  mcp_secrets = ["MOBILE_TOKEN"]
+  ```
+
+  `mcp_urls` and `mcp_secrets` are empty by default, so URL servers and secrets are refused until the owner lists
+  them; `colonyctl init` writes both empty, with a comment, and `colonyctl doctor` names every agent MCP server the
+  local node's policy would refuse and the entry to add (`mcp policy`).
+
+### 4.2 Telemetry
+
+Unless `[node] telemetry = false` in `node.toml` (the default is `true`), `Node::start` also starts the node's OTLP
+receiver on `127.0.0.1`, on a free port (architecture §9.1). Each attempt gets an endpoint of its own while it is
+prepared, which the runtime hands to the agent (`JobSpec.telemetry`); it closes 10 s after the attempt ended. With
+`telemetry = false`, or when the receiver cannot bind, agents get no endpoint: Codex's exporters are switched off, as
+in M1a; Claude Code gets no OpenTelemetry variables of colonyctl's own (the `OTEL_*` variables the node inherited are
+still removed), so its own telemetry follows the user's Claude Code settings, as ADR 0023 leaves it, and the job has
+only its usage totals. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to
+the hub.
 
 ## 5. Tests
 
@@ -169,15 +229,22 @@ through `CodexOptions::with_executable`. It answers `--version` and speaks the `
 as the runtime uses it. It reads its scenario from `fake-codex.json` in its `CODEX_HOME`
 (`colonyctl_testkit::write_fake_codex_scenario`); every cluster has its own, so tests running in parallel never share
 a scenario through environment variables (`FAKE_CODEX_SCENARIO` overrides the file for manual runs). Scenarios:
-`success` (thinking, a command, a file change, usage, a JSON final message), `failing-command`, `approval` (server
+`success` (thinking, a command, a file change, usage, the account's quota, a JSON final message), `failing-command`, `approval` (server
 requests the runtime must answer), `until-interrupted`, `until-released` (a thinking step every 100 ms, or
 `"stepsPerTick": n` of them, until the file `release` appears in `CODEX_HOME`, then it ends like `success`),
 `long-message` (a 10,000-character message), `crash` (exits mid-turn), `extra-mcp` (an MCP server that is not the
 job's is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind), `config-error`
-(exits at once). `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
+(exits at once), `rollout-mismatch` (like `success`, but its rollout does not add up to the totals it reports). `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
 start time in `grandchild.pid`). Like Codex it refuses quoted `-c` keys; like Codex 0.180 it lists every MCP server of
 its `-c` overrides and configuration files in `mcpServerStatus/list`, switched-off ones included, and reports the
-overrides in `config/read`. It logs its command line, its pid and start time, colonyctl's environment variables and
+overrides in `config/read`. When `-c otel.exporter` names an `otlp-http` endpoint it sends OTLP logs there at the end
+of every turn, shaped like the Codex events of spikes S1 and S4: a `codex.user_prompt` record and one
+`codex.sse_event` record per response, whose token counts add up to the turn's usage (`success` adds a 2-token
+background request first), each with `conversation.id`, an account id and an e-mail address
+(`FAKE_CODEX_ACCOUNT_ID`, `FAKE_CODEX_EMAIL`), and when its input closes one metric data point to
+`-c otel.metrics_exporter`; it logs each export's answer. Its rollout file (under `CODEX_HOME/sessions`, named uniquely
+per process) gets a `token_usage_record` line per response that the totals count, with the same token values as the
+response's telemetry record and a response id unique to the process, so the hub can reconcile and match them. It logs its command line, its pid and start time, colonyctl's environment variables and
 every message it receives to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so tests can check what colonyctl
 sent and how often an agent started. Tests check that a process is gone by pid and start time
 (`colonyctl_testkit::logged_process`, `grandchild_process`, `running_process`): operating systems reuse pids, Windows
@@ -187,16 +254,67 @@ within seconds. Cargo exposes the binary's path only to the test kit's own integ
 `cargo build -p colonyctl-testkit --bins`. `tests/codex_runtime.rs` drives the Codex runtime against it without a hub
 or node.
 
-### 5.2 End-to-end tests
+### 5.2 `fake-claude` and the Claude Code fixtures
+
+No test runs the real `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)). The Claude Code runtime is
+covered in three ways:
+
+- Unit tests of the command line, the job files and the permission table on each host (`src/claude/args.rs`),
+  written against the CLI reference.
+- Hand-written stream-json fixtures in `crates/colonyctl-runtimes/tests/fixtures/claude/`, each naming the
+  documentation page and the Agent SDK type version it follows, replayed through the parser with `insta` snapshots of
+  the steps, the usage and the end-of-turn decision (`src/claude/snapshots/`). Lines starting with `#` are comments;
+  `#> verdict` (the job asked for a verdict), `#> interrupt` (colonyctl sent the interrupt) and `#> stderr <text>`
+  are directives of the replay. After a parser change, review the changed snapshots (`cargo insta review`, or run
+  the test with `INSTA_UPDATE=always` and read `git diff`).
+- `fake-claude`, a binary of the test kit that stands in for `claude` (`ClaudeOptions::with_executable`). It accepts
+  only the flags of the CLI reference (an unknown flag fails with exit code 1, like the CLI), refuses a prompt on the
+  command line, checks that `--session-id` is a UUID and that the files colonyctl names exist and parse, answers
+  `--version` and `auth status`, reads stream-json on stdin, writes messages shaped after the Agent SDK types,
+  answers the `interrupt` control request, writes a transcript of its own format to
+  `projects/<encoded directory>/<session id>.jsonl` in its `CLAUDE_CONFIG_DIR`, and, when telemetry is switched on,
+  sends `claude_code.api_request` log records over OTLP/HTTP with protobuf to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, else
+  to `OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, with token counts that add up to the result's `modelUsage`; like Claude
+  Code it reads these variables from the `env` of the settings files (the user's `settings.json` in its
+  `CLAUDE_CONFIG_DIR`, the working directory's `.claude/settings.json` and `settings.local.json`, then `--settings`)
+  before its environment, and ignores the telemetry variables a repository may not set in the project and local ones
+  (apart from values that turn telemetry off). It reads its
+  scenario from `fake-claude.json` in its `CLAUDE_CONFIG_DIR` (`colonyctl_testkit::write_fake_claude_scenario`;
+  `FAKE_CLAUDE_SCENARIO` overrides it for manual runs) and logs its command line, the names of its environment
+  variables (values only of colonyctl's own non-secret ones), whether each MCP server's `${VAR}` references resolve,
+  and every line it receives, to `fake-claude.log` there.
+
+Scenarios: `success` (thinking, an answer, `structured_output` when `--json-schema` is given; also named
+`structured`, `init-before-prompt` and `grandchild`, which leaves a grandchild behind), `tools` (Bash, TodoWrite,
+Write, an MCP tool of the job, a denied WebFetch, a subagent with a transcript of its own, two models in
+`modelUsage`), `no-structured`, `is-error` (`subtype: success` with `is_error: true`), `until-interrupted`,
+`ignore-interrupt` (never answers the interrupt, exits when its input closes), `hang` (also ignores its input
+closing), `crash` (exits with code 3 mid-turn, no result), `extra-mcp` (`system/init` lists a server that is not the
+job's), `wrong-permission-mode` (`system/init` reports `default`), `not-logged-in` and `api-key` (what `auth status`
+reports), `rate-limited` (a rejected `rate_limit_event`), `otel-missing` (no telemetry), `otel-mismatch` (telemetry
+that does not add up), `init-after-prompt` (`system/init` only after the first prompt). In `fake-claude.json`,
+`"grandchild": true` and `"initAfterPrompt": true` apply to any scenario.
+
+`tests/claude_runtime.rs` drives the runtime against these scenarios without a hub or node; the binary's path comes
+from the `fake_claude!()` macro, and `colonyctl_testkit::fake_claude_options` points a runtime at it, with
+`managed/` in its `CLAUDE_CONFIG_DIR` as the managed settings directory, so that the machine's own managed settings
+never change a test's result. It also covers what the runtime does without fake-claude running: settings files that
+widen a `workspace-write` job (in the test's configuration, managed and workspace directories) refuse it, and on
+Windows a batch file that the standard library refuses to start is explained.
+
+### 5.3 End-to-end tests
 
 The M1a acceptance criteria are tested end to end, with `fake-codex` in place of Codex:
 
 | Test | What it shows |
 |---|---|
-| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills is refused until M1b; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
+| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills runs with the skill unpacked in its job directory, which fake-codex receives in `skills/extraRoots/set` and as a `skill` input item, and the bundle stays cached on the node; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
+| `colonyctl-testkit/tests/telemetry.rs` | a Codex job's telemetry reaches the hub through the attempt's endpoint: `otel_events` rows without the e-mail address or account id, `usage_requests` rows of source `otel` with derived ids, the `usage_sources` row once the endpoint closed, the `otel` artifact without personal values, and `sessions.account_hmac` set to the account's HMAC; the attempt's environment fingerprint (labels and digests of `CODEX_HOME`'s files, fake-codex's report, the new repository's git state) without the test machine's paths or the configuration's secret, the session's CLI version, model and billing mode, the quota at the end, `concurrent_jobs` once the account is known, and the next job's quota at the start |
+| `colonyctl-testkit/tests/e2e_claude.rs` | a Claude Code job (`TestCluster::start_with_claude`, its runtime running `fake-claude`) completes with steps of every kind (a subagent's with `parent_call_id`), the final message, token totals from `modelUsage`, a structured verdict, its raw archive, and its transcript and the subagent's as `transcript` artifacts (`tools`); its `api_request` telemetry becomes authoritative `otel` rows keyed by request id that reconcile with `modelUsage` (`usage_reconciled = 1`), with `sessions.account_hmac`, `billing_mode` and the CLI version, and the attempt's environment fingerprint with the agent's report, without the test machine's paths or the account's e-mail address (`success`); `otel-mismatch` ends with `usage_reconciled = 0`, `otel-missing` with `totals_only` and unreconciled; a job of an agent with skills runs with `--plugin-dir` and the skill's `SKILL.md` in the plugin directory (`TestCluster::start_with_claude_prepared`); a stopped one sends the interrupt control request and leaves no process behind (agent and grandchild); one whose `system/init` lists an MCP server that is not the job's ends as `infra_error` |
+| `colonyctl-testkit/tests/usage.rs` | a Codex job's rollout records, uploaded and read by the node after the job, are its authoritative usage and reconcile with the protocol totals (`usage_reconciled = 1`); once the telemetry endpoint closed, the telemetry requests that match them are `cross_check` with `matches` and the background request stays `auxiliary`; `rollout-mismatch` ends with `usage_reconciled = 0` and the differences in `usage_mismatch_json`; an attempt whose rollout never reached the hub (as M1a's) gets its rows when the node connects again |
 | `colonyctl-testkit/tests/durability.rs` | during one job the hub, running as `test-hub`, stops cleanly once, is killed hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each time while it applies a backlog of events that piled up while it was down (fake-codex reports about 500 thinking steps a second; the hub applies the backlog in transactions of up to 128 events, back to back, so a kill almost always cuts one off): no event is lost or duplicated (sequence numbers and counts compared between `node.db` and `colonyctl.db`, every stored step applied), the agent starts once and no hub process is left; a job that ends while the hub is down (`HubHandle::crash` in the test process) is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
 | `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |
-| `colonyctl/tests/e2e_mcp.rs` | `colonyctl mcp` against a real hub: `dispatch_job` with Codex turn metadata groups the job under the thread, `wait_jobs` returns it, `get_job_steps` cuts text to 4 KiB, dispatch inside a job is refused |
+| `colonyctl/tests/e2e_mcp.rs` | `colonyctl mcp` against a real hub: `dispatch_job` with Codex turn metadata groups the job under the thread, and from a server started with `CLAUDE_CODE_SESSION_ID` under that Claude Code session (`claude-code:<id>`); `wait_jobs` returns it, `get_job_steps` cuts text to 4 KiB, dispatch inside a job is refused |
 | `colonyctl/tests/e2e_cli.rs` | the quickstart through the binary: `init`, the `node.toml` edits, `up` as a child process, `dispatch`, `wait`, `status --json`, `stop`, and a graceful shutdown (Ctrl+Break on Windows, SIGINT elsewhere); run in Windows session 0 (over SSH), where the binary's node refuses the quickstart's `workspace-write` agent, it checks that refusal instead of running and stopping jobs |
 
 `TestCluster` puts a TCP proxy between the node and the hub's node port, standing in for the SSH tunnel: tests
@@ -235,6 +353,26 @@ pnpm build          # type checks and builds web/dist
 pnpm test           # unit tests of the browsing rules, the event stream parser and the links (vitest)
 ```
 
+The board in a browser under the hub's Content-Security-Policy (CI's board CSP job, on Linux only):
+
+```sh
+cd web && pnpm build && cd ..                     # first: the hub embeds web/dist at build time
+cargo build --bin colonyctl --bin fake-codex
+cd web && pnpm csp-check
+```
+
+`web/scripts/csp-check.mjs` runs `colonyctl init` and `colonyctl up` in a temporary data directory, with `fake-codex`
+as the node's Codex (no real agent runs), and dispatches four jobs through the CLI: one completes, one crashes, one
+runs until the board stops it and one waits in the queue until the board cancels it. It logs in with the one-time link
+and drives Google Chrome (through `playwright-core`; nothing is downloaded) through the board: signed out, the job
+table and the nodes panel, tooltips, the top bar's counts, the job drawer with its step log for the completed, the
+crashed and the running job (one opened from a `?job=` link), dark mode, cancel and stop with their confirmations,
+Earlier, a `?task=` link and the narrow layout. It fails on any `securitypolicyviolation` event, listened for before
+the board's own scripts run, and on console errors that mention the Content Security Policy. To show that it would
+see one, it ends by injecting an inline style itself, which must be reported. `CHROME_PATH` runs another
+Chromium-based browser instead, for example Microsoft Edge; `COLONYCTL_BIN` names another `colonyctl` binary, with
+`fake-codex` next to it.
+
 ## 7. Running locally
 
 Use a separate data directory for development so your real one stays untouched; `/.colonyctl/` in the repository is
@@ -263,7 +401,9 @@ board uses fixture data is decided at build time: `pnpm build` (what the hub emb
 
 The board's page loads `theme-init.js` (from `web/public/`) before its bundle, as a file rather than an inline
 script, because the hub's `Content-Security-Policy` (`default-src 'self'`) blocks inline scripts; the hub serves
-every file of `web/dist`.
+every file of `web/dist`. The policy also blocks `<style>` elements and `style` attributes in markup or set with
+`setAttribute`, as some libraries do at run time (React's `style` property is allowed); `pnpm csp-check` (§6) finds
+them.
 
 Design-review screenshots of the board, with fixture data: `pnpm build:mock`, then see
 `web/scripts/screenshots.mjs`.

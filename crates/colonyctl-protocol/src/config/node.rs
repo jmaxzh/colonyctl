@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
-use crate::domain::{Permissions, RuntimeId};
+use crate::domain::{Permissions, RuntimeId, SnapshotMcpServer, node_secret_refs};
 use crate::ids::{Label, ResourceName};
 
 /// `node.toml`: what a node's owner allows and offers. Requests the node cannot honour
@@ -19,7 +19,9 @@ use crate::ids::{Label, ResourceName};
 /// allowed_runtimes = ["codex"]
 /// max_permissions = "workspace-write"
 /// workspace_roots = ["C:/work/repos"]
-/// mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe"]
+/// mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe", ["npx", "-y", "some-mcp"]]
+/// mcp_urls = ["https://mcp.example.com/"]
+/// mcp_secrets = ["MOBILE_TOKEN"]
 ///
 /// [resources.phone]
 /// description = "Android test phone"
@@ -27,6 +29,9 @@ use crate::ids::{Label, ResourceName};
 ///
 /// [runtimes.codex]
 /// executable = "C:/tools/codex/codex.exe"
+///
+/// [runtimes.claude-code]
+/// executable = "C:/Users/me/.local/bin/claude.exe"
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +56,9 @@ pub struct NodeConfig {
 pub struct RuntimeSettings {
     /// `[runtimes.codex]`.
     pub codex: CodexSettings,
+    /// `[runtimes.claude-code]`.
+    #[serde(rename = "claude-code")]
+    pub claude_code: ClaudeCodeSettings,
 }
 
 /// `[runtimes.codex]`: how the node finds Codex.
@@ -60,6 +68,17 @@ pub struct CodexSettings {
     /// The Codex executable to run (an absolute path). Unset (the default), the node runs
     /// the newest Codex it finds where the user's Codex is installed (on Windows inside
     /// the Codex app package, on macOS bundled with the app, otherwise on `PATH`).
+    pub executable: Option<PathBuf>,
+}
+
+/// `[runtimes.claude-code]`: how the node finds Claude Code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeCodeSettings {
+    /// The `claude` executable to run (an absolute path). Unset (the default), the node runs
+    /// the newest `claude` it finds on `PATH` (on Windows `claude.exe` before `claude.cmd`),
+    /// in the native installer's `~/.local/bin` or in npm's global directory. The copy
+    /// bundled inside Claude's desktop app is never picked by itself.
     pub executable: Option<PathBuf>,
 }
 
@@ -88,6 +107,12 @@ pub struct NodeSection {
     /// The free space the data directory's disk must keep. Below it, the node rejects new
     /// attempts with `disk_full` and reduces its backlog as above.
     pub min_free_disk_bytes: u64,
+    /// Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one
+    /// random endpoint per attempt that the runtime points the agent at (Codex: its OTLP
+    /// exporters; Claude Code: its OpenTelemetry variables). `false`: no endpoint; Codex's
+    /// exporters stay off, as in M1a, and Claude Code gets no OpenTelemetry variables of
+    /// colonyctl's, so its telemetry follows the user's own Claude Code settings.
+    pub telemetry: bool,
 }
 
 impl Default for NodeSection {
@@ -105,6 +130,7 @@ impl Default for NodeSection {
             labels: Vec::new(),
             max_outbox_bytes: 256 * 1024 * 1024,
             min_free_disk_bytes: 1024 * 1024 * 1024,
+            telemetry: true,
         }
     }
 }
@@ -132,13 +158,21 @@ pub struct NodePolicy {
     /// not overlap the node's data directory, colonyctl's configuration or a runtime's
     /// configuration and credential directories (`~/.codex`, `~/.claude`).
     pub workspace_roots: Vec<PathBuf>,
-    /// MCP server commands jobs may start, compared with the definition's `command` as
-    /// written. MCP servers run outside the agent's sandbox: allowing a launcher such as
-    /// `npx`, `uvx`, `node`, `python` or a shell allows any code it can start, whatever
-    /// `max_permissions` says. Prefer absolute paths of specific servers. (M1b, together
-    /// with per-job MCP servers, adds entries with an argument prefix and allow-lists for
-    /// MCP server URLs and secret names, all empty by default.)
-    pub mcp_commands: Vec<String>,
+    /// MCP server commands jobs may start, compared with the definition's `command` (and
+    /// `args`) as written: a string allows the command with any arguments, an array
+    /// allows its first element as the command when the arguments start with the rest
+    /// ([`McpCommandRule`]). MCP servers run outside the agent's sandbox: allowing a
+    /// launcher such as `npx`, `uvx`, `node`, `python` or a shell with any arguments
+    /// allows any code it can start, whatever `max_permissions` says. Prefer absolute
+    /// paths of specific servers, or a launcher with the arguments that name the server
+    /// (`["npx", "-y", "some-mcp"]`).
+    pub mcp_commands: Vec<McpCommandRule>,
+    /// URL prefixes of the MCP servers (streamable HTTP) jobs may use, compared after
+    /// parsing ([`mcp_url_allowed`]). Empty (the default) allows none.
+    pub mcp_urls: Vec<String>,
+    /// Names of the `${node:NAME}` secrets MCP server definitions may refer to in `env`
+    /// and `headers`. Empty (the default) allows none.
+    pub mcp_secrets: Vec<String>,
     /// Whether inline (unnamed) agent definitions are accepted. Only effective with an
     /// honest hub (see above).
     pub accept_inline_definitions: bool,
@@ -155,15 +189,207 @@ impl NodePolicy {
         permissions.within(self.max_permissions)
     }
 
-    /// Whether an MCP server with this `command` may be started (compared as written).
+    /// Whether an MCP server with this `command` may be started with any arguments: a
+    /// string entry equal to it (compared as written). Array entries do not count; see
+    /// [`NodePolicy::allows_mcp_server`].
     pub fn allows_mcp_command(&self, command: &str) -> bool {
-        self.mcp_commands.iter().any(|allowed| allowed == command)
+        self.mcp_commands
+            .iter()
+            .any(|allowed| matches!(allowed, McpCommandRule::Command(c) if c == command))
+    }
+
+    /// Whether an MCP server with this `command` and `args` may be started: some entry
+    /// allows it ([`McpCommandRule::allows`]).
+    pub fn allows_mcp_server(&self, command: &str, args: &[String]) -> bool {
+        self.mcp_commands
+            .iter()
+            .any(|allowed| allowed.allows(command, args))
+    }
+
+    /// Whether a streamable HTTP MCP server at `url` may be used: it lies under one of
+    /// `mcp_urls` ([`mcp_url_allowed`]).
+    pub fn allows_mcp_url(&self, url: &str) -> bool {
+        mcp_url_allowed(&self.mcp_urls, url)
+    }
+
+    /// Whether MCP server definitions may refer to the secret `name` (`mcp_secrets`).
+    pub fn allows_mcp_secret(&self, name: &str) -> bool {
+        self.mcp_secrets.iter().any(|allowed| allowed == name)
+    }
+
+    /// Everything about one MCP server this policy does not allow, in the order command
+    /// or URL, then secrets by name; empty when it allows the server.
+    pub fn mcp_refusals(&self, server: &SnapshotMcpServer) -> Vec<McpRefusal> {
+        let mut refusals = Vec::new();
+        if let Some(command) = &server.command
+            && !self.allows_mcp_server(command, &server.args)
+        {
+            refusals.push(McpRefusal::Command {
+                command: command.clone(),
+                args: server.args.clone(),
+            });
+        }
+        if let Some(url) = &server.url
+            && !self.allows_mcp_url(url)
+        {
+            refusals.push(McpRefusal::Url(url.clone()));
+        }
+        for name in server.secret_names() {
+            if !self.allows_mcp_secret(name) {
+                refusals.push(McpRefusal::Secret(name.to_owned()));
+            }
+        }
+        refusals
     }
 
     /// Whether directory workspaces are allowed at all. The containment check itself
     /// needs the file system (`colonyctl_platform::paths`).
     pub fn allows_directory_workspaces(&self) -> bool {
         !self.workspace_roots.is_empty()
+    }
+}
+
+/// Whether the URL of a streamable HTTP MCP server lies under one of `prefixes`
+/// (`[policy] mcp_urls`, `node_info.mcpUrls`). Both are parsed and compared part by part,
+/// so a URL that merely starts with the same text (`https://good.example.com.evil.example`,
+/// `https://good.example.com@evil.example`) is not under `https://good.example.com/`:
+/// scheme, user name, password, host and port (with the scheme's default) must be equal,
+/// and the URL's path must equal the prefix's path or continue it after a `/` (`/api`
+/// allows `/api` and `/api/x`, not `/apix`). Dot segments and the case of scheme and host
+/// are normalised first; the query is not compared. A prefix that is not an `http` or
+/// `https` URL allows nothing, and so does an unparsable URL.
+pub fn mcp_url_allowed(prefixes: &[String], url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    prefixes
+        .iter()
+        .filter_map(|prefix| url::Url::parse(prefix).ok())
+        .any(|prefix| url_under(&url, &prefix))
+}
+
+fn url_under(url: &url::Url, prefix: &url::Url) -> bool {
+    if !matches!(prefix.scheme(), "http" | "https") {
+        return false;
+    }
+    let (path, root) = (url.path(), prefix.path());
+    url.scheme() == prefix.scheme()
+        && url.username() == prefix.username()
+        && url.password() == prefix.password()
+        && url.host().is_some()
+        && url.host() == prefix.host()
+        && url.port_or_known_default() == prefix.port_or_known_default()
+        && (path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| root.ends_with('/') || rest.starts_with('/')))
+}
+
+/// Something a node's policy does not allow about an MCP server
+/// ([`NodePolicy::mcp_refusals`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum McpRefusal {
+    /// The command with its arguments is under no `mcp_commands` entry.
+    Command {
+        /// The command.
+        command: String,
+        /// Its arguments.
+        args: Vec<String>,
+    },
+    /// The URL is under no `mcp_urls` prefix.
+    Url(String),
+    /// A `${node:NAME}` secret that `mcp_secrets` does not list.
+    Secret(String),
+}
+
+impl McpRefusal {
+    /// The `[policy]` key whose list would allow it.
+    pub fn policy_key(&self) -> &'static str {
+        match self {
+            Self::Command { .. } => "mcp_commands",
+            Self::Url(_) => "mcp_urls",
+            Self::Secret(_) => "mcp_secrets",
+        }
+    }
+
+    /// The narrowest entry of that list that would allow it, written as TOML: the command
+    /// with its arguments as a prefix (`["npx", "-y", "some-mcp"]`, or `"uvx"` without
+    /// arguments), the URL, or the secret's name.
+    pub fn entry(&self) -> String {
+        let quote = |text: &str| serde_json::Value::from(text).to_string();
+        match self {
+            Self::Command { command, args } if args.is_empty() => quote(command),
+            Self::Command { command, args } => {
+                let parts: Vec<String> = std::iter::once(command)
+                    .chain(args)
+                    .map(|part| quote(part))
+                    .collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Self::Url(url) => quote(url),
+            Self::Secret(name) => quote(name),
+        }
+    }
+}
+
+impl std::fmt::Display for McpRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command { command, .. } => write!(f, "command `{command}` with its arguments"),
+            Self::Url(url) => write!(f, "URL `{url}`"),
+            Self::Secret(name) => write!(f, "secret `{name}`"),
+        }
+    }
+}
+
+/// An entry of `[policy] mcp_commands` (and of `node_info.mcpCommands`).
+///
+/// ```toml
+/// mcp_commands = ["uvx", ["npx", "-y", "some-mcp"]]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum McpCommandRule {
+    /// A command, allowed with any arguments.
+    Command(String),
+    /// A command followed by the arguments every allowed invocation starts with.
+    Prefix(Vec<String>),
+}
+
+impl McpCommandRule {
+    /// Whether the entry allows starting `command` with `args`. Compared as written: a
+    /// [`McpCommandRule::Command`] when it equals `command`; a [`McpCommandRule::Prefix`]
+    /// when its first element equals `command` and `args` start with the rest. An empty
+    /// prefix entry allows nothing.
+    pub fn allows(&self, command: &str, args: &[String]) -> bool {
+        match self {
+            Self::Command(allowed) => allowed == command,
+            Self::Prefix(entry) => match entry.split_first() {
+                Some((allowed, prefix)) => allowed == command && args.starts_with(prefix),
+                None => false,
+            },
+        }
+    }
+
+    /// The command the entry names, if any.
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::Prefix(entry) => entry.first().map(String::as_str),
+        }
+    }
+}
+
+impl From<&str> for McpCommandRule {
+    fn from(command: &str) -> Self {
+        Self::Command(command.to_owned())
+    }
+}
+
+impl From<String> for McpCommandRule {
+    fn from(command: String) -> Self {
+        Self::Command(command)
     }
 }
 
@@ -214,17 +440,47 @@ impl NodeConfig {
                 root.display()
             )));
         }
-        if let Some(executable) = self
-            .runtimes
-            .codex
-            .executable
-            .as_ref()
-            .filter(|path| !path.is_absolute())
-        {
-            return Err(ConfigError::Invalid(format!(
-                "`runtimes.codex.executable` must be an absolute path: `{}`",
-                executable.display()
-            )));
+        for (key, executable) in [
+            ("codex", &self.runtimes.codex.executable),
+            ("claude-code", &self.runtimes.claude_code.executable),
+        ] {
+            if let Some(executable) = executable.as_ref().filter(|path| !path.is_absolute()) {
+                return Err(ConfigError::Invalid(format!(
+                    "`runtimes.{key}.executable` must be an absolute path: `{}`",
+                    executable.display()
+                )));
+            }
+        }
+        if self.policy.mcp_commands.iter().any(|entry| {
+            matches!(entry, McpCommandRule::Prefix(parts) if parts.is_empty())
+                || entry.command().is_some_and(str::is_empty)
+        }) {
+            return Err(ConfigError::Invalid(
+                "`policy.mcp_commands` entries must name a program".to_owned(),
+            ));
+        }
+        for prefix in &self.policy.mcp_urls {
+            let usable = url::Url::parse(prefix).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.host().is_some()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            });
+            if !usable {
+                return Err(ConfigError::Invalid(format!(
+                    "`policy.mcp_urls` entries must be http or https URLs without query or \
+                     fragment: `{prefix}`"
+                )));
+            }
+        }
+        for name in &self.policy.mcp_secrets {
+            let reference = format!("{}{name}}}", crate::domain::NODE_SECRET_PREFIX);
+            if !node_secret_refs(&reference).is_ok_and(|names| names == [name.as_str()]) {
+                return Err(ConfigError::Invalid(format!(
+                    "`policy.mcp_secrets` entries must be secret names (letters, digits and \
+                     `_`, not starting with a digit): `{name}`"
+                )));
+            }
         }
         if self.node.max_parallel == 0 {
             return Err(ConfigError::Invalid(

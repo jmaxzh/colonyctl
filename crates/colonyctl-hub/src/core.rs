@@ -17,7 +17,9 @@ use colonyctl_protocol::api::{ApiError, ErrorDetail, WaitingFor};
 use colonyctl_protocol::config::HubConfig;
 use colonyctl_protocol::ids::{JobId, ResourceName};
 use colonyctl_protocol::node::auth::{AccountHmacKey, BlobToken};
-use colonyctl_protocol::node::{HubFrame, Rejected, ResourceState, ResourceStatus};
+use colonyctl_protocol::node::{
+    HubFrame, ProtocolVersion, Rejected, ResourceState, ResourceStatus,
+};
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -87,6 +89,9 @@ pub(crate) enum Change {
     Job(u64),
     /// A node.
     Node(String),
+    /// The nodes the hub waits to reconcile with changed (`BoardSnapshot.hubPaused`, and
+    /// every node's `pausedReason`).
+    HubPaused,
     /// A new step of a job.
     Step {
         /// The job.
@@ -113,6 +118,8 @@ pub(crate) struct Effects {
     pub finished: bool,
     /// Something changed that may allow new assignments.
     pub kick: bool,
+    /// The nodes the hub waits to reconcile with changed.
+    pub hub_paused: bool,
 }
 
 impl Effects {
@@ -147,6 +154,9 @@ pub(crate) struct ConnInfo {
     pub blob_token: BlobToken,
     /// Whether the protocol majors match (otherwise: backlog only, no work).
     pub compatible: bool,
+    /// The negotiated protocol version; `None` when the majors differ. Frames are
+    /// narrowed to what it defines ([`Core::send_frame`]).
+    pub protocol: Option<ProtocolVersion>,
     /// Whether the first reconciliation of this connection is done (new work waits for
     /// it).
     pub ready: bool,
@@ -154,6 +164,13 @@ pub(crate) struct ConnInfo {
     pub online_since_ms: i64,
     /// Lease epochs this connection was already sent `stop_job (lease_revoked)` for.
     pub revoked_sent: HashSet<u64>,
+    /// Whether this connection's `authenticate` showed that the hub lost state or that
+    /// the node's instance changed: one of the signs without which the hub adopts no
+    /// attempt it does not know (protocol §7.2).
+    pub lost_state_sign: bool,
+    /// The `highestLeaseEpoch` of this connection's `authenticate` (0 when none): the hub
+    /// adopts no attempt with a higher epoch (protocol §7.2).
+    pub highest_lease_epoch: u64,
 }
 
 /// What the hub knows about a node beyond the database.
@@ -248,7 +265,6 @@ pub(crate) struct Core {
     /// The API token (64 hex characters).
     pub api_token: String,
     /// The account HMAC key (sent in `welcome` from protocol 1.1 on).
-    #[allow(dead_code, reason = "sent in welcome from protocol 1.1 (M1b)")]
     pub account_hmac_key: AccountHmacKey,
     /// The derived node keys.
     pub node_keys: NodeKeys,
@@ -379,6 +395,9 @@ impl Core {
         for (job, attempt, seq) in fx.steps {
             self.publish(Change::Step { job, attempt, seq });
         }
+        if fx.hub_paused {
+            self.publish(Change::HubPaused);
+        }
         for (node, frame) in fx.frames {
             self.send_frame(&node, frame);
         }
@@ -412,10 +431,12 @@ impl Core {
     }
 
     /// Queues a frame for a connected node; dropped when the node is offline (commands
-    /// are never queued, protocol §7).
+    /// are never queued, protocol §7). The frame is first narrowed to what the
+    /// connection's negotiated version defines ([`narrow_frame`]).
     pub(crate) fn send_frame(&self, node: &str, frame: HubFrame) {
         if let Ok(nodes) = self.nodes.lock()
             && let Some(conn) = nodes.get(node).and_then(|n| n.conn.as_ref())
+            && let Some(frame) = narrow_frame(frame, conn.protocol)
         {
             let _ = conn.tx.send(Outgoing::Frame(Box::new(frame)));
         }
@@ -461,6 +482,21 @@ impl Core {
     }
 }
 
+/// A frame as a node of the negotiated version `protocol` may receive it (protocol §5.1):
+/// `collect` keeps only the items that version defines and is dropped when none is left,
+/// and also when the majors differ (`None`: such a node gets no commands). Other frames
+/// are unchanged.
+pub(crate) fn narrow_frame(frame: HubFrame, protocol: Option<ProtocolVersion>) -> Option<HubFrame> {
+    match frame {
+        HubFrame::Collect(mut collect) => {
+            let version = protocol?;
+            collect.items.retain(|item| item.introduced_in() <= version);
+            (!collect.items.is_empty()).then_some(HubFrame::Collect(collect))
+        }
+        other => Some(other),
+    }
+}
+
 /// Waits until `rx` turns `true`.
 pub(crate) async fn wait_shutdown(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|down| *down).await;
@@ -486,6 +522,41 @@ mod tests {
         node.resources
             .first()
             .map(|r| (r.state, r.held_by.map(JobId::get)))
+    }
+
+    #[test]
+    fn collect_is_narrowed_to_the_negotiated_version() {
+        use colonyctl_protocol::ids::{AttemptNo, LeaseEpoch};
+        use colonyctl_protocol::node::{Collect, CollectItem};
+        let collect = |items: Vec<CollectItem>| {
+            HubFrame::Collect(Collect {
+                job: JobId::new(1),
+                attempt: AttemptNo::FIRST,
+                lease_epoch: LeaseEpoch::new(1),
+                items,
+            })
+        };
+        let items = |frame: Option<HubFrame>| match frame {
+            Some(HubFrame::Collect(c)) => Some(c.items),
+            _ => None,
+        };
+        let all = collect(CollectItem::ALL.to_vec());
+        assert_eq!(
+            items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 1)))),
+            Some(CollectItem::ALL.to_vec())
+        );
+        assert_eq!(
+            items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 0)))),
+            Some(vec![CollectItem::RawOutput, CollectItem::Transcript])
+        );
+        assert_eq!(items(narrow_frame(all, None)), None);
+        assert!(
+            narrow_frame(
+                collect(vec![CollectItem::Otel]),
+                Some(ProtocolVersion::new(1, 0))
+            )
+            .is_none()
+        );
     }
 
     #[test]

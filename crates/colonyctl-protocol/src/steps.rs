@@ -51,6 +51,11 @@ pub struct Step {
     /// `turn_id`). The hub links the step to its `turns` row.
     #[serde(default)]
     pub turn_id: Option<TurnId>,
+    /// The tool call that started the subagent this step belongs to, if it belongs to one
+    /// (the `callId` of that `tool_call` step; protocol 1.1). `None` for the main agent's
+    /// steps.
+    #[serde(default)]
+    pub parent_call_id: Option<String>,
     /// What happened.
     pub payload: StepPayload,
 }

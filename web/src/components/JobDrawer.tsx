@@ -293,7 +293,7 @@ export default function JobDrawer({
               <h3 id="usage-heading" className={styles.sectionTitle}>
                 Usage
               </h3>
-              <UsageSummary tokens={job.tokens} model={job.model} />
+              <UsageSummary tokens={job.tokens} model={job.model} usage={job.usage} />
             </section>
           )}
           <section className={styles.logSection} aria-labelledby="log-heading">

@@ -1,8 +1,10 @@
 //! The colonyctl node program: dials the hub, keeps events in a local SQLite outbox
 //! until the hub acknowledges them, runs jobs at most once per attempt, archives the
-//! agent's raw output, and (from M1b) receives OpenTelemetry and collects transcripts.
+//! agent's raw output, receives the agents' OpenTelemetry on one endpoint per attempt,
+//! and collects transcripts.
 //!
-//! Status: M1a. See docs/architecture.md §6 and §7 and docs/protocol.md.
+//! Status: M1a, with M1b's telemetry receiver. See docs/architecture.md §6, §7 and §9.1
+//! and docs/protocol.md.
 //!
 //! # Entry points
 //!
@@ -13,14 +15,17 @@
 #![warn(missing_docs)]
 
 mod blob;
+mod bundle;
 mod connection;
 mod context;
 pub mod db;
 mod error;
 mod executor;
+mod fprint;
 mod info;
 pub mod layout;
 mod node;
+mod otlp;
 mod policy;
 pub mod secrets;
 mod store;

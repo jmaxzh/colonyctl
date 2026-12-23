@@ -15,14 +15,18 @@ use colonyctl_protocol::node::limits::{
     MAX_EVENT_TEXT_BYTES, MAX_PATH_BYTES, MAX_PLAN_ENTRIES, MAX_PLAN_ENTRY_BYTES,
     MAX_RAW_USAGE_BYTES,
 };
-use colonyctl_protocol::node::{ExitInfo, NoticeLevel, ProcessEnd, ProcessIdentity};
+use colonyctl_protocol::node::{
+    ActiveMcpServer, ExitInfo, NoticeLevel, ProcessEnd, ProcessIdentity,
+};
 use colonyctl_protocol::steps::{MAX_STEP_TEXT_BYTES, RawSpan, Step, StepPayload, truncate_text};
 use colonyctl_protocol::usage::{CumulativeUsage, RateLimitSnapshot, UsageRecord};
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::RuntimeError;
 use crate::approval::ApprovalPolicy;
 use crate::archive::RawArchive;
+use crate::info::BillingMode;
 use crate::redact::Redactor;
 
 /// What a session is given to report through.
@@ -59,6 +63,13 @@ pub enum SessionEvent {
         /// The agent's native transcript (Codex: the rollout file), if known.
         transcript: Option<PathBuf>,
     },
+    /// What the runtime learnt about its session: the CLI version, the model that serves
+    /// it, the billing mode, the account and the agent's report of what it loaded. Sent
+    /// once the runtime knows (Codex: after `mcpServerStatus/list` while starting;
+    /// Claude Code: with its `system/init` message), possibly more than once: later
+    /// fields that are set replace earlier ones. The node turns it into `session_info`
+    /// with the environment fingerprint.
+    SessionInfo(SessionDetails),
     /// A step.
     Step(StepDraft),
     /// Usage of one API request.
@@ -82,6 +93,61 @@ pub enum SessionEvent {
     },
 }
 
+/// What a runtime learnt about its agent session ([`SessionEvent::SessionInfo`]). Fields
+/// the runtime does not know stay `None`.
+#[derive(Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SessionDetails {
+    /// The agent CLI's version.
+    pub cli_version: Option<String>,
+    /// The model that serves the session, as the agent reports it.
+    pub model: Option<String>,
+    /// How the agent account is billed.
+    pub billing: Option<BillingMode>,
+    /// The agent account's id, as the agent reports it. It never leaves the node: the
+    /// node sends `HMAC-SHA256(welcome.accountHmacKey, id)` instead, and `Debug` does not
+    /// show it.
+    pub account_id: Option<String>,
+    /// The MCP servers the agent reports active, with their status.
+    pub active_mcp: Option<Vec<ActiveMcpServer>>,
+    /// What the agent says it loaded, as names, statuses and hashes, never file contents
+    /// or secrets (Codex: its MCP servers from `mcpServerStatus/list` and a digest of its
+    /// effective configuration; Claude Code: its `system/init` message's tools, MCP
+    /// servers, plugins, skills, subagents, model, permission mode, output style, API key
+    /// source and version). It becomes the `report` part of the environment fingerprint.
+    pub report: Option<Map<String, Value>>,
+}
+
+impl SessionDetails {
+    /// Takes the fields `later` sets, keeping the others.
+    pub fn merge(&mut self, later: SessionDetails) {
+        fn take<T>(into: &mut Option<T>, from: Option<T>) {
+            if from.is_some() {
+                *into = from;
+            }
+        }
+        take(&mut self.cli_version, later.cli_version);
+        take(&mut self.model, later.model);
+        take(&mut self.billing, later.billing);
+        take(&mut self.account_id, later.account_id);
+        take(&mut self.active_mcp, later.active_mcp);
+        take(&mut self.report, later.report);
+    }
+}
+
+impl std::fmt::Debug for SessionDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionDetails")
+            .field("cli_version", &self.cli_version)
+            .field("model", &self.model)
+            .field("billing", &self.billing)
+            .field("account_id", &self.account_id.as_ref().map(|_| "<hidden>"))
+            .field("active_mcp", &self.active_mcp)
+            .field("report", &self.report)
+            .finish()
+    }
+}
+
 /// A step before the node gives it its number.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepDraft {
@@ -93,6 +159,9 @@ pub struct StepDraft {
     pub parser_version: String,
     /// The vendor's turn id, if known.
     pub turn_id: Option<TurnId>,
+    /// The tool call of the subagent whose step this is (Claude Code's
+    /// `parent_tool_use_id`), if any; `parentCallId` on the wire (protocol 1.1).
+    pub parent_call_id: Option<String>,
     /// What happened.
     pub payload: StepPayload,
 }
@@ -103,7 +172,7 @@ impl StepDraft {
     /// [`MAX_STEP_TEXT_BYTES`], paths to [`MAX_PATH_BYTES`] and plans to
     /// [`MAX_PLAN_ENTRIES`] entries of [`MAX_PLAN_ENTRY_BYTES`].
     pub fn into_step(self, attempt: AttemptNo, seq: u64, redactor: &Redactor) -> Step {
-        let (payload, truncated) = limit_payload(self.payload, redactor);
+        let (payload, mut truncated) = limit_payload(self.payload, redactor);
         Step {
             attempt,
             seq,
@@ -112,6 +181,10 @@ impl StepDraft {
             parser_version: self.parser_version,
             truncated,
             turn_id: self.turn_id,
+            parent_call_id: self.parent_call_id.map(|mut id| {
+                cut(&mut id, MAX_STEP_ID_BYTES, &mut truncated);
+                id
+            }),
             payload,
         }
     }
@@ -237,6 +310,21 @@ pub fn limit_raw_usage(mut value: serde_json::Value, redactor: &Redactor) -> ser
     }
 }
 
+/// The JSON Schema of the verdict report ([`VerdictReport`]) every runtime asks for when
+/// a definition wants a structured verdict (Codex `outputSchema`, Claude Code
+/// `--json-schema`): every property required, no others allowed.
+pub fn verdict_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "verdict": { "type": "string", "enum": ["passed", "failed", "blocked"] },
+            "summary": { "type": "string" }
+        },
+        "required": ["verdict", "summary"],
+        "additionalProperties": false
+    })
+}
+
 /// How the agent reported its verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -298,6 +386,10 @@ pub enum TurnStatus {
     Failed,
     /// The account ran out of quota (outcome `quota_exhausted`).
     QuotaExhausted,
+    /// The runtime ended the turn because the agent does not run as the job asked, which
+    /// it could only tell after the start (Claude Code's `system/init` reports another
+    /// permission mode or an MCP server that is not the job's): outcome `infra_error`.
+    IsolationFailed,
 }
 
 /// A warning or note from a session.
@@ -391,6 +483,7 @@ impl EventSink {
             source,
             parser_version: parser_version.to_owned(),
             turn_id: None,
+            parent_call_id: None,
             payload,
         }))
         .await
@@ -441,12 +534,14 @@ mod tests {
             }),
             parser_version: "test/1".into(),
             turn_id: None,
+            parent_call_id: Some("toolu_1".into()),
             payload: StepPayload::Message {
                 markdown: format!("key sk-secret {}", "x".repeat(MAX_STEP_TEXT_BYTES)),
             },
         };
         let step = draft.into_step(AttemptNo::FIRST, 1, &redactor);
         assert!(step.truncated);
+        assert_eq!(step.parent_call_id.as_deref(), Some("toolu_1"));
         let StepPayload::Message { markdown } = &step.payload else {
             panic!("wrong payload");
         };
@@ -460,6 +555,7 @@ mod tests {
             source: None,
             parser_version: "test/1".into(),
             turn_id: None,
+            parent_call_id: None,
             payload,
         }
     }

@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use colonyctl_platform::ProcessTree;
 use colonyctl_protocol::ids::SessionId;
-use colonyctl_protocol::node::{ExitInfo, NoticeLevel, ProcessEnd};
+use colonyctl_protocol::node::{ActiveMcpServer, ExitInfo, NoticeLevel, ProcessEnd};
 use colonyctl_protocol::steps::{StepPayload, lifecycle};
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -29,7 +29,10 @@ use super::parse::{self, PARSER_VERSION, Parsed, Parser};
 use super::rpc::{Incoming, METHOD_NOT_FOUND, RpcClient};
 use crate::RuntimeError;
 use crate::approval::{AgentRequest, Decision};
-use crate::io::{SessionEvent, SessionExit, SessionIo, StepDraft, exit_info, process_identity};
+use crate::info::BillingMode;
+use crate::io::{
+    SessionDetails, SessionEvent, SessionExit, SessionIo, StepDraft, exit_info, process_identity,
+};
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, SessionRef};
 use colonyctl_protocol::Timestamp;
@@ -159,7 +162,17 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
                 .notice(NoticeLevel::Warning, "unknown_cli_version", warning)
                 .await?;
         }
-        check_isolation(&client, &settings.mcp_servers, &settings.cwd).await?;
+        let listed = mcp_server_status(&client).await?;
+        check_isolation(&client, &listed, &settings.mcp_servers, &settings.cwd).await?;
+        let billing = account_billing(&client).await;
+        io.events
+            .emit(SessionEvent::SessionInfo(session_details(
+                &established,
+                &settings,
+                &listed,
+                billing,
+            )))
+            .await?;
         Ok::<_, RuntimeError>(established)
     }
     .await;
@@ -337,20 +350,9 @@ pub(crate) fn check_sandbox(
     Ok(())
 }
 
-/// Refuses the job when an MCP server other than the job's own is active.
-///
-/// `mcpServerStatus/list` also lists servers that are switched off: Codex 0.180 lists
-/// every configured server, with a `runtimeStatus` of `disabled` for a thread's switched
-/// off ones and none at all without a thread. A listed server is therefore active unless
-/// its `runtimeStatus` is `disabled` or this Codex's effective configuration
-/// (`config/read` from the job's working directory, the `-c` overrides that switched the
-/// user's servers off included) says `enabled = false`; Codex starts no such server.
-/// When the configuration cannot be read, every listed server counts.
-async fn check_isolation(
-    client: &RpcClient,
-    expected: &[String],
-    cwd: &Path,
-) -> Result<(), RuntimeError> {
+/// Every MCP server `mcpServerStatus/list` reports, page by page (at most
+/// [`MAX_STATUS_PAGES`]).
+async fn mcp_server_status(client: &RpcClient) -> Result<Vec<Value>, RuntimeError> {
     let mut listed = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_STATUS_PAGES {
@@ -364,20 +366,41 @@ async fn check_isolation(
         let data = page["data"].as_array().ok_or_else(|| {
             RuntimeError::Protocol("`mcpServerStatus/list` returned no `data`".to_owned())
         })?;
-        listed.extend(
-            data.iter()
-                .filter(|server| server["runtimeStatus"] != "disabled")
-                .filter_map(|server| server["name"].as_str())
-                .map(str::to_owned),
-        );
+        listed.extend(data.iter().cloned());
         cursor = page["nextCursor"].as_str().map(str::to_owned);
         if cursor.is_none() {
             break;
         }
     }
+    Ok(listed)
+}
+
+/// Whether `mcpServerStatus/list` reports a server switched off for the thread.
+fn is_disabled(server: &Value) -> bool {
+    server["runtimeStatus"] == "disabled"
+}
+
+/// Refuses the job when an MCP server other than the job's own is active.
+///
+/// `mcpServerStatus/list` also lists servers that are switched off: Codex 0.180 lists
+/// every configured server, with a `runtimeStatus` of `disabled` for a thread's switched
+/// off ones and none at all without a thread. A listed server is therefore active unless
+/// its `runtimeStatus` is `disabled` or this Codex's effective configuration
+/// (`config/read` from the job's working directory, the `-c` overrides that switched the
+/// user's servers off included) says `enabled = false`; Codex starts no such server.
+/// When the configuration cannot be read, every listed server counts.
+async fn check_isolation(
+    client: &RpcClient,
+    listed: &[Value],
+    expected: &[String],
+    cwd: &Path,
+) -> Result<(), RuntimeError> {
     let mut extra: Vec<String> = listed
-        .into_iter()
-        .filter(|name| !expected.contains(name))
+        .iter()
+        .filter(|server| !is_disabled(server))
+        .filter_map(|server| server["name"].as_str())
+        .filter(|name| !expected.iter().any(|e| e == name))
+        .map(str::to_owned)
         .collect();
     if !extra.is_empty() {
         let switched_off = switched_off_servers(client, cwd).await;
@@ -389,6 +412,91 @@ async fn check_isolation(
         Ok(())
     } else {
         Err(RuntimeError::IsolationFailed { active: extra })
+    }
+}
+
+/// How long `account/read` may take while starting; the billing mode is left out when
+/// Codex does not answer in time.
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The session's billing mode from `account/read` (the account's e-mail address is not
+/// looked at); `None` when Codex does not say.
+async fn account_billing(client: &RpcClient) -> Option<BillingMode> {
+    let answer = client
+        .request(
+            "account/read",
+            json!({ "refreshToken": false }),
+            ACCOUNT_TIMEOUT,
+        )
+        .await
+        .ok()?;
+    let (_, billing) = super::account_state(&answer);
+    (billing != BillingMode::Unknown).then_some(billing)
+}
+
+/// The most tool names reported per MCP server.
+const MAX_REPORTED_TOOLS: usize = 256;
+
+/// What the session reports once it is established and isolated: the CLI version and
+/// the model `thread/start` reported, the billing mode, the active MCP servers (the
+/// job's own; every other listed server is switched off once the isolation check
+/// passed), and the report for the environment fingerprint: every server
+/// `mcpServerStatus/list` lists with its status and tool names, and the digest of the
+/// user's effective configuration the plan was made from (`config/read` while preparing,
+/// secrets masked). Codex reports no account id here; it comes with its telemetry.
+fn session_details(
+    established: &Established,
+    settings: &SessionPlan,
+    listed: &[Value],
+    billing: Option<BillingMode>,
+) -> SessionDetails {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let mut servers: Vec<Value> = listed
+        .iter()
+        .filter_map(|server| {
+            let name = server["name"].as_str()?;
+            let mut tools: Vec<&str> = server["tools"]
+                .as_object()
+                .map(|tools| tools.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            tools.sort_unstable();
+            tools.truncate(MAX_REPORTED_TOOLS);
+            Some(json!({
+                "name": name,
+                "runtimeStatus": server["runtimeStatus"],
+                "authStatus": server["authStatus"],
+                "tools": tools,
+            }))
+        })
+        .collect();
+    servers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let active = listed
+        .iter()
+        .filter(|server| !is_disabled(server))
+        .filter_map(|server| {
+            let name = server["name"].as_str()?;
+            settings
+                .mcp_servers
+                .iter()
+                .any(|own| own == name)
+                .then(|| ActiveMcpServer {
+                    name: name.to_owned(),
+                    status: text(&server["runtimeStatus"]).unwrap_or_else(|| "listed".to_owned()),
+                })
+        })
+        .collect();
+    let mut report = serde_json::Map::new();
+    report.insert("mcpServers".to_owned(), Value::Array(servers));
+    if let Some(digest) = &settings.effective_config_sha256 {
+        report.insert("effectiveConfigSha256".to_owned(), json!(digest));
+    }
+    SessionDetails {
+        cli_version: established.version.clone(),
+        model: established.model.clone().or_else(|| settings.model.clone()),
+        billing,
+        active_mcp: Some(active),
+        report: Some(report),
+        ..SessionDetails::default()
     }
 }
 
@@ -480,6 +588,7 @@ impl AgentSession for CodexSession {
                 source: None,
                 parser_version: PARSER_VERSION.to_owned(),
                 turn_id: Some(colonyctl_protocol::ids::TurnId::new(&turn)),
+                parent_call_id: None,
                 payload: StepPayload::Lifecycle {
                     event: lifecycle::INTERRUPT_SENT.to_owned(),
                     text: None,
@@ -598,6 +707,7 @@ impl CodexSession {
                 source: None,
                 parser_version: PARSER_VERSION.to_owned(),
                 turn_id: None,
+                parent_call_id: None,
                 payload: StepPayload::Lifecycle {
                     event: lifecycle::PROCESS_TREE_KILLED.to_owned(),
                     text: Some(text),
@@ -704,6 +814,7 @@ impl Pump {
                         source: span,
                         parser_version: PARSER_VERSION.to_owned(),
                         turn_id,
+                        parent_call_id: None,
                         payload,
                     }))
                     .await
@@ -791,6 +902,7 @@ impl Pump {
                 source,
                 parser_version: PARSER_VERSION.to_owned(),
                 turn_id,
+                parent_call_id: None,
                 payload,
             }))
             .await

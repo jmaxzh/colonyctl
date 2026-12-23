@@ -14,8 +14,8 @@ use colonyctl_protocol::domain::{
 use colonyctl_protocol::ids::{AgentName, BootId, TaskId};
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_runtimes::{
-    AgentRequest, Artifact, Decision, EnvValue, QuotaSnapshot, RuntimeInfo, RuntimeRegistry,
-    SessionExit, TurnEnd,
+    AgentRequest, Artifact, Decision, EnvValue, FingerprintInput, InputFormat, QuotaSnapshot,
+    RuntimeInfo, RuntimeRegistry, SessionExit, TurnEnd,
 };
 use tokio::sync::Notify;
 
@@ -41,6 +41,14 @@ struct FakeRuntime {
     gate: Option<Arc<Notify>>,
     starts: AtomicUsize,
     leak: Option<String>,
+    /// The telemetry endpoint of every job `prepare` saw.
+    telemetry_seen: std::sync::Mutex<Vec<Option<colonyctl_runtimes::TelemetryEndpoint>>>,
+    /// What the session reports about itself once started, if anything.
+    details: Option<SessionDetails>,
+    /// The runtime's fingerprint inputs.
+    inputs: Vec<FingerprintInput>,
+    /// A quota snapshot the session observes during its turn.
+    rate_limit: Option<RateLimitSnapshot>,
 }
 
 impl FakeRuntime {
@@ -51,6 +59,10 @@ impl FakeRuntime {
             gate: None,
             starts: AtomicUsize::new(0),
             leak: None,
+            telemetry_seen: std::sync::Mutex::new(Vec::new()),
+            details: None,
+            inputs: Vec::new(),
+            rate_limit: None,
         }
     }
 }
@@ -60,6 +72,7 @@ struct FakeSession {
     script: Script,
     leak: Option<String>,
     session: SessionRef,
+    rate_limit: Option<RateLimitSnapshot>,
 }
 
 #[async_trait]
@@ -85,6 +98,10 @@ impl Runtime for FakeRuntime {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
+        self.telemetry_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(job.telemetry.clone());
         let mcp_env = job
             .definition()
             .mcp
@@ -107,6 +124,7 @@ impl Runtime for FakeRuntime {
             env_remove: vec![],
             cwd: job.working_dir.clone(),
             files: vec![],
+            copies: vec![],
             session: serde_json::json!({ "jobDir": dir.path() }),
         })
     }
@@ -133,12 +151,18 @@ impl Runtime for FakeRuntime {
                 transcript: None,
             })
             .await?;
+        if let Some(details) = &self.details {
+            io.events
+                .emit(SessionEvent::SessionInfo(details.clone()))
+                .await?;
+        }
         let job_dir: PathBuf = serde_json::from_value(plan.session["jobDir"].clone())
             .map_err(|e| RuntimeError::InvalidPlan(e.to_string()))?;
         Ok(Box::new(FakeSession {
             io,
             script: self.script,
             leak: self.leak.clone(),
+            rate_limit: self.rate_limit.clone(),
             session: SessionRef {
                 runtime: RuntimeId::Codex,
                 job: JobId::new(1),
@@ -164,6 +188,14 @@ impl Runtime for FakeRuntime {
 
     async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
         Ok(Vec::new())
+    }
+
+    fn telemetry(&self) -> Option<Arc<dyn colonyctl_runtimes::TelemetryMapper>> {
+        Some(Arc::new(colonyctl_runtimes::codex::CodexTelemetry))
+    }
+
+    fn fingerprint_inputs(&self, _job: &JobSpec) -> Vec<FingerprintInput> {
+        self.inputs.clone()
     }
 }
 
@@ -191,6 +223,12 @@ impl AgentSession for FakeSession {
                     .events
                     .step(None, "fake/1", StepPayload::Message { markdown: text })
                     .await?;
+                if let Some(snapshot) = &self.rate_limit {
+                    self.io
+                        .events
+                        .emit(SessionEvent::RateLimit(snapshot.clone()))
+                        .await?;
+                }
                 self.io
                     .events
                     .emit(SessionEvent::Verdict(VerdictOutcome::parse(Some(
@@ -257,6 +295,41 @@ struct Harness {
 }
 
 fn harness_with(runtime: FakeRuntime, configure: impl FnOnce(&mut NodeConfig)) -> Harness {
+    let (ctx, runtime, work, dir) = harness_parts(runtime, configure);
+    let ctx = Arc::new(ctx);
+    Harness {
+        executor: Executor::new(ctx.clone()),
+        ctx,
+        runtime,
+        work,
+        _dir: dir,
+    }
+}
+
+/// A harness whose node runs a telemetry receiver.
+async fn telemetry_harness(script: Script) -> Harness {
+    let (ctx, runtime, work, dir) = harness_parts(FakeRuntime::new(script), |_| {});
+    let receiver = otlp::Receiver::start(
+        ctx.events.clone(),
+        ctx.store.clone(),
+        ctx.account_hmac_key.clone(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ctx = Arc::new(ctx.with_telemetry(receiver));
+    Harness {
+        executor: Executor::new(ctx.clone()),
+        ctx,
+        runtime,
+        work,
+        _dir: dir,
+    }
+}
+
+fn harness_parts(
+    runtime: FakeRuntime,
+    configure: impl FnOnce(&mut NodeConfig),
+) -> (Context, Arc<FakeRuntime>, PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let node_dir = dir.path().join("home").join("node");
     let work = dir.path().join("work");
@@ -267,6 +340,7 @@ fn harness_with(runtime: FakeRuntime, configure: impl FnOnce(&mut NodeConfig)) -
     config.policy.max_permissions = Permissions::WorkspaceWrite;
     config.policy.workspace_roots = vec![work.clone()];
     config.policy.mcp_commands = vec!["mobile-mcp".into()];
+    config.policy.mcp_secrets = vec!["MOBILE_TOKEN".into()];
     config.node.max_parallel = 2;
     config.node.min_free_disk_bytes = 0;
     configure(&mut config);
@@ -285,21 +359,15 @@ fn harness_with(runtime: FakeRuntime, configure: impl FnOnce(&mut NodeConfig)) -
     let mut registry = RuntimeRegistry::new();
     registry.register(runtime.clone());
     let url = url::Url::parse("ws://127.0.0.1:9/v1/node").unwrap_or_else(|e| panic!("{e}"));
-    let ctx = Arc::new(Context::new(
+    let ctx = Context::new(
         store,
         events,
         config,
         node_dir,
         registry,
         BlobClient::new(&url),
-    ));
-    Harness {
-        executor: Executor::new(ctx.clone()),
-        ctx,
-        runtime,
-        work,
-        _dir: dir,
-    }
+    );
+    (ctx, runtime, work, dir)
 }
 
 fn harness(script: Script) -> Harness {
@@ -394,6 +462,122 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
         resources: vec![],
         timeout_s: None,
     }
+}
+
+fn quota(used_percent: f64) -> RateLimitSnapshot {
+    RateLimitSnapshot {
+        runtime: RuntimeId::Codex,
+        limit_id: "primary".into(),
+        plan: Some("pro".into()),
+        window_minutes: Some(300),
+        used: None,
+        limit: None,
+        used_percent: Some(used_percent),
+        resets_at: None,
+        observed_at: Timestamp::now(),
+        status: None,
+    }
+}
+
+/// The session's report becomes `session_info` with the session id, the account's HMAC
+/// and the environment fingerprint; `job_started` and `job_finished` carry the quota
+/// the node held for the runtime at the time.
+#[tokio::test]
+async fn a_session_report_becomes_session_info_with_the_fingerprint() {
+    let mut runtime = FakeRuntime::new(Script::Complete);
+    let config_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let config = config_dir.path().join("config.toml");
+    std::fs::write(&config, "model = \"m\"\n[env]\nAPI_TOKEN = \"tok-77\"\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    runtime.inputs = vec![
+        FingerprintInput::new("codex-home/config.toml", &config, InputFormat::Toml),
+        FingerprintInput::new(
+            "codex-home/AGENTS.md",
+            config_dir.path().join("AGENTS.md"),
+            InputFormat::Plain,
+        ),
+    ];
+    let mut details = SessionDetails::default();
+    details.cli_version = Some("0.0.2".into());
+    details.model = Some("gpt-served".into());
+    details.billing = Some(BillingMode::Subscription);
+    details.account_id = Some("acct-0042".into());
+    details.active_mcp = Some(vec![colonyctl_protocol::node::ActiveMcpServer {
+        name: "mobile".into(),
+        status: "ready".into(),
+    }]);
+    details.report = serde_json::json!({ "mcpServers": [{ "name": "mobile" }] })
+        .as_object()
+        .cloned();
+    runtime.details = Some(details);
+    runtime.rate_limit = Some(quota(20.0));
+    let h = harness_with(runtime, |_| {});
+    let key = colonyctl_protocol::node::auth::AccountHmacKey::from_bytes([9; 32]);
+    h.ctx.set_account_hmac_key(Some(key));
+    h.ctx.note_rate_limit(quota(10.0));
+    h.send(&h.start_job(1, 1)).await;
+    h.settle().await;
+    assert_eq!(
+        h.kinds(),
+        vec![
+            "job_accepted",
+            "job_started",
+            "session_info",
+            "step",
+            "rate_limit",
+            "turn_ended",
+            "job_finished"
+        ]
+    );
+    let info = &h.of_kind("session_info")[0];
+    assert_eq!(info["sessionId"], "thread-1");
+    assert_eq!(info["cliVersion"], "0.0.2");
+    assert_eq!(info["model"], "gpt-served");
+    assert_eq!(info["billingMode"], "subscription");
+    assert_eq!(
+        info["accountHmac"],
+        key.account_hmac("acct-0042").unwrap_or_default().as_str()
+    );
+    assert_eq!(info["activeMcp"][0]["name"], "mobile");
+    let parts = info["envFingerprintJson"]
+        .as_object()
+        .cloned()
+        .unwrap_or_else(|| panic!("no fingerprint parts: {info}"));
+    assert_eq!(
+        info["envFingerprint"],
+        SessionInfoEvent::fingerprint_of(&parts).to_hex().as_str()
+    );
+    assert_eq!(parts["cli"]["version"], "0.0.2");
+    assert_eq!(parts["report"]["mcpServers"][0]["name"], "mobile");
+    assert_eq!(parts["inputs"][0]["label"], "codex-home/config.toml");
+    assert!(parts["inputs"][0]["sha256"].is_string());
+    assert_eq!(parts["inputs"][1]["missing"], true);
+    let text = info.to_string();
+    for private in [
+        "acct-0042",
+        "tok-77",
+        &config_dir.path().to_string_lossy().replace('\\', "\\\\"),
+        &h.work.to_string_lossy().replace('\\', "\\\\"),
+    ] {
+        assert!(!text.contains(private), "{private} in {text}");
+    }
+
+    let started = &h.of_kind("job_started")[0];
+    assert_eq!(started["quotaStart"][0]["usedPercent"], 10.0);
+    let finished = &h.of_kind("job_finished")[0];
+    assert_eq!(finished["quotaEnd"][0]["usedPercent"], 20.0);
+}
+
+/// Without a session report there is no `session_info`, and without quota snapshots no
+/// `quotaStart` or `quotaEnd`.
+#[tokio::test]
+async fn nothing_is_reported_that_the_node_does_not_know() {
+    let h = harness(Script::Complete);
+    h.send(&h.start_job(1, 1)).await;
+    h.settle().await;
+    assert!(h.of_kind("session_info").is_empty());
+    assert!(h.of_kind("job_started")[0]["quotaStart"].is_null());
+    assert!(h.of_kind("job_finished")[0]["quotaEnd"].is_null());
 }
 
 fn stop(job: u64, epoch: u64) -> StopJob {
@@ -521,6 +705,128 @@ async fn a_stop_while_preparing_ends_the_attempt_unstarted() {
     assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
 }
 
+/// An attempt gets its own telemetry endpoint, named after it, which still takes the
+/// agent's last export after the attempt ended and closes 10 seconds later with the
+/// telemetry usage source reported complete. A node without a receiver gives none.
+#[tokio::test]
+async fn attempts_get_a_telemetry_endpoint_that_outlives_them_briefly() {
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use prost::Message as _;
+
+    let h = telemetry_harness(Script::Complete).await;
+    h.send(&h.start_job(1, 1)).await;
+    for _ in 0..200 {
+        h.ctx.events.flush().await;
+        if h.kinds().iter().any(|k| k == "job_finished") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seen = h
+        .runtime
+        .telemetry_seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let endpoint = seen
+        .first()
+        .cloned()
+        .flatten()
+        .unwrap_or_else(|| panic!("no endpoint in {seen:?}"));
+    assert!(
+        endpoint.base_url.starts_with("http://127.0.0.1:") && endpoint.base_url.contains("/otlp/"),
+        "{}",
+        endpoint.base_url
+    );
+    assert_eq!(
+        endpoint.resource_attributes,
+        vec![
+            ("colonyctl.job_id".to_owned(), "1".to_owned()),
+            ("colonyctl.attempt".to_owned(), "1".to_owned()),
+        ]
+    );
+
+    let text = |key: &str, value: &str| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_owned())),
+        }),
+        ..KeyValue::default()
+    };
+    let int = |key: &str, value: i64| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::IntValue(value)),
+        }),
+        ..KeyValue::default()
+    };
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    attributes: vec![
+                        text("event.name", "codex.sse_event"),
+                        text("conversation.id", "thread-1"),
+                        int("input_token_count", 10),
+                        int("output_token_count", 2),
+                    ],
+                    ..LogRecord::default()
+                }],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let http = reqwest::Client::new();
+    let url = format!("{}/v1/logs", endpoint.base_url);
+    let post = || {
+        http.post(&url)
+            .header("content-type", "application/x-protobuf")
+            .body(request.encode_to_vec())
+            .send()
+    };
+    let status = post().await.map(|r| r.status().as_u16()).ok();
+    assert_eq!(status, Some(200), "still open after the attempt ended");
+
+    // The endpoint closes 10 seconds after the end (the clock is moved on).
+    tokio::time::pause();
+    h.settle().await;
+    tokio::time::resume();
+    let kinds = h.kinds();
+    let at = |kind: &str| kinds.iter().position(|k| k == kind);
+    assert!(at("job_finished") < at("otel"), "{kinds:?}");
+    assert_eq!(
+        kinds.last().map(String::as_str),
+        Some("usage_summary"),
+        "{kinds:?}"
+    );
+    let summary = h.of_kind("usage_summary");
+    assert_eq!(summary[0]["records"], 1);
+    let status = post().await.map(|r| r.status().as_u16()).ok();
+    assert_eq!(status, Some(404), "closed");
+    let dir = JobDir::for_attempt(
+        &h.ctx.data_dir,
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    let archive = std::fs::metadata(dir.telemetry_dir().join(otlp::ARCHIVE_FILE_NAME));
+    assert!(archive.is_ok_and(|m| m.len() > 0));
+
+    let plain = harness(Script::Complete);
+    plain.send(&plain.start_job(2, 2)).await;
+    plain.settle().await;
+    let seen = plain
+        .runtime
+        .telemetry_seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(seen, vec![None]);
+}
+
 #[tokio::test]
 async fn stops_and_commands_for_unknown_attempts_are_ignored() {
     let h = harness(Script::Complete);
@@ -583,6 +889,23 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     h.send(&secret).await;
+    // A secret the node's policy does not list.
+    let mut unlisted = h.start_job(5, 5);
+    unlisted.agent.definition.mcp.insert(
+        "mobile".into(),
+        SnapshotMcpServer {
+            command: Some("mobile-mcp".into()),
+            env: BTreeMap::from([("TOKEN".into(), "${node:OTHER_TOKEN}".into())]),
+            ..SnapshotMcpServer::default()
+        },
+    );
+    unlisted.agent = AgentDefSnapshot::new(
+        unlisted.agent.name.clone(),
+        false,
+        unlisted.agent.definition.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    h.send(&unlisted).await;
     // A snapshot whose hash does not match.
     let mut forged = serde_json::to_value(h.start_job(4, 4)).unwrap_or_default();
     forged["agent"]["definition"]["permissions"] = "read-only".into();
@@ -603,6 +926,7 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     assert_eq!(reasons.get(&2).map(String::as_str), Some("policy_denied"));
     assert_eq!(reasons.get(&3).map(String::as_str), Some("invalid_request"));
     assert_eq!(reasons.get(&4).map(String::as_str), Some("invalid_request"));
+    assert_eq!(reasons.get(&5).map(String::as_str), Some("policy_denied"));
     assert!(h.of_kind("job_accepted").is_empty());
     assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
     assert!(h.executor.running().is_empty());
@@ -630,6 +954,41 @@ async fn a_missing_runtime_and_full_capacity_are_rejected() {
     h.settle().await;
     assert_eq!(h.of_kind("job_rejected")[0]["reason"], "capacity");
     assert_eq!(h.of_kind("job_rejected")[0]["job"], 2);
+}
+
+/// A runtime that does not report skills gets no job with skills, even from a hub that
+/// sends one: the node refuses it before fetching anything.
+#[tokio::test]
+async fn a_runtime_without_skills_refuses_jobs_with_skills() {
+    let h = harness(Script::Complete);
+    let mut command = h.start_job(1, 1);
+    let sha256 = colonyctl_protocol::Sha256Digest::of(b"bundle");
+    command.agent.definition.skills = vec![colonyctl_protocol::domain::SkillRef {
+        name: "api-kit".into(),
+        sha256,
+        size: 6,
+    }];
+    command.agent = AgentDefSnapshot::new(
+        command.agent.name.clone(),
+        false,
+        command.agent.definition.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    command.bundles = vec![BlobRef {
+        sha256,
+        size: 6,
+        media_type: None,
+    }];
+    h.send(&command).await;
+    h.settle().await;
+    let rejected = &h.of_kind("job_rejected")[0];
+    assert_eq!(rejected["reason"], "unsupported_option");
+    let detail = rejected["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("does not run skills") && detail.contains("api-kit"),
+        "{detail}"
+    );
+    assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

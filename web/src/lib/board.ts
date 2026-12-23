@@ -2,10 +2,12 @@ import type {
   BoardCounts,
   BoardEvent,
   BoardSnapshot,
+  HubPause,
   JobId,
   JobView,
   NodeName,
   NodeView,
+  RuntimeView,
   TaskCounts,
   TaskId,
   TaskView,
@@ -161,6 +163,21 @@ export function boardOrder(layout: BoardLayout): JobView[] {
 /** The top bar's "running" excludes quiet jobs, which have their own count. */
 export const activeRunning = (counts: BoardCounts): number => Math.max(0, counts.running - counts.quiet);
 
+/** Nodes the pause notice names before it counts the rest. */
+const PAUSE_NOTICE_NODES = 3;
+
+/**
+ * The top bar's notice while the hub assigns no new work to any node, because it lost state
+ * (for example after a restore from a backup) and waits to reconcile with the nodes that
+ * showed it; `null` otherwise.
+ */
+export function pauseNotice(paused: HubPause | null): string | null {
+  if (paused === null || paused.nodes.length === 0) return null;
+  const named = paused.nodes.slice(0, PAUSE_NOTICE_NODES).join(', ');
+  const more = paused.nodes.length - PAUSE_NOTICE_NODES;
+  return `New work paused: reconciling with ${named}${more > 0 ? ` and ${more} more` : ''}`;
+}
+
 // ---------------------------------------------------------------------------
 // Board state: the snapshot plus the stream's updates
 // ---------------------------------------------------------------------------
@@ -173,6 +190,8 @@ export interface BoardData {
   tasks: ReadonlyMap<TaskId, TaskView>;
   jobs: ReadonlyMap<JobId, JobView>;
   nodes: ReadonlyMap<NodeName, NodeView>;
+  /** Set while the hub assigns no new work to any node (it reconciles after losing state). */
+  hubPaused: HubPause | null;
   /** When each job view arrived (board clock), to advance running durations. */
   receivedAt: ReadonlyMap<JobId, number>;
 }
@@ -193,6 +212,7 @@ export function emptyBoard(): BoardData {
     tasks: new Map(),
     jobs: new Map(),
     nodes: new Map(),
+    hubPaused: null,
     receivedAt: new Map(),
   };
 }
@@ -225,6 +245,7 @@ export function applySnapshot(
     tasks,
     jobs,
     nodes: new Map(snapshot.nodes.map((node) => [node.name, node])),
+    hubPaused: snapshot.hubPaused,
     receivedAt: received,
   };
 }
@@ -272,4 +293,21 @@ export function applyEvent(
     default:
       return data;
   }
+}
+
+/** `codex` → `Codex`, `claude-code` → `Claude`, `acp:gemini` → `Gemini`. */
+export function runtimeLabel(runtime: string): string {
+  if (runtime === 'claude-code') return 'Claude';
+  const name = runtime.startsWith('acp:') ? runtime.slice(4) : runtime;
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** What a node says about a runtime: `Codex 0.180.0 · subscription`; how it is billed
+ *  gives way to a missing login, since no job can run then. */
+export function runtimeSummary(runtime: RuntimeView): string {
+  const name = [runtimeLabel(runtime.runtime), runtime.version].filter(Boolean).join(' ');
+  if (runtime.loggedIn === false) return `${name} · not logged in`;
+  if (runtime.billingMode === 'api') return `${name} · API billing`;
+  if (runtime.billingMode === 'subscription') return `${name} · subscription`;
+  return name;
 }

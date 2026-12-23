@@ -40,7 +40,7 @@
   anything else gets `403 forbidden`.
 - **Origin check** (against cross-site requests): if a request carries `Origin`, it must be `http://127.0.0.1:<port>`
   or `http://localhost:<port>`. Requests authenticated by the cookie that change state must carry a matching `Origin`.
-- `GET /api/v1/health` needs no credential.
+- `GET /api/v1/health` needs no credential. With `?challenge=` it also proves that it is the hub (below).
 - The board is served with `Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self';
   frame-ancestors 'none'` and `X-Frame-Options: DENY`, so no other page can frame it;
   it renders Markdown with `react-markdown` and images as links.
@@ -57,19 +57,43 @@ is a known gap; the cookie is kept as it is ([ADR 0022](adr/0022-m1a-review-deci
 the API, do not give agents on the hub's machine `full-access`, or run the hub as a separate system user
 (architecture §10, §16).
 
-On a machine shared with other system users there is one more gap: clients do not check that what listens on
-`127.0.0.1:<api_port>` is the hub. While the hub is not running (before `up`, after it stopped), another user can
-listen on that port, and the CLI, the MCP server and `doctor` then send it the token; the token stays valid when the
-hub starts again. On such machines run the hub as a separate system user. If the token may have leaked, stop the hub
-and delete `api-token` in the data directory; `colonyctl up` creates a new one. M1b closes this gap: before they
-send the token, clients send a random challenge to the health endpoint and check that the answer proves the hub holds
-the same token ([ADR 0022](adr/0022-m1a-review-decisions.md)).
+**Clients check the hub before they send the token** ([ADR 0022](adr/0022-m1a-review-decisions.md),
+[ADR 0024](adr/0024-m1b-hub-hardening.md)). While the hub is not running (before `up`, after it stopped), another
+program, possibly of another system user, can listen on `127.0.0.1:<api_port>`. So before every request that carries
+the token (every CLI command, every MCP tool call, each of `wait`'s repeated calls, `doctor`, `colonyctl board`), the
+CLI and the MCP server send a fresh random challenge to the health endpoint and send the token only when the answer
+proves that what listens holds the same token:
+
+- `GET /api/v1/health?challenge=<64 lowercase hex>` (32 bytes from a CSPRNG) answers
+  `{"status": "ok", "proof": "<64 hex>"}` with
+  `proof = HMAC-SHA256(key = the 32 bytes the API token's 64 hex characters encode,
+  msg = "colonyctl api hub proof v1" || 0x00 || the 32 challenge bytes)`. A `challenge` that is not 64 lowercase hex
+  characters is `400 invalid_request` (`field: "challenge"`); without `challenge` the answer is `{"status": "ok"}`.
+- The client compares the proof in constant time. A missing or wrong proof (an older hub, another program, an error
+  page) means the token is not sent and the command fails with the local code `hub_unverified` (exit code 8, §4, §8).
+  The client follows no redirect, on the health check or any other request: the API never redirects them, and a
+  program on the API port could otherwise pass the check by redirecting the challenge to another hub that holds the
+  same token, then receive the token itself. A redirect is an answer without a proof.
+- Checking before every request, not once per process, also covers a hub that restarts while a long `wait` or an MCP
+  server runs. It costs one more loopback request per request.
+
+If the token may have leaked (for example a client of M1a sent it to such a program), stop the hub, delete `api-token`
+in the data directory and start the hub again; `colonyctl up` creates a new token.
+
+**Test vector** (also in `crates/colonyctl-protocol/tests/auth_vector.rs`, computed independently with Python's `hmac`):
+
+| Input or output | Value |
+|---|---|
+| API token | `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` |
+| challenge | 32 × `0x42`: `4242424242424242424242424242424242424242424242424242424242424242` |
+| MAC input (59 bytes) | `"colonyctl api hub proof v1"`, `0x00`, the 32 challenge bytes |
+| proof | `8478c58208046950ede3ca75bc54a28c350fc311f934b92387852ed083a1636f` |
 
 ## 3. Routes
 
 | Method | Path | Request | Response | Errors |
 |---|---|---|---|---|
-| `GET` | `/api/v1/health` | | `200` | |
+| `GET` | `/api/v1/health` | query `challenge` (optional, §2) | `200 {"status": "ok"}`, with `proof` when `challenge` is given | `invalid_request` |
 | `GET` | `/api/v1/agents` | | `AgentView[]` | |
 | `GET` | `/api/v1/nodes` | | `NodeView[]` | |
 | `GET` | `/api/v1/jobs` | query `ListJobsQuery` (`task`, `state`, `limit` ≤ 500, `before`) | `JobList` (newest first, `nextBefore`) | `invalid_request` |
@@ -112,13 +136,14 @@ The hub snapshots the definition at dispatch (full instructions text, skill bund
 stay `${node:NAME}` references; the definition's own requirements, without the dispatch's overrides) and returns once
 the job is queued. Requirements that no node can ever satisfy fail immediately with `unsatisfiable_requirements`,
 listing for each missing requirement the nodes that do have it: runtime, resource, platform, label, permission level,
-MCP command (against the nodes' `mcpCommands`) and workspace (a directory under no node's `workspaceRoots`). A
-dispatch whose `start_job` frame would exceed 1 MiB (long instructions or prompt) fails with `payload_too_large`.
-
-**Skills before M1b.** The hub packs an agent's `skills` into bundles, but nodes of M1a do not run skills yet (that is
-M1b work): they reject such an attempt with `unsupported_option` ("skills are not supported by colonyctl M1a nodes
-..."), so with no other node the job finishes as `infra_error` with that error, and the hub logs a warning at start
-for every agent that names skills.
+MCP command (against the nodes' `mcpCommands`: an entry that is a command allows it with any arguments, an array entry
+only with its argument prefix), workspace (a directory under no node's `workspaceRoots`) and skills (one entry per
+skill, value the skill's name, when no node's runtime reports that it runs skills; a node of protocol 1.0 reports no
+capabilities, so it never gets a job whose agent has skills), MCP URL (the URL of a streamable HTTP MCP server under
+no node's `mcpUrls` prefix, compared after parsing, so `https://mcp.example.com.evil.example` is not under
+`https://mcp.example.com/`) and MCP secret (a `${node:NAME}` secret an MCP server refers to that no node's
+`mcpSecrets` lists; value the name). Both lists are empty unless the node's owner fills them. A dispatch whose
+`start_job` frame would exceed 1 MiB (long instructions or prompt) fails with `payload_too_large`.
 
 **Nodes outside the desktop session.** In Windows session 0 (a node started over SSH or as a service) Codex's
 sandboxed commands time out, so such a node rejects Codex jobs with `read-only` or `workspace-write` permissions with
@@ -157,8 +182,18 @@ sends a `job` event when it changes. `waitingFor` explains why a queued job wait
 `node_offline`, `rejected`).
 
 `tokens` is the job's token use: per attempt, the sum of its `authoritative` usage records if it has any, otherwise
-its latest cumulative totals; summed over the attempts. In M1a, Codex jobs only have cumulative totals (per-request
-records from the Codex rollout file come with M1b, also for earlier jobs whose rollout path was recorded).
+its latest cumulative totals; summed over the attempts. Codex jobs get per-request records from the rollout file once
+the node uploaded it, shortly after the job finished; jobs of M1a only have cumulative totals unless their node still
+has the rollout and reconnects within 7 days of their end.
+
+`usage` says what the latest attempt's counts are made of: `source` is `per_request` when it has authoritative
+per-request records, `totals_only` when it has only cumulative totals, `none` when no usage arrived (yet);
+`reconciled` is `true` when the per-request records add up to the cumulative totals exactly, class by class (for
+Codex, also when the protocol totals lag the rollout by whole records, as a stopped turn leaves them), `false` when
+they do not or a record was dropped, and `null` while that was not checked: the attempt has not ended, its records
+are still arriving, or it has no per-request records or no totals
+([data model §4](data-model.md#4-usage-one-row-per-api-request)). The details are in the database
+(`attempts.usage_mismatch_json`).
 
 ### 3.3 Stop and cancel
 
@@ -196,15 +231,18 @@ Every error has the body `ApiError`: `{"code": "...", "message": "...", ...detai
 | `unknown_agent` | 404 | `agent`, `known` |
 | `conflict` | 409 | `job` |
 | `payload_too_large` | 413 | `limit` |
-| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace, value, nodesWithIt}]` |
+| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace \| skills \| mcp_url \| mcp_secret, value, nodesWithIt}]` (the last three from M1b) |
 | `task_job_limit` | 429 | `task`, `limit` (`[hub] max_unfinished_jobs_per_task`) |
 | `job_limit` | 429 | `limit` (`[hub] max_unfinished_jobs`, all tasks together) |
 | `unavailable` | 503 | |
 | `internal` | 500 | |
 | `dispatch_inside_job` | (403) | produced by the CLI and the MCP server, never by the hub: the caller runs inside a job |
 | `hub_unreachable` | (503) | produced by the CLI and the MCP server: the API could not be reached |
+| `hub_unverified` | (503) | produced by the CLI and the MCP server: what answers on the API port could not prove that it is this data directory's hub (§2), so the token was not sent; the message says how to replace a token that may have leaked |
 
-Clients treat codes they do not know as `other` and rely on the status and message.
+Clients treat codes they do not know as `other` and rely on the status and message. Likewise they read an
+`unsatisfiable_requirements` entry whose `requirement` they do not know as `other` and rely on its `value`; the hub
+never sends `other` itself.
 
 ## 5. Server-sent events
 
@@ -212,8 +250,9 @@ Clients treat codes they do not know as `other` and rely on the status and messa
 increasing `id`. The first message of every connection (including reconnects with `Last-Event-ID`) is a full
 `snapshot`; after that the hub sends `job`, `task` and `node` updates, each replacing the object with the same id, and
 `counts` when the top-bar counts change. A job also gets a `job` event when it becomes quiet or stops being quiet, and
-the jobs of a node when it goes offline or comes back. With `?job=<id>` the stream also carries that job's new
-`step`s. The hub sends an SSE comment every 15 seconds to keep the connection open.
+the jobs of a node when it goes offline or comes back. When the hub's pause (`hubPaused`, below) begins, changes or
+ends, every stream gets a fresh `snapshot`. With `?job=<id>` the stream also carries that job's new `step`s. The hub
+sends an SSE comment every 15 seconds to keep the connection open.
 
 **Snapshot scope.** `BoardSnapshot` holds the tasks with unfinished jobs or with activity in the last 3 days, each
 with all its unfinished jobs and its latest 3 finished ones; `TaskView.counts` (with `quiet`, `byOutcome`,
@@ -222,6 +261,12 @@ with all its unfinished jobs and its latest 3 finished ones; `TaskView.counts` (
 with an outcome other than `completed` and `stopped`, or with verdict `failed`). `quietAfterS` is the hub's
 threshold. Older tasks ("Earlier") and the board's `?s=<session>` links use `GET /api/v1/tasks` (`session`, paging
 with `before`).
+
+**The hub's pause.** `hubPaused` is set while the hub assigns no new work to any node because it waits to reconcile with
+nodes that showed it lost state, for example after a restore from a backup (protocol §7.1): `nodes` names them, in the
+order they showed it, and `since` is when the first did (hub clock). Meanwhile every `NodeView` has
+`acceptsNewWork: false` and `pausedReason: reconciling`, and queued jobs have `waitingFor: null`; the board's top bar
+names the nodes. Otherwise `hubPaused` is `null` and `pausedReason` is an online node's own reason, if it is paused.
 
 ## 6. Dispatcher identity and tasks
 
@@ -236,7 +281,13 @@ session is unknown, the hub creates a new task for the job (`<kind>:job-<job id>
 | MCP server started by Claude Code with `CLAUDE_CODE_SESSION_ID` in its environment | `claude-code` | that variable | `null` |
 | MCP otherwise | `other` | `null` | `null` |
 
-Whether a Claude Code MCP server process sees the session id is checked in M1a; without it, orchestrators pass `task`.
+Claude Code sets `CLAUDE_CODE_SESSION_ID` to the current session id in the commands its Bash and PowerShell tools run,
+in hook commands and in the stdio MCP servers it starts
+([Claude Code environment variables](https://code.claude.com/docs/en/env-vars.md)). Commands and hooks get the new id
+after `/clear`; an MCP server keeps the id it was started with. After `--resume <session-id>` an MCP server gets the
+resumed id; after `--continue`, or `--resume` without an id, it may get the id of the session Claude Code started
+with. So after `/clear` the CLI and `colonyctl mcp` can name different sessions. When unsure (for example after
+`/clear`), orchestrators pass `task`.
 A dispatch result whose task ends in `:job-<id>` shows that no session was identified; the `dispatch_job` description
 tells orchestrators to pass that task in later dispatches.
 The API trusts the dispatcher identity its token holder sends; counts per dispatcher are therefore no limit, and the
@@ -265,9 +316,9 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
 
 - A failed call returns a tool result with `isError: true` whose text is the `ApiError` JSON (§4), including the
-  local codes `dispatch_inside_job` and `hub_unreachable`; it is never a JSON-RPC error. With one tool per action, the
-  tool name tells what a `conflict` means (`dispatch_job`: the key was used for another request; `cancel_job`: the job
-  is no longer queued, use `stop_job`).
+  local codes `dispatch_inside_job`, `hub_unreachable` and `hub_unverified`; it is never a JSON-RPC error. With one
+  tool per action, the tool name tells what a `conflict` means (`dispatch_job`: the key was used for another request;
+  `cancel_job`: the job is no longer queued, use `stop_job`).
 - `dispatch_job` accepts named agents only; inline definitions need an explicit CLI flag and are never available
   through MCP. Unsatisfiable requirements fail immediately. The MCP server fills in `dispatcher` from the call (§6),
   and `by` of stop and cancel requests the same way.
@@ -292,7 +343,7 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 | 5 | `unsatisfiable_requirements` |
 | 6 | `task_job_limit`, `job_limit` |
 | 7 | `unauthorized`, `forbidden`, `dispatch_inside_job` |
-| 8 | `unavailable`, `hub_unreachable` |
+| 8 | `unavailable`, `hub_unreachable`, `hub_unverified` |
 | 9 | `wait` timed out with jobs still pending |
 
 | CLI | MCP tool | HTTP |
@@ -310,12 +361,12 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 
 - The CLI and the MCP server find the API at `127.0.0.1:<[hub] api_port>` from `colonyctl.toml` in the data directory
   and read the token from `api-token` there, for every command or tool call; without the token they fail with
-  `hub_unreachable`.
+  `hub_unreachable`. Before every request with the token they check the hub's proof (§2).
 - `wait` repeats `POST /api/v1/wait` (at most 280 s per call), continuing with `pending`, until the jobs are done or
   `--timeout` (default 4 h) has passed, and prints one `WaitResponse` whose `finished` gathers every call's. After a
   first answer, or when the connection is lost after the hub took the request, it keeps retrying through `unavailable`
-  and `hub_unreachable` (a restarting hub) until the timeout; a hub that cannot be reached at all on the first call
-  fails at once (`colonyctl up` is not running).
+  and `hub_unreachable` (a restarting hub) until the timeout, but not through `hub_unverified`; a hub that cannot be
+  reached at all on the first call fails at once (`colonyctl up` is not running).
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
   current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1).
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
