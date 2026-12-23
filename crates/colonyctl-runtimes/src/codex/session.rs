@@ -480,6 +480,7 @@ impl AgentSession for CodexSession {
                 source: None,
                 parser_version: PARSER_VERSION.to_owned(),
                 turn_id: Some(colonyctl_protocol::ids::TurnId::new(&turn)),
+                parent_call_id: None,
                 payload: StepPayload::Lifecycle {
                     event: lifecycle::INTERRUPT_SENT.to_owned(),
                     text: None,
@@ -598,6 +599,7 @@ impl CodexSession {
                 source: None,
                 parser_version: PARSER_VERSION.to_owned(),
                 turn_id: None,
+                parent_call_id: None,
                 payload: StepPayload::Lifecycle {
                     event: lifecycle::PROCESS_TREE_KILLED.to_owned(),
                     text: Some(text),
@@ -704,6 +706,7 @@ impl Pump {
                         source: span,
                         parser_version: PARSER_VERSION.to_owned(),
                         turn_id,
+                        parent_call_id: None,
                         payload,
                     }))
                     .await
@@ -791,6 +794,7 @@ impl Pump {
                 source,
                 parser_version: PARSER_VERSION.to_owned(),
                 turn_id,
+                parent_call_id: None,
                 payload,
             }))
             .await

@@ -7,7 +7,7 @@ use colonyctl_protocol::config::NodeConfig;
 use colonyctl_protocol::domain::RuntimeId;
 
 use crate::RuntimeError;
-use crate::claude::ClaudeOptions;
+use crate::claude::{ClaudeCodeRuntime, ClaudeOptions};
 use crate::codex::{CodexOptions, CodexRuntime};
 use crate::info::RuntimeInfo;
 use crate::runtime::Runtime;
@@ -74,10 +74,10 @@ impl RuntimeRegistry {
 
 /// The runtimes a node offers by default: every runtime its policy
 /// (`[policy] allowed_runtimes` in `node.toml`) allows and this build implements, with
-/// default options: Codex detected as the user runs it, or the executable set in
-/// `[runtimes.codex] executable`. Allowed runtimes this build does
-/// not implement yet (Claude Code until M1b, ACP agents until M3) are left out, so the node
-/// does not report them.
+/// default options: Codex and Claude Code detected as the user runs them, or the
+/// executables set in `[runtimes.codex] executable` and `[runtimes.claude-code]
+/// executable`. Allowed runtimes this build does not implement yet (ACP agents until M3)
+/// are left out, so the node does not report them.
 ///
 /// Tests and the binary may build a [`RuntimeRegistry`] themselves instead, for example
 /// with a [`CodexRuntime`] pointed at the `fake-codex` test double.
@@ -88,7 +88,10 @@ pub fn default_registry(config: &NodeConfig) -> RuntimeRegistry {
             RuntimeId::Codex => {
                 registry.register(Arc::new(CodexRuntime::new(codex_options(config))));
             }
-            RuntimeId::ClaudeCode | RuntimeId::Acp(_) => {}
+            RuntimeId::ClaudeCode => {
+                registry.register(Arc::new(ClaudeCodeRuntime::new(claude_options(config))));
+            }
+            RuntimeId::Acp(_) => {}
         }
     }
     registry
@@ -123,9 +126,17 @@ mod tests {
     fn default_registry_follows_the_policy() {
         let mut config = NodeConfig::default();
         assert!(default_registry(&config).is_empty());
-        config.policy.allowed_runtimes = vec![RuntimeId::Codex, RuntimeId::ClaudeCode];
+        config.policy.allowed_runtimes = vec![
+            RuntimeId::Codex,
+            RuntimeId::ClaudeCode,
+            RuntimeId::Acp("gemini".into()),
+        ];
+        // Building the registry runs nothing.
         let registry = default_registry(&config);
-        assert_eq!(registry.ids().collect::<Vec<_>>(), vec![&RuntimeId::Codex]);
+        assert_eq!(
+            registry.ids().collect::<Vec<_>>(),
+            vec![&RuntimeId::Codex, &RuntimeId::ClaudeCode]
+        );
     }
 
     #[tokio::test]
@@ -143,6 +154,28 @@ mod tests {
         assert!(!info.installed);
         assert!(
             info.warnings.iter().any(|w| w.contains("codex.exe")),
+            "{:?}",
+            info.warnings
+        );
+    }
+
+    /// A configured `claude` that does not exist is reported; no other `claude` (such as
+    /// one on this machine's `PATH`) is run.
+    #[tokio::test]
+    async fn the_configured_claude_executable_is_used() {
+        let mut config = NodeConfig::default();
+        config.policy.allowed_runtimes = vec![RuntimeId::ClaudeCode];
+        let missing = std::env::temp_dir()
+            .join("colonyctl-missing")
+            .join("claude.exe");
+        config.runtimes.claude_code.executable = Some(missing);
+        let claude = default_registry(&config)
+            .require(&RuntimeId::ClaudeCode)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let info = claude.detect().await;
+        assert!(!info.installed);
+        assert!(
+            info.warnings.iter().any(|w| w.contains("claude.exe")),
             "{:?}",
             info.warnings
         );

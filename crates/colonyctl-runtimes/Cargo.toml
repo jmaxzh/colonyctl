@@ -21,5 +21,6 @@ toml.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+insta.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

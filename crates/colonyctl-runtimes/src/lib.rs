@@ -49,6 +49,7 @@ mod error;
 pub mod info;
 pub mod io;
 pub mod job;
+mod lines;
 pub mod plan;
 pub mod redact;
 pub mod registry;

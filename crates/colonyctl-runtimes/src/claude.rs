@@ -25,7 +25,10 @@
 
 mod args;
 mod discover;
+mod parse;
+mod session;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -34,6 +37,7 @@ use async_trait::async_trait;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::ArtifactName;
 use colonyctl_protocol::node::ArtifactKind;
+use colonyctl_protocol::usage::RateLimitSnapshot;
 
 pub use discover::CLAUDE_CONFIG_DIR_ENV_VAR;
 
@@ -117,6 +121,8 @@ pub struct ClaudeCodeRuntime {
     /// The installation found by the last discovery, when no executable is configured.
     discovered: Arc<Mutex<Option<discover::Installation>>>,
     auth: Arc<Mutex<Option<CachedAuth>>>,
+    /// The latest rate limit snapshot of each limit, from any session of this runtime.
+    latest: Arc<Mutex<BTreeMap<String, RateLimitSnapshot>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -131,6 +137,7 @@ impl ClaudeCodeRuntime {
             options,
             discovered: Arc::new(Mutex::new(None)),
             auth: Arc::new(Mutex::new(None)),
+            latest: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -366,7 +373,16 @@ impl Runtime for ClaudeCodeRuntime {
     }
 
     async fn quota(&self) -> Option<QuotaSnapshot> {
-        None
+        let windows: Vec<RateLimitSnapshot> = lock(&self.latest).values().cloned().collect();
+        let observed_at = windows.iter().map(|w| w.observed_at).max()?;
+        let raw = serde_json::to_value(&windows).unwrap_or(serde_json::Value::Null);
+        Some(QuotaSnapshot {
+            runtime: self.id(),
+            observed_at,
+            plan: None,
+            windows,
+            raw,
+        })
     }
 
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
@@ -402,10 +418,17 @@ impl Runtime for ClaudeCodeRuntime {
     async fn start(
         &self,
         plan: LaunchPlan,
-        _io: SessionIo,
+        io: SessionIo,
     ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        args::SessionPlan::from_plan(&plan)?;
-        Err(RuntimeError::NotImplemented("ClaudeCodeRuntime::start"))
+        if plan.runtime != RuntimeId::ClaudeCode {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "the Claude Code runtime cannot start a `{}` plan",
+                plan.runtime
+            )));
+        }
+        Ok(Box::new(
+            session::start(plan, io, Arc::clone(&self.latest)).await?,
+        ))
     }
 
     async fn resume(
@@ -511,6 +534,7 @@ fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use colonyctl_protocol::Timestamp;
 
     #[test]
     fn options_build() {
@@ -569,5 +593,28 @@ mod tests {
         assert!(transcripts(&config, "../x").is_empty());
         assert!(transcripts(&config, "").is_empty());
         assert!(transcripts(&temp.path().join("missing"), session).is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_is_the_latest_rate_limit_seen() {
+        let runtime = ClaudeCodeRuntime::new(ClaudeOptions::new().with_executable("x"));
+        assert!(runtime.quota().await.is_none());
+        let snapshot = RateLimitSnapshot {
+            runtime: RuntimeId::ClaudeCode,
+            limit_id: "five_hour".into(),
+            plan: None,
+            window_minutes: Some(300),
+            used: None,
+            limit: None,
+            used_percent: None,
+            resets_at: None,
+            observed_at: Timestamp::now(),
+            status: Some(colonyctl_protocol::usage::RateLimitStatus::Rejected),
+        };
+        lock(&runtime.latest).insert("five_hour".into(), snapshot.clone());
+        let quota = runtime.quota().await.unwrap_or_else(|| panic!("no quota"));
+        assert_eq!(quota.windows, vec![snapshot.clone()]);
+        assert_eq!(quota.observed_at, snapshot.observed_at);
+        assert!(quota.is_exhausted());
     }
 }
