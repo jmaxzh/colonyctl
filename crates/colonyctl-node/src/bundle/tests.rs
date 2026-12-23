@@ -149,11 +149,54 @@ fn refuses_what_a_bundle_may_not_hold() {
             "no SKILL.md at its root",
         ),
         ("duplicate entry", tar(&[SKILL, SKILL]), "appears twice"),
+        (
+            "device name",
+            tar(&[SKILL, ("CON", b'0', b"x")]),
+            "`CON` is a Windows device name",
+        ),
+        (
+            "device name with an extension",
+            tar(&[SKILL, ("docs/nul.txt", b'0', b"x")]),
+            "`nul.txt` is a Windows device name",
+        ),
+        (
+            "device directory",
+            tar(&[SKILL, ("lpt1/", b'5', b"")]),
+            "`lpt1` is a Windows device name",
+        ),
+        (
+            "trailing dot",
+            tar(&[SKILL, ("notes.", b'0', b"x")]),
+            "ends in a dot or a space",
+        ),
+        (
+            "trailing space",
+            tar(&[SKILL, ("dir /x.md", b'0', b"x")]),
+            "ends in a dot or a space",
+        ),
     ];
     for (case, archive, expected) in cases {
         let detail = refusal(&archive);
         assert!(detail.contains(expected), "{case}: {detail}");
     }
+}
+
+/// A bundle that passes every check but cannot be written (here a file and a directory
+/// of one name) leaves nothing of the skill behind: the job directory matches the
+/// refusal.
+#[test]
+fn a_bundle_that_fails_halfway_leaves_no_partial_skill() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let dest = dir.path().join("skills").join("kit");
+    let archive = tar(&[SKILL, ("a", b'0', b"file"), ("a/b", b'0', b"x")]);
+    match unpack(&archive, &dest, None) {
+        Err(BundleError::Invalid(detail)) => {
+            assert!(detail.contains("`a/b` cannot be written"), "{detail}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+    assert!(!dest.exists(), "a partly written skill stayed");
+    assert!(dir.path().join("skills").is_dir());
 }
 
 #[test]

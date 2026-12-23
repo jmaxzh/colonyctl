@@ -145,7 +145,12 @@ definition into the job directory's `skills/<name>/`, where the runtime finds it
 naming the skill and the problem, a bundle of more than 64 MiB or 4096 files, an entry that is not a regular file or
 a directory (links included), an absolute path, a `..` component, `\` or `:` in a path, a missing `SKILL.md` at the
 root and, on Windows, a full path longer than 259 characters (programs open no longer one without long path
-support). A bundle the hub cannot deliver now (no connection, an error of the hub) is a temporary rejection
+support). On every platform it also refuses skill names and path components that name another file on Windows: a
+device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any case, also with an extension such as
+`nul.txt`) and a name that ends in a dot or a space (`colonyctl_platform::paths::portable_name_problem`); the hub
+refuses the same in `skills` names and in the files of `skills/<name>/` when it builds the agent, at start and at
+dispatch. When writing a skill fails halfway (a full disk, a name the file system refuses), the node removes the
+partly written `skills/<name>/`, so the job directory matches the refusal. A bundle the hub cannot deliver now (no connection, an error of the hub) is a temporary rejection
 (`capacity`); one it does not hold or whose bytes do not match is lasting (`invalid_request`). Job directories are
 not removed yet; when the node starts, it removes the cached bundles that no job directory lists in its
 `bundles.txt`, so the cache is kept exactly as long as the job directories that used it.

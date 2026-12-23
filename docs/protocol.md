@@ -552,7 +552,9 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
   `capacity` (temporary); one the hub does not hold (`404`), one larger than 64 MiB, or bytes that do not match reject
   it with `invalid_request` (lasting). The node unpacks each skill into the job directory and refuses a bundle that
   holds anything but regular files and directories with plain relative paths, more than 4096 files, or no `SKILL.md`
-  at its root (`invalid_request`, development §4).
+  at its root (`invalid_request`, development §4). A plain path has no component that names another file on Windows
+  (`:`, a trailing dot or space, a device name such as `CON` or `nul.txt`), whatever the node's platform; skill names
+  follow the same rule.
 
 ## 10. Limits
 

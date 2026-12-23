@@ -194,7 +194,9 @@ impl JobDir {
         self.root.join("skills")
     }
 
-    /// `skills/<name>/`, or `None` if `name` is not a single plain path component.
+    /// `skills/<name>/`, or `None` if `name` is not a single plain path component that
+    /// names the same file on every platform
+    /// ([`colonyctl_platform::paths::portable_name_problem`]).
     pub fn skill_dir(&self, name: &str) -> Option<PathBuf> {
         is_plain_component(name).then(|| self.skills_dir().join(name))
     }
@@ -319,6 +321,7 @@ fn is_plain_component(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(Component::Normal(c)) if c == name)
         && components.next().is_none()
+        && colonyctl_platform::paths::is_portable_name(name)
 }
 
 #[cfg(test)]
@@ -338,6 +341,10 @@ mod tests {
         assert!(dir.skill_dir("api-test-kit").is_some());
         assert!(dir.skill_dir("../x").is_none());
         assert!(dir.skill_dir("a/b").is_none());
+        // Names that mean another file on Windows, refused on every platform.
+        for name in ["CON", "nul.md", "com1", "kit.", "kit ", "kit:x"] {
+            assert!(dir.skill_dir(name).is_none(), "{name}");
+        }
         assert!(dir.resolve(Path::new("config/mcp.json")).is_ok());
         assert!(dir.resolve(Path::new("../escape")).is_err());
         assert!(dir.resolve(Path::new("")).is_err());

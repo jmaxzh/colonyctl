@@ -22,6 +22,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use colonyctl_platform::paths::portable_name_problem;
 use colonyctl_protocol::Sha256Digest;
 use colonyctl_protocol::node::{RejectReason, StartJob};
 use colonyctl_runtimes::JobDir;
@@ -218,9 +219,11 @@ pub(crate) async fn install(
     let mut names = HashSet::new();
     for skill in skills {
         if dir.skill_dir(&skill.name).is_none() {
+            let why =
+                portable_name_problem(&skill.name).unwrap_or("is not a single path component");
             return Err(refuse(format!(
-                "skill `{}`: the name is not a plain directory name",
-                skill.name
+                "skill `{}`: the name is not a plain directory name: it {why}",
+                skill.name.escape_debug()
             )));
         }
         if !names.insert(skill.name.as_str()) {
@@ -367,8 +370,10 @@ struct Entry<'a> {
 
 /// Checks a whole bundle and unpacks it into `dest`, replacing whatever is there (left by
 /// an earlier preparation of the same attempt). Nothing is written unless every entry is
-/// acceptable. `max_path_units` is the longest full path, in UTF-16 units, an entry may
-/// get (`None`: no limit).
+/// acceptable, and when writing fails halfway (a full disk, a name this file system
+/// refuses) `dest` is removed again, so the job directory holds no part of a skill whose
+/// attempt was refused. `max_path_units` is the longest full path, in UTF-16 units, an
+/// entry may get (`None`: no limit).
 pub(crate) fn unpack(
     archive: &[u8],
     dest: &Path,
@@ -399,8 +404,26 @@ pub(crate) fn unpack(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let written = write_entries(&entries, dest);
+    if written.is_err() {
+        // Nothing of the skill stays behind; failing to remove it changes no answer.
+        if let Err(e) = std::fs::remove_dir_all(dest)
+            && e.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, dir = %dest.display(), "cannot remove a partly unpacked skill");
+        }
+    }
+    written
+}
+
+/// Writes the checked entries below `dest`.
+fn write_entries(entries: &[Entry<'_>], dest: &Path) -> Result<(), BundleError> {
+    let target = |path: &str| {
+        path.split('/')
+            .fold(dest.to_path_buf(), |full, part| full.join(part))
+    };
     std::fs::create_dir_all(dest)?;
-    for entry in &entries {
+    for entry in entries {
         let path = target(&entry.path);
         let written = match entry.data {
             None => std::fs::create_dir_all(&path),
@@ -533,7 +556,10 @@ fn check_header(header: &[u8]) -> Result<(), BundleError> {
 
 /// The entry's path (`prefix/name`) as a plain relative path: components separated by
 /// `/`, `.` components and a trailing `/` dropped. Refused: an absolute path, a `..`
-/// component, an empty component, and `\` or `:`, which name other paths on Windows.
+/// component, an empty component, `\` and control characters, and, on every platform, a
+/// component that names another file on Windows: with `:`, ending in a dot or a space, or
+/// a device name such as `CON` or `nul.txt`
+/// ([`colonyctl_platform::paths::portable_name_problem`]).
 fn entry_path(header: &[u8]) -> Result<String, BundleError> {
     let field =
         |bytes: &[u8]| -> Vec<u8> { bytes.iter().take_while(|&&b| b != 0).copied().collect() };
@@ -568,7 +594,16 @@ fn entry_path(header: &[u8]) -> Result<String, BundleError> {
                     "entry `{shown}` has an empty path component"
                 )));
             }
-            plain => parts.push(plain),
+            plain => {
+                if let Some(why) = portable_name_problem(plain) {
+                    return Err(invalid(format!(
+                        "entry `{shown}` has a path component that names another file on \
+                         Windows: `{}` {why}",
+                        plain.escape_debug()
+                    )));
+                }
+                parts.push(plain);
+            }
         }
     }
     if parts.is_empty() {
