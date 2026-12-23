@@ -31,6 +31,15 @@
 //! receives to [`FAKE_CODEX_LOG_FILE_NAME`] there. The scenarios are listed in
 //! `docs/development.md` §5.1. Its path is only known to this crate's integration tests:
 //! use [`fake_codex!`].
+//!
+//! # fake-claude
+//!
+//! `fake-claude` (`src/bin/fake-claude.rs`) stands in for the `claude` executable: it
+//! accepts only the CLI reference's flags, reads stream-json on stdin and writes messages
+//! shaped after the Agent SDK types, from the scenario in [`FAKE_CLAUDE_SCENARIO_FILE_NAME`]
+//! in its `CLAUDE_CONFIG_DIR` ([`write_fake_claude_scenario`]), and logs to
+//! [`FAKE_CLAUDE_LOG_FILE_NAME`] there (`docs/development.md` §5.2). Use [`fake_claude!`]
+//! and [`fake_claude_options`]. No test runs the real `claude` CLI (ADR 0018).
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -55,7 +64,7 @@ use colonyctl_protocol::domain::{Permissions, RuntimeId};
 use colonyctl_protocol::ids::NodeName;
 use colonyctl_protocol::node::NODE_WS_PATH;
 use colonyctl_protocol::node::auth::NodeToken;
-use colonyctl_runtimes::{CodexOptions, CodexRuntime, RuntimeRegistry};
+use colonyctl_runtimes::{ClaudeOptions, CodexOptions, CodexRuntime, RuntimeRegistry};
 use tempfile::TempDir;
 
 mod api;
@@ -105,6 +114,44 @@ pub const FAKE_CODEX_SCENARIO_FILE_NAME: &str = "fake-codex.json";
 /// The file in `CODEX_HOME` where `fake-codex` logs its command line, colonyctl's
 /// environment variables and every message it receives (one JSON object per line).
 pub const FAKE_CODEX_LOG_FILE_NAME: &str = "fake-codex.log";
+
+/// The path of the `fake-claude` binary, as a `PathBuf`. Only usable in this crate's
+/// integration tests (`tests/`), where Cargo sets `CARGO_BIN_EXE_fake-claude`.
+#[macro_export]
+macro_rules! fake_claude {
+    () => {
+        ::std::path::PathBuf::from(env!("CARGO_BIN_EXE_fake-claude"))
+    };
+}
+
+/// The version `fake-claude --version` reports (`<version> (Claude Code)`): the Claude Code
+/// version whose documentation the runtime follows.
+pub const FAKE_CLAUDE_VERSION: &str = colonyctl_runtimes::claude::FOLLOWED_CLI_VERSION;
+
+/// The file in `CLAUDE_CONFIG_DIR` from which `fake-claude` reads its scenario.
+pub const FAKE_CLAUDE_SCENARIO_FILE_NAME: &str = "fake-claude.json";
+
+/// The file in `CLAUDE_CONFIG_DIR` where `fake-claude` logs its command line, the names of
+/// its environment variables and every line it receives (one JSON object per line).
+pub const FAKE_CLAUDE_LOG_FILE_NAME: &str = "fake-claude.log";
+
+/// Makes `fake-claude` run `scenario` (for example `success` or `until-interrupted`, see
+/// `docs/development.md` §5.2) when it is started with `config_dir` as
+/// `CLAUDE_CONFIG_DIR`.
+pub fn write_fake_claude_scenario(config_dir: &Path, scenario: &str) -> TestResult {
+    std::fs::create_dir_all(config_dir)?;
+    let text = serde_json::json!({ "scenario": scenario }).to_string();
+    std::fs::write(config_dir.join(FAKE_CLAUDE_SCENARIO_FILE_NAME), text)?;
+    Ok(())
+}
+
+/// The options of a test node's Claude Code runtime: `fake_claude` with `config_dir` as
+/// `CLAUDE_CONFIG_DIR`. Tests never let the runtime look for a `claude` of its own.
+pub fn fake_claude_options(fake_claude: &Path, config_dir: &Path) -> ClaudeOptions {
+    ClaudeOptions::new()
+        .with_executable(fake_claude)
+        .with_config_dir(config_dir)
+}
 
 /// Makes `fake-codex` run `scenario` (for example `success` or `until-interrupted`, see
 /// `docs/development.md` §5.1) when it is started with `codex_home` as `CODEX_HOME`.
