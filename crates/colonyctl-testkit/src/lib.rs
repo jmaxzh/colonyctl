@@ -1,6 +1,7 @@
-//! Test support for colonyctl: start a hub and a node in-process, wired the way
-//! `colonyctl up` wires them, with the Codex runtime pointed at the `fake-codex` test
-//! double. Used by the end-to-end tests in this crate's `tests/` directory.
+//! Test support for colonyctl: start a hub and a node in-process (or each in a process of
+//! its own, to kill it hard), wired the way `colonyctl up` wires them, with the Codex
+//! runtime pointed at the `fake-codex` test double. Used by the end-to-end tests in this
+//! crate's `tests/` directory.
 //!
 //! This crate is test-only (`publish = false`): it may depend on every crate of the
 //! workspace and nothing may depend on it (architecture §13). Tests bind to
@@ -18,6 +19,7 @@
 //! | `home/node/` | the node's data directory (`colonyctl_node::layout`), with `node-token` written from [`colonyctl_hub::HubHandle::provision_node`] like `colonyctl up` does |
 //! | `codex/` | `CODEX_HOME` of the Codex runtime and of `fake-codex` |
 //! | `work/` | the node's only workspace root |
+//! | `hub.toml` | the hub configuration, written for `test-hub` when the hub runs in a process of its own ([`TestCluster::start_with_hub_process`]) |
 //!
 //! # fake-codex
 //!
@@ -61,7 +63,7 @@ mod process;
 mod proxy;
 
 pub use api::Api;
-pub use process::{NodeProcess, process_alive};
+pub use process::{HubProcess, NodeProcess, process_alive};
 pub use proxy::TcpProxy;
 
 /// The path of the `test-node` binary (the node program in a process of its own), as a
@@ -70,6 +72,15 @@ pub use proxy::TcpProxy;
 macro_rules! test_node {
     () => {
         ::std::path::PathBuf::from(env!("CARGO_BIN_EXE_test-node"))
+    };
+}
+
+/// The path of the `test-hub` binary (the hub program in a process of its own), as a
+/// `PathBuf`. Only usable in this crate's integration tests.
+#[macro_export]
+macro_rules! test_hub {
+    () => {
+        ::std::path::PathBuf::from(env!("CARGO_BIN_EXE_test-hub"))
     };
 }
 
@@ -156,9 +167,10 @@ pub fn fake_codex_registry(fake_codex: &Path, codex_home: &Path) -> RuntimeRegis
 }
 
 /// A hub and its local node, in a temporary directory that is removed when the cluster
-/// is dropped. The hub runs in this process; the node runs in this process
-/// ([`TestCluster::start`]) or in a process of its own ([`TestCluster::start_hub_only`]
-/// and [`TestCluster::spawn_node`]).
+/// is dropped. The hub runs in this process, or in a process of its own
+/// ([`TestCluster::start_with_hub_process`]) that can be killed hard; the node runs in
+/// this process ([`TestCluster::start`]) or in a process of its own
+/// ([`TestCluster::start_hub_only`] and [`TestCluster::spawn_node`]).
 ///
 /// The node dials the hub through a [`TcpProxy`], the way a remote node reaches the hub
 /// through its SSH tunnel: the hub can be restarted on another port
@@ -166,12 +178,38 @@ pub fn fake_codex_registry(fake_codex: &Path, codex_home: &Path) -> RuntimeRegis
 /// ([`TestCluster::drop_node_connection`]) while the node keeps running.
 #[derive(Debug)]
 pub struct TestCluster {
-    hub: Option<HubHandle>,
+    // Fields drop in order: a hub process is killed before its directory is removed.
+    hub: Option<RunningHub>,
+    /// `test-hub`, when the hub runs in a process of its own.
+    test_hub: Option<PathBuf>,
     node: Option<NodeHandle>,
     config: HubConfig,
     proxy: TcpProxy,
     fake_codex: PathBuf,
     dir: TempDir,
+}
+
+/// The hub of a [`TestCluster`].
+#[derive(Debug)]
+enum RunningHub {
+    InProcess(HubHandle),
+    Process(HubProcess),
+}
+
+impl RunningHub {
+    fn api_addr(&self) -> SocketAddr {
+        match self {
+            Self::InProcess(hub) => hub.api_addr(),
+            Self::Process(hub) => hub.api_addr(),
+        }
+    }
+
+    fn node_addr(&self) -> SocketAddr {
+        match self {
+            Self::InProcess(hub) => hub.node_addr(),
+            Self::Process(hub) => hub.node_addr(),
+        }
+    }
 }
 
 impl TestCluster {
@@ -195,7 +233,20 @@ impl TestCluster {
         config: HubConfig,
         prepare: impl FnOnce(&Path) -> TestResult,
     ) -> TestResult<Self> {
-        Self::start_customized(fake_codex, config, prepare, |_, _| {}).await
+        Self::start_customized(fake_codex, None, config, prepare, |_, _| {}).await
+    }
+
+    /// Like [`TestCluster::start_with`], with the hub in a process of its own
+    /// (`test-hub`, pass [`test_hub!`]): [`TestCluster::stop_hub`] and
+    /// [`TestCluster::restart_hub`] kill it hard (`TerminateProcess`, `SIGKILL`) unless
+    /// they stop it cleanly. [`TestCluster::hub`] is not available; use
+    /// [`TestCluster::api`] and [`TestCluster::hub_pid`].
+    pub async fn start_with_hub_process(
+        fake_codex: &Path,
+        test_hub: &Path,
+        config: HubConfig,
+    ) -> TestResult<Self> {
+        Self::start_customized(fake_codex, Some(test_hub), config, |_| Ok(()), |_, _| {}).await
     }
 
     /// Like [`TestCluster::start_with`]; `node` changes the in-process node's options
@@ -207,16 +258,17 @@ impl TestCluster {
         config: HubConfig,
         node: impl FnOnce(&mut NodeOptions, &Path),
     ) -> TestResult<Self> {
-        Self::start_customized(fake_codex, config, |_| Ok(()), node).await
+        Self::start_customized(fake_codex, None, config, |_| Ok(()), node).await
     }
 
     async fn start_customized(
         fake_codex: &Path,
+        test_hub: Option<&Path>,
         config: HubConfig,
         prepare: impl FnOnce(&Path) -> TestResult,
         node: impl FnOnce(&mut NodeOptions, &Path),
     ) -> TestResult<Self> {
-        let mut cluster = Self::start_hub_prepared(fake_codex, config, prepare).await?;
+        let mut cluster = Self::start_hub_prepared(fake_codex, test_hub, config, prepare).await?;
         let token = cluster.read_node_token()?;
         let mut options = NodeOptions::new(
             cluster.node_data_dir(),
@@ -233,11 +285,12 @@ impl TestCluster {
     /// Starts the hub only, provisions the node `local` and writes its token, like
     /// `colonyctl up` does; start the node with [`TestCluster::spawn_node`].
     pub async fn start_hub_only(fake_codex: &Path, config: HubConfig) -> TestResult<Self> {
-        Self::start_hub_prepared(fake_codex, config, |_| Ok(())).await
+        Self::start_hub_prepared(fake_codex, None, config, |_| Ok(())).await
     }
 
     async fn start_hub_prepared(
         fake_codex: &Path,
+        test_hub: Option<&Path>,
         config: HubConfig,
         prepare: impl FnOnce(&Path) -> TestResult,
     ) -> TestResult<Self> {
@@ -251,35 +304,60 @@ impl TestCluster {
         // restrict an existing directory holding files that are not colonyctl's.
         colonyctl_platform::create_private_dir(&home)?;
         prepare(&home)?;
-        let hub = start_hub(&home, &config).await?;
+        let token_file = node_data_dir(&home).join(NODE_TOKEN_FILE_NAME);
+        let hub = match test_hub {
+            None => RunningHub::InProcess(start_hub(&home, &config).await?),
+            Some(test_hub) => {
+                let config_file = root.join(HUB_PROCESS_CONFIG_FILE_NAME);
+                std::fs::write(&config_file, toml::to_string(&config)?)?;
+                RunningHub::Process(
+                    spawn_hub_process(test_hub, &home, &config_file, Some(&token_file)).await?,
+                )
+            }
+        };
         let proxy = match TcpProxy::start(hub.node_addr()).await {
             Ok(proxy) => proxy,
             Err(e) => {
-                let _ = hub.shutdown().await;
+                if let RunningHub::InProcess(hub) = hub {
+                    let _ = hub.shutdown().await;
+                }
                 return Err(e);
             }
         };
         let cluster = Self {
             hub: Some(hub),
+            test_hub: test_hub.map(Path::to_path_buf),
             node: None,
             config,
             proxy,
             fake_codex: fake_codex.to_path_buf(),
             dir,
         };
-        let token = cluster
-            .hub()?
-            .provision_node(&NodeName::new(LOCAL_NODE_NAME))
-            .await?;
-        write_private_file(
-            &cluster.node_data_dir().join(NODE_TOKEN_FILE_NAME),
-            token.expose().as_bytes(),
-        )?;
+        // A hub process provisions the node itself, like `colonyctl up`.
+        if let Some(RunningHub::InProcess(hub)) = &cluster.hub {
+            let token = hub.provision_node(&NodeName::new(LOCAL_NODE_NAME)).await?;
+            write_private_file(&token_file, token.expose().as_bytes())?;
+        }
         Ok(cluster)
     }
 
-    /// The running hub.
+    /// The running hub, when it runs in this process.
     pub fn hub(&self) -> TestResult<&HubHandle> {
+        match self.running_hub()? {
+            RunningHub::InProcess(hub) => Ok(hub),
+            RunningHub::Process(_) => Err("the hub runs in a process of its own".into()),
+        }
+    }
+
+    /// The process id of the running hub, when it runs in a process of its own.
+    pub fn hub_pid(&self) -> TestResult<u32> {
+        match self.running_hub()? {
+            RunningHub::Process(hub) => Ok(hub.pid()),
+            RunningHub::InProcess(_) => Err("the hub runs in this process".into()),
+        }
+    }
+
+    fn running_hub(&self) -> TestResult<&RunningHub> {
         self.hub
             .as_ref()
             .ok_or_else(|| "the hub is not running".into())
@@ -297,13 +375,15 @@ impl TestCluster {
 
     /// An API client of the running hub.
     pub fn api(&self) -> TestResult<Api> {
-        Ok(Api::new(self.hub()?.api_url(), self.api_token()?))
+        let base = format!("http://{}", self.running_hub()?.api_addr());
+        Ok(Api::new(base, self.api_token()?))
     }
 
-    /// Stops the hub (cleanly when `graceful`, otherwise like a killed process: node
-    /// connections end without `hub_shutting_down` and nothing about them is recorded,
-    /// [`HubHandle::crash`]) and starts it again on the same data directory. The node
-    /// keeps running and reconnects through the proxy.
+    /// Stops the hub (cleanly when `graceful`, otherwise like a crash: a hub process is
+    /// killed hard; a hub in this process ends with [`HubHandle::crash`], so its node
+    /// connections end without `hub_shutting_down` and nothing about them is recorded, but
+    /// a database transaction in progress still completes) and starts it again on the same
+    /// data directory. The node keeps running and reconnects through the proxy.
     pub async fn restart_hub(&mut self, graceful: bool) -> TestResult {
         self.stop_hub(graceful).await?;
         self.start_hub_again().await
@@ -312,20 +392,38 @@ impl TestCluster {
     /// Stops the hub like [`TestCluster::restart_hub`] without starting it again; the
     /// node keeps running and keeps trying to reconnect.
     pub async fn stop_hub(&mut self, graceful: bool) -> TestResult {
-        if let Some(hub) = self.hub.take() {
-            if graceful {
-                hub.shutdown().await?;
-            } else {
-                hub.crash();
+        match self.hub.take() {
+            Some(RunningHub::InProcess(hub)) if graceful => hub.shutdown().await?,
+            Some(RunningHub::InProcess(hub)) => hub.crash(),
+            Some(RunningHub::Process(mut hub)) => {
+                // Off the runtime: an in-process node keeps running meanwhile.
+                tokio::task::spawn_blocking(move || {
+                    if graceful {
+                        hub.stop(PROCESS_STOP_TIMEOUT)
+                    } else {
+                        hub.kill()
+                    }
+                })
+                .await??;
             }
+            None => {}
         }
         self.proxy.drop_connections();
         Ok(())
     }
 
-    /// Starts the hub again on the same data directory after [`TestCluster::stop_hub`].
+    /// Starts the hub again on the same data directory after [`TestCluster::stop_hub`],
+    /// in this process or in a process of its own like before.
     pub async fn start_hub_again(&mut self) -> TestResult {
-        let hub = start_hub(&self.data_dir(), &self.config).await?;
+        let hub = match &self.test_hub {
+            None => RunningHub::InProcess(start_hub(&self.data_dir(), &self.config).await?),
+            Some(test_hub) => {
+                let config_file = self.dir.path().join(HUB_PROCESS_CONFIG_FILE_NAME);
+                RunningHub::Process(
+                    spawn_hub_process(test_hub, &self.data_dir(), &config_file, None).await?,
+                )
+            }
+        };
         self.proxy.set_target(hub.node_addr());
         self.hub = Some(hub);
         Ok(())
@@ -354,7 +452,7 @@ impl TestCluster {
     /// the CLI and `colonyctl mcp` with `COLONYCTL_HOME` set to [`TestCluster::data_dir`]
     /// find the API. The running hub does not read the file.
     pub fn write_client_config(&self) -> TestResult {
-        let hub = self.hub()?;
+        let hub = self.running_hub()?;
         let text = format!(
             "[hub]\napi_port = {}\nnode_port = {}\n",
             hub.api_addr().port(),
@@ -445,7 +543,10 @@ impl TestCluster {
             None => Ok(()),
         };
         let hub: TestResult = match self.hub.take() {
-            Some(hub) => hub.shutdown().await.map_err(Into::into),
+            Some(RunningHub::InProcess(hub)) => hub.shutdown().await.map_err(Into::into),
+            Some(RunningHub::Process(mut hub)) => {
+                tokio::task::spawn_blocking(move || hub.stop(PROCESS_STOP_TIMEOUT)).await?
+            }
             None => Ok(()),
         };
         node.and(hub)?;
@@ -474,6 +575,32 @@ pub fn workspace_binary(next_to: &Path, name: &str) -> TestResult<PathBuf> {
 
 /// How long helpers wait for the system to reach a state.
 pub const WAIT: Duration = Duration::from_secs(30);
+
+/// The file in the cluster's directory with the hub configuration `test-hub` reads.
+const HUB_PROCESS_CONFIG_FILE_NAME: &str = "hub.toml";
+
+/// How long a hub process may take to shut down cleanly (the hub waits up to 10 s for each
+/// of its background tasks).
+const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Starts `test-hub` off the runtime, so that an in-process node keeps running meanwhile.
+async fn spawn_hub_process(
+    test_hub: &Path,
+    home: &Path,
+    config_file: &Path,
+    token_file: Option<&Path>,
+) -> TestResult<HubProcess> {
+    let (test_hub, home, config_file) = (
+        test_hub.to_path_buf(),
+        home.to_path_buf(),
+        config_file.to_path_buf(),
+    );
+    let token_file = token_file.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        HubProcess::spawn(&test_hub, &home, &config_file, token_file.as_deref())
+    })
+    .await?
+}
 
 async fn start_hub(home: &Path, config: &HubConfig) -> TestResult<HubHandle> {
     let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));

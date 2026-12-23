@@ -26,7 +26,7 @@ crates use `name.workspace = true`.
 | `colonyctl-runtimes` | The `Runtime` and `AgentSession` traits and their types (launch plans, job directories, raw archive, approvals, redaction), the runtime registry, and the runtimes themselves: `codex` (M1a), Claude Code (M1b), ACP (M3). |
 | `colonyctl-protocol` | Shared types: node protocol frames and events, HTTP API and MCP types, configuration files, domain types. Generates `docs/schemas/` and `web/src/generated/`. Depends on nothing in the workspace. |
 | `colonyctl-platform` | Platform differences: the data directory, user-only files, the data directory lock, interactive session checks, process trees. Depends on nothing in the workspace. |
-| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` test double, the `test-node` binary (the node program in a process of its own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
+| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` test double, the `test-node` and `test-hub` binaries (the node and the hub programs in processes of their own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
 
 Conventions: `thiserror` in libraries, `anyhow` only in the binary and tests; no `unwrap()` or `expect()` in library
 code outside tests; doc comments on every public item; libraries log with `tracing`, only the binary installs a
@@ -200,7 +200,10 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 `TestCluster` puts a TCP proxy between the node and the hub's node port, standing in for the SSH tunnel: tests
 restart the hub on the same data directory (`restart_hub`) and drop the connection (`drop_node_connection`) while the
 node keeps running. `TestCluster::start_hub_only` with `spawn_node` runs the node as `test-node` in a process of its
-own, which a test can kill hard.
+own, which a test can kill hard. `TestCluster::start_with_hub_process` runs the hub as `test-hub` in a process of its
+own, so that `stop_hub(false)` and `restart_hub(false)` kill it hard: unlike `HubHandle::crash` (what they do to a hub
+in the test process), a kill can cut a database transaction off halfway. `colonyctl up` runs the hub and its node in
+one process; the tests kill the hub and the node separately.
 
 ## 6. Checks
 

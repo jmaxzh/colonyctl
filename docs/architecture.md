@@ -399,8 +399,9 @@ colonyctl            CLI, MCP server, wiring
 ├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
 └─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
 
-colonyctl-testkit    test-only (publish = false): in-process hub and node, the fake-codex test double,
-                     end-to-end tests; may depend on every crate, nothing depends on it
+colonyctl-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
+                     the fake-codex test double, end-to-end tests; may depend on every crate, nothing
+                     depends on it
 ```
 
 Entry points, the data directory layout and the test setup: [development.md](development.md) and
