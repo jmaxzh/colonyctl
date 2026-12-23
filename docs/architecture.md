@@ -98,11 +98,11 @@ How a definition is applied per job (items marked *spike* are verified before im
 |---|---|---|---|
 | Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option`, if the agent offers the option |
 | Instructions | `developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` if the agent advertises it, otherwise prepended to the first prompt |
-| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | `--mcp-config <job file> --strict-mcp-config` | `session/new.mcpServers` |
-| Skills | `skills/extraRoots/set` plus a `skill` input item | packaged as a plugin dir, `--plugin-dir` (skills are namespaced `<plugin>:<skill>`) | placed where the agent looks in the working dir |
-| Session id | from `thread/start` | chosen up front with `--session-id` | `sessionId` |
+| MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | always `--mcp-config <job file> --strict-mcp-config` (an empty table without servers), so the user's, the project's and plugins' servers stay off; secrets as `${CCTL_<SERVER>_<VAR>}` references that Claude Code expands from its environment; the job's servers pre-approved with `--allowedTools mcp__<server>__*` | `session/new.mcpServers` |
+| Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`colonyctl-job`), `--plugin-dir` (skills are named `colonyctl-job:<skill>`) | placed where the agent looks in the working dir |
+| Session id | from `thread/start` | chosen up front with `--session-id` (UUID v5 of the node instance and the lease epoch) | `sessionId` |
 | Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
-| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
+| Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode` and an allow-list of built-in tools (`--tools`), [ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md): `dontAsk` with reading, planning and subagent tools; `acceptEdits` adds file edits, and Bash in Claude Code's sandbox on macOS and Linux (none on native Windows, which has no sandbox); `bypassPermissions` for `full-access`; no network tools below it; `system/init` is checked | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
@@ -112,10 +112,19 @@ How a definition is applied per job (items marked *spike* are verified before im
   `config/read` in the job's Codex says `enabled = false`.
 - Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
   trailing positional prompt.
-- The Claude Code column is verified in part: spike S5 confirmed `--session-id`, `--mcp-config` with
-  `--strict-mcp-config`, `--plugin-dir` loading, prompts on stdin and `is_error` against the real CLI. The rest follows
-  the CLI reference and the types documented for Anthropic's Agent SDK. The project's spikes and tests do not run the
-  `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- The Claude Code column follows the CLI reference and the TypeScript declarations of Anthropic's Agent SDK
+  (`@anthropic-ai/claude-agent-sdk` 0.3.357, which bundles Claude Code 2.1.357), checked on 2026-12-23
+  ([validation.md](validation.md#claude-code-documentation-check-2026-12-23)); spike S5 confirmed `--session-id`,
+  `--mcp-config` with `--strict-mcp-config`, `--plugin-dir` loading, prompts on stdin and `is_error` against the real
+  CLI. The project's spikes and tests do not run the `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- A Claude Code job gets a settings file of its own (`--settings`, which ranks above user, project and local settings
+  and below managed ones) whose `env` sets `DISABLE_AUTOUPDATER=1`, `DISABLE_ERROR_REPORTING=1` and the job's
+  telemetry variables; the same variables are set in its process, where inherited `OTEL_*` variables are removed. For
+  `workspace-write` on macOS and Linux it also switches on the sandbox (`enabled`, `autoAllowBashIfSandboxed`,
+  `allowUnsandboxedCommands = false`, `failIfUnavailable`) without network domains.
+- Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime checks it
+  whenever it arrives: a permission mode other than the one asked for (managed settings can force one), or an active
+  MCP server that is not the job's, interrupts the turn and ends the attempt as `infra_error`.
 - The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before M3.
 - Every dispatch stores an immutable snapshot (full prompt, definition, content hashes of skills and MCP config) and an
   environment fingerprint (§9.6).
@@ -254,7 +263,7 @@ Every runtime does two things:
 | | End of turn | Interrupt | Versions |
 |---|---|---|---|
 | Codex | `turn/completed` (`interrupted` when stopped) | `turn/interrupt`, then close stdin and wait for exit (killing loses the final telemetry flush); end the tree only after a grace period | Types written from the JSON Schema published in openai/codex, only the fields we need; `doctor` compares with the installed CLI's `generate-json-schema`; unknown versions warn, never refuse. The node must find the Codex the user actually runs (on Windows inside the Codex app package, not on `PATH`; on macOS bundled with the ChatGPT app, possibly next to a stale copy in `~/.local/bin`); older versions sharing `~/.codex` with newer ones fail, so the newest is used and `doctor` warns about duplicates |
-| Claude Code | `type: "result"`; success from `is_error` | stream-json control request `interrupt` (all platforms; streaming input mode only, which is the mode used); if the turn has not ended after a grace period, the node ends the process tree | version check, plus the Agent SDK type version the runtime follows; warn when `ANTHROPIC_API_KEY` would switch to API billing |
+| Claude Code | `type: "result"`; success from `is_error` (`subtype` can be `success` while it is `true`); a rejected `rate_limit_event` in the turn makes it `quota_exhausted`; usage totals from `modelUsage` summed over models | stream-json control request `interrupt` (`{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"}}`, from the SDK declarations; streaming input mode only, which is the mode used); the turn ends with `error_during_execution`; if it has not ended after a grace period, the node closes stdin and ends the process tree | the `claude` the user installed: on `PATH` (on Windows `claude.exe` before `claude.cmd`), in `~/.local/bin` or in npm's global directory, the newest wins and duplicates warn, never the desktop app's own copy; `--version` (older than the followed CLI version warns) and `claude auth status` (cached for a minute); `doctor` shows the Agent SDK type version followed; warn when `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` switches to API billing |
 | ACP | `stopReason` of `session/prompt` (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`) | `session/cancel` notification; the turn ends with `cancelled`, or the process tree is ended after a grace period | official Rust SDK, current major version |
 
 The crates.io packages named `codex-app-server-protocol` and `codex-protocol` are published by a third party and are
@@ -368,7 +377,11 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Process tree | Job Object with kill-on-close (`process-wrap`) | process group | process group |
 
 `doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
-Windows sandbox readiness, `ANTHROPIC_API_KEY`, free disk space and data-directory location. A node outside the
+Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and user or managed
+settings that set telemetry variables or sandbox network domains), free disk space and data-directory location.
+Claude Code's sandbox runs on macOS, Linux and WSL2, not on native Windows, where `workspace-write` Claude Code jobs
+edit files but get no shell tool. A node outside the
 interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's
 sandbox (`read-only`, `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail
 that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox
@@ -410,8 +423,8 @@ colonyctl            CLI, MCP server, wiring
 └─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
 
 colonyctl-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
-                     the fake-codex test double, end-to-end tests; may depend on every crate, nothing
-                     depends on it
+                     the fake-codex and fake-claude test doubles, end-to-end tests; may depend on every
+                     crate, nothing depends on it
 ```
 
 Entry points, the data directory layout and the test setup: [development.md](development.md) and
@@ -422,12 +435,16 @@ Entry points, the data directory layout and the test setup: [development.md](dev
 - Unit tests (`cargo nextest`).
 - Runtime contract tests, replayed with `insta` snapshots of steps, usage and end-of-turn decisions. Codex and ACP
   agents: raw output recorded from the real CLIs in a clean HOME against a fictional repository, scanned before
-  commit. Claude Code: hand-written stream-json fixtures based on the CLI reference and the Agent SDK types (init,
-  assistant and tool messages, results with and without `structured_output`, `subtype: success` with
-  `is_error: true`, error endings) ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
-- `fake-claude`, a scripted test double that accepts the real CLI's arguments, checks what the runtime passes
-  (including the prompt on stdin), emits stream-json, answers the interrupt control request and can also hang or
-  ignore it. CI runs it on all three platforms. No spike or test runs the real `claude` CLI.
+  commit. Claude Code: hand-written stream-json fixtures (`crates/colonyctl-runtimes/tests/fixtures/claude/`), each
+  naming the documentation page and Agent SDK type version it follows (text, thinking, tools and subagents, results
+  with and without `structured_output`, `subtype: success` with `is_error: true`, `error_max_turns`,
+  `error_max_structured_output_retries`, an interrupt, a rejected rate limit, retries and compaction, denials,
+  unknown messages and non-JSON lines, a crash without result) ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
+- `fake-claude`, a scripted test double that accepts only the CLI reference's flags, refuses a prompt on the command
+  line, checks what the runtime passes (including the prompt on stdin), emits stream-json, writes a transcript, sends
+  OTLP telemetry, answers the interrupt control request and can also hang or ignore it
+  ([development.md](development.md) §5.2). CI runs it on all three platforms. No spike or test runs the real
+  `claude` CLI.
 - Node-protocol conformance suite, reused by any future bridge.
 - Delivery and execution tests: kill the hub, drop the network, kill the node, swap the data directory, restore the hub
   from backup, restart the hub while lifecycle events overtook output, start a second node program — events agree, no
@@ -456,8 +473,10 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 | Risk | Mitigation |
 |---|---|
 | Codex app-server is experimental and changes quickly | only the fields we need, unknown fields kept, unknown versions warn; raw output archived and re-processable |
-| Claude Code transcripts use an internal format | archived raw; parse errors never fail a job; contract tests |
-| The project does not run the real `claude` CLI | flags confirmed in S5 are used as tested; the rest follows the CLI reference and SDK types; raw output is archived so reports can be reproduced with `reprocess`; an interrupt that does not take effect falls back to ending the process tree; the README states how Claude Code support is tested |
+| Claude Code transcripts use an internal format | collected and uploaded as they are, not parsed ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)); usage comes from telemetry and the result's `modelUsage` |
+| The project does not run the real `claude` CLI | flags confirmed in S5 are used as tested; the rest follows the CLI reference and SDK types, with the version and date recorded (validation.md); unknown messages are kept; raw output is archived so reports can be reproduced with `reprocess`; an interrupt that does not take effect falls back to ending the process tree; the README states how Claude Code support is tested |
+| Claude Code behaviour the documentation leaves open: whether `system/init` precedes the first prompt, whether `--mcp-config` files expand `${VAR}` (remote servers' headers read credential variables as empty), whether `--settings` can set OTel variables, whether subagents inherit `--tools`, the unit of `rate_limit_event`'s `resetsAt` and `utilization` | each fails visibly or safely: `init` is checked whenever it arrives; an unexpanded secret fails the MCP server's authentication without leaking; OTel variables are also set in the process; subagents' tool calls are recorded with their parent; `resetsAt` is read as seconds or milliseconds by size, `utilization` is kept in the raw archive only |
+| Claude Code's sandbox merges array settings across scopes | network domains allowed in the user's or managed settings also apply to `workspace-write` jobs; `doctor` warns about them |
 | A spike fails | each spike has a documented fallback |
 | Slow disks | spike S2 first; batched commits; backlog limits and disk watermarks |
 | Vendor login terms | only the user's own unmodified CLIs; credentials are never handled; documented in the README |
