@@ -185,7 +185,7 @@ requests the runtime must answer), `until-interrupted`, `until-released` (a thin
 `"stepsPerTick": n` of them, until the file `release` appears in `CODEX_HOME`, then it ends like `success`),
 `long-message` (a 10,000-character message), `crash` (exits mid-turn), `extra-mcp` (an MCP server that is not the
 job's is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind), `config-error`
-(exits at once). `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
+(exits at once), `rollout-mismatch` (like `success`, but its rollout does not add up to the totals it reports). `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
 start time in `grandchild.pid`). Like Codex it refuses quoted `-c` keys; like Codex 0.180 it lists every MCP server of
 its `-c` overrides and configuration files in `mcpServerStatus/list`, switched-off ones included, and reports the
 overrides in `config/read`. When `-c otel.exporter` names an `otlp-http` endpoint it sends OTLP logs there at the end
@@ -193,7 +193,9 @@ of every turn, shaped like the Codex events of spikes S1 and S4: a `codex.user_p
 `codex.sse_event` record per response, whose token counts add up to the turn's usage (`success` adds a 2-token
 background request first), each with `conversation.id`, an account id and an e-mail address
 (`FAKE_CODEX_ACCOUNT_ID`, `FAKE_CODEX_EMAIL`), and when its input closes one metric data point to
-`-c otel.metrics_exporter`; it logs each export's answer. It logs its command line, its pid and start time, colonyctl's environment variables and
+`-c otel.metrics_exporter`; it logs each export's answer. Its rollout file (under `CODEX_HOME/sessions`, named uniquely
+per process) gets a `token_usage_record` line per response that the totals count, with the same token values as the
+response's telemetry record and a response id unique to the process, so the hub can reconcile and match them. It logs its command line, its pid and start time, colonyctl's environment variables and
 every message it receives to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so tests can check what colonyctl
 sent and how often an agent started. Tests check that a process is gone by pid and start time
 (`colonyctl_testkit::logged_process`, `grandchild_process`, `running_process`): operating systems reuse pids, Windows

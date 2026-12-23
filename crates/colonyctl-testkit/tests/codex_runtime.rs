@@ -14,6 +14,7 @@ use colonyctl_protocol::domain::{
 use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::{ArtifactKind, ProcessEnd};
 use colonyctl_protocol::steps::{FileChangeKind, StepPayload, ToolKind, ToolStatus, lifecycle};
+use colonyctl_protocol::usage::TokenCounts;
 use colonyctl_runtimes::archive::read_archive;
 use colonyctl_runtimes::io::VerdictOutcome;
 use colonyctl_runtimes::{
@@ -383,6 +384,34 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     let artifacts = attempt.runtime.collect(&session_ref).await?;
     assert_eq!(artifacts.len(), 1);
     assert_eq!(artifacts[0].kind, ArtifactKind::Transcript);
+    // The rollout's records add up to the last protocol totals, one per response that
+    // the totals count (the background request is in the telemetry only).
+    let rollout = std::fs::read(&artifacts[0].path)?;
+    let usage = attempt
+        .runtime
+        .transcript_usage(&session_ref, &artifacts[0], &rollout)
+        .ok_or("no transcript usage")?;
+    assert_eq!(usage.unreadable, 0, "{:?}", usage.problem);
+    assert_eq!(usage.records.len(), 2);
+    let sum = usage
+        .records
+        .iter()
+        .fold(TokenCounts::default(), |sum, r| sum + r.tokens);
+    let last_totals = seen
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEvent::UsageTotals(totals) => Some(totals.tokens),
+            _ => None,
+        })
+        .ok_or("no totals")?;
+    assert_eq!(sum, last_totals);
+    assert!(usage.records.iter().all(|r| {
+        r.request_id.starts_with("resp_")
+            && r.session_id
+                .as_ref()
+                .is_some_and(|s| s.as_str() == "thr_fake")
+    }));
 
     let started = Instant::now();
     let exit = session.dispose(Duration::from_secs(10)).await?;
