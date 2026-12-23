@@ -298,6 +298,159 @@ async fn session_info_creates_the_session_when_job_started_had_no_id() -> TestRe
     hub.shutdown().await
 }
 
+/// Dispatches `agent` and reports only `job_accepted`: the attempt has no session yet.
+async fn accepted(hub: &TestHub, node: &mut FakeNode, agent: &str) -> TestResult<StartJob> {
+    hub.api.dispatch_ok(agent, "x").await?;
+    let start = start_job(node).await?;
+    node.events(vec![KnownEvent::JobAccepted(JobAccepted {
+        job: start.job,
+        attempt: start.attempt,
+        lease_epoch: start.lease_epoch,
+    })])
+    .await?;
+    Ok(start)
+}
+
+/// `cli_version, model, billing_mode, account_hmac, transcript_path` of a session row.
+type SessionRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn session_row(hub: &TestHub, session: &str) -> TestResult<SessionRow> {
+    Ok(hub.db()?.query_row(
+        "SELECT cli_version, model, billing_mode, account_hmac, transcript_path FROM sessions
+          WHERE session_id = ?1",
+        [session],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?)
+}
+
+/// A `session_info` that arrives before the session row exists is not lost: its fields
+/// are applied when `job_started` creates the row, and a session row a `session_info`
+/// created still gets what only `job_started` knows.
+#[tokio::test]
+async fn session_info_before_job_started_is_kept() -> TestResult {
+    let hub = TestHub::start_with(&config()).await?;
+    let mut node = node(&hub).await?;
+    let hmac = AccountHmac::from_bytes([3; 32]);
+
+    // Without a session id: nothing to attach it to yet.
+    let start = accepted(&hub, &mut node, "claude").await?;
+    let mut early = session_info(&start);
+    early.cli_version = Some("2.3.6".into());
+    early.billing_mode = Some(BillingMode::Subscription);
+    node.events(vec![KnownEvent::SessionInfo(early)]).await?;
+    let mut account = session_info(&start);
+    account.account_hmac = Some(hmac);
+    node.events(vec![KnownEvent::SessionInfo(account)]).await?;
+    assert_eq!(hub.count("SELECT count(*) FROM sessions")?, 0);
+    let mut with_transcript = started(&start, Some("sess-early"));
+    if let KnownEvent::JobStarted(e) = &mut with_transcript {
+        e.transcript_path = Some("/home/me/.claude/projects/p/sess-early.jsonl".into());
+    }
+    node.events(vec![with_transcript]).await?;
+    assert_eq!(
+        session_row(&hub, "sess-early")?,
+        (
+            // What the session reported wins over job_started's.
+            Some("2.3.6".into()),
+            Some("model-a".into()),
+            Some("subscription".into()),
+            Some(hmac.to_hex()),
+            Some("/home/me/.claude/projects/p/sess-early.jsonl".into())
+        )
+    );
+    node.events(vec![finished(&start)]).await?;
+
+    // With a session id: the row is created by session_info, job_started adds to it.
+    let start = accepted(&hub, &mut node, "claude").await?;
+    let mut first = session_info(&start);
+    first.cli_version = Some("2.3.7".into());
+    node.events(vec![KnownEvent::SessionInfo(first)]).await?;
+    let mut second = session_info(&start);
+    second.session_id = Some(SessionId::new("sess-first"));
+    second.model = Some("model-served".into());
+    node.events(vec![KnownEvent::SessionInfo(second)]).await?;
+    let mut with_transcript = started(&start, Some("sess-first"));
+    if let KnownEvent::JobStarted(e) = &mut with_transcript {
+        e.transcript_path = Some("/home/me/t.jsonl".into());
+    }
+    node.events(vec![with_transcript]).await?;
+    assert_eq!(
+        session_row(&hub, "sess-first")?,
+        (
+            Some("2.3.7".into()),
+            Some("model-served".into()),
+            None,
+            None,
+            Some("/home/me/t.jsonl".into())
+        )
+    );
+    let started_at: Option<i64> = hub.db()?.query_row(
+        "SELECT node_started_at_ms FROM sessions WHERE session_id = 'sess-first'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(started_at.is_some());
+    hub.shutdown().await
+}
+
+/// `attempts.concurrent_jobs` counts the other attempts of the same account that ran at
+/// the same time, once the attempt ended; an account learnt later counts too.
+#[tokio::test]
+async fn concurrent_jobs_count_attempts_of_the_same_account() -> TestResult {
+    let hub = TestHub::start_with(&config()).await?;
+    let mut info = node_info(&[]);
+    info.allowed_runtimes.push(RuntimeId::ClaudeCode);
+    info.max_parallel = 4;
+    let mut node = hub.node("win-laptop", info).await?;
+    let one = AccountHmac::from_bytes([1; 32]);
+    let two = AccountHmac::from_bytes([2; 32]);
+    let account = |start: &StartJob, hmac| {
+        let mut info = session_info(start);
+        info.account_hmac = Some(hmac);
+        KnownEvent::SessionInfo(info)
+    };
+    let concurrent = |hub: &TestHub, start: &StartJob| -> TestResult<Option<i64>> {
+        Ok(hub.db()?.query_row(
+            "SELECT concurrent_jobs FROM attempts WHERE job = ?1",
+            [start.job.get() as i64],
+            |r| r.get(0),
+        )?)
+    };
+    let a = running(&hub, &mut node, "tester", Some("thread-a")).await?;
+    let b = running(&hub, &mut node, "tester", Some("thread-b")).await?;
+    let c = running(&hub, &mut node, "tester", Some("thread-c")).await?;
+    node.events(vec![account(&a, one), account(&c, two)])
+        .await?;
+
+    // B's account is not known yet, C's is another.
+    node.events(vec![finished(&a)]).await?;
+    assert_eq!(concurrent(&hub, &a)?, Some(0));
+    assert_eq!(concurrent(&hub, &b)?, None, "still running");
+    // B turns out to share A's account: A is counted again.
+    node.events(vec![account(&b, one)]).await?;
+    assert_eq!(concurrent(&hub, &a)?, Some(1));
+    node.events(vec![finished(&b), finished(&c)]).await?;
+    assert_eq!(concurrent(&hub, &b)?, Some(1));
+    assert_eq!(concurrent(&hub, &c)?, Some(0));
+
+    // Later, after both ended: no overlap. Without an account: no count.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let d = running(&hub, &mut node, "tester", Some("thread-d")).await?;
+    let e = running(&hub, &mut node, "tester", Some("thread-e")).await?;
+    node.events(vec![account(&d, one)]).await?;
+    node.events(vec![finished(&d), finished(&e)]).await?;
+    assert_eq!(concurrent(&hub, &d)?, Some(0));
+    assert_eq!(concurrent(&hub, &e)?, None);
+    assert_eq!(concurrent(&hub, &a)?, Some(1), "unchanged");
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn a_subagent_step_keeps_its_parent_call() -> TestResult {
     let hub = TestHub::start_with(&config()).await?;

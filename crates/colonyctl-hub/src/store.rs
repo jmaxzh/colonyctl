@@ -365,6 +365,7 @@ pub(crate) fn end_attempt_unreported(
         },
         now,
     )?;
+    record_concurrent_jobs(conn, attempt.job, attempt.attempt)?;
     if let Some(job) = job
         && job.attempts == attempt.attempt
         && job.state != JobState::Finished
@@ -374,6 +375,114 @@ pub(crate) fn end_attempt_unreported(
     fx.job(attempt.job);
     fx.nodes.insert(attempt.node.clone());
     fx.kick = true;
+    Ok(())
+}
+
+/// The account HMAC of an attempt's session, if known.
+fn account_of(conn: &Connection, job: u64, attempt: u32) -> Result<Option<String>, Fail> {
+    Ok(conn
+        .query_row(
+            "SELECT account_hmac FROM sessions
+              WHERE job = ?1 AND attempt = ?2 AND account_hmac IS NOT NULL ORDER BY id LIMIT 1",
+            params![i64_of(job), attempt],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// An attempt's time span on the hub's clock: from when the hub applied its
+/// `job_accepted` (when it was assigned, if never accepted) to when the hub decided its
+/// end (`i64::MAX` while it runs), and whether it ended.
+fn attempt_span(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+) -> Result<Option<(i64, i64, bool)>, Fail> {
+    Ok(conn
+        .query_row(
+            "SELECT coalesce(accepted_at_ms, assigned_at_ms), ended_at_ms, phase IN ('ended', 'lost')
+               FROM attempts WHERE job = ?1 AND attempt = ?2",
+            params![i64_of(job), attempt],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?.unwrap_or(i64::MAX),
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
+/// The other attempts, on any node, whose session used `account` and whose span
+/// overlaps `start..=end` (rejected attempts never ran).
+fn overlapping_attempts(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+    account: &str,
+    (start, end): (i64, i64),
+) -> Result<Vec<(u64, u32, bool)>, Fail> {
+    let mut select = conn.prepare(
+        "SELECT o.job, o.attempt, o.phase IN ('ended', 'lost') FROM attempts o
+          WHERE NOT (o.job = ?1 AND o.attempt = ?2) AND o.phase <> 'rejected'
+            AND coalesce(o.accepted_at_ms, o.assigned_at_ms) <= ?4
+            AND (o.ended_at_ms IS NULL OR o.ended_at_ms >= ?3)
+            AND EXISTS (SELECT 1 FROM sessions s
+                         WHERE s.job = o.job AND s.attempt = o.attempt AND s.account_hmac = ?5)",
+    )?;
+    let rows = select
+        .query_map(params![i64_of(job), attempt, start, end, account], |r| {
+            Ok((u64_of(r.get(0)?), u32_of(r.get(1)?), r.get::<_, bool>(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Sets `attempts.concurrent_jobs` of an ended attempt: how many other attempts, on any
+/// node, used the same agent account (`sessions.account_hmac`) while it ran, by the
+/// hub's clock ([`attempt_span`]). Left `NULL` while the attempt's account is unknown or
+/// it has not ended.
+pub(crate) fn record_concurrent_jobs(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+) -> Result<(), Fail> {
+    let Some(account) = account_of(conn, job, attempt)? else {
+        return Ok(());
+    };
+    let Some((start, end, ended)) = attempt_span(conn, job, attempt)? else {
+        return Ok(());
+    };
+    if !ended {
+        return Ok(());
+    }
+    let others = overlapping_attempts(conn, job, attempt, &account, (start, end))?;
+    conn.execute(
+        "UPDATE attempts SET concurrent_jobs = ?3 WHERE job = ?1 AND attempt = ?2",
+        params![i64_of(job), attempt, i64_of(others.len() as u64)],
+    )?;
+    Ok(())
+}
+
+/// An attempt's account became known (`session_info.accountHmac`): counts it, if it
+/// ended, and counts again the ended attempts of the same account that overlapped it,
+/// which could not see it when they ended.
+pub(crate) fn account_known(conn: &Connection, job: u64, attempt: u32) -> Result<(), Fail> {
+    record_concurrent_jobs(conn, job, attempt)?;
+    let (Some(account), Some((start, end, _))) = (
+        account_of(conn, job, attempt)?,
+        attempt_span(conn, job, attempt)?,
+    ) else {
+        return Ok(());
+    };
+    for (other_job, other_attempt, ended) in
+        overlapping_attempts(conn, job, attempt, &account, (start, end))?
+    {
+        if ended {
+            record_concurrent_jobs(conn, other_job, other_attempt)?;
+        }
+    }
     Ok(())
 }
 

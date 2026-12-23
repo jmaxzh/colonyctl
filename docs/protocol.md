@@ -504,10 +504,10 @@ otel}` if the runtime reads usage from telemetry. These events may arrive after 
 | `steps.parent_call_id` | `step.parentCallId` | 1.1 |
 | `otel_events.*` | `otel`, one row per record | 1.1 |
 | `usage_sources.*` | `usage_summary` | 1.1 |
-| `sessions.cli_version`, `sessions.model`, `sessions.billing_mode`, `sessions.account_hmac`; `attempts.env_fingerprint`, `attempts.env_fingerprint_json` | `session_info` (later non-null fields replace earlier ones; the session row is created if `job_started` did not) | 1.1 |
+| `sessions.cli_version`, `sessions.model`, `sessions.billing_mode`, `sessions.account_hmac`; `attempts.env_fingerprint`, `attempts.env_fingerprint_json` | `session_info` (later non-null fields replace earlier ones; the session row is created if `job_started` did not; the fields of one that arrives before the row exists are applied when it is created) | 1.1 |
 | `rate_limits.account_hmac` | not filled yet: no field of 1.1 carries it | — |
 | `attempts.quota_start_json`, `attempts.quota_end_json` | `job_started.quotaStart`, `job_finished.quotaEnd` | 1.1 |
-| `attempts.concurrent_jobs` | computed by the hub when the attempt ends: attempts on the same `account_hmac` that overlapped it, on any node (only the hub sees every node) | 1.1 |
+| `attempts.concurrent_jobs` | computed by the hub when the attempt ends, and again when an account HMAC arrives later: other attempts on the same `account_hmac` that overlapped it on the hub's clock, on any node (only the hub sees every node; [data model §3.1](data-model.md#31-work-tasks-jobs-attempts)) | 1.1 |
 
 ## 9. Blob endpoint
 
