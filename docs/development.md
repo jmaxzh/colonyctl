@@ -170,10 +170,11 @@ as the runtime uses it. It reads its scenario from `fake-codex.json` in its `COD
 (`colonyctl_testkit::write_fake_codex_scenario`); every cluster has its own, so tests running in parallel never share
 a scenario through environment variables (`FAKE_CODEX_SCENARIO` overrides the file for manual runs). Scenarios:
 `success` (thinking, a command, a file change, usage, a JSON final message), `failing-command`, `approval` (server
-requests the runtime must answer), `until-interrupted`, `until-released` (a thinking step every 100 ms until the file
-`release` appears in `CODEX_HOME`, then it ends like `success`), `long-message` (a 10,000-character message), `crash`
-(exits mid-turn), `extra-mcp` (an MCP server that is not the job's is active), `ignore-stdin` (keeps running when its
-input closes and leaves a grandchild behind), `config-error` (exits at once). `"grandchild": true` in
+requests the runtime must answer), `until-interrupted`, `until-released` (a thinking step every 100 ms, or
+`"stepsPerTick": n` of them, until the file `release` appears in `CODEX_HOME`, then it ends like `success`),
+`long-message` (a 10,000-character message), `crash` (exits mid-turn), `extra-mcp` (an MCP server that is not the
+job's is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind), `config-error`
+(exits at once). `"grandchild": true` in
 `fake-codex.json` leaves a grandchild behind in any scenario (its pid in `grandchild.pid`). Like Codex it refuses
 quoted `-c` keys and reports as active the MCP servers of its `-c` overrides and of `CODEX_HOME/config.toml` that are
 not switched off. It logs its command line, its pid, colonyctl's environment variables and every message it receives

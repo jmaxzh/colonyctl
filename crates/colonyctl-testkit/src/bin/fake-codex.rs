@@ -62,9 +62,9 @@ enum Scenario {
     IgnoreStdin,
     /// Exits at once with a configuration error.
     ConfigError,
-    /// A turn that runs a command and reports its output every 100 ms until the file
-    /// [`RELEASE_FILE`] appears in `CODEX_HOME` (or `turn/interrupt` arrives), then ends
-    /// like `success`.
+    /// A turn that runs a command and reports a thinking step every 100 ms (or
+    /// `stepsPerTick` of them, from fake-codex.json) until the file [`RELEASE_FILE`]
+    /// appears in `CODEX_HOME` (or `turn/interrupt` arrives), then ends like `success`.
     UntilReleased,
     /// A turn whose final message is 10,000 characters long.
     LongMessage,
@@ -148,6 +148,11 @@ fn app_server(args: &[String]) -> ExitCode {
         scenario,
         home,
         untrusted_project: settings["untrustedProject"] == Value::Bool(true),
+        steps_per_tick: settings["stepsPerTick"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1)
+            .max(1),
         log,
         overrides,
         input: spawn_reader(),
@@ -266,6 +271,9 @@ struct Fake {
     /// Whether project `.codex/` layers are left out, like Codex does for a project it
     /// does not trust (`"untrustedProject": true` in fake-codex.json).
     untrusted_project: bool,
+    /// How many thinking steps `until-released` reports every 100 ms (`"stepsPerTick"`
+    /// in fake-codex.json, default 1): many make a steady stream of events.
+    steps_per_tick: u32,
     log: PathBuf,
     overrides: Vec<(String, String)>,
     input: Receiver<Option<String>>,
@@ -762,6 +770,7 @@ impl Fake {
                 self.notify("item/started", item("item/started", command));
                 let release = self.home.join(RELEASE_FILE);
                 let mut tick = 0_u32;
+                let mut step = 0_u64;
                 let interrupted = loop {
                     if release.exists() {
                         break false;
@@ -779,11 +788,14 @@ impl Fake {
                         }
                         Next::Idle => {
                             tick += 1;
-                            let id = format!("rs_{tick}");
-                            self.notify(
-                                "item/completed",
-                                item("item/completed", json!({ "type": "reasoning", "id": id, "summary": [format!("Still testing ({tick}).")], "content": [] })),
-                            );
+                            for _ in 0..self.steps_per_tick {
+                                step += 1;
+                                let id = format!("rs_{step}");
+                                self.notify(
+                                    "item/completed",
+                                    item("item/completed", json!({ "type": "reasoning", "id": id, "summary": [format!("Still testing ({step}).")], "content": [] })),
+                                );
+                            }
                         }
                     }
                 };
