@@ -127,7 +127,10 @@ export function waitingText(wait: WaitingFor | null): string {
     case 'node_offline':
       return wait.node === null ? 'Waiting for a node to come online' : `Waiting for ${wait.node} to come online`;
     case 'rejected':
-      return `Rejected${wait.node === null ? '' : ` by ${wait.node}`} · waiting for a change`;
+      // No trigger is promised: after repeated temporary rejections the hub waits up to
+      // 10 minutes whatever the node reports, and `waitingFor` does not say until when
+      // (api.md §3.2).
+      return `Rejected${wait.node === null ? '' : ` by ${wait.node}`} · will be offered again later`;
     default:
       return 'Waiting';
   }

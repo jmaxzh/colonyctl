@@ -75,6 +75,12 @@ describe('currentActivity', () => {
         }),
       ).text,
     ).toBe('Waiting for phone on win-laptop · held by #7');
+    // After repeated temporary rejections the hub waits up to 10 minutes whatever the node
+    // reports, so the text promises no trigger (api.md §3.2).
+    expect(
+      currentActivity(makeJob({ id: 1, state: 'queued', waitingFor: { reason: 'rejected', resource: null, node: 'local', heldBy: null } }))
+        .text,
+    ).toBe('Rejected by local · will be offered again later');
     const nowDoing = { nowDoing: 'cargo test', verdictSummary: null, error: null, finalMessage: null, finalMessageTruncated: false };
     expect(currentActivity(makeJob({ id: 2, untrusted: nowDoing })).text).toBe('cargo test');
     const error = { ...nowDoing, nowDoing: null, error: 'boom\nmore' };
