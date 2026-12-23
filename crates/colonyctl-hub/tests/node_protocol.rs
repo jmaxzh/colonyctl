@@ -1355,6 +1355,98 @@ async fn the_pause_ends_when_the_node_that_showed_the_loss_is_lost() -> TestResu
     hub.shutdown().await
 }
 
+/// An attempt of `job` under lease epoch 50, which a hub that lost state never handed
+/// out.
+fn unknown_attempt(job: u64) -> RunningAttempt {
+    RunningAttempt {
+        job: JobId::new(job),
+        attempt: AttemptNo::new(1),
+        lease_epoch: LeaseEpoch::new(50),
+        phase: AttemptPhase::Running,
+        process: None,
+        session_id: None,
+        stop_requested: false,
+    }
+}
+
+/// Waits until the hub no longer pauses new work.
+async fn pause_ended(hub: &TestHub) -> TestResult {
+    common::eventually(|| async { Ok(hub_paused(hub).await?.is_null().then_some(())) }).await
+}
+
+/// A node that showed the loss and was disabled before it was declared gone still has the
+/// attempt it reported recorded and ended as `lost`: being disabled now says nothing about
+/// whether it still runs the attempt, so its job must not go to another node.
+#[tokio::test]
+async fn a_disabled_node_that_showed_the_loss_still_has_its_attempts_end_lost() -> TestResult {
+    let config = two_nodes_config("\n[hub]\nlost_after_s = 1\n");
+    let hub = TestHub::start_with(&config).await?;
+    let a = hub.node("node-a", node_info(&[])).await?;
+    let mut spec = a.spec.clone();
+    a.close().await?;
+    let held = hub.api.dispatch_ok("tester", "held").await?;
+    // node-a comes back showing that the hub lost state, runs `held`, and never sends its
+    // backlog.
+    spec.highest_seq = Some(2);
+    spec.highest_lease_epoch = Some(100);
+    spec.running = vec![unknown_attempt(held)];
+    let a = connect(&hub, spec).await?;
+    assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    // An operator disables node-a; then it goes away for good.
+    let disabled = hub.write_db("UPDATE nodes SET enabled = 0 WHERE name = 'node-a'")?;
+    assert_eq!(disabled, 1);
+    a.close().await?;
+    pause_ended(&hub).await?;
+    let view = hub.api.job(held).await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    b.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(500)).await?;
+    hub.shutdown().await
+}
+
+/// Likewise when the label the job asks for moved from that node to another in the hub's
+/// configuration across a restart: labels steer where the scheduler sends jobs, not what
+/// a node that took one may still run.
+#[tokio::test]
+async fn a_node_that_lost_a_label_and_showed_the_loss_still_has_its_attempts_end_lost() -> TestResult
+{
+    let agent = "[agents.lab-tester]\nruntime = \"codex\"\npermissions = \"workspace-write\"\n\
+                 requires = { labels = [\"lab\"] }\n";
+    let before = format!(
+        "{}\n{agent}\n[nodes.node-a]\nlabels = [\"lab\"]\n",
+        common::DEFAULT_CONFIG
+    );
+    let hub = TestHub::start_with(&before).await?;
+    let a = hub.node("node-a", node_info(&[])).await?;
+    let mut spec = a.spec.clone();
+    a.close().await?;
+    let held = hub.api.dispatch_ok("lab-tester", "held").await?;
+    spec.highest_seq = Some(2);
+    spec.highest_lease_epoch = Some(100);
+    spec.running = vec![unknown_attempt(held)];
+    let a = connect(&hub, spec).await?;
+    assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
+    a.close().await?;
+    // The label moves to node-b; node-a never comes back.
+    let after = format!(
+        "{}\n{agent}\n[nodes.node-b]\nlabels = [\"lab\"]\n\n[hub]\nlost_after_s = 1\n",
+        common::DEFAULT_CONFIG
+    );
+    let TestHub {
+        hub: handle, dir, ..
+    } = hub;
+    handle.shutdown().await?;
+    let hub = TestHub::start_in(dir, &after).await?;
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    pause_ended(&hub).await?;
+    let view = hub.api.job(held).await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    b.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(500)).await?;
+    hub.shutdown().await
+}
+
 fn start_template() -> serde_json::Value {
     json!({
         "name": "tester",

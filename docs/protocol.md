@@ -342,8 +342,11 @@ node's own pause; the hub simply sends no `start_job`. A node leaves the set whe
 - it stayed offline beyond `[hub] lost_after_s` and its live attempts ended as `lost`. These include the attempts it
   reported in the `authenticate` that showed the loss: the set keeps them with the node's `highestLeaseEpoch`, and the
   hub records them under the adoption rules (§7.2) before it ends the node's attempts, so their jobs, queued in the
-  restored records, end as `lost` too instead of going to another node while the node may still run them. Jobs that
-  end `lost` are not assigned again; without this, one node that never returns would stop all work.
+  restored records, end as `lost` too instead of going to another node while the node may still run them. For this,
+  the requirements are checked against the node's latest `node_info` whether or not the node is enabled now and
+  without labels: an operator may have disabled the node or moved a label since it took the job, and neither stops
+  it from running the job. Jobs that end `lost` are not assigned again; without this, one node that never returns
+  would stop all work.
 
 One window remains: after a restore, a node that did not run the lost attempts can connect before the node that did.
 Nothing has shown the loss yet, so the hub can give such a job to the first node, and the job then runs twice.
@@ -378,8 +381,9 @@ Besides the row above, the hub adopts an attempt it does not know only when all 
   reconcile with (§7.1), as when it reconnects before its backlog was in and its new `authenticate` shows nothing new;
   or this node rejected the job with `stale_epoch` (§7.3) and the hub has not reconciled with it since.
 - **The node meets the job's lasting requirements**, by the check the scheduler uses to choose nodes for the job
-  (runtime, resources present, platform, labels, permissions, MCP commands, workspace roots, from the node's latest
-  `node_info`), without what changes from moment to moment (free capacity, busy or leased resources).
+  (runtime, resources present, platform, labels, permissions, MCP commands, URLs and secrets, skills, workspace roots,
+  from the node's latest `node_info`), without what changes from moment to moment (free capacity, busy or leased
+  resources). For a node that is gone (§7.1) the check leaves out labels and whether the node is enabled.
 - **The attempt's lease epoch is not above the `highestLeaseEpoch`** of this connection's `authenticate`, or of the
   `authenticate` that showed the loss while the hub waits to reconcile with the node.
 

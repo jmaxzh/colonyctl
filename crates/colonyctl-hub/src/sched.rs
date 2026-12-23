@@ -371,28 +371,55 @@ pub(crate) fn stale_epoch_since(
     })
 }
 
+/// Whom a check of lasting requirements ([`meets_lasting_requirements`]) is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeNow {
+    /// A connected node reporting its attempts: an attempt the check refuses is revoked,
+    /// so the node stops it. The node must be enabled, and its labels count.
+    Connected,
+    /// A node that showed lost state and stayed offline beyond `lost_after_s`: the
+    /// attempts it reported are recorded so that they end as `lost`, and one the check
+    /// refuses goes to another node while this one may still run it. So the check asks
+    /// only what the node's latest `node_info` lets it run: whether it is enabled now, and
+    /// labels, which only steer where the scheduler sends jobs and may have changed since
+    /// the node took the job, do not count.
+    Gone,
+}
+
 /// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
 /// requirements of `job` that do not change from moment to moment: the scheduler's
 /// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
 /// permissions, MCP commands, URLs and secrets, skills, workspace roots) without free
-/// capacity, busy or leased resources, login state and past rejections. A node that never
-/// reported its information meets nothing here.
+/// capacity, busy or leased resources, login state and past rejections; for a node that
+/// is gone, without labels and whether it is enabled ([`NodeNow::Gone`]). A node that
+/// never reported its information meets nothing here. The check bounds which queued
+/// jobs a node's report can take over or end.
 pub(crate) fn meets_lasting_requirements(
     core: &Core,
     conn: &Connection,
     node: &str,
     job: &JobCore,
+    now: NodeNow,
 ) -> Result<bool, Fail> {
-    let row: Option<(bool, Option<String>)> = conn
+    let row: Option<(bool, bool, Option<String>)> = conn
         .query_row(
-            "SELECT local, info_json FROM nodes WHERE name = ?1 AND enabled = 1",
+            "SELECT local, enabled, info_json FROM nodes WHERE name = ?1",
             [node],
-            |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get(2)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((local, Some(info_json))) = row else {
+    let Some((local, enabled, Some(info_json))) = row else {
         return Ok(false);
     };
+    if now == NodeNow::Connected && !enabled {
+        return Ok(false);
+    }
     let Ok(info) = serde_json::from_str::<NodeInfo>(&info_json) else {
         return Ok(false);
     };
@@ -400,7 +427,9 @@ pub(crate) fn meets_lasting_requirements(
         return Ok(false);
     };
     let caps = node_caps(core, node.to_owned(), local, Some(info));
-    Ok(failed_requirements(&caps, &needs).is_empty())
+    Ok(failed_requirements(&caps, &needs)
+        .iter()
+        .all(|(kind, _)| now == NodeNow::Gone && *kind == RequirementKind::Label))
 }
 
 /// Whether a lasting rejection keeps the node away from the job.
@@ -851,6 +880,7 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
                 lost_state_sign: true,
                 highest_lease_epoch: pending.highest_lease_epoch,
                 reconciled_at_ms: 0,
+                node_now: NodeNow::Gone,
             };
             for reported in &pending.running {
                 let epoch = reported.lease_epoch.get();

@@ -35,6 +35,7 @@ pub(crate) fn reconcile(
             lost_state_sign: conn.is_some_and(|c| c.lost_state_sign),
             highest_lease_epoch: conn.map_or(0, |c| c.highest_lease_epoch),
             reconciled_at_ms: entry.map_or(0, |n| n.reconciled_at_ms),
+            node_now: sched::NodeNow::Connected,
         }
     };
     let (already_revoked, protocol): (HashSet<u64>, _) = core
@@ -210,6 +211,9 @@ pub(crate) struct ConnFacts {
     pub(crate) highest_lease_epoch: u64,
     /// When the hub last reconciled with the node before this pass (hub clock).
     pub(crate) reconciled_at_ms: i64,
+    /// Whether the attempts come from a connected node, or from the `authenticate` of a
+    /// node that showed lost state and is now gone ([`sched::NodeNow`]).
+    pub(crate) node_now: sched::NodeNow,
 }
 
 /// Adopts an attempt the hub does not know (after a restore in which its job was still
@@ -220,7 +224,8 @@ pub(crate) struct ConnFacts {
 /// - there is a sign that the hub lost state: this connection's `authenticate` showed
 ///   lost state or a changed node instance, or the node rejected the job with
 ///   `stale_epoch` and has not been reconciled since;
-/// - the node meets the job's lasting requirements, by the scheduler's own check;
+/// - the node meets the job's lasting requirements, by the scheduler's own check (for a
+///   node that is gone, without labels and whether it is enabled: [`sched::NodeNow`]);
 /// - the attempt's lease epoch is not above this connection's reported
 ///   `highestLeaseEpoch`.
 ///
@@ -264,7 +269,7 @@ pub(crate) fn adopt(
         );
         return Ok(false);
     }
-    if !sched::meets_lasting_requirements(core, tx, node, &job)? {
+    if !sched::meets_lasting_requirements(core, tx, node, &job, facts.node_now)? {
         tracing::debug!(
             node,
             job = job.id,
