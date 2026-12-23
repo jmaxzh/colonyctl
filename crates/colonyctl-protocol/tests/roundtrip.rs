@@ -1166,6 +1166,7 @@ fn node_view() -> NodeView {
             installed: true,
             version: Some("0.179.0".into()),
             logged_in: Some(true),
+            billing_mode: Some("subscription".into()),
         }],
         rate_limits: vec![rate_limit()],
         last_seen_at: Some(ts("2026-12-22T15:12:40Z")),

@@ -7,6 +7,7 @@ import type {
   JobView,
   NodeName,
   NodeView,
+  RuntimeView,
   TaskCounts,
   TaskId,
   TaskView,
@@ -292,4 +293,21 @@ export function applyEvent(
     default:
       return data;
   }
+}
+
+/** `codex` → `Codex`, `claude-code` → `Claude`, `acp:gemini` → `Gemini`. */
+export function runtimeLabel(runtime: string): string {
+  if (runtime === 'claude-code') return 'Claude';
+  const name = runtime.startsWith('acp:') ? runtime.slice(4) : runtime;
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** What a node says about a runtime: `Codex 0.180.0 · subscription`; how it is billed
+ *  gives way to a missing login, since no job can run then. */
+export function runtimeSummary(runtime: RuntimeView): string {
+  const name = [runtimeLabel(runtime.runtime), runtime.version].filter(Boolean).join(' ');
+  if (runtime.loggedIn === false) return `${name} · not logged in`;
+  if (runtime.billingMode === 'api') return `${name} · API billing`;
+  if (runtime.billingMode === 'subscription') return `${name} · subscription`;
+  return name;
 }

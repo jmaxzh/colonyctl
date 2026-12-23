@@ -309,6 +309,8 @@ pub struct RuntimeView {
     pub version: Option<String>,
     /// Whether it is logged in, if known.
     pub logged_in: Option<bool>,
+    /// How its account is billed as the node reports it (`subscription` or `api`), if known.
+    pub billing_mode: Option<String>,
 }
 
 /// An agent definition as orchestrators see it.

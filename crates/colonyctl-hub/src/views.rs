@@ -574,6 +574,7 @@ fn node_view(
                         installed: r.installed,
                         version: r.version.clone(),
                         logged_in: r.logged_in,
+                        billing_mode: r.billing_mode.clone(),
                     })
                     .collect()
             })

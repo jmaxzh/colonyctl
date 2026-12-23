@@ -20,6 +20,7 @@ export type { ListJobsQuery } from '../generated/ListJobsQuery';
 export type { ListTasksQuery } from '../generated/ListTasksQuery';
 export type { NodeName } from '../generated/NodeName';
 export type { NodeView } from '../generated/NodeView';
+export type { RuntimeView } from '../generated/RuntimeView';
 export type { Outcome } from '../generated/Outcome';
 export type { RateLimitSnapshot } from '../generated/RateLimitSnapshot';
 export type { StepList } from '../generated/StepList';

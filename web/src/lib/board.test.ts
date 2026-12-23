@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { BoardSnapshot } from '../api/types';
+import type { BoardSnapshot, RuntimeView } from '../api/types';
 import {
   applyEvent,
   applySnapshot,
@@ -13,6 +13,7 @@ import {
   needsAttention,
   nextMatch,
   pauseNotice,
+  runtimeSummary,
   visibleJobs,
 } from './board';
 import { finishedJob, makeJob, makeTask } from './testing';
@@ -214,5 +215,20 @@ describe('pauseNotice', () => {
     expect(pauseNotice({ nodes: ['a', 'b', 'c', 'd', 'e'], since: hoursAgo(0) })).toBe(
       'New work paused: reconciling with a, b, c and 2 more',
     );
+  });
+});
+
+describe('runtimeSummary', () => {
+  const claude: RuntimeView = { runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: null };
+
+  it('names the runtime, its version and how it is billed', () => {
+    expect(runtimeSummary(claude)).toBe('Claude 2.1.357');
+    expect(runtimeSummary({ ...claude, billingMode: 'subscription' })).toBe('Claude 2.1.357 · subscription');
+    expect(runtimeSummary({ ...claude, billingMode: 'api' })).toBe('Claude 2.1.357 · API billing');
+    expect(runtimeSummary({ ...claude, runtime: 'codex', version: null })).toBe('Codex');
+  });
+
+  it('says when it is not logged in instead', () => {
+    expect(runtimeSummary({ ...claude, loggedIn: false, billingMode: 'api' })).toBe('Claude 2.1.357 · not logged in');
   });
 });

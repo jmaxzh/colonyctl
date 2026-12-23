@@ -349,6 +349,13 @@
       "description": "A runtime on a node.",
       "type": "object",
       "properties": {
+        "billingMode": {
+          "description": "How its account is billed as the node reports it (`subscription` or `api`), if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "installed": {
           "description": "Whether it is installed.",
           "type": "boolean"

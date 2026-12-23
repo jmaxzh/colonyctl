@@ -1,6 +1,7 @@
 import { Badge, Progress, Tag, Tooltip } from '@douyinfe/semi-ui-19';
 import { IconLock, IconUnlock } from '@douyinfe/semi-icons';
 import type { JobId, JobView, NodeView, RateLimitSnapshot } from '../api/types';
+import { runtimeLabel, runtimeSummary } from '../lib/board';
 import { displayStatus } from '../lib/jobs';
 import { formatAgo, formatClock } from '../lib/format';
 import { jobHref } from '../lib/url';
@@ -18,13 +19,6 @@ function quotaColor(percent: number): string {
   if (percent >= 90) return 'var(--semi-color-danger)';
   if (percent >= 75) return 'var(--semi-color-warning)';
   return 'var(--semi-color-primary)';
-}
-
-/** `codex` → `Codex`, `claude-code` → `Claude`, `acp:gemini` → `Gemini`. */
-function runtimeLabel(runtime: string): string {
-  if (runtime === 'claude-code') return 'Claude';
-  const name = runtime.startsWith('acp:') ? runtime.slice(4) : runtime;
-  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 /** `300` → `5h window`, `1440` → `daily window`. */
@@ -105,6 +99,20 @@ function NodeItem({
         {node.os ?? node.platform ?? 'Unknown system'}
         {node.local ? ' · this machine · used last' : ` · priority ${node.priority}`}
       </div>
+      {node.runtimes.some((runtime) => runtime.installed) && (
+        <div className={styles.resources}>
+          {node.runtimes
+            .filter((runtime) => runtime.installed)
+            .map((runtime) => (
+              <span
+                key={runtime.runtime}
+                className={runtime.loggedIn === false ? styles.loggedOut : styles.resource}
+              >
+                {runtimeSummary(runtime)}
+              </span>
+            ))}
+        </div>
+      )}
       {node.resources.length > 0 && (
         <div className={styles.resources}>
           {node.resources.map((resource) =>

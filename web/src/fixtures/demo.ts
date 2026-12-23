@@ -202,7 +202,13 @@ function job(input: AuthoredJob): DemoJob {
     lastActivityAt: input.lastActivityAt,
     quietSince: input.quietSince ?? null,
     tokens: input.tokens,
-    usage: { source: input.tokens === null ? 'none' : 'totals_only', reconciled: null },
+    // Per-request records arrive with the transcript or telemetry, after the job.
+    usage:
+      input.tokens === null
+        ? { source: 'none', reconciled: null }
+        : input.state === 'finished'
+          ? { source: 'per_request', reconciled: true }
+          : { source: 'totals_only', reconciled: null },
     waitingFor: input.waitingFor ?? null,
     lastRejection: null,
     stop: input.stop ?? null,
@@ -1278,7 +1284,7 @@ const NODES: NodeView[] = [
     pausedReason: null,
     labels: [],
     resources: [{ name: 'emulator', state: 'free', heldBy: null }],
-    runtimes: [],
+    runtimes: [{ runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: 'subscription' }, { runtime: 'codex', installed: true, version: '0.180.0', loggedIn: true, billingMode: 'subscription' }],
     rateLimits: [rateLimit('claude-code', 300, 35, at('18:10:00')), rateLimit('codex', 300, 18, at('19:55:00'))],
     lastSeenAt: at('15:42:27'),
   },
@@ -1295,7 +1301,7 @@ const NODES: NodeView[] = [
     pausedReason: null,
     labels: [],
     resources: [{ name: 'phone', state: 'held', heldBy: 1042 }],
-    runtimes: [],
+    runtimes: [{ runtime: 'codex', installed: true, version: '0.180.0', loggedIn: true, billingMode: 'subscription' }],
     rateLimits: [rateLimit('codex', 300, 62, at('21:40:00'))],
     lastSeenAt: at('15:42:26'),
   },
@@ -1312,7 +1318,7 @@ const NODES: NodeView[] = [
     pausedReason: null,
     labels: [],
     resources: [{ name: 'screen', state: 'held', heldBy: 1037 }],
-    runtimes: [],
+    runtimes: [{ runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: 'api' }, { runtime: 'codex', installed: true, version: '0.180.0', loggedIn: false, billingMode: null }],
     rateLimits: [rateLimit('claude-code', 300, 81, at('17:30:00'))],
     lastSeenAt: at('15:42:25'),
   },
@@ -1329,7 +1335,7 @@ const NODES: NodeView[] = [
     pausedReason: null,
     labels: [],
     resources: [],
-    runtimes: [],
+    runtimes: [{ runtime: 'acp:gemini', installed: true, version: '1.4.0', loggedIn: null, billingMode: null }],
     rateLimits: [rateLimit('acp:gemini', 1_440, 23, at('24:00:00'))],
     lastSeenAt: at('15:42:28'),
   },
