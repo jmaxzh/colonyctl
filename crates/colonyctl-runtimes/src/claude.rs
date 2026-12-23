@@ -22,11 +22,13 @@
 //! | `dispose` | close stdin (Claude Code exits and flushes its telemetry), wait for the grace period, end the tree |
 //! | `resume` | not implemented (M3) |
 //! | `collect` | `<session id>.jsonl` under the configuration directory's `projects/*/` and the files in `projects/*/<session id>/subagents/`, as transcripts (not parsed, ADR 0023) |
+//! | `telemetry` | `claude_code.api_request` events as `otel` usage keyed by `request_id` (the usage of record), the account id (`user.account_uuid`), an allow-list of attributes ([`ClaudeTelemetry`]) |
 
 mod args;
 mod discover;
 mod parse;
 mod session;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,6 +42,7 @@ use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use colonyctl_protocol::usage::RateLimitSnapshot;
 
 pub use discover::CLAUDE_CONFIG_DIR_ENV_VAR;
+pub use telemetry::ClaudeTelemetry;
 
 use crate::RuntimeError;
 use crate::info::{LoginState, QuotaSnapshot, RuntimeInfo};
@@ -47,6 +50,7 @@ use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+use crate::telemetry::TelemetryMapper;
 
 /// The version of the Agent SDK's TypeScript declarations
 /// (`@anthropic-ai/claude-agent-sdk`) whose message and control-request types the runtime
@@ -460,6 +464,13 @@ impl Runtime for ClaudeCodeRuntime {
             return Ok(Vec::new());
         };
         Ok(transcripts(&dir, session.session_id.as_str()))
+    }
+
+    /// Claude Code's `claude_code.api_request` events as `otel` usage, its usage of record,
+    /// and its account id (`user.account_uuid`), with an allow-list of attributes
+    /// ([`ClaudeTelemetry`]).
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        Some(Arc::new(ClaudeTelemetry))
     }
 }
 

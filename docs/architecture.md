@@ -102,6 +102,7 @@ How a definition is applied per job (items marked *spike* are verified before im
 | Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`colonyctl-job`), `--plugin-dir` (skills are named `colonyctl-job:<skill>`) | placed where the agent looks in the working dir |
 | Session id | from `thread/start` | chosen up front with `--session-id` (UUID v5 of the node instance and the lease epoch) | `sessionId` |
 | Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
+| Usage | per request: the rollout's `token_usage_record` lines (read after the job); total: the protocol's token totals; telemetry for cross-checking | per request: the `claude_code.api_request` telemetry events, keyed by `request_id`; total: the `result` message's `modelUsage`; transcripts are uploaded, not parsed ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)) | `usage_update` (context only); per request from the agent's own telemetry where it has it |
 | Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode` and an allow-list of built-in tools (`--tools`), [ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md): `dontAsk` with reading, planning and subagent tools; `acceptEdits` adds file edits, and Bash in Claude Code's sandbox on macOS and Linux (none on native Windows, which has no sandbox); `bypassPermissions` for `full-access`; no network tools below it; `system/init` is checked | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
@@ -335,7 +336,9 @@ request is
    masked (format in [data model §3.2](data-model.md#32-what-happened-inside-an-attempt));
 2. sent as `otel` events with the attributes the runtime allows (§9.7, [protocol §8.3](protocol.md#83-events-event_batch-envelopes-tagged-by-kind));
 3. read by the runtime (`Runtime::telemetry`): API requests become `usage` records of source `otel`, and an account id
-   becomes `session_info.accountHmac`.
+   becomes `session_info.accountHmac`. Codex: `codex.sse_event` records of completed responses, with ids derived from
+   `conversation.id` and the position, and `user.account_id`. Claude Code: `claude_code.api_request` events keyed by
+   their `request_id` (derived from `session.id` and the position when missing), and `user.account_uuid`.
 
 The endpoint is closed 10 seconds after the attempt ended, so that the agent's last export still arrives (Codex sends
 its last metrics only when it exits gracefully). Then the node reports the source complete (`usage_summary`) and
@@ -351,7 +354,9 @@ rollout records by conversation id, order and token values, for cross-checking a
 `input_uncached`, `cache_read`, `cache_write`, `output`, `reasoning` (nullable, part of output), `model_requested`,
 `model_served`, `raw_usage_json` — this is where vendors' different definitions of "input" are reconciled. Cumulative
 totals (Codex protocol totals, Claude Code's `modelUsage`) are stored separately for reconciliation only. Codex
-`input_tokens` include cached tokens, so `input_uncached = input - cached`.
+`input_tokens` include cached tokens, so `input_uncached = input - cached`; the Anthropic API's `input_tokens` exclude
+cache reads and writes, so for Claude Code `input_uncached = input_tokens`, `cache_read = cache_read_tokens` and
+`cache_write = cache_creation_tokens`.
 
 Reconciliation (measured in spike S4; [data model §4](data-model.md#4-usage-one-row-per-api-request)) is a pure
 function of what the hub stored for an attempt, recomputed whenever its usage, totals, source reports
