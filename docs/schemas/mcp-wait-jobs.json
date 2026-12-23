@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WaitJobsParams",
+  "description": "Parameters of `wait_jobs`.",
+  "type": "object",
+  "properties": {
+    "jobs": {
+      "description": "The jobs to wait for; or give `task`. To keep waiting, pass the previous result's\n`pending` here.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/JobId"
+      }
+    },
+    "mode": {
+      "description": "`any` (default) or `all`.",
+      "$ref": "#/$defs/WaitMode",
+      "default": "any"
+    },
+    "task": {
+      "description": "Wait for the jobs of this task that are unfinished now. First call only: jobs that\nfinish between calls would be missed by a second call with `task`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "timeout_s": {
+      "description": "At most 280 seconds; call again with `jobs` = the result's `pending` while jobs are\npending.",
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 280,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "timeout_s"
+  ],
+  "$defs": {
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "WaitMode": {
+      "description": "When a wait returns.",
+      "oneOf": [
+        {
+          "description": "As soon as at least one of the jobs has finished (immediately if one already has).",
+          "type": "string",
+          "const": "any"
+        },
+        {
+          "description": "When all of them have finished.",
+          "type": "string",
+          "const": "all"
+        }
+      ]
+    }
+  }
+}

@@ -5,10 +5,64 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
+repository = "https://github.com/jmaxzh/colonyctl"
 # Flip to true per crate only when a release is actually ready (see docs/adr/0011).
 publish = false
+
+# Dependencies may only point downwards (docs/architecture.md §13):
+# colonyctl -> hub, node -> runtimes -> protocol, platform.
+# colonyctl-testkit is test-only (publish = false), may depend on all of them and is not listed here.
+[workspace.dependencies]
+colonyctl-protocol = { path = "crates/colonyctl-protocol" }
+colonyctl-platform = { path = "crates/colonyctl-platform" }
+colonyctl-runtimes = { path = "crates/colonyctl-runtimes" }
+colonyctl-node = { path = "crates/colonyctl-node" }
+colonyctl-hub = { path = "crates/colonyctl-hub" }
+
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = "0.8.9"
+base64 = "0.23.1"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+directories = "6.0.0"
+futures-util = "0.3.34"
+hex = "0.4.3"
+hmac = "0.13.0"
+http = "1.6.0"
+libc = "0.2.192"
+mime_guess = "2.0.5"
+process-wrap = "11.1.0"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false }
+rmcp = { version = "3.16.0", default-features = false }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rust-embed = "8.14.0"
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = "1.55.0"
+tokio-tungstenite = "0.30.0"
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tower-http = "0.7.1"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+ts-rs = "12.0.1"
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+windows-sys = "0.101.0"
+
+# Test-only
+assert_cmd = "2.2.2"
+insta = "1.49.0"
+tempfile = "3.27.0"
 
 [profile.release]
 lto = "thin"

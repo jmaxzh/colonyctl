@@ -5,7 +5,8 @@ shared, and every step and token is recorded.**
 
 [简体中文](README.zh-CN.md)
 
-> **Status: pre-alpha, design phase.** Nothing runs yet. The architecture is written down in
+> **Status: pre-release (M1a).** One machine, Codex only; the quickstart has been checked by hand with a real Codex on
+> Windows and macOS (see the [quickstart](#quickstart-m1a-pre-release)). The architecture is written down in
 > [docs/architecture.md](docs/architecture.md) and the [decision records](docs/adr/); see the roadmap below.
 
 ![Board design mock with fictional data](docs/assets/board-design-mock.png)
@@ -46,6 +47,100 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 - Not a login broker. colonyctl launches the agent CLIs you installed and logged in to; it never handles your
   credentials.
 
+## Quickstart (M1a, pre-release)
+
+> **M1a is a pre-release.** It runs Codex jobs on one machine. Its end-to-end tests drive the hub, the node and the
+> Codex runtime with `fake-codex`, a test double that speaks Codex's `app-server` protocol. The quickstart has been
+> checked by hand with a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS):
+> read-only and writing jobs, the sandbox, stopping a job and recovery after `up` was killed; not on Linux yet.
+> Expect rough edges, and keep the data directory separate from anything you care about.
+
+You need [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 22 or later with
+[pnpm](https://pnpm.io) 10 (for the board), and the [Codex CLI](https://github.com/openai/codex), installed and logged
+in (`codex login`). Windows comes first below; macOS and Linux differ only where noted.
+
+**1. Build and install from source.** The board is embedded at build time, so build it first:
+
+```powershell
+git clone https://github.com/jmaxzh/colonyctl
+cd colonyctl
+cd web; pnpm install --frozen-lockfile; pnpm build; cd ..
+cargo install --path crates/colonyctl --locked
+```
+
+`cargo install` puts `colonyctl` into `~/.cargo/bin`, which rustup adds to `PATH`. (macOS and Linux: the same
+commands, with `&&` instead of `;` if you like.)
+
+**2. Write the starting configuration.** Pass the directories jobs may work in:
+
+```powershell
+colonyctl init --workspace-root C:\src
+```
+
+This writes `colonyctl.toml` (the hub, with one agent named `coder`) and `node\node.toml` (what this machine allows)
+in colonyctl's data directory: `%LOCALAPPDATA%\colonyctl` on Windows, `~/Library/Application Support/colonyctl` on
+macOS, `~/.local/share/colonyctl` on Linux (`COLONYCTL_HOME` overrides it).
+
+**3. Check `node.toml`.** Open `node\node.toml` in the data directory:
+
+- `workspace_roots` lists the directories jobs may run in (absolute paths; empty allows none). Add more there.
+- Run `colonyctl doctor`. If it does not find Codex (on Windows the Codex app keeps `codex.exe` inside its app
+  package, which colonyctl looks for; an npm or other install must be on `PATH`), name the executable:
+
+  ```toml
+  [runtimes.codex]
+  executable = 'C:\path\to\codex.exe'
+  ```
+
+**4. Start the hub and its local node.** On Windows, run it in your desktop session (not over SSH): Codex's sandbox
+does not work outside it, and a node started over SSH refuses `read-only` and `workspace-write` jobs.
+
+```powershell
+colonyctl up
+```
+
+It prints a one-time board link, `http://127.0.0.1:7600/board/login?code=...`, valid for 10 minutes; open it in a
+browser. If the link expired or was used, `colonyctl board` prints a new one while `up` keeps running. Ctrl+C stops
+the hub and the node; jobs still running then end with the node and are reported `lost` when it starts again, never
+rerun.
+
+**5. Dispatch a first job and wait for it.** In another terminal:
+
+```powershell
+colonyctl dispatch --agent coder --workspace C:\src\my-repo --prompt "List the TODO comments in this repository."
+colonyctl wait 1
+colonyctl status 1
+colonyctl logs 1 --tail 20
+```
+
+`dispatch` prints the job id (`#1` for the first job); `wait` returns when it has finished; `status --json` and the
+other commands print the API's JSON. `colonyctl stop 1` stops a job.
+
+**6. Let an orchestrator agent dispatch.** `colonyctl mcp` serves the MCP tools (`dispatch_job`, `wait_jobs`,
+`get_job`, `get_job_steps`, `stop_job`, ...; [docs/api.md §7](docs/api.md#7-mcp-tools)) to the hub of this machine.
+
+- Claude Code:
+
+  ```powershell
+  claude mcp add --scope user colonyctl -- colonyctl mcp
+  ```
+
+- Codex: add to `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows):
+
+  ```toml
+  [mcp_servers.colonyctl]
+  command = "colonyctl"
+  args = ["mcp"]
+  ```
+
+  Codex asks you to approve each call of these tools. Where no one can approve, as in `codex exec`, the calls fail
+  unless the server's tools are approved in advance: add `default_tools_approval_mode = "approve"` to the table.
+  Codex starts MCP servers with only a few of its own environment variables: if you set `COLONYCTL_HOME`, add it to
+  the table as well, for example `env = { COLONYCTL_HOME = 'D:\colonyctl' }`.
+
+Jobs a Codex session dispatches are grouped on the board under its thread. The CLI and the MCP server refuse to
+dispatch from inside a job that colonyctl runs, so an agent does not start jobs by accident.
+
 ## How it works
 
 ```text
@@ -85,15 +180,16 @@ Checked on 2026-12-22 against each project's documentation.
 |---|---|
 | Spikes | Validate the riskiest assumptions first (Codex per-job MCP and skills, slow-disk throughput, Windows autostart, telemetry egress, Claude flags, tunnels) |
 | M1a | One machine, Codex: hub, node, reliable delivery, CLI, MCP, live board |
-| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills |
+| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills; stricter rules for taking back running jobs after a hub restore, clients that verify the hub before sending the token ([ADR 0022](docs/adr/0022-m1a-review-decisions.md)) |
 | M2 | Multiple machines: autostart on Windows/macOS/Linux, device leases, probes, quotas, upgrades |
 | M3 | ACP agents, experiments, evaluations, metrics catalogue |
 | v0.1.0 | Docs site, release pipeline, quickstart verified on Windows, macOS and Linux |
 
 ## Contributing and security
 
-Design discussion happens in issues; significant decisions are recorded as [ADRs](docs/adr/). Please report security
-issues privately as described in [SECURITY.md](SECURITY.md).
+Design discussion happens in issues; significant decisions are recorded as [ADRs](docs/adr/). How the code is
+organised, built and tested: [docs/development.md](docs/development.md). Please report security issues privately as
+described in [SECURITY.md](SECURITY.md).
 
 ## Acknowledgements
 

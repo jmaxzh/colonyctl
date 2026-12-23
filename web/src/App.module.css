@@ -48,3 +48,14 @@
     padding: 8px;
   }
 }
+
+.notice {
+  margin: 16px 16px 0;
+}
+
+.empty {
+  margin: 0;
+  padding: 24px 16px;
+  color: var(--semi-color-text-2);
+  font-size: 13px;
+}

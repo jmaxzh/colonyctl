@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentView",
+  "description": "An agent definition as orchestrators see it.",
+  "type": "object",
+  "properties": {
+    "definitionHash": {
+      "description": "Hash of the definition as currently configured (instructions file included).",
+      "$ref": "#/$defs/Sha256Digest"
+    },
+    "description": {
+      "description": "What it is for.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "effort": {
+      "description": "Its effort.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "mcp": {
+      "description": "Its MCP servers.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "model": {
+      "description": "Its model.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "name": {
+      "description": "The name to dispatch.",
+      "$ref": "#/$defs/AgentName"
+    },
+    "permissions": {
+      "description": "Its permission level.",
+      "$ref": "#/$defs/Permissions"
+    },
+    "requires": {
+      "description": "Its requirements.",
+      "$ref": "#/$defs/Requirements"
+    },
+    "runtime": {
+      "description": "Its runtime.",
+      "$ref": "#/$defs/RuntimeId"
+    },
+    "skills": {
+      "description": "Its skills.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verdict": {
+      "description": "Whether it reports a verdict.",
+      "$ref": "#/$defs/VerdictMode"
+    }
+  },
+  "required": [
+    "name",
+    "runtime",
+    "skills",
+    "mcp",
+    "permissions",
+    "requires",
+    "verdict",
+    "definitionHash"
+  ],
+  "$defs": {
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "type": "string"
+    },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
+      "type": "string"
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "Permissions": {
+      "description": "How much an agent may do on the node. Levels are ordered: `read-only` <\n`workspace-write` < `full-access`. A node refuses a job whose level exceeds the node's\n`max_permissions`.\n\nRuntimes map the level to their own settings (Codex `sandbox` and `approvalPolicy`,\nClaude Code `--permission-mode` and `--allowedTools`, ACP permission answers).\nUnattended approval requests beyond the level are denied and recorded as a step.",
+      "oneOf": [
+        {
+          "description": "Read files; no writes, no network beyond the model API.",
+          "type": "string",
+          "const": "read-only"
+        },
+        {
+          "description": "Write inside the job's working directory.",
+          "type": "string",
+          "const": "workspace-write"
+        },
+        {
+          "description": "No sandbox. Only for nodes whose owner explicitly allows it.",
+          "type": "string",
+          "const": "full-access"
+        }
+      ]
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "Requirements": {
+      "description": "What a job needs from a node. Used in agent definitions (`requires = { ... }`), as\nadditive overrides in a dispatch and in API views. Unknown keys are refused, so a\nmisspelt requirement is an error rather than a job that runs without its phone.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "Labels the node must carry (all of them).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "platform": {
+          "description": "The operating system family the node must run.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Platform"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "description": "Exclusive resources the job holds while it runs (for example `phone`, `screen`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "RuntimeId": {
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "type": "string",
+      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "VerdictMode": {
+      "description": "Whether the agent must report a verdict.",
+      "oneOf": [
+        {
+          "description": "No verdict is requested; the job only has an outcome.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "The agent must report its verdict in a fixed format ([`super::VerdictReport`]):\nCodex `outputSchema`, Claude Code `--json-schema`, the last message for ACP agents.\nA missing or malformed report leaves the verdict empty; it does not fail the job.",
+          "type": "string",
+          "const": "structured"
+        }
+      ]
+    }
+  }
+}

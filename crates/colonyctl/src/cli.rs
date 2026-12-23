@@ -1,0 +1,462 @@
+//! The command line (architecture §12, `docs/api.md` §8).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use colonyctl_protocol::api::StepKindList;
+use colonyctl_protocol::domain::{JobState, Platform};
+use colonyctl_protocol::ids::{
+    AgentName, AttemptNo, ClientRequestId, JobId, Label, ResourceName, TaskId,
+};
+use serde::de::DeserializeOwned;
+
+/// How long `colonyctl wait` waits by default.
+pub const DEFAULT_WAIT_TIMEOUT: &str = "4h";
+
+const AFTER_HELP: &str = "\
+Exit codes: 0 success; 1 internal or unknown error; 2 invalid request or payload too large; \
+3 not found or unknown agent; 4 conflict; 5 unsatisfiable requirements; 6 job limit; \
+7 unauthorized, forbidden or dispatch inside a job; 8 hub unavailable or unreachable; \
+9 `wait` timed out with jobs still pending.";
+
+/// One binary for a fleet of coding agents: the hub and its built-in node (`up`), the
+/// CLI and the MCP server (`mcp`).
+#[derive(Debug, Parser)]
+#[command(name = "colonyctl", version, about, after_help = AFTER_HELP)]
+pub struct Cli {
+    /// Print the result as JSON (the API's types) on stdout, and failures as the API's
+    /// error JSON on stderr.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// The command.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the hub and the built-in local node in the foreground (Ctrl+C or Ctrl+Break
+    /// stops them).
+    Up(UpArgs),
+    /// Stop a hub started with `up --install` (not available yet).
+    Down(LaterArgs),
+    /// Node commands.
+    Node {
+        /// The node command.
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
+    /// Dispatch a named agent.
+    Dispatch(Box<DispatchArgs>),
+    /// Wait for jobs to finish.
+    Wait(WaitArgs),
+    /// Stop a job: interrupt the agent and end its process tree.
+    Stop(StopArgs),
+    /// Cancel a queued job.
+    Cancel(StopArgs),
+    /// Show jobs, one job, agents or nodes.
+    Status(StatusArgs),
+    /// Show a job's steps.
+    Logs(LogsArgs),
+    /// Record a human evaluation of a job (not available yet).
+    Label(LaterArgs),
+    /// Experiments (not available yet).
+    Exp(LaterArgs),
+    /// Rebuild derived tables from the raw archive (not available yet).
+    Reprocess(LaterArgs),
+    /// Delete old data (not available yet).
+    Purge(LaterArgs),
+    /// Print a new one-time login link for the board (valid for 10 minutes).
+    Board,
+    /// Check the data directory, the session, Codex, the ports and the API.
+    Doctor,
+    /// Write commented starting files `colonyctl.toml` and `node/node.toml`.
+    Init(InitArgs),
+    /// Serve the MCP tools over stdio.
+    Mcp,
+    /// Update colonyctl in place (not available yet).
+    SelfUpdate(LaterArgs),
+}
+
+/// `node` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum NodeCommand {
+    /// Run this machine's node program in the foreground, connecting to `[node] hub_url`.
+    Run,
+    /// Register this machine as a node of a hub (not available yet).
+    Install(LaterArgs),
+    /// Stop taking new work (not available yet).
+    Drain(LaterArgs),
+    /// Remove a node from the hub (not available yet).
+    Forget(LaterArgs),
+}
+
+impl Cli {
+    /// Whether JSON output was asked for, also when `--json` was given after the
+    /// arguments of a command that a later milestone adds (they take any arguments).
+    pub fn wants_json(&self) -> bool {
+        let later = match &self.command {
+            Command::Down(args)
+            | Command::Label(args)
+            | Command::Exp(args)
+            | Command::Reprocess(args)
+            | Command::Purge(args)
+            | Command::SelfUpdate(args) => Some(args),
+            Command::Node {
+                command:
+                    NodeCommand::Install(args) | NodeCommand::Drain(args) | NodeCommand::Forget(args),
+            } => Some(args),
+            _ => None,
+        };
+        self.json || later.is_some_and(|args| args.args.iter().any(|a| a == "--json"))
+    }
+}
+
+/// Arguments of commands that later milestones add; accepted so they can say so.
+#[derive(Debug, Args)]
+pub struct LaterArgs {
+    #[arg(
+        hide = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        num_args = 0..
+    )]
+    args: Vec<String>,
+}
+
+/// `up`.
+#[derive(Debug, Args)]
+pub struct UpArgs {
+    /// Register the hub to start at login (not available yet).
+    #[arg(long)]
+    pub install: bool,
+}
+
+/// `dispatch`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("input").required(true).args(["prompt", "prompt_file"]))]
+pub struct DispatchArgs {
+    /// The agent definition (`[agents.<name>]`; see `status --agents`).
+    #[arg(long, short)]
+    pub agent: AgentName,
+    /// The prompt.
+    #[arg(long, short)]
+    pub prompt: Option<String>,
+    /// Read the prompt from this file (`-` for stdin).
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<PathBuf>,
+    /// A short title for the board (default: the prompt's first line).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// The task to join (default: the dispatching Claude Code session, or a new task).
+    #[arg(long)]
+    pub task: Option<TaskId>,
+    /// A title for the task if this dispatch creates it.
+    #[arg(long)]
+    pub task_title: Option<String>,
+    /// An idempotency key, best a UUID.
+    #[arg(long)]
+    pub client_request_id: Option<ClientRequestId>,
+    /// The working directory on the node (default: the current directory). It must lie
+    /// under one of the node's `workspace_roots`.
+    #[arg(long, short)]
+    pub workspace: Option<PathBuf>,
+    /// An extra exclusive resource, for example `phone` (repeatable).
+    #[arg(long = "resource", value_name = "NAME", value_parser = parse_checked::<ResourceName>)]
+    pub resources: Vec<ResourceName>,
+    /// An extra node label (repeatable).
+    #[arg(long = "label", value_name = "LABEL", value_parser = parse_checked::<Label>)]
+    pub labels: Vec<Label>,
+    /// The platform the node must run: windows, macos or linux.
+    #[arg(long, value_parser = parse_enum::<Platform>)]
+    pub platform: Option<Platform>,
+    /// Timeout in seconds (default: `[hub] default_timeout_s`).
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout_s: Option<u64>,
+}
+
+/// `wait`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("target").required(true).args(["jobs", "task"]))]
+pub struct WaitArgs {
+    /// The jobs (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub jobs: Vec<JobId>,
+    /// Wait for the task's jobs that are unfinished now.
+    #[arg(long)]
+    pub task: Option<TaskId>,
+    /// Return when any of the jobs has finished (the default).
+    #[arg(long, conflicts_with = "all")]
+    pub any: bool,
+    /// Return when all of the jobs have finished.
+    #[arg(long)]
+    pub all: bool,
+    /// How long to wait at most, for example `90s`, `30m`, `4h` or seconds.
+    #[arg(long, default_value = DEFAULT_WAIT_TIMEOUT, value_parser = parse_duration)]
+    pub timeout: Duration,
+}
+
+/// `stop` and `cancel`.
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    /// The job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: JobId,
+    /// Why, for the record.
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
+/// `status`.
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// One job (`12` or `#12`).
+    #[arg(value_name = "JOB", conflicts_with_all = ["agents", "nodes", "task", "state", "limit", "before"])]
+    pub job: Option<JobId>,
+    /// List the agent definitions.
+    #[arg(long, conflicts_with_all = ["nodes", "task", "state", "limit", "before"])]
+    pub agents: bool,
+    /// List the nodes.
+    #[arg(long, conflicts_with_all = ["task", "state", "limit", "before"])]
+    pub nodes: bool,
+    /// Only jobs of this task.
+    #[arg(long)]
+    pub task: Option<TaskId>,
+    /// Only jobs in this state: queued, assigned, running, stopping or finished.
+    #[arg(long, value_parser = parse_enum::<JobState>)]
+    pub state: Option<JobState>,
+    /// At most this many jobs (default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Only jobs with a smaller id (paging).
+    #[arg(long, value_name = "JOB")]
+    pub before: Option<JobId>,
+}
+
+/// `logs`.
+#[derive(Debug, Args)]
+pub struct LogsArgs {
+    /// The job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: JobId,
+    /// The attempt (default: the latest).
+    #[arg(long, value_parser = parse_attempt)]
+    pub attempt: Option<AttemptNo>,
+    /// Only the last N steps.
+    #[arg(long, value_name = "N")]
+    pub tail: Option<u32>,
+    /// Only steps of these kinds, comma-separated (for example `message,error`).
+    #[arg(long)]
+    pub kinds: Option<StepKindList>,
+    /// Only steps after this sequence number.
+    #[arg(long, value_name = "SEQ")]
+    pub after_seq: Option<u64>,
+    /// At most this many steps (default 200).
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+/// `init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// A directory jobs may run in, written to `[policy] workspace_roots` (repeatable).
+    #[arg(long = "workspace-root", value_name = "DIR")]
+    pub workspace_roots: Vec<PathBuf>,
+    /// Overwrite existing files.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Parses a value of a `snake_case` (or `lowercase`) serde enum, for example a job state.
+pub fn parse_enum<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(text.to_owned()))
+        .map_err(|_| format!("unknown value `{text}`"))
+}
+
+fn parse_checked<T: std::str::FromStr>(text: &str) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    text.parse().map_err(|e: T::Err| e.to_string())
+}
+
+fn parse_attempt(text: &str) -> Result<AttemptNo, String> {
+    match text.parse::<u32>() {
+        Ok(0) | Err(_) => Err(format!("`{text}` is not an attempt number (1, 2, ...)")),
+        Ok(n) => Ok(AttemptNo::new(n)),
+    }
+}
+
+/// Parses `90s`, `30m`, `4h`, `1d` or a number of seconds.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let (number, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
+        Some(at) => text.split_at(at),
+        None => (text, "s"),
+    };
+    let value: u64 = number
+        .parse()
+        .map_err(|_| format!("`{text}` is not a duration such as 90s, 30m or 4h"))?;
+    let factor = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err(format!("`{text}` is not a duration such as 90s, 30m or 4h")),
+    };
+    value
+        .checked_mul(factor)
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("`{text}` is too long"))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use colonyctl_protocol::steps::StepKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("colonyctl").chain(args.iter().copied()))
+    }
+
+    fn ok(args: &[&str]) -> Cli {
+        parse(args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn dispatch() {
+        let cli = ok(&[
+            "dispatch",
+            "--agent",
+            "tester",
+            "-p",
+            "run the tests",
+            "--task",
+            "t1",
+            "--resource",
+            "phone",
+            "--label",
+            "android",
+            "--platform",
+            "windows",
+            "--timeout-s",
+            "600",
+            "--json",
+        ]);
+        assert!(cli.json);
+        let Command::Dispatch(args) = cli.command else {
+            panic!("not dispatch");
+        };
+        assert_eq!(args.agent.as_str(), "tester");
+        assert_eq!(args.prompt.as_deref(), Some("run the tests"));
+        assert_eq!(args.task, Some(TaskId::new("t1")));
+        assert_eq!(args.resources, vec![ResourceName::new("phone")]);
+        assert_eq!(args.platform, Some(Platform::Windows));
+        assert_eq!(args.timeout_s, Some(600));
+        // A prompt is required, from the command line or a file, not both.
+        assert!(parse(&["dispatch", "--agent", "a"]).is_err());
+        assert!(parse(&["dispatch", "--agent", "a", "-p", "x", "--prompt-file", "f"]).is_err());
+        assert!(
+            parse(&[
+                "dispatch",
+                "--agent",
+                "a",
+                "-p",
+                "x",
+                "--resource",
+                "Phone!"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["dispatch", "--agent", "a", "-p", "x", "--platform", "beos"]).is_err());
+    }
+
+    #[test]
+    fn wait() {
+        let Command::Wait(args) = ok(&["wait", "#3", "4", "--all"]).command else {
+            panic!("not wait");
+        };
+        assert_eq!(args.jobs, vec![JobId::new(3), JobId::new(4)]);
+        assert!(args.all);
+        assert_eq!(args.timeout, Duration::from_secs(4 * 3600));
+        let Command::Wait(args) = ok(&["wait", "--task", "t", "--timeout", "90s"]).command else {
+            panic!("not wait");
+        };
+        assert_eq!(args.task, Some(TaskId::new("t")));
+        assert_eq!(args.timeout, Duration::from_secs(90));
+        assert!(parse(&["wait"]).is_err());
+        assert!(parse(&["wait", "1", "--task", "t"]).is_err());
+        assert!(parse(&["wait", "1", "--any", "--all"]).is_err());
+        assert!(parse(&["wait", "x"]).is_err());
+    }
+
+    #[test]
+    fn status_and_logs() {
+        let Command::Status(args) = ok(&["status", "12"]).command else {
+            panic!("not status");
+        };
+        assert_eq!(args.job, Some(JobId::new(12)));
+        let Command::Status(args) = ok(&["status", "--state", "running", "--task", "t"]).command
+        else {
+            panic!("not status");
+        };
+        assert_eq!(args.state, Some(JobState::Running));
+        assert!(parse(&["status", "12", "--agents"]).is_err());
+        assert!(parse(&["status", "--agents", "--nodes"]).is_err());
+        assert!(parse(&["status", "--state", "done"]).is_err());
+
+        let Command::Logs(args) =
+            ok(&["logs", "7", "--tail", "5", "--kinds", "message,error"]).command
+        else {
+            panic!("not logs");
+        };
+        assert_eq!(args.tail, Some(5));
+        assert_eq!(
+            args.kinds,
+            Some(StepKindList(vec![StepKind::Message, StepKind::Error]))
+        );
+        assert!(parse(&["logs", "7", "--kinds", "nonsense"]).is_err());
+        assert!(parse(&["logs", "7", "--attempt", "0"]).is_err());
+    }
+
+    #[test]
+    fn later_commands_accept_any_arguments() {
+        assert!(matches!(
+            ok(&["label", "12", "passed", "--note", "x"]).command,
+            Command::Label(_)
+        ));
+        assert!(matches!(
+            ok(&["node", "install", "--token-file", "-"]).command,
+            Command::Node {
+                command: NodeCommand::Install(_)
+            }
+        ));
+        assert!(matches!(
+            ok(&["self-update"]).command,
+            Command::SelfUpdate(_)
+        ));
+        assert!(matches!(
+            ok(&["exp", "create", "x"]).command,
+            Command::Exp(_)
+        ));
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_duration("30m"), Ok(Duration::from_secs(1800)));
+        assert_eq!(parse_duration("2d"), Ok(Duration::from_secs(172_800)));
+        assert!(parse_duration("4 hours").is_err());
+        assert!(parse_duration("h").is_err());
+    }
+}

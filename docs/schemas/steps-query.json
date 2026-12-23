@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StepsQuery",
+  "description": "Query of `GET /api/v1/jobs/{job}/steps`, in order.",
+  "type": "object",
+  "properties": {
+    "afterSeq": {
+      "description": "Only steps with a higher `seq`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "attempt": {
+      "description": "The attempt; defaults to the latest.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AttemptNo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "kinds": {
+      "description": "Only steps of these kinds, comma-separated (for example `message,error`).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StepKindList"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "limit": {
+      "description": "At most this many (default 200, at most 1000).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    },
+    "tail": {
+      "description": "Only the last this many matching steps (still in order); `afterSeq` is then\nignored.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "AttemptNo": {
+      "description": "The number of an attempt within its job. The first attempt is 1; a retry is a new\nattempt with the next number.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "StepKindList": {
+      "description": "Step kinds, comma-separated (for example `message,error`).",
+      "type": "string",
+      "pattern": "^([a-z_]+)(,[a-z_]+)*$"
+    }
+  }
+}

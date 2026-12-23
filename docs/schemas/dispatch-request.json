@@ -1,0 +1,290 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DispatchRequest",
+  "description": "`POST /api/v1/jobs`: dispatch a named agent.",
+  "type": "object",
+  "properties": {
+    "agent": {
+      "description": "The agent definition to use.",
+      "$ref": "#/$defs/AgentName"
+    },
+    "clientRequestId": {
+      "description": "Idempotency key: a repeated dispatch with the same key and the same request\n([`DispatchRequest::idempotency_hash`]) returns the first job; the same key with a\ndifferent request is `409 conflict`. Keys are global: use a UUID.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientRequestId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "dispatcher": {
+      "description": "Who dispatches.",
+      "$ref": "#/$defs/Dispatcher"
+    },
+    "prompt": {
+      "description": "The prompt (at most 512 KiB).",
+      "type": "string"
+    },
+    "requires": {
+      "description": "Requirements added to the definition's (resources and labels are united;\nplatforms must agree).",
+      "$ref": "#/$defs/Requirements",
+      "default": {
+        "labels": [],
+        "platform": null,
+        "resources": []
+      }
+    },
+    "task": {
+      "description": "The task to join; defaults to the dispatcher's session, or a new task.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "taskTitle": {
+      "description": "A title for the task when this dispatch creates it.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "timeoutS": {
+      "description": "Timeout in seconds; `None` uses the hub's default.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "title": {
+      "description": "A short title for the board; defaults to the prompt's first line.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "workspace": {
+      "description": "Where the job runs.",
+      "$ref": "#/$defs/WorkspaceSpec"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "agent",
+    "prompt",
+    "dispatcher",
+    "workspace"
+  ],
+  "$defs": {
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "type": "string"
+    },
+    "ClientRequestId": {
+      "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "Dispatcher": {
+      "description": "Who dispatched a job. See `docs/api.md` for how the CLI and the MCP server determine\nit.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of dispatching program.",
+          "$ref": "#/$defs/DispatcherKind"
+        },
+        "sessionId": {
+          "description": "The dispatching agent session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turnId": {
+          "description": "The turn inside that session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "DispatcherKind": {
+      "description": "The kind of program that dispatched a job.",
+      "oneOf": [
+        {
+          "description": "A Claude Code session (through the CLI or the MCP server).",
+          "type": "string",
+          "const": "claude-code"
+        },
+        {
+          "description": "A Codex session (through the MCP server).",
+          "type": "string",
+          "const": "codex"
+        },
+        {
+          "description": "The `colonyctl` CLI used outside a known agent session (for example by a person).",
+          "type": "string",
+          "const": "cli"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "Requirements": {
+      "description": "What a job needs from a node. Used in agent definitions (`requires = { ... }`), as\nadditive overrides in a dispatch and in API views. Unknown keys are refused, so a\nmisspelt requirement is an error rather than a job that runs without its phone.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "Labels the node must carry (all of them).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Label"
+          }
+        },
+        "platform": {
+          "description": "The operating system family the node must run.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Platform"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "description": "Exclusive resources the job holds while it runs (for example `phone`, `screen`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResourceName"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "SessionId": {
+      "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "TurnId": {
+      "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",
+      "type": "string"
+    },
+    "WorkspaceSpec": {
+      "description": "How the job's working directory is prepared on the node.",
+      "oneOf": [
+        {
+          "description": "Run in an existing directory on the node. Jobs sharing a directory are not\nisolated from each other.\n\nThe node resolves the path (symbolic links, junctions, case) and refuses it with\n`policy_denied` unless it lies under one of the node's `workspace_roots` and does\nnot overlap the node's data directory, colonyctl's configuration or a runtime's\nconfiguration and credentials (`~/.codex`, `~/.claude`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "directory"
+            },
+            "path": {
+              "description": "Absolute path on the node.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "Create a git worktree under the node's `worktree_root` (not implemented in M1a).\n`repo` must be allowed like a directory workspace; `ref` and `branch` must pass\n`git check-ref-format`, and git is called with `--end-of-options`.",
+          "type": "object",
+          "properties": {
+            "branch": {
+              "description": "A new branch to create for the worktree; `None` checks out detached.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "git_worktree"
+            },
+            "ref": {
+              "description": "The commit, branch or tag to check out.",
+              "type": "string"
+            },
+            "repo": {
+              "description": "The repository: a path on the node or a remote URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "repo",
+            "ref"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -13,26 +13,26 @@
   margin-bottom: 0;
 }
 
-.markdown :global(h1.semi-markdownRender-component-header.semi-typography),
-.markdown :global(h2.semi-markdownRender-component-header.semi-typography) {
+.markdown h1,
+.markdown h2 {
   margin: 0 0 8px;
   font-size: 16px;
   line-height: 24px;
   font-weight: 600;
 }
 
-.markdown :global(h3.semi-markdownRender-component-header.semi-typography),
-.markdown :global(h4.semi-markdownRender-component-header.semi-typography) {
+.markdown h3,
+.markdown h4,
+.markdown h5,
+.markdown h6 {
   margin: 16px 0 4px;
   font-size: 14px;
   line-height: 22px;
   font-weight: 600;
 }
 
-.markdown :global(.semi-typography-paragraph) {
+.markdown p {
   margin: 0 0 8px;
-  font-size: 14px;
-  line-height: 22px;
 }
 
 .markdown ul,
@@ -45,41 +45,72 @@
   margin: 2px 0;
 }
 
-.markdown :global(.semi-markdownRender-simple-code) {
+.markdown a {
+  color: var(--semi-color-link);
+}
+
+.markdown blockquote {
+  margin: 0 0 8px;
+  padding-left: 12px;
+  border-left: 3px solid var(--board-divider);
+  color: var(--semi-color-text-2);
+}
+
+.markdown code {
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--board-code-bg);
   color: var(--semi-color-text-0);
+  font-family: var(--board-font-mono);
   font-size: 12.5px;
 }
 
-.markdown :global(.semi-table-wrapper) {
-  margin: 4px 0 12px;
-  border: 1px solid var(--board-divider);
+.markdown pre {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  overflow-x: auto;
   border-radius: 6px;
-  overflow: hidden;
+  background: var(--board-code-bg);
 }
 
-.markdown :global(.semi-table-thead > .semi-table-row > .semi-table-row-head) {
+.markdown pre code {
+  padding: 0;
+  background: none;
+}
+
+.imageLink {
+  color: var(--semi-color-link);
+  font-size: 13px;
+}
+
+.tableWrap {
+  margin: 4px 0 12px;
+  overflow-x: auto;
+  border: 1px solid var(--board-divider);
+  border-radius: 6px;
+}
+
+.tableWrap table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.tableWrap th {
   padding: 6px 12px;
   background: var(--board-section-bg);
   border-bottom: 1px solid var(--board-divider);
   color: var(--semi-color-text-2);
   font-size: 12px;
   font-weight: 500;
+  text-align: left;
 }
 
-.markdown :global(.semi-table-tbody > .semi-table-row > .semi-table-row-cell) {
+.tableWrap td {
   padding: 6px 12px;
   border-bottom: 1px solid var(--board-row-divider);
   font-size: 13px;
 }
 
-.markdown :global(.semi-table-tbody > .semi-table-row:last-child > .semi-table-row-cell) {
+.tableWrap tr:last-child td {
   border-bottom: 0;
-}
-
-.markdown :global(.semi-table-tbody > .semi-table-row:hover > .semi-table-row-cell) {
-  background-color: transparent;
-  background-image: none;
 }

@@ -1,0 +1,373 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApiError",
+  "description": "The body of every API error response:\n`{\"code\": \"...\", \"message\": \"...\", ...details}`.",
+  "type": "object",
+  "properties": {
+    "message": {
+      "description": "A message for people.",
+      "type": "string"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "The request is malformed (HTTP 400).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "invalid_request"
+        },
+        "field": {
+          "description": "The offending field, if one can be named.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "Missing or invalid token or cookie (HTTP 401).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "unauthorized"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "Not allowed, for example a bad `Host` or `Origin`, or the board's cookie used to\ndispatch (HTTP 403).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "forbidden"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "Something does not exist (HTTP 404).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "not_found"
+        },
+        "entity": {
+          "description": "What kind of thing: `job`, `task`, `agent`, `node`.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Its id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "entity",
+        "id"
+      ]
+    },
+    {
+      "description": "The request conflicts with the current state, for example a `clientRequestId`\nreused with a different body, or cancelling a job that already runs (HTTP 409).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "conflict"
+        },
+        "job": {
+          "description": "The job concerned, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "The agent name is not defined (HTTP 404).",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "The requested name.",
+          "$ref": "#/$defs/AgentName"
+        },
+        "code": {
+          "type": "string",
+          "const": "unknown_agent"
+        },
+        "known": {
+          "description": "The defined names.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentName"
+          }
+        }
+      },
+      "required": [
+        "code",
+        "agent",
+        "known"
+      ]
+    },
+    {
+      "description": "No node can ever satisfy the requirements (HTTP 422). Fails at dispatch instead of\nqueueing forever.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "unsatisfiable_requirements"
+        },
+        "missing": {
+          "description": "What is missing, with the nodes that do have it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MissingRequirement"
+          }
+        }
+      },
+      "required": [
+        "code",
+        "missing"
+      ]
+    },
+    {
+      "description": "The task already has the most unfinished jobs allowed (HTTP 429).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "task_job_limit"
+        },
+        "limit": {
+          "description": "The limit.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "task": {
+          "description": "The task.",
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "code",
+        "task",
+        "limit"
+      ]
+    },
+    {
+      "description": "The hub already has the most unfinished jobs allowed in total (HTTP 429,\n`[hub] max_unfinished_jobs`).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "job_limit"
+        },
+        "limit": {
+          "description": "The limit.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "limit"
+      ]
+    },
+    {
+      "description": "The body exceeds a limit (HTTP 413).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "payload_too_large"
+        },
+        "limit": {
+          "description": "The limit in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "limit"
+      ]
+    },
+    {
+      "description": "The hub is starting or shutting down (HTTP 503).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "unavailable"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "Refused by the CLI or the MCP server: the caller runs inside a job\n(`COLONYCTL_JOB_ID` is set). This guards against accidental recursion only; it is\nnot a security boundary.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "dispatch_inside_job"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "The CLI or the MCP server could not reach the hub's API.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "hub_unreachable"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "An unexpected error (HTTP 500).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "internal"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "description": "A code this version does not know.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "const": "other"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  ],
+  "required": [
+    "message"
+  ],
+  "$defs": {
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "type": "string"
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "MissingRequirement": {
+      "description": "One requirement no node satisfies.",
+      "type": "object",
+      "properties": {
+        "nodesWithIt": {
+          "description": "Nodes that do have it (but fail another requirement). Empty if none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NodeName"
+          }
+        },
+        "requirement": {
+          "description": "What kind of requirement.",
+          "$ref": "#/$defs/RequirementKind"
+        },
+        "value": {
+          "description": "The required value, for example `phone` or `macos`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "requirement",
+        "value",
+        "nodesWithIt"
+      ]
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    },
+    "RequirementKind": {
+      "description": "A kind of requirement.",
+      "oneOf": [
+        {
+          "description": "The agent's runtime (installed and allowed).",
+          "type": "string",
+          "const": "runtime"
+        },
+        {
+          "description": "A resource.",
+          "type": "string",
+          "const": "resource"
+        },
+        {
+          "description": "A platform.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "A label.",
+          "type": "string",
+          "const": "label"
+        },
+        {
+          "description": "The definition's permission level (above every node's maximum).",
+          "type": "string",
+          "const": "permissions"
+        },
+        {
+          "description": "The definition's MCP servers (not on any node's allow-list).",
+          "type": "string",
+          "const": "mcp_command"
+        },
+        {
+          "description": "The workspace (no node allows the directory in its `workspace_roots`).",
+          "type": "string",
+          "const": "workspace"
+        }
+      ]
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    }
+  }
+}

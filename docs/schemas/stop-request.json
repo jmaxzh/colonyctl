@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StopRequest",
+  "description": "`POST /api/v1/jobs/{job}/stop` and `/cancel`.",
+  "type": "object",
+  "properties": {
+    "by": {
+      "description": "Who asks, filled in by the CLI and the MCP server like the dispatcher of a dispatch\n(recorded as `<kind>:<session id>`). The board's requests are recorded as `board`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Dispatcher"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "reason": {
+      "description": "Why, for the record.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Dispatcher": {
+      "description": "Who dispatched a job. See `docs/api.md` for how the CLI and the MCP server determine\nit.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of dispatching program.",
+          "$ref": "#/$defs/DispatcherKind"
+        },
+        "sessionId": {
+          "description": "The dispatching agent session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turnId": {
+          "description": "The turn inside that session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "DispatcherKind": {
+      "description": "The kind of program that dispatched a job.",
+      "oneOf": [
+        {
+          "description": "A Claude Code session (through the CLI or the MCP server).",
+          "type": "string",
+          "const": "claude-code"
+        },
+        {
+          "description": "A Codex session (through the MCP server).",
+          "type": "string",
+          "const": "codex"
+        },
+        {
+          "description": "The `colonyctl` CLI used outside a known agent session (for example by a person).",
+          "type": "string",
+          "const": "cli"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "SessionId": {
+      "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
+      "type": "string"
+    },
+    "TurnId": {
+      "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",
+      "type": "string"
+    }
+  }
+}

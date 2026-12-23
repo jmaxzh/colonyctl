@@ -1,0 +1,330 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NodeView",
+  "description": "A node.",
+  "type": "object",
+  "properties": {
+    "acceptsNewWork": {
+      "description": "Whether it takes new work.",
+      "type": "boolean"
+    },
+    "labels": {
+      "description": "Its labels.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Label"
+      }
+    },
+    "lastSeenAt": {
+      "description": "When it was last heard from (hub clock).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "local": {
+      "description": "Whether it is the hub's own machine.",
+      "type": "boolean"
+    },
+    "maxParallel": {
+      "description": "How many jobs it runs at once.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "name": {
+      "description": "The node.",
+      "$ref": "#/$defs/NodeName"
+    },
+    "online": {
+      "description": "Whether it is connected.",
+      "type": "boolean"
+    },
+    "os": {
+      "description": "The operating system's display name, for example `Windows 11`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "platform": {
+      "description": "The operating system family.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Platform"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "priority": {
+      "description": "Scheduling priority; higher runs first. The hub's own machine has the lowest.",
+      "type": "integer",
+      "format": "int32"
+    },
+    "rateLimits": {
+      "description": "Its agent accounts' quotas.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RateLimitSnapshot"
+      }
+    },
+    "resources": {
+      "description": "Its resources.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ResourceView"
+      }
+    },
+    "running": {
+      "description": "How many jobs it runs now.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "runtimes": {
+      "description": "Its runtimes.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RuntimeView"
+      }
+    }
+  },
+  "required": [
+    "name",
+    "online",
+    "local",
+    "priority",
+    "maxParallel",
+    "running",
+    "acceptsNewWork",
+    "labels",
+    "resources",
+    "runtimes",
+    "rateLimits"
+  ],
+  "$defs": {
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "Label": {
+      "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    },
+    "Platform": {
+      "description": "An operating system family.",
+      "oneOf": [
+        {
+          "description": "Microsoft Windows.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Apple macOS.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
+    },
+    "RateLimitSnapshot": {
+      "description": "A snapshot of one quota window of an agent account, as seen on a node.",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "description": "Units allowed in the window, if reported as a count.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "limitId": {
+          "description": "The vendor's identifier of the limit (for example `primary`, `secondary`).",
+          "type": "string"
+        },
+        "observedAt": {
+          "description": "When the node observed this snapshot (node clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "plan": {
+          "description": "The account's plan, if reported.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resetsAt": {
+          "description": "When the window resets.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runtime": {
+          "description": "The runtime whose account this is.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "used": {
+          "description": "Units used in the window, if reported as a count.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usedPercent": {
+          "description": "Percentage of the window used (0-100), if reported as a percentage.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "windowMinutes": {
+          "description": "The window length in minutes (300 for a five-hour window), if reported.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "runtime",
+        "limitId",
+        "observedAt"
+      ]
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "ResourceState": {
+      "description": "The state of an exclusive resource.",
+      "oneOf": [
+        {
+          "description": "Present and free.",
+          "type": "string",
+          "const": "free"
+        },
+        {
+          "description": "Held by a colonyctl job.",
+          "type": "string",
+          "const": "held"
+        },
+        {
+          "description": "In use outside colonyctl (for example by the machine's owner).",
+          "type": "string",
+          "const": "busy"
+        },
+        {
+          "description": "Not present (for example the phone is unplugged).",
+          "type": "string",
+          "const": "missing"
+        },
+        {
+          "description": "Not probed yet, or the probe failed.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "ResourceView": {
+      "description": "A resource on a node.",
+      "type": "object",
+      "properties": {
+        "heldBy": {
+          "description": "The job holding it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "The resource.",
+          "$ref": "#/$defs/ResourceName"
+        },
+        "state": {
+          "description": "Its state.",
+          "$ref": "#/$defs/ResourceState"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ]
+    },
+    "RuntimeId": {
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "type": "string",
+      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "RuntimeView": {
+      "description": "A runtime on a node.",
+      "type": "object",
+      "properties": {
+        "installed": {
+          "description": "Whether it is installed.",
+          "type": "boolean"
+        },
+        "loggedIn": {
+          "description": "Whether it is logged in, if known.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "runtime": {
+          "description": "The runtime.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "version": {
+          "description": "Its version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "runtime",
+        "installed"
+      ]
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

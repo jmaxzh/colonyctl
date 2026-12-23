@@ -4,13 +4,14 @@ import {
   IconAlertTriangle,
   IconClear,
   IconClock,
+  IconHelpCircle,
   IconHourglassStroked,
   IconMinusCircleStroked,
   IconPlayCircle,
   IconTickCircle,
 } from '@douyinfe/semi-icons';
-import type { DisplayState } from '../lib/jobs';
-import type { Verdict } from '../types';
+import type { JobView, Verdict } from '../api/types';
+import { displayStatus, type DisplayStatus } from '../lib/jobs';
 
 export type TagColor = NonNullable<ComponentProps<typeof Tag>['color']>;
 
@@ -24,8 +25,8 @@ export interface StateMeta {
   ink: string;
 }
 
-/** GitLab-style status vocabulary with Feishu colour meaning. */
-export const STATE_META: Record<DisplayState, StateMeta> = {
+/** GitLab-style status vocabulary with Feishu colour meaning: the status column (outcomes). */
+export const STATUS_META: Record<DisplayStatus, StateMeta> = {
   queued: {
     label: 'Queued',
     color: 'grey',
@@ -47,6 +48,38 @@ export const STATE_META: Record<DisplayState, StateMeta> = {
     mark: 'var(--semi-color-warning)',
     ink: 'var(--semi-color-warning)',
   },
+  done: {
+    label: 'Done',
+    color: 'green',
+    icon: <IconTickCircle />,
+    mark: 'var(--semi-color-success)',
+    ink: 'var(--semi-color-success)',
+  },
+  errored: {
+    label: 'Errored',
+    color: 'red',
+    icon: <IconClear />,
+    mark: 'var(--semi-color-danger)',
+    ink: 'var(--semi-color-danger)',
+  },
+  stopped: {
+    label: 'Stopped',
+    color: 'grey',
+    icon: <IconMinusCircleStroked />,
+    mark: 'var(--semi-color-text-3)',
+    ink: 'var(--semi-color-text-3)',
+  },
+  lost: {
+    label: 'Lost',
+    color: 'amber',
+    icon: <IconHelpCircle />,
+    mark: 'var(--semi-color-warning)',
+    ink: 'var(--semi-color-warning)',
+  },
+};
+
+/** The verdict column: the agent's own report. */
+export const VERDICT_META: Record<Verdict, StateMeta> = {
   passed: {
     label: 'Passed',
     color: 'green',
@@ -68,17 +101,11 @@ export const STATE_META: Record<DisplayState, StateMeta> = {
     mark: 'var(--semi-color-warning)',
     ink: 'var(--semi-color-warning)',
   },
-  stopped: {
-    label: 'Stopped',
-    color: 'grey',
-    icon: <IconMinusCircleStroked />,
-    mark: 'var(--semi-color-text-3)',
-    ink: 'var(--semi-color-text-3)',
-  },
 };
 
-export const VERDICT_META: Record<Verdict, StateMeta> = {
-  passed: STATE_META.passed,
-  failed: STATE_META.failed,
-  blocked: STATE_META.blocked,
-};
+/** A job's progress segment: the verdict once a finished job has one, otherwise its status. */
+export function segmentMeta(job: JobView): StateMeta {
+  const status = displayStatus(job);
+  if (status === 'done' && job.verdict !== null) return VERDICT_META[job.verdict];
+  return STATUS_META[status];
+}

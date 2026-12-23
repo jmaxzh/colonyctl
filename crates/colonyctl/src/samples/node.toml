@@ -1,0 +1,31 @@
+# colonyctl node configuration (written by `colonyctl init`): what the owner of this
+# machine allows jobs to do. Requests the node cannot honour are refused, never
+# approximated. Restart the node (`colonyctl up` or `colonyctl node run`) after
+# changing it.
+
+[node]
+# max_parallel = 1                   # attempts that run at once
+# labels = ["android"]               # for scheduling
+# hub_url = "ws://127.0.0.1:7601/v1/node"   # used by `colonyctl node run`
+
+[policy]
+allowed_runtimes = ["codex"]
+# The highest permission level a job may have: read-only, workspace-write or full-access.
+# Agents on the hub's machine can read the API token; avoid full-access there.
+max_permissions = "workspace-write"
+# Directories under which jobs may run (absolute paths). Empty allows none.
+workspace_roots = [{workspace_roots}]
+# MCP server commands jobs may start, as written in their definitions. MCP servers run
+# outside the agent's sandbox: allowing a launcher such as npx allows any code.
+# mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe"]
+
+# An exclusive resource: only one job uses it at a time.
+# [resources.phone]
+# description = "Android test phone"
+# probe = ["adb", "get-state"]       # exit 0: present and free
+
+# Where the node finds Codex. Unset, it runs the newest installation it finds (on Windows
+# inside the Codex app package, otherwise on PATH); set it when `colonyctl doctor` finds
+# none or the wrong one.
+# [runtimes.codex]
+# executable = "C:/tools/codex/codex.exe"

@@ -1,0 +1,91 @@
+//! The HTTP API on `127.0.0.1:7600`, used by the CLI, the MCP server and the board
+//! (architecture §10, §12; ADR 0014). Routes, authentication and errors are described in
+//! `docs/api.md`.
+//!
+//! JSON field names are `camelCase` because the board consumes these types through
+//! TypeScript bindings generated with `ts-rs` (`web/src/generated/`). Text produced by
+//! agents sits under fields named `untrusted`.
+
+mod board;
+mod dispatch;
+mod error;
+pub mod mcp;
+mod views;
+mod wait;
+
+pub use board::{
+    BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardEvent, BoardLoginLink,
+    BoardSnapshot,
+};
+pub use dispatch::{
+    DISPATCH_HASH_DOMAIN, DispatchRequest, DispatchResponse, JobActionResponse, JobList,
+    ListJobsQuery, ListTasksQuery, StepKindList, StepList, StepsQuery, StopRequest, TaskList,
+};
+pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
+pub use views::{
+    AgentView, JobUntrusted, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView,
+    RuntimeView, StepView, StopInfo, TaskCounts, TaskView, WaitReason, WaitingFor,
+};
+pub use wait::{MAX_WAIT_TIMEOUT_S, WaitMode, WaitRequest, WaitRequestError, WaitResponse};
+
+/// The default API port. The API listens on loopback only.
+pub const DEFAULT_API_PORT: u16 = 7600;
+
+/// Route paths (axum syntax for path parameters).
+pub mod routes {
+    /// `GET`: liveness, no authentication.
+    pub const HEALTH: &str = "/api/v1/health";
+    /// `GET`: [`super::AgentView`] list.
+    pub const AGENTS: &str = "/api/v1/agents";
+    /// `GET`: [`super::NodeView`] list.
+    pub const NODES: &str = "/api/v1/nodes";
+    /// `GET`: [`super::JobList`] ([`super::ListJobsQuery`]); `POST`: dispatch
+    /// ([`super::DispatchRequest`]).
+    pub const JOBS: &str = "/api/v1/jobs";
+    /// `GET`: one [`super::JobView`].
+    pub const JOB: &str = "/api/v1/jobs/{job}";
+    /// `GET`: [`super::StepList`] ([`super::StepsQuery`]).
+    pub const JOB_STEPS: &str = "/api/v1/jobs/{job}/steps";
+    /// `POST`: stop a job ([`super::StopRequest`]).
+    pub const JOB_STOP: &str = "/api/v1/jobs/{job}/stop";
+    /// `POST`: cancel a queued job ([`super::StopRequest`]).
+    pub const JOB_CANCEL: &str = "/api/v1/jobs/{job}/cancel";
+    /// `GET`: [`super::TaskList`] ([`super::ListTasksQuery`]).
+    pub const TASKS: &str = "/api/v1/tasks";
+    /// `GET`: one [`super::TaskView`].
+    pub const TASK: &str = "/api/v1/tasks/{task}";
+    /// `POST`: long-poll for finished jobs ([`super::WaitRequest`]).
+    pub const WAIT: &str = "/api/v1/wait";
+    /// `GET`: [`super::BoardSnapshot`].
+    pub const BOARD: &str = "/api/v1/board";
+    /// `GET`: server-sent [`super::BoardEvent`]s.
+    pub const EVENTS: &str = "/api/v1/events";
+    /// `POST` (API token only): a new one-time board login link
+    /// ([`super::BoardLoginLink`]).
+    pub const BOARD_LOGIN_LINKS: &str = "/api/v1/board/login-links";
+    /// `GET`: exchanges a one-time code for the board cookie, then redirects to `/`.
+    pub const BOARD_LOGIN: &str = "/board/login";
+}
+
+/// The file in the hub's data directory holding the API token (readable only by the
+/// user): 32 bytes from a CSPRNG as 64 hexadecimal characters, compared in constant
+/// time. Every process of that user can read it, including agents running on the hub's
+/// machine (`docs/api.md` §2).
+pub const API_TOKEN_FILE_NAME: &str = "api-token";
+
+/// The board's session cookie (`HttpOnly; SameSite=Strict; Path=/`).
+pub const BOARD_COOKIE_NAME: &str = "colonyctl_board";
+
+/// Set by the node in every agent process it starts, and forwarded to the job's MCP
+/// servers. The CLI and `colonyctl mcp` refuse to dispatch when it is set. This prevents
+/// accidental recursion; it is not a security boundary (an agent can unset it or call the
+/// API directly).
+pub const JOB_ENV_VAR: &str = "COLONYCTL_JOB_ID";
+
+/// The environment variable Claude Code sets for the commands it runs; identifies the
+/// dispatching Claude Code session.
+pub const CLAUDE_CODE_SESSION_ENV_VAR: &str = "CLAUDE_CODE_SESSION_ID";
+
+/// The `_meta` key Codex attaches to every MCP tool call; its `thread_id` and `turn_id`
+/// identify the dispatching Codex session and turn.
+pub const CODEX_TURN_METADATA_KEY: &str = "x-codex-turn-metadata";

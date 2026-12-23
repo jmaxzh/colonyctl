@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ListTasksQuery",
+  "description": "Query of `GET /api/v1/tasks`, most recent activity first.",
+  "type": "object",
+  "properties": {
+    "before": {
+      "description": "The `nextBefore` of the previous page.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "limit": {
+      "description": "At most this many (default 50, at most 500).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    },
+    "session": {
+      "description": "Only tasks created by this dispatching session (the board's `?s=` links).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "$defs": {
+    "SessionId": {
+      "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
+      "type": "string"
+    }
+  }
+}

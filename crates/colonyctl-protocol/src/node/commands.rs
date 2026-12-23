@@ -1,0 +1,137 @@
+//! Hub commands. Commands are not queued or replayed: on a new connection, the hub
+//! re-sends whatever differs from its desired state after comparing it with the attempts
+//! the node reports (ADR 0013). Within one connection the WebSocket delivers every
+//! command in order, so nothing is re-sent because of a heartbeat. Every job command
+//! carries the job, the attempt number and the lease epoch; nodes reject stale ones.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::blob::BlobRef;
+use super::handshake::PauseReason;
+use crate::domain::{AgentDefSnapshot, WorkspaceSpec};
+use crate::ids::{AttemptNo, JobId, LeaseEpoch, ResourceName, TaskId};
+
+/// Start an attempt. The node prepares it (phase `preparing`: re-probes the listed
+/// resources, fetches the bundles, prepares the working directory, computes the launch
+/// plan and resolves secrets) and answers with `job_rejected`, or commits `launching`
+/// together with `job_accepted`.
+///
+/// Before parsing, the node verifies the snapshot's hash on the JSON as received
+/// ([`crate::domain::AgentDefSnapshot::verify_received`]). A repeated `start_job` for the
+/// same job, attempt and lease epoch changes nothing: while the attempt is being prepared
+/// or runs, the node ignores it; once it has ended, the node sends the attempt's
+/// `job_finished` again (with a new sequence number) so a hub that lost it learns the
+/// end. An attempt is never started twice. The encoded frame is at most
+/// [`super::limits::MAX_FRAME_BYTES`]; the hub refuses a dispatch that would exceed it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartJob {
+    /// The job.
+    pub job: JobId,
+    /// The job's task.
+    pub task: TaskId,
+    /// The attempt to start.
+    pub attempt: AttemptNo,
+    /// The lease epoch of this assignment.
+    pub lease_epoch: LeaseEpoch,
+    /// The definition snapshot.
+    pub agent: AgentDefSnapshot,
+    /// How to prepare the working directory.
+    pub workspace: WorkspaceSpec,
+    /// The prompt, passed to the agent on stdin (at most
+    /// [`super::limits::MAX_PROMPT_BYTES`]).
+    pub prompt: String,
+    /// Blobs the node must have before starting (skill bundles), fetched from the blob
+    /// endpoint.
+    pub bundles: Vec<BlobRef>,
+    /// Resources the attempt holds while it runs.
+    pub resources: Vec<ResourceName>,
+    /// The job's timeout in seconds, counted by the node from process start. The hub
+    /// enforces it too.
+    pub timeout_s: Option<u64>,
+}
+
+/// Stop an attempt: interrupt the agent, then end its process tree after the grace
+/// period. The node answers with `job_finished`. An attempt that is still being prepared
+/// is cancelled and finishes as `stopped` with `exit.end = not_started` (never with
+/// `job_rejected`). A `stop_job` for an attempt the node does not know at all, or for an
+/// older lease epoch, is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StopJob {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch of the assignment.
+    pub lease_epoch: LeaseEpoch,
+    /// Why.
+    pub reason: StopReason,
+    /// How long to wait after the interrupt before ending the process tree, in seconds.
+    pub grace_s: u32,
+}
+
+/// Why a stop was requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StopReason {
+    /// A person or an orchestrator asked.
+    Requested,
+    /// The job's timeout expired.
+    Timeout,
+    /// The hub no longer wants this attempt (for example after a lease was revoked).
+    LeaseRevoked,
+}
+
+/// Upload attachments of an attempt as blobs and report them with `artifact` events.
+/// Ignored for an attempt with another lease epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Collect {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch of the attempt.
+    pub lease_epoch: LeaseEpoch,
+    /// What to upload.
+    pub items: Vec<CollectItem>,
+}
+
+/// Something `collect` can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CollectItem {
+    /// The raw output archive (`protocol.ndjson`).
+    RawOutput,
+    /// The agent's native transcript (M1b). The node only uploads a file inside the
+    /// runtime's session directory that is not a credential file.
+    Transcript,
+}
+
+/// Re-probe resources and runtimes now. Answered with a `probe_result` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Probe {
+    /// Echoed in the answer.
+    pub probe_id: u64,
+    /// The resources to probe; empty means all.
+    pub resources: Vec<ResourceName>,
+    /// Whether to detect runtimes again.
+    pub runtimes: bool,
+}
+
+/// Settings the hub changes while connected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeSettings {
+    /// Whether the hub assigns new work to this node now.
+    pub accepts_new_work: bool,
+    /// Why new work is paused, when it is.
+    pub paused_reason: Option<PauseReason>,
+    /// How often the node sends heartbeats, in seconds.
+    pub heartbeat_interval_s: u32,
+}

@@ -1,0 +1,37 @@
+[package]
+name = "colonyctl-testkit"
+description = "Test support for colonyctl: a hub and node in-process or in processes of their own, the fake-codex test double and the end-to-end tests. Never published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Test-only: may depend on every crate of the workspace, nothing depends on it
+# (docs/architecture.md §13).
+publish = false
+
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake-codex.rs"
+
+[[bin]]
+name = "test-node"
+path = "src/bin/test-node.rs"
+
+[[bin]]
+name = "test-hub"
+path = "src/bin/test-hub.rs"
+
+[dependencies]
+colonyctl-hub.workspace = true
+colonyctl-node.workspace = true
+colonyctl-platform.workspace = true
+colonyctl-protocol.workspace = true
+colonyctl-runtimes.workspace = true
+# Plain HTTP to 127.0.0.1 only, as in the binary.
+reqwest = { workspace = true, features = ["json"] }
+rusqlite.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+toml.workspace = true

@@ -1,6 +1,6 @@
 # 0015. Execution semantics: at most once per attempt; the node owns execution facts
 
-- Status: Accepted
+- Status: Accepted, amended by [0019](0019-m1a-interface-review.md)
 - Date: 2026-12-22
 
 ## Decision

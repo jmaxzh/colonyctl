@@ -1,4 +1,30 @@
-//! The node program: connects to the hub, materialises agent definitions per job, runs runtimes, receives OpenTelemetry, collects native transcripts.
+//! The colonyctl node program: dials the hub, keeps events in a local SQLite outbox
+//! until the hub acknowledges them, runs jobs at most once per attempt, archives the
+//! agent's raw output, and (from M1b) receives OpenTelemetry and collects transcripts.
 //!
-//! Status: placeholder created in M0; implementation starts in M1.
-//! See `docs/architecture.md` for where this crate sits.
+//! Status: M1a. See docs/architecture.md §6 and §7 and docs/protocol.md.
+//!
+//! # Entry points
+//!
+//! [`Node::start`] takes [`NodeOptions`] and returns a [`NodeHandle`]. The files the node
+//! keeps in its data directory are listed in [`layout`]; `${node:NAME}` secrets come from
+//! [`secrets`]. See `docs/development.md`.
+
+#![warn(missing_docs)]
+
+mod blob;
+mod connection;
+mod context;
+pub mod db;
+mod error;
+mod executor;
+mod info;
+pub mod layout;
+mod node;
+mod policy;
+pub mod secrets;
+mod store;
+mod writer;
+
+pub use error::NodeError;
+pub use node::{Node, NodeHandle, NodeOptions};

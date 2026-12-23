@@ -1,86 +1,239 @@
 /**
- * Demo snapshot for the design mock. Everything here is fictional: the app
- * ("shop"), repositories, devices and sessions are made up.
+ * Demo data for mock mode (`pnpm dev`, the screenshot script). Everything here is
+ * fictional: the app ("shop"), repositories, devices and sessions are made up.
  *
- * The board clock starts at `DEMO_NOW` and then advances in real time, so
- * running jobs keep ticking while the page is open.
+ * Jobs are written in a compact form and turned into the API's generated types
+ * (`JobView`, `StepView`, `TaskView`, `NodeView`) by the builders below, the way the hub
+ * would describe them. The board clock starts at `DEMO_NOW` and then advances in real
+ * time, so running jobs keep ticking while the page is open.
  */
-import type { AgentRef, BoardSnapshot, Job, Step, Usage } from '../types';
+import type {
+  FileChangeKind,
+  JobState,
+  JobView,
+  NodeView,
+  Outcome,
+  StepPayload,
+  StepView,
+  TaskCounts,
+  TaskView,
+  TokenCounts,
+  Verdict,
+  WaitingFor,
+} from '../api/types';
+import type { StopInfo } from '../generated/StopInfo';
+import { firstLine } from '../lib/format';
 
 /**
- * `at('15:15:02')` → ISO timestamp for that wall-clock time on the demo day,
- * in the viewer's timezone, so the mock reads the same everywhere.
- * Hours past 23 roll over to the next day.
+ * `at('15:15:02')` → ISO timestamp for that wall-clock time on the demo day, in the
+ * viewer's timezone, so the mock reads the same everywhere. Hours past 23 roll over to
+ * the next day; `daysAgo` moves the day back.
  */
-function at(hms: string): string {
+function at(hms: string, daysAgo = 0): string {
   const [h = 0, m = 0, s = 0] = hms.split(':').map(Number);
-  return new Date(2026, 11, 21, h, m, s).toISOString();
+  return new Date(2026, 11, 21 - daysAgo, h, m, s).toISOString();
 }
 
 export const DEMO_NOW = at('15:42:30');
 
-const androidTester: AgentRef = {
-  name: 'android-tester',
-  runtime: 'codex',
-  model: 'gpt-6.2-sol',
-  effort: 'medium',
-};
+/** The hub's `[hub] quiet_after_s` in the demo. */
+export const DEMO_QUIET_AFTER_S = 600;
 
-const webReviewer: AgentRef = {
-  name: 'web-reviewer',
-  runtime: 'claude-code',
-  model: 'opus',
-  effort: null,
-};
+type Runtime = JobView['runtime'];
 
-const geminiDocs: AgentRef = {
-  name: 'gemini-docs',
-  runtime: 'acp:gemini',
-  model: null,
-  effort: null,
-};
+interface AgentRef {
+  name: string;
+  runtime: Runtime;
+  model: string | null;
+}
 
-const usage = (
-  agent: AgentRef,
-  inputTokens: number,
-  cachedInputTokens: number,
-  outputTokens: number,
-  reasoningTokens: number,
-  estCostUsd: number | null,
-): Usage => ({
-  inputTokens,
-  cachedInputTokens,
-  outputTokens,
-  reasoningTokens,
-  estCostUsd,
-  model: agent.model,
-  effort: agent.effort,
+const androidTester: AgentRef = { name: 'android-tester', runtime: 'codex', model: 'gpt-6.2-sol' };
+const webReviewer: AgentRef = { name: 'web-reviewer', runtime: 'claude-code', model: 'opus' };
+const geminiDocs: AgentRef = { name: 'gemini-docs', runtime: 'acp:gemini', model: null };
+
+/** Token counts from total input, the cached part of it, output and reasoning. */
+const tokens = (input: number, cached: number, output: number, reasoning: number): TokenCounts => ({
+  inputUncached: input - cached,
+  cacheRead: cached,
+  cacheWrite: 0,
+  output,
+  reasoning,
 });
 
-type StepInput = Step extends infer S ? (S extends Step ? Omit<S, 'id'> : never) : never;
+/** Steps as written here; `command` becomes a `tool_call` plus its `tool_result`. */
+type AuthoredStep = { at: string } & (
+  | { kind: 'lifecycle'; text: string }
+  | { kind: 'thinking'; text: string }
+  | { kind: 'message'; markdown: string }
+  | { kind: 'command'; command: string; exitCode: number | null; durationMs: number | null; output: string }
+  | { kind: 'fileChange'; path: string; change: FileChangeKind; additions: number; deletions: number }
+  | { kind: 'usage'; tokens: TokenCounts }
+  | { kind: 'error'; text: string }
+);
 
-const steps = (jobId: number, list: StepInput[]): Step[] =>
-  list.map((step, index) => ({ ...step, id: `${jobId}-${index + 1}` }) as Step);
+interface AuthoredJob {
+  id: number;
+  task: string;
+  title: string;
+  agent: AgentRef;
+  node: string | null;
+  state: JobState;
+  outcome?: Outcome;
+  nodeOutcome?: Outcome;
+  verdict: Verdict | null;
+  queuedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  lastActivityAt: string;
+  quietSince?: string;
+  tokens: TokenCounts | null;
+  waitingFor?: WaitingFor;
+  stop?: StopInfo;
+  /** The agent's final report (Markdown); becomes the last message step. */
+  conclusion?: string;
+  /** For `agent_error` and `infra_error` ends. */
+  error?: string;
+  steps: AuthoredStep[];
+}
+
+function payloads(step: AuthoredStep, callId: string): StepPayload[] {
+  switch (step.kind) {
+    case 'lifecycle':
+      return [{ kind: 'lifecycle', event: 'note', text: step.text }];
+    case 'thinking':
+      return [{ kind: 'thinking', text: step.text }];
+    case 'message':
+      return [{ kind: 'message', markdown: step.markdown }];
+    case 'command': {
+      const status = step.exitCode === null ? 'in_progress' : step.exitCode === 0 ? 'completed' : 'failed';
+      return [
+        {
+          kind: 'tool_call',
+          callId,
+          toolKind: 'command',
+          title: step.command,
+          input: { command: step.command },
+          status,
+          mcpServer: null,
+        },
+        { kind: 'tool_result', callId, status, output: step.output, exitCode: step.exitCode, durationMs: step.durationMs },
+      ];
+    }
+    case 'fileChange':
+      return [
+        {
+          kind: 'file_change',
+          path: step.path,
+          change: step.change,
+          previousPath: null,
+          additions: step.additions,
+          deletions: step.deletions,
+        },
+      ];
+    case 'usage':
+      return [{ kind: 'usage', tokens: step.tokens, model: null }];
+    case 'error':
+      return [{ kind: 'error', message: step.text, code: null }];
+  }
+}
+
+/** A short "now doing" line from the latest step, as the hub derives it. */
+function nowDoing(steps: AuthoredStep[]): string | null {
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const step = steps[i];
+    switch (step?.kind) {
+      case 'command':
+        return step.command;
+      case 'message':
+        return firstLine(step.markdown);
+      case 'thinking':
+      case 'error':
+        return step.text;
+      case 'fileChange':
+        return `${step.change === 'added' ? 'Adding' : step.change === 'deleted' ? 'Deleting' : 'Editing'} ${step.path}`;
+      default:
+        break;
+    }
+  }
+  return null;
+}
+
+interface DemoJob {
+  view: JobView;
+  steps: StepView[];
+}
+
+function job(input: AuthoredJob): DemoJob {
+  const authored = [...input.steps];
+  if (input.conclusion !== undefined) {
+    // The report is the attempt's last message; it goes before the closing lifecycle note.
+    const last = authored[authored.length - 1];
+    const index = last?.kind === 'lifecycle' ? authored.length - 1 : authored.length;
+    authored.splice(index, 0, { kind: 'message', at: input.finishedAt ?? input.lastActivityAt, markdown: input.conclusion });
+  }
+  let seq = 0;
+  const steps: StepView[] = authored.flatMap((step, index) =>
+    payloads(step, `call-${input.id}-${index + 1}`).map((payload) => {
+      seq += 1;
+      return { job: input.id, attempt: 1, seq, nodeTime: step.at, truncated: false, untrusted: payload };
+    }),
+  );
+  const messages = authored.filter((step) => step.kind === 'message');
+  const lastMessage = messages[messages.length - 1];
+  const started = input.startedAt === null ? null : Date.parse(input.startedAt);
+  const end = input.finishedAt === null ? Date.parse(DEMO_NOW) : Date.parse(input.finishedAt);
+  const view: JobView = {
+    id: input.id,
+    task: input.task,
+    title: input.title,
+    agent: input.agent.name,
+    runtime: input.agent.runtime,
+    model: input.agent.model,
+    node: input.node,
+    state: input.state,
+    outcome: input.outcome ?? null,
+    nodeOutcome: input.nodeOutcome ?? null,
+    verdict: input.verdict,
+    attempts: input.state === 'queued' ? 0 : 1,
+    queuedAt: input.queuedAt,
+    startedAt: input.startedAt,
+    finishedAt: input.finishedAt,
+    durationMs: started === null ? null : end - started,
+    lastActivityAt: input.lastActivityAt,
+    quietSince: input.quietSince ?? null,
+    tokens: input.tokens,
+    waitingFor: input.waitingFor ?? null,
+    lastRejection: null,
+    stop: input.stop ?? null,
+    untrusted: {
+      nowDoing: input.state === 'finished' ? null : nowDoing(authored),
+      verdictSummary: input.verdict === null || input.conclusion === undefined ? null : firstLine(input.conclusion),
+      error: input.error ?? null,
+      finalMessage: lastMessage?.kind === 'message' ? lastMessage.markdown : null,
+      finalMessageTruncated: false,
+    },
+  };
+  return { view, steps };
+}
 
 // ---------------------------------------------------------------------------
 // Task 1: Checkout flow regression on Android
 // ---------------------------------------------------------------------------
 
-const job1041: Job = {
+const job1041 = job({
   id: 1041,
-  taskId: 'task-checkout',
+  task: 'task-checkout',
   title: 'Run checkout E2E on Android 15 emulator',
-  status: 'failed',
+  state: 'finished',
+  outcome: 'completed',
   verdict: 'failed',
   agent: androidTester,
   node: 'win-desktop',
-  createdAt: at('14:59:02'),
+  queuedAt: at('14:59:02'),
   startedAt: at('14:59:10'),
   finishedAt: at('15:13:48'),
-  lastEventAt: at('15:13:48'),
-  worktree: 'C:\\colony\\wt\\shop-app\\job-1041',
-  waitingFor: null,
-  usage: usage(androidTester, 612_400, 480_100, 18_700, 9_100, 0.94),
+  lastActivityAt: at('15:13:48'),
+  tokens: tokens(612_400, 480_100, 18_700, 9_100),
   conclusion: `## Checkout crashes after applying a coupon
 
 \`CouponCheckoutTest.applyCouponThenPay\` fails on the Android 15 emulator with a \`NullPointerException\` in \`CartSummaryView.renderTotals\` when the coupon has no discount amount.
@@ -88,8 +241,7 @@ const job1041: Job = {
 - Reproduced in 3 of 3 runs.
 - Not reproducible on 2.7.4.
 - Suggested next step: bisect on a physical phone.`,
-  stoppedBy: null,
-  steps: steps(1041, [
+  steps: [
     { kind: 'lifecycle', at: at('14:59:10'), text: 'Started on win-desktop · lock acquired: emulator' },
     {
       kind: 'thinking',
@@ -125,27 +277,23 @@ BUILD FAILED in 3m 18s`,
     },
     { kind: 'message', at: at('15:13:40'), markdown: 'Crash is deterministic on the emulator. Writing the conclusion.' },
     { kind: 'lifecycle', at: at('15:13:48'), text: 'Finished · verdict failed · lock released: emulator' },
-  ]),
-};
+  ],
+});
 
-const job1042: Job = {
+const job1042 = job({
   id: 1042,
-  taskId: 'task-checkout',
+  task: 'task-checkout',
   title: 'Bisect coupon crash on physical phone',
-  status: 'running',
+  state: 'running',
   verdict: null,
   agent: androidTester,
   node: 'win-laptop',
-  createdAt: at('15:14:30'),
+  queuedAt: at('15:14:30'),
   startedAt: at('15:15:02'),
   finishedAt: null,
-  lastEventAt: at('15:42:21'),
-  worktree: 'C:\\colony\\wt\\shop-app\\job-1042',
-  waitingFor: null,
-  usage: usage(androidTester, 1_486_200, 1_204_800, 48_900, 21_300, 2.41),
-  conclusion: null,
-  stoppedBy: null,
-  steps: steps(1042, [
+  lastActivityAt: at('15:42:21'),
+  tokens: tokens(1_486_200, 1_204_800, 48_900, 21_300),
+  steps: [
     { kind: 'lifecycle', at: at('15:15:02'), text: 'Started on win-laptop · lock acquired: phone' },
     { kind: 'lifecycle', at: at('15:15:04'), text: 'Worktree ready at C:\\colony\\wt\\shop-app\\job-1042 (2.8.0-rc1)' },
     {
@@ -290,7 +438,7 @@ verdict: good`,
     {
       kind: 'usage',
       at: at('15:35:40'),
-      usage: usage(androidTester, 1_311_000, 1_120_400, 42_600, 18_900, 2.12),
+      tokens: tokens(1_311_000, 1_120_400, 42_600, 18_900),
     },
     {
       kind: 'error',
@@ -342,51 +490,47 @@ Likely culprit: \`b72f0d4\`. Confirming before I write the conclusion.`,
 > Task :app:connectedDebugAndroidTest
 Starting 3 tests on DP_8 - 15`,
     },
-  ]),
-};
+  ],
+});
 
-const job1043: Job = {
+const job1043 = job({
   id: 1043,
-  taskId: 'task-checkout',
+  task: 'task-checkout',
   title: 'Verify coupon fix on physical phone',
-  status: 'queued',
+  state: 'queued',
   verdict: null,
   agent: androidTester,
-  node: 'win-laptop',
-  createdAt: at('15:31:12'),
+  node: null,
+  queuedAt: at('15:31:12'),
   startedAt: null,
   finishedAt: null,
-  lastEventAt: at('15:31:12'),
-  worktree: null,
-  waitingFor: { resource: 'phone', node: 'win-laptop', heldBy: 1042 },
-  usage: null,
-  conclusion: null,
-  stoppedBy: null,
-  steps: steps(1043, [
+  lastActivityAt: at('15:31:12'),
+  waitingFor: { reason: 'resource', resource: 'phone', node: 'win-laptop', heldBy: 1042 },
+  tokens: null,
+  steps: [
     { kind: 'lifecycle', at: at('15:31:12'), text: 'Queued by the orchestrator' },
     { kind: 'lifecycle', at: at('15:31:12'), text: 'Waiting for phone on win-laptop (held by #1042)' },
-  ]),
-};
+  ],
+});
 
 // ---------------------------------------------------------------------------
 // Task 2: Release 2.8 smoke test across platforms
 // ---------------------------------------------------------------------------
 
-const job1036: Job = {
+const job1036 = job({
   id: 1036,
-  taskId: 'task-release',
+  task: 'task-release',
   title: 'Smoke test web checkout in Chromium and Firefox',
-  status: 'passed',
+  state: 'finished',
+  outcome: 'completed',
   verdict: 'passed',
   agent: webReviewer,
   node: 'win-desktop',
-  createdAt: at('14:21:40'),
+  queuedAt: at('14:21:40'),
   startedAt: at('14:22:01'),
   finishedAt: at('14:49:02'),
-  lastEventAt: at('14:49:02'),
-  worktree: 'C:\\colony\\wt\\shop-web\\job-1036',
-  waitingFor: null,
-  usage: usage(webReviewer, 2_104_500, 1_876_000, 61_200, 14_800, 4.87),
+  lastActivityAt: at('14:49:02'),
+  tokens: tokens(2_104_500, 1_876_000, 61_200, 14_800),
   conclusion: `## Web checkout on 2.8: passed in Chromium and Firefox
 
 All 12 smoke scenarios pass on both engines after one flaky assertion in the new suite was fixed. No product bugs found.
@@ -404,8 +548,7 @@ All 12 smoke scenarios pass on both engines after one flaky assertion in the new
 
 ### Not covered
 - Safari runs separately in #1037.`,
-  stoppedBy: null,
-  steps: steps(1036, [
+  steps: [
     { kind: 'lifecycle', at: at('14:22:01'), text: 'Started on win-desktop' },
     { kind: 'lifecycle', at: at('14:22:03'), text: 'Worktree ready at C:\\colony\\wt\\shop-web\\job-1036 (release/2.8)' },
     {
@@ -532,7 +675,7 @@ dist/assets/index-9be07d.js    412.31 kB │ gzip: 128.40 kB
     {
       kind: 'usage',
       at: at('14:41:00'),
-      usage: usage(webReviewer, 1_920_000, 1_710_300, 52_400, 12_100, 4.31),
+      tokens: tokens(1_920_000, 1_710_300, 52_400, 12_100),
     },
     {
       kind: 'command',
@@ -558,27 +701,24 @@ dist/assets/index-9be07d.js    412.31 kB │ gzip: 128.40 kB
       markdown: 'All scenarios pass on both engines. Writing the conclusion.',
     },
     { kind: 'lifecycle', at: at('14:49:02'), text: 'Finished · verdict passed · worktree kept' },
-  ]),
-};
+  ],
+});
 
-const job1037: Job = {
+const job1037 = job({
   id: 1037,
-  taskId: 'task-release',
+  task: 'task-release',
   title: 'Smoke test web checkout in Safari',
-  status: 'running',
+  state: 'running',
   verdict: null,
   agent: webReviewer,
   node: 'mac-mini',
-  createdAt: at('14:21:40'),
+  queuedAt: at('14:21:40'),
   startedAt: at('15:18:30'),
   finishedAt: null,
-  lastEventAt: at('15:28:10'),
-  worktree: '/Users/colony/wt/shop-web/job-1037',
-  waitingFor: null,
-  usage: usage(webReviewer, 903_300, 760_000, 22_400, 6_000, 2.1),
-  conclusion: null,
-  stoppedBy: null,
-  steps: steps(1037, [
+  lastActivityAt: at('15:28:10'),
+  quietSince: at('15:38:10'),
+  tokens: tokens(903_300, 760_000, 22_400, 6_000),
+  steps: [
     { kind: 'lifecycle', at: at('15:18:30'), text: 'Started on mac-mini · lock acquired: screen' },
     {
       kind: 'command',
@@ -618,29 +758,27 @@ Run "safaridriver --enable" once as an administrator.`,
       durationMs: null,
       output: 'Password:',
     },
-  ]),
-};
+  ],
+});
 
-const job1038: Job = {
+const job1038 = job({
   id: 1038,
-  taskId: 'task-release',
+  task: 'task-release',
   title: 'Smoke test Android release build',
-  status: 'passed',
+  state: 'finished',
+  outcome: 'completed',
   verdict: 'passed',
   agent: androidTester,
   node: 'win-laptop',
-  createdAt: at('14:21:40'),
+  queuedAt: at('14:21:40'),
   startedAt: at('14:24:05'),
   finishedAt: at('14:58:11'),
-  lastEventAt: at('14:58:11'),
-  worktree: 'C:\\colony\\wt\\shop-app\\job-1038',
-  waitingFor: null,
-  usage: usage(androidTester, 744_000, 598_000, 25_300, 11_800, 1.12),
+  lastActivityAt: at('14:58:11'),
+  tokens: tokens(744_000, 598_000, 25_300, 11_800),
   conclusion: `## Android 2.8.0-rc1 release build: smoke test passed
 
 18 of 18 smoke tests passed on the phone. Cold start 1.4 s (2.7.4: 1.5 s). No new warnings in logcat.`,
-  stoppedBy: null,
-  steps: steps(1038, [
+  steps: [
     { kind: 'lifecycle', at: at('14:24:05'), text: 'Started on win-laptop · lock acquired: phone' },
     {
       kind: 'command',
@@ -651,33 +789,31 @@ const job1038: Job = {
       output: 'Starting 18 tests on DP_8 - 15\nFinished 18 tests on DP_8 - 15\nBUILD SUCCESSFUL in 30m 12s',
     },
     { kind: 'lifecycle', at: at('14:58:11'), text: 'Finished · verdict passed · lock released: phone' },
-  ]),
-};
+  ],
+});
 
 // ---------------------------------------------------------------------------
 // Task 3: Flaky login test investigation
 // ---------------------------------------------------------------------------
 
-const job1031: Job = {
+const job1031 = job({
   id: 1031,
-  taskId: 'task-login',
+  task: 'task-login',
   title: 'Run LoginTest 50 times and collect failures',
-  status: 'passed',
+  state: 'finished',
+  outcome: 'completed',
   verdict: 'passed',
   agent: androidTester,
   node: 'win-desktop',
-  createdAt: at('11:06:10'),
+  queuedAt: at('11:06:10'),
   startedAt: at('11:06:30'),
   finishedAt: at('11:41:15'),
-  lastEventAt: at('11:41:15'),
-  worktree: 'C:\\colony\\wt\\shop-app\\job-1031',
-  waitingFor: null,
-  usage: usage(androidTester, 1_102_000, 950_000, 31_800, 15_500, 1.63),
+  lastActivityAt: at('11:41:15'),
+  tokens: tokens(1_102_000, 950_000, 31_800, 15_500),
   conclusion: `## LoginTest fails 3 times in 50 runs
 
 All 3 failures time out in \`awaitTokenRefresh()\` while a refresh started by the splash screen is still in flight. Likely a race between the two refresh calls.`,
-  stoppedBy: null,
-  steps: steps(1031, [
+  steps: [
     { kind: 'lifecycle', at: at('11:06:30'), text: 'Started on win-desktop · lock acquired: emulator' },
     {
       kind: 'command',
@@ -688,27 +824,25 @@ All 3 failures time out in \`awaitTokenRefresh()\` while a refresh started by th
       output: 'Run 1..50 complete\npassed: 47\nfailed: 3 (runs 12, 29, 44)',
     },
     { kind: 'lifecycle', at: at('11:41:15'), text: 'Finished · verdict passed' },
-  ]),
-};
+  ],
+});
 
-const job1032: Job = {
+const job1032 = job({
   id: 1032,
-  taskId: 'task-login',
+  task: 'task-login',
   title: 'Draft fix for token refresh race',
-  status: 'stopped',
+  state: 'finished',
+  outcome: 'stopped',
   verdict: null,
   agent: webReviewer,
   node: 'win-desktop',
-  createdAt: at('11:42:00'),
+  queuedAt: at('11:42:00'),
   startedAt: at('11:42:20'),
   finishedAt: at('12:02:05'),
-  lastEventAt: at('12:02:05'),
-  worktree: 'C:\\colony\\wt\\shop-app\\job-1032',
-  waitingFor: null,
-  usage: usage(webReviewer, 214_600, 160_000, 7_900, 1_200, 0.71),
-  conclusion: null,
-  stoppedBy: 'you',
-  steps: steps(1032, [
+  lastActivityAt: at('12:02:05'),
+  tokens: tokens(214_600, 160_000, 7_900, 1_200),
+  stop: { requestedAt: at('12:02:00'), requestedBy: 'board', reason: null },
+  steps: [
     { kind: 'lifecycle', at: at('11:42:20'), text: 'Started on win-desktop' },
     {
       kind: 'thinking',
@@ -724,29 +858,27 @@ const job1032: Job = {
       deletions: 9,
     },
     { kind: 'lifecycle', at: at('12:02:05'), text: 'Stopped by you · worktree kept' },
-  ]),
-};
+  ],
+});
 
-const job1033: Job = {
+const job1033 = job({
   id: 1033,
-  taskId: 'task-login',
+  task: 'task-login',
   title: 'Review retry patch for LoginTest',
-  status: 'blocked',
+  state: 'finished',
+  outcome: 'completed',
   verdict: 'blocked',
   agent: webReviewer,
   node: 'local',
-  createdAt: at('12:04:30'),
+  queuedAt: at('12:04:30'),
   startedAt: at('12:05:00'),
   finishedAt: at('12:19:40'),
-  lastEventAt: at('12:19:40'),
-  worktree: 'C:\\colony\\wt\\shop-app\\job-1033',
-  waitingFor: null,
-  usage: usage(webReviewer, 96_300, 60_200, 3_100, 400, 0.32),
+  lastActivityAt: at('12:19:40'),
+  tokens: tokens(96_300, 60_200, 3_100, 400),
   conclusion: `## Blocked: patch branch is not on the remote
 
 \`fix/login-retry\` does not exist on \`origin\`, so there is nothing to review. Push the branch (or attach the patch) and rerun this job.`,
-  stoppedBy: null,
-  steps: steps(1033, [
+  steps: [
     { kind: 'lifecycle', at: at('12:05:00'), text: 'Started on local' },
     {
       kind: 'command',
@@ -758,28 +890,27 @@ const job1033: Job = {
     },
     { kind: 'error', at: at('12:05:23'), text: 'Branch fix/login-retry not found on origin' },
     { kind: 'lifecycle', at: at('12:19:40'), text: 'Finished · verdict blocked' },
-  ]),
-};
+  ],
+});
 
 // ---------------------------------------------------------------------------
 // Task 4: Docs site link audit
 // ---------------------------------------------------------------------------
 
-const job1046: Job = {
+const job1046 = job({
   id: 1046,
-  taskId: 'task-docs',
+  task: 'task-docs',
   title: 'Crawl docs site and list broken links',
-  status: 'passed',
+  state: 'finished',
+  outcome: 'completed',
   verdict: 'passed',
   agent: geminiDocs,
   node: 'local',
-  createdAt: at('15:20:30'),
+  queuedAt: at('15:20:30'),
   startedAt: at('15:20:41'),
   finishedAt: at('15:33:02'),
-  lastEventAt: at('15:33:02'),
-  worktree: 'C:\\colony\\wt\\docs-site\\job-1046',
-  waitingFor: null,
-  usage: usage(geminiDocs, 388_000, 0, 12_600, 0, null),
+  lastActivityAt: at('15:33:02'),
+  tokens: tokens(388_000, 0, 12_600, 0),
   conclusion: `## Found 7 broken links on 4 pages
 
 | Page | Broken links |
@@ -788,8 +919,7 @@ const job1046: Job = {
 | \`guide/upgrade.md\` | 1 |
 | \`reference/cli.md\` | 3 |
 | \`faq.md\` | 1 |`,
-  stoppedBy: null,
-  steps: steps(1046, [
+  steps: [
     { kind: 'lifecycle', at: at('15:20:41'), text: 'Started on local' },
     {
       kind: 'command',
@@ -800,27 +930,23 @@ const job1046: Job = {
       output: 'Scanned 214 links on 38 pages\n7 broken links found',
     },
     { kind: 'lifecycle', at: at('15:33:02'), text: 'Finished · verdict passed' },
-  ]),
-};
+  ],
+});
 
-const job1047: Job = {
+const job1047 = job({
   id: 1047,
-  taskId: 'task-docs',
+  task: 'task-docs',
   title: 'Fix the 7 broken links in docs',
-  status: 'running',
+  state: 'running',
   verdict: null,
   agent: geminiDocs,
   node: 'local',
-  createdAt: at('15:33:20'),
+  queuedAt: at('15:33:20'),
   startedAt: at('15:34:02'),
   finishedAt: null,
-  lastEventAt: at('15:41:52'),
-  worktree: 'C:\\colony\\wt\\docs-site\\job-1047',
-  waitingFor: null,
-  usage: usage(geminiDocs, 126_400, 0, 4_100, 0, null),
-  conclusion: null,
-  stoppedBy: null,
-  steps: steps(1047, [
+  lastActivityAt: at('15:41:52'),
+  tokens: tokens(126_400, 0, 4_100, 0),
+  steps: [
     { kind: 'lifecycle', at: at('15:34:02'), text: 'Started on local' },
     {
       kind: 'thinking',
@@ -843,85 +969,385 @@ const job1047: Job = {
       additions: 2,
       deletions: 2,
     },
-  ]),
-};
+  ],
+});
 
-export const demoSnapshot: BoardSnapshot = {
-  generatedAt: at('15:42:28'),
-  tasks: [
+// ---------------------------------------------------------------------------
+// Task 5 (yesterday, idle for more than 6 hours: starts collapsed)
+// ---------------------------------------------------------------------------
+
+const job1027 = job({
+  id: 1027,
+  task: 'task-perf',
+  title: 'Profile cold start on the release build',
+  state: 'finished',
+  outcome: 'completed',
+  verdict: 'passed',
+  agent: androidTester,
+  node: 'win-laptop',
+  queuedAt: at('17:40:40', 1),
+  startedAt: at('17:41:00', 1),
+  finishedAt: at('18:12:30', 1),
+  lastActivityAt: at('18:12:30', 1),
+  tokens: tokens(402_000, 330_000, 11_200, 4_800),
+  conclusion: `## Cold start is 1.4 s on 2.8.0-rc1
+
+Median of 20 runs on the phone; 2.7.4 measured 1.5 s with the same script.`,
+  steps: [
+    { kind: 'lifecycle', at: at('17:41:00', 1), text: 'Started on win-laptop · lock acquired: phone' },
     {
-      id: 'task-checkout',
-      title: 'Checkout flow regression on Android',
-      orchestrator: { kind: 'claude-code', label: 'Claude Code session', sessionId: 'sess-7f3a21' },
-      startedAt: at('14:58:40'),
+      kind: 'command',
+      at: at('17:42:10', 1),
+      command: 'pwsh scripts/cold-start.ps1 -Runs 20',
+      exitCode: 0,
+      durationMs: 1_790_000,
+      output: 'runs: 20\nmedian: 1412 ms\np90: 1530 ms',
     },
-    {
-      id: 'task-release',
-      title: 'Release 2.8 smoke test across platforms',
-      orchestrator: { kind: 'claude-code', label: 'Claude Code session', sessionId: 'sess-52c0e9' },
-      startedAt: at('14:20:12'),
-    },
-    {
-      id: 'task-login',
-      title: 'Flaky login test investigation',
-      orchestrator: { kind: 'claude-code', label: 'Claude Code session', sessionId: 'sess-19bd44' },
-      startedAt: at('11:05:30'),
-    },
-    {
-      id: 'task-docs',
-      title: 'Docs site link audit',
-      orchestrator: { kind: 'claude-code', label: 'Claude Code session', sessionId: 'sess-c8e170' },
-      startedAt: at('15:20:05'),
-    },
+    { kind: 'lifecycle', at: at('18:12:30', 1), text: 'Finished · verdict passed · lock released: phone' },
   ],
-  jobs: [job1041, job1042, job1043, job1036, job1037, job1038, job1031, job1032, job1033, job1046, job1047],
-  nodes: [
+});
+
+const job1028 = job({
+  id: 1028,
+  task: 'task-perf',
+  title: 'Compare startup traces with 2.7.4',
+  state: 'finished',
+  outcome: 'completed',
+  verdict: 'passed',
+  agent: webReviewer,
+  node: 'win-desktop',
+  queuedAt: at('18:12:50', 1),
+  startedAt: at('18:13:00', 1),
+  finishedAt: at('18:55:10', 1),
+  lastActivityAt: at('18:55:10', 1),
+  tokens: tokens(512_000, 401_000, 14_900, 3_100),
+  conclusion: `## No startup regression
+
+The 2.8 trace spends 60 ms less in dependency injection; nothing else moved by more than 10 ms.`,
+  steps: [
+    { kind: 'lifecycle', at: at('18:13:00', 1), text: 'Started on win-desktop' },
     {
-      name: 'win-desktop',
-      os: 'Windows 11',
-      online: true,
-      isLocal: false,
-      priority: 30,
-      maxParallel: 3,
-      lastSeenAt: at('15:42:27'),
-      resources: [{ name: 'emulator', heldBy: null }],
-      rateLimits: [
-        { provider: 'Claude', window: '5h', usedPercent: 35, resetsAt: at('18:10:00') },
-        { provider: 'Codex', window: '5h', usedPercent: 18, resetsAt: at('19:55:00') },
-      ],
+      kind: 'command',
+      at: at('18:14:00', 1),
+      command: 'python tools/trace_diff.py traces/2.7.4.perfetto traces/2.8.0-rc1.perfetto',
+      exitCode: 0,
+      durationMs: 38_000,
+      output: 'DI graph: -61 ms\nfirst frame: -4 ms\nother phases: within 10 ms',
     },
-    {
-      name: 'win-laptop',
-      os: 'Windows 11',
-      online: true,
-      isLocal: false,
-      priority: 20,
-      maxParallel: 2,
-      lastSeenAt: at('15:42:26'),
-      resources: [{ name: 'phone', heldBy: 1042 }],
-      rateLimits: [{ provider: 'Codex', window: '5h', usedPercent: 62, resetsAt: at('21:40:00') }],
-    },
-    {
-      name: 'mac-mini',
-      os: 'macOS 15',
-      online: true,
-      isLocal: false,
-      priority: 20,
-      maxParallel: 2,
-      lastSeenAt: at('15:42:25'),
-      resources: [{ name: 'screen', heldBy: 1037 }],
-      rateLimits: [{ provider: 'Claude', window: '5h', usedPercent: 81, resetsAt: at('17:30:00') }],
-    },
-    {
-      name: 'local',
-      os: 'Windows 11',
-      online: true,
-      isLocal: true,
-      priority: 0,
-      maxParallel: 1,
-      lastSeenAt: at('15:42:28'),
-      resources: [],
-      rateLimits: [{ provider: 'Gemini', window: 'daily', usedPercent: 23, resetsAt: at('24:00:00') }],
-    },
+    { kind: 'lifecycle', at: at('18:55:10', 1), text: 'Finished · verdict passed' },
   ],
-};
+});
+
+// ---------------------------------------------------------------------------
+// Earlier tasks (older than 3 days): only reachable through GET /api/v1/tasks
+// ---------------------------------------------------------------------------
+
+const job1011 = job({
+  id: 1011,
+  task: 'task-i18n',
+  title: 'Extract checkout strings to resources',
+  state: 'finished',
+  outcome: 'completed',
+  verdict: 'passed',
+  agent: androidTester,
+  node: 'win-desktop',
+  queuedAt: at('10:01:40', 4),
+  startedAt: at('10:02:00', 4),
+  finishedAt: at('10:31:20', 4),
+  lastActivityAt: at('10:31:20', 4),
+  tokens: tokens(288_000, 210_000, 9_400, 2_200),
+  conclusion: '## Moved 64 strings into `strings.xml`',
+  steps: [{ kind: 'lifecycle', at: at('10:02:00', 4), text: 'Started on win-desktop' }],
+});
+
+const job1012 = job({
+  id: 1012,
+  task: 'task-i18n',
+  title: 'Machine-translate strings into 12 locales',
+  state: 'finished',
+  outcome: 'timeout',
+  verdict: null,
+  agent: androidTester,
+  node: 'win-desktop',
+  queuedAt: at('10:31:40', 4),
+  startedAt: at('10:32:00', 4),
+  finishedAt: at('11:32:00', 4),
+  lastActivityAt: at('11:20:12', 4),
+  tokens: tokens(940_000, 810_000, 30_100, 8_800),
+  stop: { requestedAt: at('11:32:00', 4), requestedBy: 'timeout', reason: 'timeoutS 3600 reached' },
+  steps: [
+    { kind: 'lifecycle', at: at('10:32:00', 4), text: 'Started on win-desktop' },
+    { kind: 'thinking', at: at('10:33:00', 4), text: 'Translate locale by locale and check placeholders after each one.' },
+  ],
+});
+
+const job1013 = job({
+  id: 1013,
+  task: 'task-i18n',
+  title: 'Check RTL layouts on the emulator',
+  state: 'finished',
+  outcome: 'lost',
+  nodeOutcome: 'completed',
+  verdict: null,
+  agent: androidTester,
+  node: 'win-desktop',
+  queuedAt: at('11:34:40', 4),
+  startedAt: at('11:35:00', 4),
+  finishedAt: at('12:10:00', 4),
+  lastActivityAt: at('11:52:40', 4),
+  tokens: tokens(120_000, 90_000, 3_900, 1_000),
+  steps: [{ kind: 'lifecycle', at: at('11:35:00', 4), text: 'Started on win-desktop · lock acquired: emulator' }],
+});
+
+const job1014 = job({
+  id: 1014,
+  task: 'task-i18n',
+  title: 'Review translated strings for tone',
+  state: 'finished',
+  outcome: 'agent_error',
+  verdict: null,
+  agent: webReviewer,
+  node: 'local',
+  queuedAt: at('12:14:40', 4),
+  startedAt: at('12:15:00', 4),
+  finishedAt: at('12:19:30', 4),
+  lastActivityAt: at('12:19:30', 4),
+  tokens: tokens(41_000, 20_000, 1_200, 300),
+  error: 'The agent exited with code 1 before it reported a verdict',
+  steps: [
+    { kind: 'lifecycle', at: at('12:15:00', 4), text: 'Started on local' },
+    { kind: 'error', at: at('12:19:30', 4), text: 'The agent exited with code 1 before it reported a verdict' },
+  ],
+});
+
+const job1006 = job({
+  id: 1006,
+  task: 'task-deps',
+  title: 'Upgrade Gradle to 9.2',
+  state: 'finished',
+  outcome: 'completed',
+  verdict: 'passed',
+  agent: androidTester,
+  node: 'win-desktop',
+  queuedAt: at('09:10:00', 5),
+  startedAt: at('09:10:20', 5),
+  finishedAt: at('09:48:05', 5),
+  lastActivityAt: at('09:48:05', 5),
+  tokens: tokens(330_000, 270_000, 10_100, 3_300),
+  conclusion: '## Gradle 9.2: build and unit tests pass',
+  steps: [{ kind: 'lifecycle', at: at('09:10:20', 5), text: 'Started on win-desktop' }],
+});
+
+// ---------------------------------------------------------------------------
+// Tasks and nodes
+// ---------------------------------------------------------------------------
+
+const ALL_JOBS: DemoJob[] = [
+  job1041,
+  job1042,
+  job1043,
+  job1036,
+  job1037,
+  job1038,
+  job1031,
+  job1032,
+  job1033,
+  job1046,
+  job1047,
+  job1027,
+  job1028,
+  job1011,
+  job1012,
+  job1013,
+  job1014,
+  job1006,
+];
+
+/** Task counts over all of a task's jobs, as the hub reports them. */
+export function taskCounts(jobs: readonly JobView[]): TaskCounts {
+  const counts: TaskCounts = { total: 0, queued: 0, active: 0, quiet: 0, finished: 0, byOutcome: {}, byVerdict: {} };
+  for (const view of jobs) {
+    counts.total += 1;
+    if (view.state === 'queued') counts.queued += 1;
+    else if (view.state === 'finished') counts.finished += 1;
+    else counts.active += 1;
+    if (view.state === 'running' && view.quietSince !== null) counts.quiet += 1;
+    if (view.outcome !== null) counts.byOutcome[view.outcome] = (counts.byOutcome[view.outcome] ?? 0) + 1;
+    if (view.state === 'finished' && view.verdict !== null) {
+      counts.byVerdict[view.verdict] = (counts.byVerdict[view.verdict] ?? 0) + 1;
+    }
+  }
+  return counts;
+}
+
+/** The latest change of any of the jobs (the hub's `TaskView.lastActivityAt`). */
+export function latestChange(jobs: readonly JobView[]): string | null {
+  let latest: number | null = null;
+  for (const view of jobs) {
+    for (const value of [view.queuedAt, view.startedAt, view.finishedAt, view.lastActivityAt, view.quietSince]) {
+      if (value !== null) latest = Math.max(latest ?? Number.NEGATIVE_INFINITY, Date.parse(value));
+    }
+  }
+  return latest === null ? null : new Date(latest).toISOString();
+}
+
+interface AuthoredTask {
+  id: string;
+  title: string;
+  dispatcher: TaskView['dispatcher'];
+  createdAt: string;
+}
+
+const claudeSession = (sessionId: string): TaskView['dispatcher'] => ({ kind: 'claude-code', sessionId, turnId: null });
+
+const TASKS: AuthoredTask[] = [
+  {
+    id: 'task-checkout',
+    title: 'Checkout flow regression on Android',
+    dispatcher: claudeSession('sess-7f3a21'),
+    createdAt: at('14:58:40'),
+  },
+  {
+    id: 'task-release',
+    title: 'Release 2.8 smoke test across platforms',
+    dispatcher: claudeSession('sess-52c0e9'),
+    createdAt: at('14:20:12'),
+  },
+  {
+    id: 'task-login',
+    title: 'Flaky login test investigation',
+    dispatcher: claudeSession('sess-19bd44'),
+    createdAt: at('11:05:30'),
+  },
+  {
+    id: 'task-docs',
+    title: 'Docs site link audit',
+    dispatcher: claudeSession('sess-c8e170'),
+    createdAt: at('15:20:05'),
+  },
+  {
+    id: 'task-perf',
+    title: 'Cold start profiling on Android',
+    dispatcher: claudeSession('sess-0a4d93'),
+    createdAt: at('17:40:10', 1),
+  },
+  {
+    id: 'task-i18n',
+    title: 'Translate checkout strings',
+    dispatcher: { kind: 'codex', sessionId: 'thread-5b21e0', turnId: 'turn-3' },
+    createdAt: at('10:01:10', 4),
+  },
+  {
+    id: 'task-deps',
+    title: 'Upgrade build tooling',
+    dispatcher: { kind: 'cli', sessionId: null, turnId: null },
+    createdAt: at('09:09:40', 5),
+  },
+];
+
+const rateLimit = (
+  runtime: Runtime,
+  windowMinutes: number,
+  usedPercent: number,
+  resetsAt: string,
+): NodeView['rateLimits'][number] => ({
+  runtime,
+  limitId: `${runtime}-${windowMinutes}m`,
+  plan: null,
+  windowMinutes,
+  used: null,
+  limit: null,
+  usedPercent,
+  resetsAt,
+  observedAt: at('15:42:00'),
+});
+
+const NODES: NodeView[] = [
+  {
+    name: 'win-desktop',
+    os: 'Windows 11',
+    platform: 'windows',
+    online: true,
+    local: false,
+    priority: 30,
+    maxParallel: 3,
+    running: 0,
+    acceptsNewWork: true,
+    labels: [],
+    resources: [{ name: 'emulator', state: 'free', heldBy: null }],
+    runtimes: [],
+    rateLimits: [rateLimit('claude-code', 300, 35, at('18:10:00')), rateLimit('codex', 300, 18, at('19:55:00'))],
+    lastSeenAt: at('15:42:27'),
+  },
+  {
+    name: 'win-laptop',
+    os: 'Windows 11',
+    platform: 'windows',
+    online: true,
+    local: false,
+    priority: 20,
+    maxParallel: 2,
+    running: 1,
+    acceptsNewWork: true,
+    labels: [],
+    resources: [{ name: 'phone', state: 'held', heldBy: 1042 }],
+    runtimes: [],
+    rateLimits: [rateLimit('codex', 300, 62, at('21:40:00'))],
+    lastSeenAt: at('15:42:26'),
+  },
+  {
+    name: 'mac-mini',
+    os: 'macOS 15',
+    platform: 'macos',
+    online: true,
+    local: false,
+    priority: 20,
+    maxParallel: 2,
+    running: 1,
+    acceptsNewWork: true,
+    labels: [],
+    resources: [{ name: 'screen', state: 'held', heldBy: 1037 }],
+    runtimes: [],
+    rateLimits: [rateLimit('claude-code', 300, 81, at('17:30:00'))],
+    lastSeenAt: at('15:42:25'),
+  },
+  {
+    name: 'local',
+    os: 'Windows 11',
+    platform: 'windows',
+    online: true,
+    local: true,
+    priority: 0,
+    maxParallel: 1,
+    running: 1,
+    acceptsNewWork: true,
+    labels: [],
+    resources: [],
+    runtimes: [],
+    rateLimits: [rateLimit('acp:gemini', 1_440, 23, at('24:00:00'))],
+    lastSeenAt: at('15:42:28'),
+  },
+];
+
+export interface DemoData {
+  tasks: TaskView[];
+  jobs: JobView[];
+  nodes: NodeView[];
+  /** Steps of each job's only attempt. */
+  steps: Map<number, StepView[]>;
+}
+
+/** A fresh copy of the demo data; the mock API changes its copy when jobs are stopped. */
+export function demoData(): DemoData {
+  const jobs = ALL_JOBS.map((demo) => structuredClone(demo.view));
+  const tasks = TASKS.map((task): TaskView => {
+    const own = jobs.filter((view) => view.task === task.id);
+    return { ...task, lastActivityAt: latestChange(own), counts: taskCounts(own) };
+  });
+  return {
+    tasks,
+    jobs,
+    nodes: structuredClone(NODES),
+    steps: new Map(ALL_JOBS.map((demo) => [demo.view.id, structuredClone(demo.steps)])),
+  };
+}
