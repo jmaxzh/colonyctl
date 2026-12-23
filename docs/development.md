@@ -113,7 +113,10 @@ subdirectory, on the hub's machine and elsewhere.
    ├─ node.lock              only one node program per directory
    ├─ node-token             user-only; written by `up` (local node) or `node install`
    ├─ secrets.toml           user-only: values of ${node:NAME} secrets (§4.1)
+   ├─ bundles/<sha256>.tar   skill bundles fetched from the hub, verified (below)
    ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (colonyctl_runtimes::JobDir)
+   │  ├─ skills/<name>/      the attempt's skills, unpacked from their bundles
+   │  └─ bundles.txt         digests of the bundles the attempt used, one per line
    └─ worktrees/             git worktrees for jobs (after M1a)
 ```
 
@@ -123,6 +126,18 @@ endpoint received (§4.2).
 A skill bundle is the skill directory packed as a deterministic POSIX `ustar` archive (regular files only,
 sorted paths, mode 0644, time 0, media type `application/x-tar`), so the same content always has the same digest;
 the hub stores it as a blob and `start_job.bundles` refers to it.
+
+While it prepares an attempt (protocol §7.3), the node fetches every bundle of `start_job.bundles` from the hub's blob
+endpoint (protocol §9), checks its size and digest, and keeps it as `bundles/<sha256>.tar`, so a bundle is fetched
+once however many attempts use it; a cached copy is checked again before every use. It then unpacks each skill of the
+definition into the job directory's `skills/<name>/`, where the runtime finds it. It refuses with `invalid_request`,
+naming the skill and the problem, a bundle of more than 64 MiB or 4096 files, an entry that is not a regular file or
+a directory (links included), an absolute path, a `..` component, `\` or `:` in a path, a missing `SKILL.md` at the
+root and, on Windows, a full path longer than 259 characters (programs open no longer one without long path
+support). A bundle the hub cannot deliver now (no connection, an error of the hub) is a temporary rejection
+(`capacity`); one it does not hold or whose bytes do not match is lasting (`invalid_request`). Job directories are
+not removed yet; when the node starts, it removes the cached bundles that no job directory lists in its
+`bundles.txt`, so the cache is kept exactly as long as the job directories that used it.
 
 A machine that only runs a node has the same `node/` directory and nothing else. Because `up` and `node run` use
 the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.
@@ -144,6 +159,21 @@ MOBILE_TOKEN = "..."
   reference the file does not hold rejects the attempt with `invalid_request`.
 - Values reach MCP servers through environment variables only and are masked in everything that leaves the node
   (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+- A definition may refer only to the names `node.toml` lists in `[policy] mcp_secrets`; any other reference rejects
+  the attempt with `policy_denied` before the file is read. Likewise a URL MCP server must lie under a prefix in
+  `[policy] mcp_urls`, and a command server must match `[policy] mcp_commands` (a string allows the command with any
+  arguments, an array only with the arguments it starts with):
+
+  ```toml
+  [policy]
+  mcp_commands = ["uvx", ["npx", "-y", "some-mobile-mcp"]]
+  mcp_urls = ["https://mcp.example.com/"]
+  mcp_secrets = ["MOBILE_TOKEN"]
+  ```
+
+  `mcp_urls` and `mcp_secrets` are empty by default, so URL servers and secrets are refused until the owner lists
+  them; `colonyctl init` writes both empty, with a comment, and `colonyctl doctor` names every agent MCP server the
+  local node's policy would refuse and the entry to add (`mcp policy`).
 
 ### 4.2 Telemetry
 
@@ -209,7 +239,7 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 
 | Test | What it shows |
 |---|---|
-| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills is refused until M1b; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
+| `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills runs with the skill unpacked in its job directory, which fake-codex receives in `skills/extraRoots/set` and as a `skill` input item, and the bundle stays cached on the node; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
 | `colonyctl-testkit/tests/telemetry.rs` | a Codex job's telemetry reaches the hub through the attempt's endpoint: `otel_events` rows without the e-mail address or account id, `usage_requests` rows of source `otel` with derived ids, the `usage_sources` row once the endpoint closed, the `otel` artifact without personal values, and `sessions.account_hmac` set to the account's HMAC |
 | `colonyctl-testkit/tests/durability.rs` | during one job the hub, running as `test-hub`, stops cleanly once, is killed hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each time while it applies a backlog of events that piled up while it was down (fake-codex reports about 500 thinking steps a second; the hub applies the backlog in transactions of up to 128 events, back to back, so a kill almost always cuts one off): no event is lost or duplicated (sequence numbers and counts compared between `node.db` and `colonyctl.db`, every stored step applied), the agent starts once and no hub process is left; a job that ends while the hub is down (`HubHandle::crash` in the test process) is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
 | `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |

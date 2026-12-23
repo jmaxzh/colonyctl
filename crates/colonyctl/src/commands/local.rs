@@ -285,6 +285,12 @@ mod tests {
         let node = NodeConfig::from_toml_str(&empty).unwrap_or_else(|e| panic!("{e}"));
         assert!(node.policy.workspace_roots.is_empty());
         assert_eq!(node.node, NodeConfig::default().node);
+        // The MCP lists are written, empty: no URL server and no secret until listed.
+        for key in ["\nmcp_urls = []\n", "\nmcp_secrets = []\n"] {
+            assert!(empty.contains(key), "{key:?} missing");
+        }
+        assert!(node.policy.mcp_urls.is_empty() && node.policy.mcp_secrets.is_empty());
+        assert!(node.policy.mcp_commands.is_empty());
 
         let root = std::env::temp_dir().join("a \"quoted\" dir");
         let text = node_sample(std::slice::from_ref(&root)).unwrap_or_else(|e| panic!("{e}"));

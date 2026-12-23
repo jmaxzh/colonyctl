@@ -202,21 +202,24 @@ async fn agent_processes(cluster: &TestCluster) -> TestResult<(ProcessIdentity, 
     .await
 }
 
-/// M1a nodes do not support skills (M1b): a job of an agent with skills is refused
-/// explicitly and, with no other node, ends as `infra_error` naming the reason.
+/// A job of an agent with skills runs: the node fetches the skill's bundle from the hub,
+/// unpacks it into the job directory, and the Codex runtime hands that directory to Codex
+/// (`skills/extraRoots/set`) and names the skill in the first turn (`skill` input item).
 #[tokio::test]
-async fn a_job_with_skills_is_refused_until_m1b() -> TestResult {
+async fn a_job_with_skills_runs_with_the_skills_unpacked() -> TestResult {
     let mut config = hub_config()?;
     let text = "[agents.skilled]\nruntime = \"codex\"\npermissions = \"workspace-write\"\nskills = [\"api-kit\"]\n";
     let skilled = colonyctl_protocol::config::HubConfig::from_toml_str(text)?;
     config.agents.extend(skilled.agents);
     let cluster = TestCluster::start_prepared(&fake_codex!(), config, |home| {
         let skill = home.join("skills").join("api-kit");
-        std::fs::create_dir_all(&skill)?;
+        std::fs::create_dir_all(skill.join("scripts"))?;
         std::fs::write(skill.join("SKILL.md"), "# API kit\n")?;
+        std::fs::write(skill.join("scripts").join("check.sh"), "echo ok\n")?;
         Ok(())
     })
     .await?;
+    write_fake_codex_scenario(&cluster.codex_home(), "success")?;
     cluster.node_online().await?;
     let api = cluster.api()?;
     let repo = cluster.workspace().join("repo");
@@ -225,23 +228,58 @@ async fn a_job_with_skills_is_refused_until_m1b() -> TestResult {
         .dispatch("skilled", "Use the kit.", &repo, json!({}))
         .await?;
     let view = api.finished(job).await?;
-    assert_eq!(view["outcome"], "infra_error", "{view}");
+    assert_eq!(view["outcome"], "completed", "{view}");
+    let epoch: i64 = cluster.hub_db()?.query_row(
+        "SELECT lease_epoch FROM attempts WHERE job = ?1",
+        [job as i64],
+        |row| row.get(0),
+    )?;
+    let job_dir = cluster
+        .node_data_dir()
+        .join("jobs")
+        .join(format!("{job}-1-{epoch}"));
+    let skills_dir = job_dir.join("skills");
+    let skill_file = skills_dir.join("api-kit").join("SKILL.md");
+    assert_eq!(std::fs::read_to_string(&skill_file)?, "# API kit\n");
     assert_eq!(
-        view["lastRejection"]["reason"], "unsupported_option",
-        "{view}"
+        std::fs::read_to_string(skills_dir.join("api-kit").join("scripts").join("check.sh"))?,
+        "echo ok\n"
     );
-    let error = view["untrusted"]["error"].as_str().unwrap_or_default();
-    assert!(error.starts_with("unsupported_option: skills"), "{error}");
-    assert!(
-        error.contains("M1b") && error.contains("api-kit"),
-        "{error}"
-    );
-    let runs = cluster
+
+    let received: Vec<serde_json::Value> = cluster
         .fake_codex_log()
         .into_iter()
-        .filter(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
-        .count();
-    assert_eq!(runs, 0, "nothing ran");
+        .filter_map(|entry| entry.get("recv").cloned())
+        .collect();
+    let roots = received
+        .iter()
+        .find(|m| m["method"] == "skills/extraRoots/set")
+        .map(|m| m["params"]["extraRoots"].clone())
+        .ok_or("fake-codex received no skills/extraRoots/set")?;
+    let roots: Vec<std::path::PathBuf> = serde_json::from_value(roots)?;
+    assert_eq!(roots, vec![skills_dir.clone()]);
+    let input = received
+        .iter()
+        .find(|m| m["method"] == "turn/start")
+        .map(|m| m["params"]["input"].clone())
+        .ok_or("fake-codex received no turn/start")?;
+    let skill_items: Vec<&serde_json::Value> = input
+        .as_array()
+        .map(|items| items.iter().filter(|i| i["type"] == "skill").collect())
+        .unwrap_or_default();
+    assert_eq!(skill_items.len(), 1, "{input}");
+    assert_eq!(skill_items[0]["name"], "api-kit");
+    assert_eq!(
+        serde_json::from_value::<std::path::PathBuf>(skill_items[0]["path"].clone())?,
+        skill_file
+    );
+    // The bundle stays cached on the node, listed by the job directory that used it.
+    let digest = std::fs::read_to_string(job_dir.join("bundles.txt"))?;
+    let cached = cluster
+        .node_data_dir()
+        .join("bundles")
+        .join(format!("{}.tar", digest.trim()));
+    assert!(cached.is_file(), "{}", cached.display());
     cluster.shutdown().await
 }
 

@@ -16,9 +16,18 @@ allowed_runtimes = ["codex"]
 max_permissions = "workspace-write"
 # Directories under which jobs may run (absolute paths). Empty allows none.
 workspace_roots = [{workspace_roots}]
-# MCP server commands jobs may start, as written in their definitions. MCP servers run
-# outside the agent's sandbox: allowing a launcher such as npx allows any code.
-# mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe"]
+# MCP server commands jobs may start, as written in their definitions. A string allows
+# the command with any arguments; an array allows it only when the arguments start with
+# the rest. MCP servers run outside the agent's sandbox: allowing a launcher such as npx
+# with any arguments allows any code.
+# mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe", ["npx", "-y", "some-mcp"]]
+# URL prefixes of the MCP servers (streamable HTTP) jobs may use, for example
+# "https://mcp.example.com/". Empty allows none.
+mcp_urls = []
+# Names of the ${node:NAME} secrets (values in node/secrets.toml) that MCP server
+# definitions may use, for example "MOBILE_TOKEN". Empty allows none.
+mcp_secrets = []
+# `colonyctl doctor` lists every agent MCP server this policy refuses and what to add.
 
 # An exclusive resource: only one job uses it at a time.
 # [resources.phone]

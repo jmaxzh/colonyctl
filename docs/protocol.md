@@ -212,6 +212,8 @@ Version 1.1 (M1b) adds, all optional for receivers of 1.0:
 Each side keeps the other from seeing what the negotiated version does not define:
 
 - The hub sends `accountHmacKey` and the `otel` collect item only when the negotiated version is 1.1 or later.
+- A node of 1.0 reports no runtime `capabilities`, so the hub offers it no job whose agent has skills (`start_job`
+  with `bundles`); with no other node such a dispatch fails with `unsatisfiable_requirements` (requirement `skills`).
 - The node commits `session_info`, `usage_summary` and `otel` events only while the version it negotiated last is 1.1
   or later (before its first connection it commits them). Events already in the outbox are sent as they were
   committed (§6.4): a hub of 1.0 stores the new kinds as raw JSON.
@@ -419,7 +421,7 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 | `hello` | no | §4 |
 | `authenticate` | no | §4 |
 | `heartbeat` | latest only | `nodeTime`, `bootId`, `running`, `resources` (state `free`/`held`/`busy`/`missing`/`unknown`, `heldBy`), `freeDiskBytes`, `rateLimits`, `outbox` statistics, `draining`. Sent every `heartbeatIntervalS`; the hub estimates clock skew from it. Heartbeats run no probe commands: a resource that has a probe is `unknown` unless an attempt holds it (`held`) or processes of an ended attempt still run (`busy`). |
-| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`). An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1) |
+| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`). An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1). `mcpUrls` are prefixes of the URLs of streamable HTTP MCP servers the node allows, compared after parsing: scheme, user, host and port equal, and the path equal to the prefix's or continuing it after a `/`. `mcpSecrets` are the `${node:NAME}` names MCP servers may refer to in `env` and `headers`. Both are empty unless the owner lists entries, and missing (a node of 1.0) means none |
 | `event_batch` | from the outbox | §6 |
 | `probe_result` | latest only | the answer to `probe`, which the M1a hub does not send yet (probes come with M2). The hub keeps a `free`, `busy` or `missing` without `heldBy` from it until the node's second heartbeat after it: the first one's `unknown` for that resource does not replace it, since heartbeats run no probe commands. Any other state a heartbeat reports replaces it at once. |
 
@@ -436,8 +438,10 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 
 The node checks `start_job` against its policy using the snapshot's content only: runtime, permission level,
-workspace (`workspace_roots`, §10), MCP commands. Because a hub holding `K` can send anything, the policy is what
-bounds it; the snapshot's `inline` flag only matters for an honest hub.
+workspace (`workspace_roots`, §10), each MCP server's command with its arguments (`mcp_commands`), URL (`mcp_urls`)
+and the secrets it refers to (`mcp_secrets`), all refused with `policy_denied` and a detail naming the server and the
+list. Skills need a runtime that reports them (otherwise `unsupported_option`). Because a hub holding `K` can send
+anything, the policy is what bounds it; the snapshot's `inline` flag only matters for an honest hub.
 
 ### 8.3 Events (`event_batch` envelopes, tagged by `kind`)
 
@@ -526,8 +530,13 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
   a time.
 - Downloads need the digest, which a node only learns for its own uploads and the bundles of its `start_job`
   commands; restricting downloads to exactly those is optional hardening.
-- The node fetches every blob in `start_job.bundles` while preparing the attempt, before accepting it, and checks its
-  digest.
+- The node fetches every blob in `start_job.bundles` while preparing the attempt, before accepting it, with
+  `GET /v1/blobs/{sha256}`, checks its size and digest, and caches it by digest, so it fetches a bundle once however
+  many attempts use it. A bundle it cannot fetch now (no connection, `401`, `5xx`) rejects the attempt with
+  `capacity` (temporary); one the hub does not hold (`404`), one larger than 64 MiB, or bytes that do not match reject
+  it with `invalid_request` (lasting). The node unpacks each skill into the job directory and refuses a bundle that
+  holds anything but regular files and directories with plain relative paths, more than 4096 files, or no `SKILL.md`
+  at its root (`invalid_request`, development §4).
 
 ## 10. Limits
 

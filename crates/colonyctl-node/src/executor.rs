@@ -1,8 +1,9 @@
 //! Attempt execution, at most once per attempt (`docs/protocol.md` §7.3, ADR 0015).
 //!
 //! `start_job` puts an attempt in phase `preparing`: the node checks its policy, the
-//! runtime, the workspace and the resources, creates the job directory, lets the runtime
-//! compute the launch plan and resolves `${node:NAME}` secrets from `secrets.toml`.
+//! runtime, the workspace and the resources, creates the job directory, fetches and
+//! unpacks the skill bundles into it, lets the runtime compute the launch plan and
+//! resolves `${node:NAME}` secrets from `secrets.toml`.
 //! Nothing runs yet; a failure answers `job_rejected` and a `stop_job` ends the attempt
 //! as `stopped` with `exit.end = not_started`. Then `launching` is committed together
 //! with `job_accepted`, and from there on the attempt ends with `job_finished` only. The
@@ -49,6 +50,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::blob::{UploadOwner, digest_file};
+use crate::bundle;
 use crate::context::Context;
 use crate::otlp::{self, Registration};
 use crate::policy::{self, Rejection};
@@ -668,20 +670,14 @@ impl Executor {
                 format!("runtime `{runtime_id}` is not logged in"),
             ));
         }
-        if !command.bundles.is_empty() || !command.agent.definition.skills.is_empty() {
-            // Skills (bundles fetched from the hub, `skills/extraRoots/set`) come with M1b.
-            let names: Vec<&str> = command
-                .agent
-                .definition
-                .skills
-                .iter()
-                .map(|skill| skill.name.as_str())
-                .collect();
+        let skills = &command.agent.definition.skills;
+        if !skills.is_empty() && !runtime.capabilities().skills {
+            // The hub offers such jobs only to nodes that report skills for the runtime.
+            let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
             return Err(Rejection::new(
                 RejectReason::UnsupportedOption,
                 format!(
-                    "skills are not supported by colonyctl M1a nodes (planned for M1b); \
-                     the agent uses: {}",
+                    "runtime `{runtime_id}` does not run skills on this node; the agent uses: {}",
                     names.join(", ")
                 ),
             ));
@@ -718,6 +714,8 @@ impl Executor {
                 format!("cannot record the job directory: {e}"),
             ));
         }
+        // Into `skills/<name>/`, where the runtime finds them.
+        bundle::install(&self.ctx, command, &dir).await?;
         let marker = AttemptMarker::new(
             &self.ctx.store.instance_id().to_string(),
             command.lease_epoch.get(),

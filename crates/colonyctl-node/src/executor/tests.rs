@@ -313,6 +313,7 @@ fn harness_parts(
     config.policy.max_permissions = Permissions::WorkspaceWrite;
     config.policy.workspace_roots = vec![work.clone()];
     config.policy.mcp_commands = vec!["mobile-mcp".into()];
+    config.policy.mcp_secrets = vec!["MOBILE_TOKEN".into()];
     config.node.max_parallel = 2;
     config.node.min_free_disk_bytes = 0;
     configure(&mut config);
@@ -745,6 +746,23 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     )
     .unwrap_or_else(|e| panic!("{e}"));
     h.send(&secret).await;
+    // A secret the node's policy does not list.
+    let mut unlisted = h.start_job(5, 5);
+    unlisted.agent.definition.mcp.insert(
+        "mobile".into(),
+        SnapshotMcpServer {
+            command: Some("mobile-mcp".into()),
+            env: BTreeMap::from([("TOKEN".into(), "${node:OTHER_TOKEN}".into())]),
+            ..SnapshotMcpServer::default()
+        },
+    );
+    unlisted.agent = AgentDefSnapshot::new(
+        unlisted.agent.name.clone(),
+        false,
+        unlisted.agent.definition.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    h.send(&unlisted).await;
     // A snapshot whose hash does not match.
     let mut forged = serde_json::to_value(h.start_job(4, 4)).unwrap_or_default();
     forged["agent"]["definition"]["permissions"] = "read-only".into();
@@ -765,6 +783,7 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     assert_eq!(reasons.get(&2).map(String::as_str), Some("policy_denied"));
     assert_eq!(reasons.get(&3).map(String::as_str), Some("invalid_request"));
     assert_eq!(reasons.get(&4).map(String::as_str), Some("invalid_request"));
+    assert_eq!(reasons.get(&5).map(String::as_str), Some("policy_denied"));
     assert!(h.of_kind("job_accepted").is_empty());
     assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
     assert!(h.executor.running().is_empty());
@@ -792,6 +811,41 @@ async fn a_missing_runtime_and_full_capacity_are_rejected() {
     h.settle().await;
     assert_eq!(h.of_kind("job_rejected")[0]["reason"], "capacity");
     assert_eq!(h.of_kind("job_rejected")[0]["job"], 2);
+}
+
+/// A runtime that does not report skills gets no job with skills, even from a hub that
+/// sends one: the node refuses it before fetching anything.
+#[tokio::test]
+async fn a_runtime_without_skills_refuses_jobs_with_skills() {
+    let h = harness(Script::Complete);
+    let mut command = h.start_job(1, 1);
+    let sha256 = colonyctl_protocol::Sha256Digest::of(b"bundle");
+    command.agent.definition.skills = vec![colonyctl_protocol::domain::SkillRef {
+        name: "api-kit".into(),
+        sha256,
+        size: 6,
+    }];
+    command.agent = AgentDefSnapshot::new(
+        command.agent.name.clone(),
+        false,
+        command.agent.definition.clone(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    command.bundles = vec![BlobRef {
+        sha256,
+        size: 6,
+        media_type: None,
+    }];
+    h.send(&command).await;
+    h.settle().await;
+    let rejected = &h.of_kind("job_rejected")[0];
+    assert_eq!(rejected["reason"], "unsupported_option");
+    let detail = rejected["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("does not run skills") && detail.contains("api-kit"),
+        "{detail}"
+    );
+    assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

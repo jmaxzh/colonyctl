@@ -1,6 +1,6 @@
 //! The client side of the hub's blob endpoint (`docs/protocol.md` §9): resumable,
-//! content-addressed uploads of attempt files, authorised by the `blobToken` of the
-//! current connection.
+//! content-addressed uploads of attempt files and downloads of skill bundles, authorised
+//! by the `blobToken` of the current connection.
 
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -13,12 +13,51 @@ use colonyctl_protocol::node::blob::{BLOBS_PATH, BlobError, BlobState, BlobStatu
 use colonyctl_protocol::node::limits::MAX_BLOB_CHUNK_BYTES;
 use colonyctl_protocol::node::{ArtifactKind, NODE_WS_PATH};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 use url::Url;
 
 /// How long one blob request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long one download may take: a bundle of 64 MiB at 110 KiB/s.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Why a download failed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DownloadError {
+    /// There is no connection to the hub (no blob token).
+    #[error("not connected to the hub")]
+    NotConnected,
+    /// The request failed on the way.
+    #[error("blob request failed: {0}")]
+    Transport(String),
+    /// The hub refused the download.
+    #[error("the hub refused the download ({status}): {message}")]
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The hub's explanation.
+        message: String,
+    },
+    /// The hub sent more bytes than expected.
+    #[error("the hub sent more than the expected {0} bytes")]
+    TooLong(u64),
+    /// The local file could not be written.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl DownloadError {
+    /// Whether a later attempt may succeed (a new connection, a hub that recovered).
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::NotConnected | Self::Transport(_) => true,
+            Self::Refused { status, .. } => *status == 401 || *status >= 500,
+            Self::TooLong(_) | Self::Io(_) => false,
+        }
+    }
+}
 
 /// Why an upload failed.
 #[derive(Debug, thiserror::Error)]
@@ -205,6 +244,69 @@ impl BlobClient {
     }
 }
 
+impl BlobClient {
+    /// Downloads blob `sha256` into `dest` (created or truncated), refusing more than
+    /// `limit` bytes. Returns how many bytes it wrote; the caller checks the digest.
+    pub async fn download(
+        &self,
+        sha256: &Sha256Digest,
+        limit: u64,
+        dest: &Path,
+    ) -> Result<u64, DownloadError> {
+        let token = self.token().map_err(|_| DownloadError::NotConnected)?;
+        let url = self
+            .url(sha256, "")
+            .map_err(|_| DownloadError::NotConnected)?;
+        let mut response = self
+            .http
+            .get(url)
+            .bearer_auth(token.to_hex())
+            .timeout(DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| DownloadError::Transport(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| DownloadError::Transport(e.to_string()))?;
+            return Err(DownloadError::Refused {
+                status: status.as_u16(),
+                message: error_message(&body),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit)
+        {
+            return Err(DownloadError::TooLong(limit));
+        }
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut written = 0u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| DownloadError::Transport(e.to_string()))?
+        {
+            written += chunk.len() as u64;
+            if written > limit {
+                return Err(DownloadError::TooLong(limit));
+            }
+            file.write_all(&chunk).await?;
+        }
+        file.sync_all().await?;
+        Ok(written)
+    }
+}
+
+/// The explanation in an error answer of the blob endpoint.
+fn error_message(body: &[u8]) -> String {
+    serde_json::from_slice::<BlobError>(body)
+        .map(|error| error.message)
+        .unwrap_or_else(|_| String::from_utf8_lossy(body).chars().take(512).collect())
+}
+
 async fn read_status(response: reqwest::Response) -> Result<BlobStatus, UploadError> {
     let status = response.status();
     let body = response
@@ -215,12 +317,9 @@ async fn read_status(response: reqwest::Response) -> Result<BlobStatus, UploadEr
         return serde_json::from_slice(&body)
             .map_err(|e| UploadError::Transport(format!("invalid blob status: {e}")));
     }
-    let message = serde_json::from_slice::<BlobError>(&body)
-        .map(|error| error.message)
-        .unwrap_or_else(|_| String::from_utf8_lossy(&body).chars().take(512).collect());
     Err(UploadError::Refused {
         status: status.as_u16(),
-        message,
+        message: error_message(&body),
     })
 }
 

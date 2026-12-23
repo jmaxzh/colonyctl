@@ -1384,6 +1384,30 @@ fn api_errors_round_trip_and_tolerate_unknown_codes() {
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(future.detail, ErrorDetail::Other);
     assert_eq!(future.http_status(), 500);
+
+    // A requirement kind of a later hub is read as `other`, so the answer still parses.
+    let later: ApiError = serde_json::from_value(json!({
+        "code": "unsatisfiable_requirements",
+        "message": "no node can run it",
+        "missing": [
+            {"requirement": "added_in_a_later_version", "value": "x", "nodesWithIt": []},
+            {"requirement": "skills", "value": "api-test-kit", "nodesWithIt": ["win-laptop"]}
+        ]
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ErrorDetail::UnsatisfiableRequirements { missing } = later.detail else {
+        panic!("not unsatisfiable_requirements: {later:?}");
+    };
+    assert_eq!(missing[0].requirement, RequirementKind::Other);
+    assert_eq!(missing[0].value, "x");
+    assert_eq!(missing[1].requirement, RequirementKind::Skills);
+    for (kind, wire) in [
+        (RequirementKind::Skills, "skills"),
+        (RequirementKind::McpUrl, "mcp_url"),
+        (RequirementKind::McpSecret, "mcp_secret"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).ok(), Some(json!(wire)));
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use colonyctl_protocol::domain::Platform;
 use colonyctl_protocol::ids::ResourceName;
 use colonyctl_protocol::node::{
     Heartbeat, NodeInfo, OsInfo, Probe, ProbeResult, ProtocolVersion, ResourceInfo, ResourceState,
-    ResourceStatus, Software,
+    ResourceStatus, RuntimeInfo, Software,
 };
 
 use crate::context::Context;
@@ -36,7 +36,7 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
             arch: std::env::consts::ARCH.to_owned(),
         },
         interactive_session: colonyctl_platform::interactive_session(),
-        runtimes: ctx.detected().iter().map(|info| info.to_wire()).collect(),
+        runtimes: wire_runtimes(ctx),
         resources: config
             .resources
             .iter()
@@ -65,6 +65,22 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
             })
             .collect(),
     }
+}
+
+/// The runtimes as last detected, each with what the node can do with it
+/// ([`colonyctl_runtimes::Runtime::capabilities`]). A hub of 1.0 ignores the field.
+fn wire_runtimes(ctx: &Context) -> Vec<RuntimeInfo> {
+    ctx.detected()
+        .iter()
+        .map(|info| {
+            let mut wire = info.to_wire();
+            wire.capabilities = ctx
+                .runtimes
+                .get(&info.runtime)
+                .map(|runtime| runtime.capabilities());
+            wire
+        })
+        .collect()
 }
 
 /// `[policy] mcp_commands` as a hub of the negotiated version `protocol` reads them: array
@@ -147,7 +163,7 @@ pub(crate) async fn probe(
     }
     let changed = probe.runtimes && ctx.detect_runtimes().await;
     let runtimes = if probe.runtimes {
-        ctx.detected().iter().map(|info| info.to_wire()).collect()
+        wire_runtimes(ctx)
     } else {
         Vec::new()
     };

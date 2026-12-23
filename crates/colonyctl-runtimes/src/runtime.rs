@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::{ArtifactName, AttemptNo, JobId, LeaseEpoch, SessionId};
-use colonyctl_protocol::node::ArtifactKind;
+use colonyctl_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use serde::{Deserialize, Serialize};
 
 use crate::RuntimeError;
@@ -43,6 +43,15 @@ use crate::telemetry::TelemetryMapper;
 pub trait Runtime: Send + Sync {
     /// The runtime's id; may carry a parameter, for example `acp:gemini`.
     fn id(&self) -> RuntimeId;
+
+    /// What the node can do with this runtime: run the definition's skills (the node
+    /// unpacks them into [`JobDir::skill_dir`] before [`Runtime::prepare`]), receive the
+    /// agent's telemetry, report a structured verdict. The node reports them in
+    /// `node_info` (protocol 1.1), and the hub gives the node no job that needs one it
+    /// lacks. The default is none of them.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::default()
+    }
 
     /// Finds the CLI the user actually runs and reports its version, login state and
     /// billing mode. Never fails: problems are reported in the result.

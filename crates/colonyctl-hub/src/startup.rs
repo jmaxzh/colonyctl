@@ -54,17 +54,6 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
     create_private_dir(&data_dir)?;
     let lock = DataDirLock::acquire(&data_dir, HUB_LOCK_FILE_NAME)?;
     let built = agents::build_all(&config, &data_dir).map_err(invalid)?;
-    for agent in &built {
-        if !agent.snapshot.definition.skills.is_empty() {
-            // Nodes of this version refuse such jobs (`unsupported_option`); skills come
-            // with M1b.
-            tracing::warn!(
-                agent = %agent.snapshot.name,
-                "the agent uses skills, which nodes do not support before M1b: its jobs will \
-                 end as infra_error"
-            );
-        }
-    }
 
     let db = db::open(&data_dir.join(db::DB_FILE_NAME))?;
     let now = now_ms();

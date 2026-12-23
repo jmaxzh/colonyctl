@@ -9,8 +9,8 @@ mod node;
 
 pub use hub::{HubConfig, HubSettings, NodeEntry};
 pub use node::{
-    CodexSettings, McpCommandRule, NodeConfig, NodePolicy, NodeSection, ResourceDef,
-    RuntimeSettings,
+    CodexSettings, McpCommandRule, McpRefusal, NodeConfig, NodePolicy, NodeSection, ResourceDef,
+    RuntimeSettings, mcp_url_allowed,
 };
 
 use crate::domain::DefinitionError;

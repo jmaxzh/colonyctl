@@ -21,6 +21,7 @@ thiserror.workspace = true
 time = { workspace = true, features = ["serde", "formatting", "parsing"] }
 toml.workspace = true
 ts-rs = { workspace = true, features = ["uuid-impl", "serde-json-impl", "no-serde-warnings"] }
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

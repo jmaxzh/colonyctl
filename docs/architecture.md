@@ -105,6 +105,10 @@ How a definition is applied per job (items marked *spike* are verified before im
 | Permissions | `approvalPolicy`, `sandbox`; `-c sandbox_workspace_write.writable_roots=[]` and `.network_access=false`, so the user's or a project's configuration cannot widen `workspace-write`; the sandbox `thread/start` reports is checked | `--permission-mode`, `--allowedTools` | permission requests answered per definition |
 
 - Each job gets its own directory. Codex runs one app-server process per job and keeps the machine's normal login.
+- Skills reach the node as bundles (blobs the hub packs from `skills/<name>/` in its data directory). The node fetches
+  them while preparing the attempt, caches them by digest and unpacks each into the job directory's
+  `skills/<name>/`, refusing links, paths that leave the directory, more than 64 MiB or 4096 files, a missing
+  `SKILL.md` and, on Windows, paths too long for programs (development §4); the runtime takes them from there.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
   own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
@@ -124,8 +128,9 @@ How a definition is applied per job (items marked *spike* are verified before im
 
 ## 5. Scheduling
 
-- Filter nodes: online; runtime installed and logged in; platform and labels match; resources present; under the
-  concurrency limit; quota not exhausted. Order by priority (the hub's own machine is lowest), then by fewest running jobs.
+- Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
+  has any; platform and labels match; resources present; under the concurrency limit; quota not exhausted. Order by
+  priority (the hub's own machine is lowest), then by fewest running jobs.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
@@ -226,6 +231,7 @@ See [ADR 0012](adr/0012-write-runtimes-directly.md).
 #[async_trait]
 pub trait Runtime: Send + Sync {
     fn id(&self) -> RuntimeId;                                   // may carry a parameter, e.g. acp:gemini
+    fn capabilities(&self) -> RuntimeCapabilities;               // skills, telemetry, structured verdict; default none
     async fn detect(&self) -> RuntimeInfo;                       // installed, version, login, billing mode
     async fn quota(&self) -> Option<QuotaSnapshot>;
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan>;
@@ -245,6 +251,10 @@ pub trait AgentSession: Send {
     async fn dispose(self: Box<Self>) -> Result<()>;                       // ends the whole process tree
 }
 ```
+
+`capabilities` says what the node can do with the runtime; the node reports it per runtime in `node_info` (protocol
+§8.1), and the hub offers a job whose agent has skills only to a node whose runtime reports skills (§5). Codex reports
+skills and a structured verdict.
 
 Every runtime does two things:
 
@@ -382,7 +392,7 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
 | Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
 | Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn |
-| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP command allow-list, whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` allows any code (MCP servers run outside the agent's sandbox); M1b adds argument prefixes and allow-lists for MCP URLs and secret names |
+| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `colonyctl init` writes the URL and secret lists empty, with a comment; `colonyctl doctor` lists every agent MCP server the local node would refuse and the entry that would allow it |
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
 | Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint |

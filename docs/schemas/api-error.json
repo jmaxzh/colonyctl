@@ -339,7 +339,7 @@
       "type": "string"
     },
     "RequirementKind": {
-      "description": "A kind of requirement.",
+      "description": "A kind of requirement. Clients read a kind they do not know (one a later hub\nproduces) as [`RequirementKind::Other`] and rely on the value and the message.",
       "oneOf": [
         {
           "description": "The agent's runtime (installed and allowed).",
@@ -390,6 +390,11 @@
           "description": "A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any\nnode's `mcp_secrets`).",
           "type": "string",
           "const": "mcp_secret"
+        },
+        {
+          "description": "A kind this version does not know. Read only; the hub never produces it.",
+          "type": "string",
+          "const": "other"
         }
       ]
     },

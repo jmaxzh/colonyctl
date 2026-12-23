@@ -18,6 +18,7 @@ use url::Url;
 
 use crate::NodeError;
 use crate::blob::BlobClient;
+use crate::bundle;
 use crate::connection::Connector;
 use crate::context::Context;
 use crate::db;
@@ -83,7 +84,7 @@ impl Node {
     ///    holds it;
     /// 2. opens `node.db`, increments the stream generation and recovers attempts left
     ///    over from a crash (protocol §7.3: their process trees are ended and they are
-    ///    reported `lost`);
+    ///    reported `lost`), and removes cached skill bundles no job directory uses;
     /// 3. starts the telemetry receiver on `127.0.0.1` unless `[node] telemetry = false`
     ///    (if it cannot bind, jobs run without telemetry);
     /// 4. detects the runtimes and starts, in background tasks on the current Tokio
@@ -158,6 +159,12 @@ impl Node {
         let ctx = Arc::new(ctx);
         let executor = Executor::new(ctx.clone());
         executor.recover().await;
+        // Before any attempt is prepared, so no bundle is in use yet.
+        match bundle::prune(&ctx.data_dir) {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed skill bundles no job directory uses"),
+            Err(e) => tracing::warn!(error = %e, "cannot clean the skill bundle cache"),
+        }
 
         let (shutdown, shutdown_rx) = watch::channel(false);
         let connector = Connector::new(ctx.clone(), executor.clone(), url, token);

@@ -1,7 +1,13 @@
 //! Parsing `colonyctl.toml` and `node.toml`.
 
-use colonyctl_protocol::config::{ConfigError, HubConfig, McpCommandRule, NodeConfig};
-use colonyctl_protocol::domain::{Permissions, RuntimeId, VerdictMode, node_secret_refs};
+use std::collections::BTreeMap;
+
+use colonyctl_protocol::config::{
+    ConfigError, HubConfig, McpCommandRule, McpRefusal, NodeConfig, mcp_url_allowed,
+};
+use colonyctl_protocol::domain::{
+    Permissions, RuntimeId, SnapshotMcpServer, VerdictMode, node_secret_refs,
+};
 use colonyctl_protocol::ids::{AgentName, NodeName, ResourceName};
 
 /// The example from `docs/architecture.md` §4, verbatim.
@@ -251,4 +257,131 @@ mcp_secrets = ["MOBILE_TOKEN"]
     assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [\"\"]\n").is_err());
     assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [[\"\", \"-y\"]]\n").is_err());
     assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [1]\n").is_err());
+}
+
+/// `mcp_urls` entries are prefixes compared after parsing, so text that only starts the
+/// same does not pass; `mcp_secrets` lists the secret names definitions may use.
+#[test]
+fn mcp_urls_are_prefixes_of_parsed_urls() {
+    let prefixes = vec![
+        "https://mcp.example.com/".to_owned(),
+        "https://tools.example.com/api".to_owned(),
+        "http://127.0.0.1:9100/mcp/".to_owned(),
+    ];
+    let allowed = |url: &str| mcp_url_allowed(&prefixes, url);
+    for url in [
+        "https://mcp.example.com/",
+        "https://mcp.example.com",
+        "https://MCP.Example.com/v1/stream?x=1",
+        "https://mcp.example.com:443/v1",
+        "https://tools.example.com/api",
+        "https://tools.example.com/api/issues",
+        "http://127.0.0.1:9100/mcp/x",
+    ] {
+        assert!(allowed(url), "{url} should be allowed");
+    }
+    for url in [
+        "https://mcp.example.com.evil.example/",
+        "https://mcp.example.com@evil.example/",
+        "https://user@mcp.example.com/",
+        "http://mcp.example.com/",
+        "https://mcp.example.com:8443/",
+        "https://tools.example.com/apix",
+        "https://tools.example.com/api/../admin",
+        "https://tools.example.com/api/%2e%2e/admin",
+        "https://tools.example.com/",
+        "http://127.0.0.1:9100/mcp",
+        "http://127.0.0.1:9101/mcp/x",
+        "mcp.example.com/x",
+        "not a url",
+    ] {
+        assert!(!allowed(url), "{url} should be refused");
+    }
+    assert!(!mcp_url_allowed(&[], "https://mcp.example.com/"));
+    assert!(!mcp_url_allowed(
+        &["file:///".to_owned()],
+        "file:///etc/passwd"
+    ));
+
+    for bad in [
+        "mcp.example.com",
+        "ftp://mcp.example.com/",
+        "https://mcp.example.com/?token=1",
+        "https://mcp.example.com/#x",
+    ] {
+        let text = format!("[policy]\nmcp_urls = [\"{bad}\"]\n");
+        assert!(NodeConfig::from_toml_str(&text).is_err(), "{bad}");
+    }
+    for bad in ["1TOKEN", "TOKEN-2", "", "A}B"] {
+        let text = format!("[policy]\nmcp_secrets = [\"{bad}\"]\n");
+        assert!(NodeConfig::from_toml_str(&text).is_err(), "{bad}");
+    }
+}
+
+/// What a policy refuses about an MCP server, with the entry that would allow it.
+#[test]
+fn mcp_refusals_name_what_to_add() {
+    let config = NodeConfig::from_toml_str(
+        r#"
+[policy]
+mcp_commands = ["uvx"]
+mcp_urls = ["https://mcp.example.com/"]
+mcp_secrets = ["MOBILE_TOKEN"]
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let policy = &config.policy;
+    let stdio = SnapshotMcpServer {
+        command: Some("npx".into()),
+        args: vec!["-y".into(), "some-mcp".into()],
+        env: BTreeMap::from([
+            ("TOKEN".into(), "${node:MOBILE_TOKEN}".into()),
+            (
+                "OTHER".into(),
+                "${node:OTHER_TOKEN} and ${node:OTHER_TOKEN}".into(),
+            ),
+        ]),
+        ..SnapshotMcpServer::default()
+    };
+    let refusals = policy.mcp_refusals(&stdio);
+    assert_eq!(
+        refusals,
+        vec![
+            McpRefusal::Command {
+                command: "npx".into(),
+                args: vec!["-y".into(), "some-mcp".into()],
+            },
+            McpRefusal::Secret("OTHER_TOKEN".into()),
+        ]
+    );
+    assert_eq!(refusals[0].policy_key(), "mcp_commands");
+    assert_eq!(refusals[0].entry(), r#"["npx", "-y", "some-mcp"]"#);
+    assert_eq!(refusals[0].to_string(), "command `npx` with its arguments");
+    assert_eq!(refusals[1].policy_key(), "mcp_secrets");
+    assert_eq!(refusals[1].entry(), r#""OTHER_TOKEN""#);
+
+    let remote = SnapshotMcpServer {
+        url: Some("https://issues.example.com/mcp".into()),
+        headers: BTreeMap::from([("Authorization".into(), "Bearer ${node:MOBILE_TOKEN}".into())]),
+        ..SnapshotMcpServer::default()
+    };
+    let refusals = policy.mcp_refusals(&remote);
+    assert_eq!(
+        refusals,
+        vec![McpRefusal::Url("https://issues.example.com/mcp".into())]
+    );
+    assert_eq!(refusals[0].policy_key(), "mcp_urls");
+    assert_eq!(refusals[0].entry(), r#""https://issues.example.com/mcp""#);
+
+    let allowed = SnapshotMcpServer {
+        command: Some("uvx".into()),
+        args: vec!["anything".into()],
+        ..SnapshotMcpServer::default()
+    };
+    assert!(policy.mcp_refusals(&allowed).is_empty());
+    let plain = McpRefusal::Command {
+        command: "C:\\tools\\mcp.exe".into(),
+        args: vec![],
+    };
+    assert_eq!(plain.entry(), r#""C:\\tools\\mcp.exe""#);
 }

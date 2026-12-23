@@ -14,7 +14,8 @@
 //! | `node.lock` | the lock that keeps a second node program off the directory ([`NODE_LOCK_FILE_NAME`]) |
 //! | `node-token` | the node token, user-only ([`NODE_TOKEN_FILE_NAME`]); `[node] token_file` may point elsewhere |
 //! | `secrets.toml` | values of `${node:NAME}` secret references, user-only ([`SECRETS_FILE_NAME`], [`crate::secrets`]) |
-//! | `jobs/<job>-<attempt>-<epoch>/` | attempt directories ([`colonyctl_runtimes::JobDir`]) |
+//! | `bundles/<sha256>.tar` | verified skill bundles fetched from the hub, kept while a job directory lists them |
+//! | `jobs/<job>-<attempt>-<epoch>/` | attempt directories ([`colonyctl_runtimes::JobDir`]); `bundles.txt` in each lists the bundles its attempt used |
 //! | `worktrees/` | git worktrees for jobs (`[node] worktree_root`; after M1a) |
 
 use std::path::{Path, PathBuf};

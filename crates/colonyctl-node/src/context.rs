@@ -1,6 +1,6 @@
 //! What the node program's parts share: the store, the event writer, the configuration,
-//! the runtimes, the hub's blob endpoint, the telemetry receiver and the hub's account
-//! HMAC key.
+//! the runtimes, the hub's blob endpoint, the skill bundle cache, the telemetry receiver and
+//! the hub's account HMAC key.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,6 +12,7 @@ use colonyctl_protocol::usage::RateLimitSnapshot;
 use colonyctl_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
 
 use crate::blob::BlobClient;
+use crate::bundle::BundleCache;
 use crate::otlp;
 use crate::store::Store;
 use crate::writer::EventQueue;
@@ -36,6 +37,8 @@ pub(crate) struct Context {
     /// The hub's key for account HMACs (`welcome.accountHmacKey`), shared with the
     /// telemetry receiver; `None` until a hub of protocol 1.1 sent one.
     pub account_hmac_key: Arc<RwLock<Option<AccountHmacKey>>>,
+    /// Verified skill bundles, by digest (`bundles/` in the data directory).
+    pub bundles: BundleCache,
     /// What the runtimes reported when last detected.
     detected: RwLock<Vec<RuntimeInfo>>,
     /// The latest quota snapshot per runtime and limit.
@@ -55,6 +58,7 @@ impl Context {
             store,
             events,
             config,
+            bundles: BundleCache::new(&data_dir),
             data_dir,
             runtimes,
             blobs,
