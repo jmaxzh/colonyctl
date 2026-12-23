@@ -107,6 +107,7 @@ impl Runtime for FakeRuntime {
             env_remove: vec![],
             cwd: job.working_dir.clone(),
             files: vec![],
+            copies: vec![],
             session: serde_json::json!({ "jobDir": dir.path() }),
         })
     }

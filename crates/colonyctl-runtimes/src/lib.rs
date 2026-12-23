@@ -16,6 +16,8 @@
 //! - [`RuntimeRegistry`]: the runtimes a node offers, keyed by [`RuntimeId`];
 //!   [`default_registry`] builds it from a node's configuration.
 //! - [`CodexRuntime`] and [`CodexOptions`]: the Codex runtime (M1a).
+//! - [`ClaudeCodeRuntime`] and [`ClaudeOptions`]: the Claude Code runtime (M1b); how it
+//!   maps onto the interface is in the [`claude`] module.
 //!
 //! Every runtime does two things with the agent's output: it archives every line byte
 //! for byte with the node's receive time, and it parses lines leniently into steps that
@@ -41,6 +43,7 @@
 
 pub mod approval;
 pub mod archive;
+pub mod claude;
 pub mod codex;
 mod error;
 pub mod info;
@@ -53,13 +56,14 @@ mod runtime;
 
 pub use approval::{AgentRequest, ApprovalPolicy, Decision};
 pub use archive::{Direction, RawArchive, RawHeader};
+pub use claude::{ClaudeCodeRuntime, ClaudeOptions};
 pub use codex::{CodexOptions, CodexRuntime};
 pub use colonyctl_protocol::domain::RuntimeId;
 pub use error::RuntimeError;
 pub use info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
 pub use io::{EventSink, SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd, TurnStatus};
 pub use job::{JobDir, JobSpec, TelemetryEndpoint};
-pub use plan::{EnvValue, LaunchPlan, PlannedFile, SecretSource};
+pub use plan::{EnvValue, LaunchPlan, PlannedCopy, PlannedFile, SecretSource};
 pub use redact::Redactor;
-pub use registry::{RuntimeRegistry, codex_options, default_registry};
+pub use registry::{RuntimeRegistry, claude_options, codex_options, default_registry};
 pub use runtime::{AgentSession, Artifact, Runtime, SessionRef};

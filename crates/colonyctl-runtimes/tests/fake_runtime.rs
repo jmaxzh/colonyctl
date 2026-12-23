@@ -86,6 +86,7 @@ impl Runtime for FakeRuntime {
                 contents: "{}".into(),
                 private: false,
             }],
+            copies: vec![],
             session: serde_json::json!({
                 "jobDir": dir.path(),
                 "job": job.job,

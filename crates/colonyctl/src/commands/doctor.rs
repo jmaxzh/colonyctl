@@ -1,6 +1,6 @@
 //! `colonyctl doctor`: checks the data directory and its locks, the configuration, the
-//! interactive session, Codex (through the runtime's own detection), the ports and the
-//! API (architecture §11).
+//! interactive session, Codex and Claude Code (through the runtimes' own detection), the
+//! ports and the API (architecture §11).
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
@@ -9,7 +9,11 @@ use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
 use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
 use colonyctl_platform::{DataDirLock, PlatformError, interactive_session, is_private_file};
 use colonyctl_protocol::config::HubConfig;
-use colonyctl_runtimes::{CodexOptions, CodexRuntime, LoginState, Runtime};
+use colonyctl_protocol::domain::RuntimeId;
+use colonyctl_runtimes::claude::SandboxSupport;
+use colonyctl_runtimes::{
+    BillingMode, ClaudeCodeRuntime, ClaudeOptions, CodexOptions, CodexRuntime, LoginState, Runtime,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -70,9 +74,10 @@ fn lock_state(dir: &Path, file: &str) -> Held {
     }
 }
 
-/// Runs every check, finding Codex the way the node does; exits with 1 when one failed.
+/// Runs every check, finding Codex and Claude Code the way the node does; exits with 1
+/// when one failed.
 pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
-    let checks = run_checks(home, CodexOptions::new()).await;
+    let checks = run_checks(home, CodexOptions::new(), ClaudeOptions::new()).await;
     let failed = checks.iter().any(|c| c.status == Status::Fail);
     if out.json {
         out.print_json(&json!({ "checks": checks }));
@@ -89,12 +94,16 @@ pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
     Ok(u8::from(failed))
 }
 
-/// The checks. Codex is found the way the node finds it: the executable `node.toml`
-/// sets in `[runtimes.codex] executable`, otherwise with `codex` (the default options in
-/// `colonyctl doctor`).
-pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
+/// The checks. Codex and Claude Code are found the way the node finds them: the
+/// executables `node.toml` sets in `[runtimes.codex] executable` and
+/// `[runtimes.claude-code] executable`, otherwise with `codex` and `claude` (the default
+/// options in `colonyctl doctor`).
+pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions) -> Vec<Check> {
     let mut codex = codex;
     let mut codex_source = "found automatically";
+    let mut claude = claude;
+    let mut claude_source = "found automatically";
+    let mut claude_allowed = false;
     let mut checks = Vec::new();
 
     // Data directory.
@@ -200,6 +209,11 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
                 codex = colonyctl_runtimes::codex_options(&config);
                 codex_source = "from node.toml";
             }
+            if config.runtimes.claude_code.executable.is_some() {
+                claude = colonyctl_runtimes::claude_options(&config);
+                claude_source = "from node.toml";
+            }
+            claude_allowed = config.policy.allows_runtime(&RuntimeId::ClaudeCode);
             let runtimes: Vec<String> = config
                 .policy
                 .allowed_runtimes
@@ -281,6 +295,8 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
         checks.push(check("codex", Status::Warn, warning.clone()));
     }
 
+    claude_checks(&mut checks, claude, claude_source, claude_allowed).await;
+
     // Ports.
     for (name, port) in [
         ("api port", hub_config.hub.api_port),
@@ -336,6 +352,98 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
     checks
 }
 
+/// Claude Code, found the way the node finds it: the executable, its version and login
+/// (`claude auth status`), an API key that switches billing, the Agent SDK type version
+/// the runtime follows, the sandbox, and settings files that override or widen what jobs
+/// get. When Claude Code is neither installed nor allowed in `node.toml`, one line says
+/// so.
+async fn claude_checks(
+    checks: &mut Vec<Check>,
+    options: ClaudeOptions,
+    source: &str,
+    allowed: bool,
+) {
+    const NAME: &str = "claude-code";
+    let configured = options.executable.clone();
+    let runtime = ClaudeCodeRuntime::new(options);
+    let info = runtime.detect().await;
+    if !info.installed && !allowed {
+        checks.push(check(
+            NAME,
+            Status::Ok,
+            "not found; node.toml does not allow it (`allowed_runtimes`)",
+        ));
+        return;
+    }
+    if info.installed {
+        let login = match info.login {
+            LoginState::LoggedIn => "logged in",
+            LoginState::LoggedOut => "not logged in (run `claude` and log in)",
+            _ => "login unknown",
+        };
+        let billing = match info.billing {
+            BillingMode::Subscription => ", subscription",
+            BillingMode::Api => ", API billing",
+            _ => "",
+        };
+        checks.push(check(
+            NAME,
+            if matches!(info.login, LoginState::LoggedOut) {
+                Status::Warn
+            } else {
+                Status::Ok
+            },
+            format!(
+                "{} at {} ({login}{billing}; {source})",
+                info.version.as_deref().unwrap_or("unknown version"),
+                info.executable
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "?".to_owned())
+            ),
+        ));
+    } else {
+        let detail = match configured.as_deref() {
+            Some(path) if source == "from node.toml" => format!(
+                "not found at {} (node.toml `[runtimes.claude-code] executable`)",
+                path.display()
+            ),
+            _ => "not found, but node.toml allows it".to_owned(),
+        };
+        checks.push(check(NAME, Status::Warn, detail));
+    }
+    for warning in &info.warnings {
+        checks.push(check(NAME, Status::Warn, warning.clone()));
+    }
+    let diagnosis = runtime.diagnose();
+    checks.push(check(
+        NAME,
+        Status::Ok,
+        format!(
+            "follows the Agent SDK types {} (Claude Code {}), documentation checked {}; \
+             tested with fixtures and a test double, never the real CLI",
+            diagnosis.sdk_types_version, diagnosis.followed_cli_version, diagnosis.docs_checked
+        ),
+    ));
+    checks.push(match diagnosis.sandbox {
+        SandboxSupport::NotOnNativeWindows => check(
+            NAME,
+            Status::Warn,
+            "native Windows has no Claude Code sandbox: `workspace-write` jobs can edit files \
+             but get no shell tool (Bash, PowerShell)",
+        ),
+        _ => check(
+            NAME,
+            Status::Ok,
+            "`workspace-write` jobs run Bash in Claude Code's sandbox (on Linux it needs \
+             bubblewrap and socat; a job fails at start without them)",
+        ),
+    });
+    for warning in diagnosis.settings_warnings {
+        checks.push(check(NAME, Status::Warn, warning));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,9 +469,10 @@ mod tests {
             format!("[hub]\napi_port = {api_port}\nnode_port = {node_port}\n"),
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        // A Codex executable that does not exist: no real Codex runs in tests.
+        // Executables that do not exist: no real Codex or Claude Code runs in tests.
         let codex = CodexOptions::new().with_executable(dir.path().join("no-codex"));
-        let checks = run_checks(&home, codex).await;
+        let claude = || ClaudeOptions::new().with_executable(dir.path().join("no-claude"));
+        let checks = run_checks(&home, codex, claude()).await;
         let status = |name: &str| {
             checks
                 .iter()
@@ -378,6 +487,9 @@ mod tests {
         assert_eq!(status("api port"), Status::Ok);
         assert_eq!(status("node port"), Status::Ok);
         assert_eq!(status("codex"), Status::Warn);
+        // Not installed and not allowed: one line, not a warning.
+        assert_eq!(status("claude-code"), Status::Ok);
+        assert_eq!(checks.iter().filter(|c| c.name == "claude-code").count(), 1);
         // No hub runs here: unreachable is expected, not a failure.
         assert_eq!(status("api"), Status::Warn);
         assert!(
@@ -400,6 +512,7 @@ mod tests {
         let checks = run_checks(
             &home,
             CodexOptions::new().with_executable(dir.path().join("x")),
+            claude(),
         )
         .await;
         let api_port_status = checks
@@ -413,19 +526,38 @@ mod tests {
         if let Some(parent) = home.node_config_path().parent() {
             std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("{e}"));
         }
+        let configured_claude = dir.path().join("configured-claude");
         std::fs::write(
             home.node_config_path(),
             format!(
-                "[runtimes.codex]\nexecutable = '{}'\n",
-                configured.display()
+                "[policy]\nallowed_runtimes = [\"codex\", \"claude-code\"]\n\n\
+                 [runtimes.codex]\nexecutable = '{}'\n\n\
+                 [runtimes.claude-code]\nexecutable = '{}'\n",
+                configured.display(),
+                configured_claude.display()
             ),
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let checks = run_checks(
             &home,
             CodexOptions::new().with_executable(dir.path().join("x")),
+            claude(),
         )
         .await;
+        let claude_lines: Vec<&Check> = checks.iter().filter(|c| c.name == "claude-code").collect();
+        assert_eq!(claude_lines[0].status, Status::Warn);
+        assert!(
+            claude_lines[0].detail.contains("configured-claude")
+                && claude_lines[0].detail.contains("node.toml"),
+            "{claude_lines:?}"
+        );
+        // Allowed: the whole section, with the SDK type version followed.
+        assert!(
+            claude_lines.iter().any(|c| c
+                .detail
+                .contains(colonyctl_runtimes::claude::SDK_TYPES_VERSION)),
+            "{claude_lines:?}"
+        );
         let codex = checks
             .iter()
             .find(|c| c.name == "codex")

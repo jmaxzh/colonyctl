@@ -54,6 +54,11 @@ pub struct LaunchPlan {
     /// Files the node writes into the job directory before starting the agent.
     #[serde(default)]
     pub files: Vec<PlannedFile>,
+    /// Directories the node copies inside the job directory before starting the agent,
+    /// after writing [`LaunchPlan::files`] (for example a skill the node unpacked into
+    /// `skills/<name>/`, copied into the plugin directory a Claude Code job loads).
+    #[serde(default)]
+    pub copies: Vec<PlannedCopy>,
     /// Settings `start` needs that are not part of the command line (for Codex: the
     /// `thread/start` and `turn/start` parameters, skill paths, the MCP servers expected
     /// to be active). Owned by the runtime; the node stores it with the plan and does not
@@ -131,6 +136,20 @@ pub struct PlannedFile {
     /// Whether only the current user may read it.
     #[serde(default)]
     pub private: bool,
+}
+
+/// A directory the node copies inside the job directory before the agent starts
+/// ([`crate::JobDir::write_plan`]). Both paths are relative to the job directory and may
+/// not leave it; only regular files and directories are copied (a symbolic link or any
+/// other kind of file refuses the plan), and existing files at the destination are
+/// replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedCopy {
+    /// The directory to copy, relative to the job directory.
+    pub from: PathBuf,
+    /// Where to copy it, relative to the job directory.
+    pub to: PathBuf,
 }
 
 /// Where the node gets secret values from (the OS credential store, or a user-only file
@@ -287,6 +306,7 @@ mod tests {
             env_remove: vec![],
             cwd: PathBuf::from("."),
             files: vec![],
+            copies: vec![],
             session: serde_json::Value::Null,
         }
     }

@@ -7,6 +7,7 @@ use colonyctl_protocol::config::NodeConfig;
 use colonyctl_protocol::domain::RuntimeId;
 
 use crate::RuntimeError;
+use crate::claude::ClaudeOptions;
 use crate::codex::{CodexOptions, CodexRuntime};
 use crate::info::RuntimeInfo;
 use crate::runtime::Runtime;
@@ -98,6 +99,17 @@ pub fn default_registry(config: &NodeConfig) -> RuntimeRegistry {
 pub fn codex_options(config: &NodeConfig) -> CodexOptions {
     let options = CodexOptions::new();
     match &config.runtimes.codex.executable {
+        Some(executable) => options.with_executable(executable),
+        None => options,
+    }
+}
+
+/// The options the node finds Claude Code with: the executable set in
+/// `[runtimes.claude-code] executable`, otherwise the `claude` the user installed.
+/// `colonyctl doctor` uses the same.
+pub fn claude_options(config: &NodeConfig) -> ClaudeOptions {
+    let options = ClaudeOptions::new();
+    match &config.runtimes.claude_code.executable {
         Some(executable) => options.with_executable(executable),
         None => options,
     }

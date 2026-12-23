@@ -238,6 +238,21 @@ pub fn limit_raw_usage(mut value: serde_json::Value, redactor: &Redactor) -> ser
     }
 }
 
+/// The JSON Schema of the verdict report ([`VerdictReport`]) every runtime asks for when
+/// a definition wants a structured verdict (Codex `outputSchema`, Claude Code
+/// `--json-schema`): every property required, no others allowed.
+pub fn verdict_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "verdict": { "type": "string", "enum": ["passed", "failed", "blocked"] },
+            "summary": { "type": "string" }
+        },
+        "required": ["verdict", "summary"],
+        "additionalProperties": false
+    })
+}
+
 /// How the agent reported its verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

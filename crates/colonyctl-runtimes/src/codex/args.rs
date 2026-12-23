@@ -407,6 +407,7 @@ pub(crate) fn build_plan(
         env_remove: Vec::new(),
         cwd,
         files: Vec::new(),
+        copies: Vec::new(),
         session: serde_json::to_value(&session).map_err(|e| {
             RuntimeError::InvalidPlan(format!("cannot encode the session settings: {e}"))
         })?,
@@ -530,18 +531,10 @@ pub(crate) fn sandbox_mode(permissions: Permissions) -> &'static str {
     }
 }
 
-/// The JSON Schema of the verdict report (`VerdictReport`), as `outputSchema` wants it:
-/// every property required, no others allowed.
+/// The JSON Schema of the verdict report, as `outputSchema` wants it
+/// ([`crate::io::verdict_schema`]).
 pub(crate) fn verdict_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "verdict": { "type": "string", "enum": ["passed", "failed", "blocked"] },
-            "summary": { "type": "string" }
-        },
-        "required": ["verdict", "summary"],
-        "additionalProperties": false
-    })
+    crate::io::verdict_schema()
 }
 
 /// Whether `key` can be written as a bare TOML key.

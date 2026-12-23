@@ -51,6 +51,7 @@ hub.shutdown().await?;
 // colonyctl-runtimes
 let registry = default_registry(&node_config);              // the runtimes the node's policy allows
 let codex = CodexRuntime::new(CodexOptions::new().with_executable(path).with_codex_home(dir));
+let claude = ClaudeCodeRuntime::new(ClaudeOptions::new().with_executable(path).with_config_dir(dir));
 
 // colonyctl-node
 let node: NodeHandle = Node::start(NodeOptions::new(node_dir, hub.node_url(), token, node_config, registry)).await?;
@@ -59,6 +60,14 @@ node.shutdown().await?;
 
 - `default_registry` runs the Codex the node finds (the newest installation; on Windows inside the Codex app
   package), or the executable set in `node.toml` (`[runtimes.codex] executable`).
+- The Claude Code runtime runs the `claude` the node finds (the newest on `PATH`, in the native installer's
+  `~/.local/bin` or in npm's global directory; never the copy inside Claude's desktop app), or the executable set in
+  `node.toml` (`[runtimes.claude-code] executable`). `ClaudeOptions::with_config_dir` sets `CLAUDE_CONFIG_DIR` for
+  it, where it keeps its transcripts. Building a runtime runs nothing; `detect` and `prepare` run the CLI (tests point
+  it at `fake-claude`, never at a real `claude`).
+- A launch plan's `files` are text the node writes into the job directory; its `copies` are directories the node
+  copies inside the job directory (regular files and directories only, never out of it), for example a skill
+  unpacked into `skills/<name>/` into the plugin directory a Claude Code job loads (`plugin/`).
 - The Codex runtime asks the operating system whether it runs in the desktop session; in Windows session 0 it
   refuses `read-only` and `workspace-write` jobs (architecture §11). `CodexOptions::with_interactive_session` gives
   the answer instead: the test kit's runtimes (`colonyctl_testkit::fake_codex_options`) say `true`, so tests behave

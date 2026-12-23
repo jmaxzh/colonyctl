@@ -27,6 +27,9 @@ use crate::ids::{Label, ResourceName};
 ///
 /// [runtimes.codex]
 /// executable = "C:/tools/codex/codex.exe"
+///
+/// [runtimes.claude-code]
+/// executable = "C:/Users/me/.local/bin/claude.exe"
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +54,9 @@ pub struct NodeConfig {
 pub struct RuntimeSettings {
     /// `[runtimes.codex]`.
     pub codex: CodexSettings,
+    /// `[runtimes.claude-code]`.
+    #[serde(rename = "claude-code")]
+    pub claude_code: ClaudeCodeSettings,
 }
 
 /// `[runtimes.codex]`: how the node finds Codex.
@@ -60,6 +66,17 @@ pub struct CodexSettings {
     /// The Codex executable to run (an absolute path). Unset (the default), the node runs
     /// the newest Codex it finds where the user's Codex is installed (on Windows inside
     /// the Codex app package, on macOS bundled with the app, otherwise on `PATH`).
+    pub executable: Option<PathBuf>,
+}
+
+/// `[runtimes.claude-code]`: how the node finds Claude Code.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeCodeSettings {
+    /// The `claude` executable to run (an absolute path). Unset (the default), the node runs
+    /// the newest `claude` it finds on `PATH` (on Windows `claude.exe` before `claude.cmd`),
+    /// in the native installer's `~/.local/bin` or in npm's global directory. The copy
+    /// bundled inside Claude's desktop app is never picked by itself.
     pub executable: Option<PathBuf>,
 }
 
@@ -284,17 +301,16 @@ impl NodeConfig {
                 root.display()
             )));
         }
-        if let Some(executable) = self
-            .runtimes
-            .codex
-            .executable
-            .as_ref()
-            .filter(|path| !path.is_absolute())
-        {
-            return Err(ConfigError::Invalid(format!(
-                "`runtimes.codex.executable` must be an absolute path: `{}`",
-                executable.display()
-            )));
+        for (key, executable) in [
+            ("codex", &self.runtimes.codex.executable),
+            ("claude-code", &self.runtimes.claude_code.executable),
+        ] {
+            if let Some(executable) = executable.as_ref().filter(|path| !path.is_absolute()) {
+                return Err(ConfigError::Invalid(format!(
+                    "`runtimes.{key}.executable` must be an absolute path: `{}`",
+                    executable.display()
+                )));
+            }
         }
         if self.policy.mcp_commands.iter().any(|entry| {
             matches!(entry, McpCommandRule::Prefix(parts) if parts.is_empty())
