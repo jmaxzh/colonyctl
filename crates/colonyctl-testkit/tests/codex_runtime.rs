@@ -76,6 +76,8 @@ impl Attempt {
         let work = dir.path().join("work");
         std::fs::create_dir_all(&codex)?;
         std::fs::create_dir_all(&work)?;
+        // Resolved, as the node passes it: macOS's temporary directory is a symbolic link.
+        let work = colonyctl_platform::paths::plain(&std::fs::canonicalize(&work)?);
         write_fake_codex_scenario(&codex, scenario)?;
         // A server from the user's own configuration: the runtime must switch it off.
         std::fs::write(

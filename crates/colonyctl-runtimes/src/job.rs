@@ -40,7 +40,9 @@ pub struct JobSpec {
     /// The prompt. Always passed to the agent through its stdin protocol, never on the
     /// command line.
     pub prompt: String,
-    /// The prepared working directory (an existing directory, or a new git worktree).
+    /// The prepared working directory (an existing directory, or a new git worktree), in
+    /// resolved plain form as the node passes it: the agent runs there and reports paths
+    /// in that form, and the runtime shows paths inside it relative to it.
     pub working_dir: PathBuf,
     /// Where the agent sends OpenTelemetry for this job (M1b); `None` disables it.
     pub telemetry: Option<TelemetryEndpoint>,
