@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **状态：预发布（M1a）。** 只支持一台机器、只支持 Codex，目前只用替身程序验证过，还没有用真的 Codex 验证（见下方[快速上手](#快速上手m1a预发布)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
+> **状态：预发布（M1a）。** 只支持一台机器、只支持 Codex，已在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手（见下方[快速上手](#快速上手m1a预发布)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
 
 ![看板设计稿（虚构数据）](docs/assets/board-design-mock.png)
 
@@ -40,7 +40,7 @@
 
 ## 快速上手（M1a，预发布）
 
-> **M1a 是预发布版本。** 它在一台机器上运行 Codex 任务。端到端测试驱动的是真实的调度端、节点程序和 Codex 运行时，但 Codex 本身换成了 `fake-codex`：一个讲 Codex `app-server` 协议的替身程序。还没有用真实安装的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
+> **M1a 是预发布版本。** 它在一台机器上运行 Codex 任务。端到端测试驱动的是真实的调度端、节点程序和 Codex 运行时，但 Codex 本身换成了 `fake-codex`：一个讲 Codex `app-server` 协议的替身程序。快速上手的步骤已经用真的 Codex 手工验证过（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复；Linux 还没有验证。可能有不少毛糙的地方，数据目录请和重要的东西分开。
 
 需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
 

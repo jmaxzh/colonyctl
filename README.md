@@ -5,8 +5,8 @@ shared, and every step and token is recorded.**
 
 [简体中文](README.zh-CN.md)
 
-> **Status: pre-release (M1a).** One machine, Codex only, verified with a test double rather than a real Codex so far
-> (see the [quickstart](#quickstart-m1a-pre-release)). The architecture is written down in
+> **Status: pre-release (M1a).** One machine, Codex only; the quickstart has been checked by hand with a real Codex on
+> Windows and macOS (see the [quickstart](#quickstart-m1a-pre-release)). The architecture is written down in
 > [docs/architecture.md](docs/architecture.md) and the [decision records](docs/adr/); see the roadmap below.
 
 ![Board design mock with fictional data](docs/assets/board-design-mock.png)
@@ -50,9 +50,10 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 ## Quickstart (M1a, pre-release)
 
 > **M1a is a pre-release.** It runs Codex jobs on one machine. Its end-to-end tests drive the hub, the node and the
-> Codex runtime with `fake-codex`, a test double that speaks Codex's `app-server` protocol; it has not been verified
-> against a real Codex installation yet. Expect rough edges, and keep the data directory separate from anything you
-> care about.
+> Codex runtime with `fake-codex`, a test double that speaks Codex's `app-server` protocol. The quickstart has been
+> checked by hand with a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS):
+> read-only and writing jobs, the sandbox, stopping a job and recovery after `up` was killed; not on Linux yet.
+> Expect rough edges, and keep the data directory separate from anything you care about.
 
 You need [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 22 or later with
 [pnpm](https://pnpm.io) 10 (for the board), and the [Codex CLI](https://github.com/openai/codex), installed and logged
