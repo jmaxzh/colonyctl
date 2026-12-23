@@ -362,6 +362,21 @@
           "description": "The workspace (no node allows the directory in its `workspace_roots`).",
           "type": "string",
           "const": "workspace"
+        },
+        {
+          "description": "The definition's skills (no node runs skills for its runtime; protocol 1.1).",
+          "type": "string",
+          "const": "skills"
+        },
+        {
+          "description": "The URL of one of the definition's MCP servers (not under any node's `mcp_urls`).",
+          "type": "string",
+          "const": "mcp_url"
+        },
+        {
+          "description": "A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any\nnode's `mcp_secrets`).",
+          "type": "string",
+          "const": "mcp_secret"
         }
       ]
     },

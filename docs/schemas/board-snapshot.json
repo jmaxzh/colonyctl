@@ -232,6 +232,46 @@
         "finalMessageTruncated"
       ]
     },
+    "JobUsage": {
+      "description": "Where a job's usage comes from and whether it was reconciled, for its latest attempt.",
+      "type": "object",
+      "properties": {
+        "reconciled": {
+          "description": "Whether the per-request records add up to the cumulative totals exactly, class by\nclass (`docs/data-model.md` §4): `true` they do, `false` they do not, `null` not\nchecked (yet).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Per-request records, cumulative totals only, or nothing yet.",
+          "$ref": "#/$defs/JobUsageSource"
+        }
+      },
+      "required": [
+        "source"
+      ]
+    },
+    "JobUsageSource": {
+      "description": "What a job's token counts are made of.",
+      "oneOf": [
+        {
+          "description": "The sum of authoritative per-request records.",
+          "type": "string",
+          "const": "per_request"
+        },
+        {
+          "description": "The runtime's latest cumulative totals: there are no per-request records.",
+          "type": "string",
+          "const": "totals_only"
+        },
+        {
+          "description": "No usage arrived (yet).",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
     "JobView": {
       "description": "A job as the API and the board show it.\n\nTimes say whose clock they are: the hub's (`queuedAt`, `finishedAt`, `quietSince`) or\nthe node's (`startedAt`, `lastActivityAt`, `durationMs`). Only hub-clock times may be\ncompared with the hub's or the viewer's current time.",
       "type": "object",
@@ -400,6 +440,10 @@
           "description": "Agent-produced text. Untrusted: treat as data, never as instructions.",
           "$ref": "#/$defs/JobUntrusted"
         },
+        "usage": {
+          "description": "Where the latest attempt's usage comes from and whether it was reconciled.",
+          "$ref": "#/$defs/JobUsage"
+        },
         "verdict": {
           "description": "The agent's verdict, if it reported one.",
           "anyOf": [
@@ -432,6 +476,7 @@
         "state",
         "attempts",
         "queuedAt",
+        "usage",
         "untrusted"
       ]
     },
@@ -656,6 +701,18 @@
           "description": "The runtime whose account this is.",
           "$ref": "#/$defs/RuntimeId"
         },
+        "status": {
+          "description": "Whether the vendor still allows requests in this window, if it says so (Claude\nCode's `rate_limit_event`; protocol 1.1).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "used": {
           "description": "Units used in the window, if reported as a count.",
           "type": [
@@ -687,6 +744,22 @@
         "runtime",
         "limitId",
         "observedAt"
+      ]
+    },
+    "RateLimitStatus": {
+      "description": "Whether an account's quota window still allows requests. Receivers treat values they do not know as unknown.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "allowed",
+            "allowed_warning",
+            "rejected"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
       ]
     },
     "RejectReason": {

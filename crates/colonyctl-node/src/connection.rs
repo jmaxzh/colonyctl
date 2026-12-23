@@ -16,8 +16,8 @@ use colonyctl_protocol::node::limits::{
     HANDSHAKE_TIMEOUT_S, MAX_FRAME_BYTES, MIN_RECONNECT_DELAY_S,
 };
 use colonyctl_protocol::node::{
-    Authenticate, HubFrame, NodeFrame, PROTOCOL_VERSION, RejectCode, Rejected, decode_frame,
-    encode_frame,
+    Authenticate, HubFrame, NodeFrame, PROTOCOL_VERSION, ProtocolVersion, RejectCode, Rejected,
+    decode_frame, encode_frame,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::Value;
@@ -258,13 +258,16 @@ impl Connector {
                 return unauthenticated;
             }
         };
+        // The hub negotiates the same way; `node_info` must be readable for its version
+        // before `welcome` confirms it (protocol §5.1).
+        let expected = ProtocolVersion::negotiate(challenge.protocol, hello.protocol);
         let authenticate = Authenticate {
             node_proof,
             highest_seq: position.highest_seq,
             acked_seq: position.acked_seq,
             highest_lease_epoch: position.highest_lease_epoch,
             highest_job_id: position.highest_job_id,
-            info: info::node_info(&self.ctx),
+            info: info::node_info(&self.ctx, expected),
             running: self.executor.running(),
         };
         if send(&mut sink, &NodeFrame::Authenticate(authenticate))
@@ -285,8 +288,11 @@ impl Connector {
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "cannot apply the hub's acknowledgement"),
         }
-        let compatible = welcome.protocol.is_some();
-        if !compatible {
+        let negotiated = welcome.protocol;
+        if let Some(version) = negotiated {
+            // From now on only event kinds this version defines are committed.
+            self.ctx.events.set_negotiated(version);
+        } else {
             tracing::warn!("the hub speaks another major protocol version: uploading only");
         }
         let mut cursor = store.cursor(welcome.last_acked_seq);
@@ -320,7 +326,7 @@ impl Connector {
                     };
                     last_seen = Instant::now();
                     let next = self
-                        .handle_frame(text.as_str(), compatible, &mut sink, &mut interval)
+                        .handle_frame(text.as_str(), negotiated, &mut sink, &mut interval)
                         .await;
                     if heartbeat.period() != interval {
                         heartbeat = tokio::time::interval(interval);
@@ -380,13 +386,14 @@ impl Connector {
     async fn handle_frame<S>(
         &self,
         text: &str,
-        compatible: bool,
+        negotiated: Option<ProtocolVersion>,
         sink: &mut S,
         interval: &mut Duration,
     ) -> Next
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
+        let compatible = negotiated.is_some();
         let value: Value = match decode_frame(text) {
             Ok(value) => value,
             Err(e) => {
@@ -424,9 +431,12 @@ impl Connector {
                     return Next::Close(Closed::Established);
                 }
                 if changed
-                    && send(sink, &NodeFrame::NodeInfo(info::node_info(&self.ctx)))
-                        .await
-                        .is_err()
+                    && send(
+                        sink,
+                        &NodeFrame::NodeInfo(info::node_info(&self.ctx, negotiated)),
+                    )
+                    .await
+                    .is_err()
                 {
                     return Next::Close(Closed::Established);
                 }

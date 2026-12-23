@@ -3,4 +3,4 @@
 /**
  * A kind of requirement.
  */
-export type RequirementKind = "runtime" | "resource" | "platform" | "label" | "permissions" | "mcp_command" | "workspace";
+export type RequirementKind = "runtime" | "resource" | "platform" | "label" | "permissions" | "mcp_command" | "workspace" | "skills" | "mcp_url" | "mcp_secret";

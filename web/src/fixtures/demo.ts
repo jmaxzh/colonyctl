@@ -202,6 +202,7 @@ function job(input: AuthoredJob): DemoJob {
     lastActivityAt: input.lastActivityAt,
     quietSince: input.quietSince ?? null,
     tokens: input.tokens,
+    usage: { source: input.tokens === null ? 'none' : 'totals_only', reconciled: null },
     waitingFor: input.waitingFor ?? null,
     lastRejection: null,
     stop: input.stop ?? null,
@@ -1260,6 +1261,7 @@ const rateLimit = (
   usedPercent,
   resetsAt,
   observedAt: at('15:42:00'),
+  status: null,
 });
 
 const NODES: NodeView[] = [

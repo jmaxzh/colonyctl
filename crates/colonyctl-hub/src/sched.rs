@@ -57,8 +57,10 @@ pub(crate) struct Needs {
     pub permissions: Permissions,
     /// The merged requirements.
     pub requires: Requirements,
-    /// Commands of the definition's stdio MCP servers.
+    /// Commands of the definition's stdio MCP servers, each once.
     pub mcp_commands: Vec<String>,
+    /// The definition's stdio MCP servers: command and arguments.
+    pub mcp_servers: Vec<(String, Vec<String>)>,
     /// The directory of a directory workspace.
     pub directory: Option<String>,
 }
@@ -70,11 +72,17 @@ impl Needs {
         requires: Requirements,
         workspace: &WorkspaceSpec,
     ) -> Self {
-        let mut mcp_commands: Vec<String> = def
+        let mcp_servers: Vec<(String, Vec<String>)> = def
             .mcp
             .values()
-            .filter_map(|server| server.command.clone())
+            .filter_map(|server| {
+                server
+                    .command
+                    .clone()
+                    .map(|command| (command, server.args.clone()))
+            })
             .collect();
+        let mut mcp_commands: Vec<String> = mcp_servers.iter().map(|(c, _)| c.clone()).collect();
         mcp_commands.sort();
         mcp_commands.dedup();
         Self {
@@ -82,6 +90,7 @@ impl Needs {
             permissions: def.permissions,
             requires,
             mcp_commands,
+            mcp_servers,
             directory: match workspace {
                 WorkspaceSpec::Directory { path } => Some(path.clone()),
                 _ => None,
@@ -130,7 +139,12 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         RequirementKind::Platform => info.os.platform.is_some_and(|p| enum_str(&p) == value),
         RequirementKind::Label => node.labels.iter().any(|l| l.as_str() == value),
         RequirementKind::Permissions => needs.permissions.within(info.max_permissions),
-        RequirementKind::McpCommand => info.mcp_commands.iter().any(|c| c == value),
+        // Every server started with this command, with its arguments, must be allowed.
+        RequirementKind::McpCommand => needs
+            .mcp_servers
+            .iter()
+            .filter(|(command, _)| command == value)
+            .all(|(command, args)| info.mcp_commands.iter().any(|e| e.allows(command, args))),
         RequirementKind::Workspace => {
             let insensitive = matches!(info.os.platform, Some(Platform::Windows | Platform::Macos));
             info.workspace_roots
@@ -905,6 +919,7 @@ mod tests {
                 logged_in: Some(true),
                 billing_mode: None,
                 warnings: vec![],
+                capabilities: None,
             }],
             resources: resources
                 .iter()
@@ -919,6 +934,8 @@ mod tests {
             max_permissions: Permissions::WorkspaceWrite,
             accepts_inline_definitions: false,
             mcp_commands: vec!["mobile-mcp".into()],
+            mcp_urls: vec![],
+            mcp_secrets: vec![],
             workspace_roots: roots.iter().map(|r| (*r).to_owned()).collect(),
         }
     }
@@ -1018,6 +1035,39 @@ mod tests {
         assert_eq!(missing[0].requirement, RequirementKind::Workspace);
         // No node at all.
         assert!(unsatisfiable(&[], &needs(&[], None, "C:/work")).is_some());
+    }
+
+    /// A node's array entry allows an MCP command only with its argument prefix (protocol
+    /// 1.1); a string entry with any arguments.
+    #[test]
+    fn mcp_commands_match_argument_prefixes() {
+        use colonyctl_protocol::config::McpCommandRule;
+        let with_args = |args: &[&str]| {
+            let mut needs = needs(&[], None, "C:/work/repo");
+            needs.mcp_servers = vec![(
+                "mobile-mcp".to_owned(),
+                args.iter().map(|a| (*a).to_owned()).collect(),
+            )];
+            needs
+        };
+        let mut prefixed = info(Platform::Windows, &[], &["C:/work"]);
+        prefixed.mcp_commands = vec![McpCommandRule::Prefix(vec![
+            "mobile-mcp".into(),
+            "--serial".into(),
+        ])];
+        let nodes = [caps("win-laptop", prefixed, 0)];
+        assert!(unsatisfiable(&nodes, &with_args(&["--serial", "emulator-5554"])).is_none());
+        let missing = unsatisfiable(&nodes, &with_args(&["--other"])).unwrap_or_default();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].requirement, RequirementKind::McpCommand);
+        assert_eq!(missing[0].value, "mobile-mcp");
+        // The plain entry of `info` allows any arguments.
+        let plain = [caps(
+            "win-laptop",
+            info(Platform::Windows, &[], &["C:/work"]),
+            0,
+        )];
+        assert!(unsatisfiable(&plain, &with_args(&["--other"])).is_none());
     }
 
     #[test]

@@ -187,6 +187,18 @@
           "description": "The runtime whose account this is.",
           "$ref": "#/$defs/RuntimeId"
         },
+        "status": {
+          "description": "Whether the vendor still allows requests in this window, if it says so (Claude\nCode's `rate_limit_event`; protocol 1.1).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimitStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "used": {
           "description": "Units used in the window, if reported as a count.",
           "type": [
@@ -218,6 +230,22 @@
         "runtime",
         "limitId",
         "observedAt"
+      ]
+    },
+    "RateLimitStatus": {
+      "description": "Whether an account's quota window still allows requests. Receivers treat values they do not know as unknown.",
+      "type": "string",
+      "anyOf": [
+        {
+          "enum": [
+            "allowed",
+            "allowed_warning",
+            "rejected"
+          ]
+        },
+        {
+          "description": "A value defined by a later version; receivers treat it as unknown."
+        }
       ]
     },
     "ResourceName": {

@@ -686,6 +686,7 @@ pub(crate) fn rate_limit_windows(
                 .and_then(|s| s.checked_mul(1000))
                 .and_then(|ms| Timestamp::from_unix_millis(ms).ok()),
             observed_at,
+            status: None,
         });
     }
     Ok((s.plan_type, windows))

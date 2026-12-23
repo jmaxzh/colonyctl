@@ -7,6 +7,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::ProtocolVersion;
 use super::blob::BlobRef;
 use super::handshake::PauseReason;
 use crate::domain::{AgentDefSnapshot, WorkspaceSpec};
@@ -110,6 +111,32 @@ pub enum CollectItem {
     /// The agent's native transcript (M1b). The node only uploads a file inside the
     /// runtime's session directory that is not a credential file.
     Transcript,
+    /// The raw OpenTelemetry requests the node's receiver archived for the attempt
+    /// (protocol 1.1), uploaded as an `otel` artifact.
+    Otel,
+}
+
+impl CollectItem {
+    /// Every item, in the order the hub asks for them.
+    pub const ALL: [CollectItem; 3] = [Self::RawOutput, Self::Transcript, Self::Otel];
+
+    /// The protocol version that introduced the item. The hub asks a node only for items
+    /// the negotiated version defines.
+    pub const fn introduced_in(self) -> ProtocolVersion {
+        match self {
+            Self::RawOutput | Self::Transcript => ProtocolVersion::new(1, 0),
+            Self::Otel => ProtocolVersion::new(1, 1),
+        }
+    }
+
+    /// The artifact kind the node reports for the item.
+    pub const fn artifact_kind(self) -> super::ArtifactKind {
+        match self {
+            Self::RawOutput => super::ArtifactKind::RawOutput,
+            Self::Transcript => super::ArtifactKind::Transcript,
+            Self::Otel => super::ArtifactKind::Otel,
+        }
+    }
 }
 
 /// Re-probe resources and runtimes now. Answered with a `probe_result` frame.

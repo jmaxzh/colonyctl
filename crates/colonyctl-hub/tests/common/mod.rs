@@ -255,6 +255,7 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
             logged_in: Some(true),
             billing_mode: None,
             warnings: vec![],
+            capabilities: None,
         }],
         resources: resources
             .iter()
@@ -269,6 +270,8 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
         max_permissions: Permissions::WorkspaceWrite,
         accepts_inline_definitions: false,
         mcp_commands: vec![],
+        mcp_urls: vec![],
+        mcp_secrets: vec![],
         workspace_roots: vec![WORK_ROOT.into()],
     }
 }

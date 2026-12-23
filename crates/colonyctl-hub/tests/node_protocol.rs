@@ -15,6 +15,7 @@ use colonyctl_protocol::node::{
     KnownEvent, NodeFrame, PauseReason, ProbeResult, ProcessEnd, ProcessIdentity, RejectCode,
     RejectReason, ResourceState, ResourceStatus, RunningAttempt, StartJob, StepEvent, StopReason,
 };
+use colonyctl_protocol::node::{Collect, CollectItem};
 use colonyctl_protocol::steps::{Step, StepPayload};
 use common::{
     FakeNode, NodeSpec, TestHub, TestResult, node_info, raw_socket, recv_frame, send_frame,
@@ -46,6 +47,7 @@ fn started(start: &StartJob) -> KnownEvent {
         working_directory: "/work/repo".into(),
         transcript_path: None,
         model: Some("gpt-6.2-sol".into()),
+        quota_start: None,
     })
 }
 
@@ -66,6 +68,7 @@ fn finished(start: &StartJob, outcome: Outcome, end: ProcessEnd) -> KnownEvent {
         error: None,
         tree_gone: true,
         truncated: false,
+        quota_end: None,
     })
 }
 
@@ -255,7 +258,11 @@ async fn unknown_and_invalid_events_are_stored_and_acknowledged() -> TestResult 
         .send_raw_events(vec![
             (1, json!({"kind": "gpu_temperature", "celsius": 71})),
             (2, json!({"kind": "job_finished", "job": "not a number"})),
-            (3, json!({"kind": "otel", "job": null, "attempt": null, "signal": "profiles", "body": {}})),
+            // A window of 0 minutes violates `rate_limits`' CHECK.
+            (3, json!({"kind": "rate_limit", "job": null, "attempt": null, "snapshot": {
+                "runtime": "codex", "limitId": "primary", "plan": null, "windowMinutes": 0, "used": null,
+                "limit": null, "usedPercent": null, "resetsAt": null, "observedAt": "2026-12-22T15:00:00Z"
+            }})),
             (4, notice("after")),
         ])
         .await?;
@@ -311,6 +318,7 @@ async fn a_job_runs_to_completion() -> TestResult {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: Some(colonyctl_protocol::ids::TurnId::new("turn-1")),
+            parent_call_id: None,
             payload: StepPayload::Message {
                 markdown: "All checks passed.".into(),
             },
@@ -576,8 +584,48 @@ async fn a_stale_epoch_rejection_waits_for_reconciliation() -> TestResult {
     hub.shutdown().await
 }
 
-/// The hub asks for the raw output archive of every attempt whose process ran, when it
-/// applies the `job_finished`, and again on the next connection until it arrived.
+/// The next `collect`, skipping acks and settings.
+async fn next_collect(node: &mut FakeNode) -> TestResult<Collect> {
+    loop {
+        match node.frame().await? {
+            Some(HubFrame::Collect(collect)) => return Ok(collect),
+            Some(HubFrame::Ack(_) | HubFrame::Config(_)) => {}
+            other => return Err(format!("expected collect, got {other:?}").into()),
+        }
+    }
+}
+
+/// Connects the node of `node` again (a new connection of the same stream).
+async fn reconnect(hub: &TestHub, node: FakeNode) -> TestResult<FakeNode> {
+    let mut spec = node.spec.clone();
+    spec.highest_seq = Some(node.next_seq - 1);
+    spec.acked_seq = Some(node.next_seq - 1);
+    let next_seq = node.next_seq;
+    node.close().await?;
+    let mut again = FakeNode::connect(&hub.hub.node_url(), spec)
+        .await?
+        .map_err(|r| format!("{r:?}"))?;
+    again.next_seq = next_seq;
+    Ok(again)
+}
+
+/// Records that an artifact of `kind` arrived for the attempt.
+fn artifact_arrived(hub: &TestHub, start: &StartJob, kind: &str) -> TestResult {
+    let sha = format!("{:064x}", kind.len());
+    hub.write_db(&format!(
+        "INSERT OR IGNORE INTO blobs (sha256, size, created_at_ms) VALUES ('{sha}', 1, 1)"
+    ))?;
+    hub.write_db(&format!(
+        "INSERT INTO artifacts (job, attempt, node, kind, name, sha256, size, created_at_ms)
+         VALUES ({}, {}, 'win-laptop', '{kind}', '{kind}', '{sha}', 1, 1)",
+        start.job.get(),
+        start.attempt.get()
+    ))?;
+    Ok(())
+}
+
+/// The hub asks for the files of every attempt whose process ran, when it applies the
+/// `job_finished`, and again on the next connection for those that have not arrived.
 #[tokio::test]
 async fn the_raw_output_is_collected_after_the_end() -> TestResult {
     let hub = TestHub::start().await?;
@@ -590,32 +638,55 @@ async fn the_raw_output_is_collected_after_the_end() -> TestResult {
         finished(&start, Outcome::Completed, ProcessEnd::Exited),
     ])
     .await?;
-    let collect = loop {
-        match node.frame().await? {
-            Some(HubFrame::Collect(collect)) => break collect,
-            Some(HubFrame::Ack(_) | HubFrame::Config(_)) => {}
-            other => return Err(format!("expected collect, got {other:?}").into()),
-        }
-    };
+    let collect = next_collect(&mut node).await?;
     assert_eq!(collect.job, start.job);
     assert_eq!(collect.attempt, start.attempt);
     assert_eq!(collect.lease_epoch, start.lease_epoch);
-    assert_eq!(
-        collect.items,
-        vec![colonyctl_protocol::node::CollectItem::RawOutput]
-    );
+    assert_eq!(collect.items, CollectItem::ALL.to_vec());
     // No artifact arrived: a new connection asks again.
-    let mut spec = node.spec.clone();
-    spec.highest_seq = Some(node.next_seq - 1);
-    spec.acked_seq = Some(node.next_seq - 1);
-    node.close().await?;
-    let mut again = FakeNode::connect(&hub.hub.node_url(), spec)
-        .await?
-        .map_err(|r| format!("{r:?}"))?;
+    let mut again = reconnect(&hub, node).await?;
     let HubFrame::Collect(repeated) = again.command().await? else {
         return Err("expected collect again".into());
     };
     assert_eq!(repeated, collect);
+    // The raw output arrived: only the other items are asked for.
+    artifact_arrived(&hub, &start, "raw_output")?;
+    let mut third = reconnect(&hub, again).await?;
+    let HubFrame::Collect(rest) = third.command().await? else {
+        return Err("expected collect of the rest".into());
+    };
+    assert_eq!(rest.items, vec![CollectItem::Transcript, CollectItem::Otel]);
+    hub.shutdown().await
+}
+
+/// The hub never asks a node of protocol 1.0 for an item 1.0 does not define (`otel`),
+/// neither when the attempt ends nor on a new connection (protocol §5.1).
+#[tokio::test]
+async fn a_node_of_1_0_never_receives_the_otel_collect_item() -> TestResult {
+    let hub = TestHub::start().await?;
+    let token = hub.provision("win-laptop").await?;
+    let mut spec = NodeSpec::new(token, node_info(&[]));
+    spec.protocol = colonyctl_protocol::node::ProtocolVersion::new(1, 0);
+    let mut node = FakeNode::connect(&hub.hub.node_url(), spec)
+        .await?
+        .map_err(|r| format!("{r:?}"))?;
+    hub.api.dispatch_ok("tester", "x").await?;
+    let start = start_job(&mut node).await?;
+    node.events(vec![
+        accepted(&start),
+        started(&start),
+        finished(&start, Outcome::Completed, ProcessEnd::Exited),
+    ])
+    .await?;
+    let older = vec![CollectItem::RawOutput, CollectItem::Transcript];
+    assert_eq!(next_collect(&mut node).await?.items, older);
+    let mut again = reconnect(&hub, node).await?;
+    assert_eq!(next_collect(&mut again).await?.items, older);
+    // Everything 1.0 defines arrived; the missing `otel` artifact is not asked for.
+    artifact_arrived(&hub, &start, "raw_output")?;
+    artifact_arrived(&hub, &start, "transcript")?;
+    let mut third = reconnect(&hub, again).await?;
+    third.no_command(Duration::from_millis(800)).await?;
     hub.shutdown().await
 }
 
@@ -1111,6 +1182,7 @@ async fn the_hub_decides_when_a_running_job_is_quiet() -> TestResult {
             parser_version: "test/1".into(),
             truncated: false,
             turn_id: None,
+            parent_call_id: None,
             payload: StepPayload::Lifecycle {
                 event: "turn_started".into(),
                 text: None,

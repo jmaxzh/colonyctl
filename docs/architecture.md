@@ -172,7 +172,7 @@ cc-connect or Orca) speak this protocol.
 
 | Hub → node | Node → hub |
 |---|---|
-| `start_job` (attempt, lease epoch, definition snapshot, bundle refs), `stop_job`, `collect`, `probe`, `config` | `job_accepted`, `job_rejected` (reason), `job_started` (session id, process info), `step`, `usage`, `rate_limit`, `otel`, `artifact`, `job_finished` (outcome, verdict) |
+| `start_job` (attempt, lease epoch, definition snapshot, bundle refs), `stop_job`, `collect` (raw output, transcript, telemetry archive), `probe`, `config` | `job_accepted`, `job_rejected` (reason), `job_started` (session id, process info, quota at start), `session_info` (CLI version, served model, billing mode, account HMAC, environment fingerprint, active MCP servers), `step`, `usage`, `usage_totals`, `usage_summary` (a usage source is complete), `rate_limit`, `otel`, `artifact`, `job_finished` (outcome, verdict, quota at end) |
 
 ## 7. Execution semantics
 
@@ -274,9 +274,11 @@ See [ADR 0016](adr/0016-data-model.md).
 | Native transcripts | collected by the node; read incrementally by file offset because resumed sessions append |
 
 Keys: job, attempt, agent session id (chosen up front for Claude), node, definition hash, environment fingerprint hash.
-Claude telemetry gets the resource attribute `colonyctl.job_id` with `OTEL_METRICS_INCLUDE_RESOURCE_ATTRIBUTES=false`.
-Codex gets it through the `OTEL_RESOURCE_ATTRIBUTES` environment variable (Codex 0.179 rejects `otel.resource_attributes`
-via `-c`). The receiver accepts protobuf: JSON-encoded metrics from a single short turn reached 845 KB.
+Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.attempt` through
+`OTEL_RESOURCE_ATTRIBUTES`, set in its environment and in the `env` of its per-job settings file
+([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Codex gets `colonyctl.job_id` through the same
+environment variable (Codex 0.179 rejects `otel.resource_attributes` via `-c`). The receiver accepts protobuf:
+JSON-encoded metrics from a single short turn reached 845 KB.
 
 ### 9.2 Usage: one row per API request
 

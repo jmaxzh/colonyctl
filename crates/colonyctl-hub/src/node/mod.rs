@@ -347,6 +347,7 @@ async fn handshake(
             tx,
             blob_token,
             compatible: negotiated.is_some(),
+            protocol: negotiated,
             ready: false,
             online_since_ms: now_ms(),
             revoked_sent: Default::default(),
@@ -361,7 +362,10 @@ async fn handshake(
         heartbeat_interval_s: HEARTBEAT_INTERVAL_S,
         hub_time: colonyctl_protocol::Timestamp::now(),
         blob_token,
-        account_hmac_key: None,
+        // Defined from 1.1 on (protocol §4).
+        account_hmac_key: negotiated
+            .filter(|v| *v >= ProtocolVersion::new(1, 1))
+            .map(|_| core.account_hmac_key),
     });
     if !send(socket, &welcome).await {
         // The connection is registered (and the node recorded online): undo that, or the

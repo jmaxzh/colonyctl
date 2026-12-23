@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use colonyctl_protocol::api::{
     AgentView, BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardSnapshot,
-    JobUntrusted, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView, RuntimeView,
-    StepView, StopInfo, TaskCounts, TaskView,
+    JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection,
+    ResourceView, RuntimeView, StepView, StopInfo, TaskCounts, TaskView,
 };
 use colonyctl_protocol::domain::{
     Dispatcher, DispatcherKind, JobState, Outcome, RuntimeId, Verdict,
@@ -29,7 +29,7 @@ const NOW_DOING_BYTES: usize = 200;
 const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.model, j.state, j.outcome, j.verdict,
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
-        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node)
+        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -56,6 +56,7 @@ struct JobRow {
     attempt_error: Option<String>,
     attempt: Option<u32>,
     skew_ms: Option<i64>,
+    usage_reconciled: Option<bool>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -84,6 +85,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         attempt_error: row.get(20)?,
         attempt: row.get::<_, Option<i64>>(21)?.map(u32_of),
         skew_ms: row.get(22)?,
+        usage_reconciled: row.get(23)?,
     })
 }
 
@@ -148,6 +150,13 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         last_activity_at: r.last_activity_ms.map(ts),
         quiet_since: r.quiet_since_ms.map(ts),
         tokens: tokens(conn, r.id)?,
+        usage: JobUsage {
+            source: match r.attempt {
+                Some(attempt) => usage_source(conn, r.id, attempt)?,
+                None => JobUsageSource::None,
+            },
+            reconciled: r.usage_reconciled,
+        },
         waiting_for,
         last_rejection: last_rejection(conn, r.id)?,
         stop: stop_info(conn, r.id)?,
@@ -258,6 +267,25 @@ fn tokens(conn: &Connection, job: u64) -> Result<Option<TokenCounts>, Fail> {
         }
     }
     Ok(total)
+}
+
+/// What an attempt's usage is made of: authoritative per-request records, else
+/// cumulative totals, else nothing.
+fn usage_source(conn: &Connection, job: u64, attempt: u32) -> Result<JobUsageSource, Fail> {
+    let (per_request, totals): (bool, bool) = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM usage_requests
+                         WHERE job = ?1 AND attempt = ?2 AND role = 'authoritative'),
+                EXISTS (SELECT 1 FROM usage_totals WHERE job = ?1 AND attempt = ?2)",
+        params![i64_of(job), attempt],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(if per_request {
+        JobUsageSource::PerRequest
+    } else if totals {
+        JobUsageSource::TotalsOnly
+    } else {
+        JobUsageSource::None
+    })
 }
 
 fn last_rejection(conn: &Connection, job: u64) -> Result<Option<Rejection>, Fail> {

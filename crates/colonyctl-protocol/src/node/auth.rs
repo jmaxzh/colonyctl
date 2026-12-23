@@ -154,6 +154,13 @@ hex32! {
     AccountHmacKey, "account HMAC key", redacted = true
 }
 
+hex32! {
+    /// An agent account as it appears outside the node: `HMAC-SHA256(account HMAC key,
+    /// account id)` ([`AccountHmacKey::account_hmac`]). Every node of an installation
+    /// computes the same value for one account.
+    AccountHmac, "account HMAC", redacted = false
+}
+
 impl Nonce {
     /// A fresh nonce from the operating system's CSPRNG (through `rand`'s thread RNG).
     pub fn random() -> Self {

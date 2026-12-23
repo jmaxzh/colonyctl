@@ -19,7 +19,7 @@ use crate::ids::{Label, ResourceName};
 /// allowed_runtimes = ["codex"]
 /// max_permissions = "workspace-write"
 /// workspace_roots = ["C:/work/repos"]
-/// mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe"]
+/// mcp_commands = ["C:/tools/mobile-mcp/mobile-mcp.exe", ["npx", "-y", "some-mcp"]]
 ///
 /// [resources.phone]
 /// description = "Android test phone"
@@ -132,13 +132,21 @@ pub struct NodePolicy {
     /// not overlap the node's data directory, colonyctl's configuration or a runtime's
     /// configuration and credential directories (`~/.codex`, `~/.claude`).
     pub workspace_roots: Vec<PathBuf>,
-    /// MCP server commands jobs may start, compared with the definition's `command` as
-    /// written. MCP servers run outside the agent's sandbox: allowing a launcher such as
-    /// `npx`, `uvx`, `node`, `python` or a shell allows any code it can start, whatever
-    /// `max_permissions` says. Prefer absolute paths of specific servers. (M1b, together
-    /// with per-job MCP servers, adds entries with an argument prefix and allow-lists for
-    /// MCP server URLs and secret names, all empty by default.)
-    pub mcp_commands: Vec<String>,
+    /// MCP server commands jobs may start, compared with the definition's `command` (and
+    /// `args`) as written: a string allows the command with any arguments, an array
+    /// allows its first element as the command when the arguments start with the rest
+    /// ([`McpCommandRule`]). MCP servers run outside the agent's sandbox: allowing a
+    /// launcher such as `npx`, `uvx`, `node`, `python` or a shell with any arguments
+    /// allows any code it can start, whatever `max_permissions` says. Prefer absolute
+    /// paths of specific servers, or a launcher with the arguments that name the server
+    /// (`["npx", "-y", "some-mcp"]`).
+    pub mcp_commands: Vec<McpCommandRule>,
+    /// URL prefixes of the MCP servers (streamable HTTP) jobs may use. Empty (the default)
+    /// allows none.
+    pub mcp_urls: Vec<String>,
+    /// Names of the `${node:NAME}` secrets MCP server definitions may refer to. Empty (the
+    /// default) allows none.
+    pub mcp_secrets: Vec<String>,
     /// Whether inline (unnamed) agent definitions are accepted. Only effective with an
     /// honest hub (see above).
     pub accept_inline_definitions: bool,
@@ -155,15 +163,77 @@ impl NodePolicy {
         permissions.within(self.max_permissions)
     }
 
-    /// Whether an MCP server with this `command` may be started (compared as written).
+    /// Whether an MCP server with this `command` may be started with any arguments: a
+    /// string entry equal to it (compared as written). Array entries do not count; see
+    /// [`NodePolicy::allows_mcp_server`].
     pub fn allows_mcp_command(&self, command: &str) -> bool {
-        self.mcp_commands.iter().any(|allowed| allowed == command)
+        self.mcp_commands
+            .iter()
+            .any(|allowed| matches!(allowed, McpCommandRule::Command(c) if c == command))
+    }
+
+    /// Whether an MCP server with this `command` and `args` may be started: some entry
+    /// allows it ([`McpCommandRule::allows`]).
+    pub fn allows_mcp_server(&self, command: &str, args: &[String]) -> bool {
+        self.mcp_commands
+            .iter()
+            .any(|allowed| allowed.allows(command, args))
     }
 
     /// Whether directory workspaces are allowed at all. The containment check itself
     /// needs the file system (`colonyctl_platform::paths`).
     pub fn allows_directory_workspaces(&self) -> bool {
         !self.workspace_roots.is_empty()
+    }
+}
+
+/// An entry of `[policy] mcp_commands` (and of `node_info.mcpCommands`).
+///
+/// ```toml
+/// mcp_commands = ["uvx", ["npx", "-y", "some-mcp"]]
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum McpCommandRule {
+    /// A command, allowed with any arguments.
+    Command(String),
+    /// A command followed by the arguments every allowed invocation starts with.
+    Prefix(Vec<String>),
+}
+
+impl McpCommandRule {
+    /// Whether the entry allows starting `command` with `args`. Compared as written: a
+    /// [`McpCommandRule::Command`] when it equals `command`; a [`McpCommandRule::Prefix`]
+    /// when its first element equals `command` and `args` start with the rest. An empty
+    /// prefix entry allows nothing.
+    pub fn allows(&self, command: &str, args: &[String]) -> bool {
+        match self {
+            Self::Command(allowed) => allowed == command,
+            Self::Prefix(entry) => match entry.split_first() {
+                Some((allowed, prefix)) => allowed == command && args.starts_with(prefix),
+                None => false,
+            },
+        }
+    }
+
+    /// The command the entry names, if any.
+    pub fn command(&self) -> Option<&str> {
+        match self {
+            Self::Command(command) => Some(command),
+            Self::Prefix(entry) => entry.first().map(String::as_str),
+        }
+    }
+}
+
+impl From<&str> for McpCommandRule {
+    fn from(command: &str) -> Self {
+        Self::Command(command.to_owned())
+    }
+}
+
+impl From<String> for McpCommandRule {
+    fn from(command: String) -> Self {
+        Self::Command(command)
     }
 }
 
@@ -225,6 +295,14 @@ impl NodeConfig {
                 "`runtimes.codex.executable` must be an absolute path: `{}`",
                 executable.display()
             )));
+        }
+        if self.policy.mcp_commands.iter().any(|entry| {
+            matches!(entry, McpCommandRule::Prefix(parts) if parts.is_empty())
+                || entry.command().is_some_and(str::is_empty)
+        }) {
+            return Err(ConfigError::Invalid(
+                "`policy.mcp_commands` entries must name a program".to_owned(),
+            ));
         }
         if self.node.max_parallel == 0 {
             return Err(ConfigError::Invalid(

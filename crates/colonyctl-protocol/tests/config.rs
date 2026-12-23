@@ -1,6 +1,6 @@
 //! Parsing `colonyctl.toml` and `node.toml`.
 
-use colonyctl_protocol::config::{ConfigError, HubConfig, NodeConfig};
+use colonyctl_protocol::config::{ConfigError, HubConfig, McpCommandRule, NodeConfig};
 use colonyctl_protocol::domain::{Permissions, RuntimeId, VerdictMode, node_secret_refs};
 use colonyctl_protocol::ids::{AgentName, NodeName, ResourceName};
 
@@ -200,4 +200,52 @@ executable = "{root}/tools/codex/codex"
     assert!(NodeConfig::from_toml_str("[policy]\nworkspace_roots = [\"work\"]\n").is_err());
     assert!(NodeConfig::from_toml_str("[runtimes.codex]\nexecutable = \"codex\"\n").is_err());
     assert!(NodeConfig::from_toml_str("[runtimes.codex]\npath = \"/x\"\n").is_err());
+}
+
+/// `mcp_commands` entries are a command (any arguments, as in M1a) or a command with a
+/// required argument prefix; `mcp_urls` and `mcp_secrets` are empty by default.
+#[test]
+fn parses_mcp_allow_lists() {
+    let empty = NodeConfig::from_toml_str("").unwrap_or_else(|e| panic!("{e}"));
+    assert!(empty.policy.mcp_commands.is_empty());
+    assert!(empty.policy.mcp_urls.is_empty());
+    assert!(empty.policy.mcp_secrets.is_empty());
+
+    let text = r#"
+[policy]
+mcp_commands = ["uvx", ["npx", "-y", "some-mcp"]]
+mcp_urls = ["https://mcp.example.com/"]
+mcp_secrets = ["MOBILE_TOKEN"]
+"#;
+    let config = NodeConfig::from_toml_str(text).unwrap_or_else(|e| panic!("{e}"));
+    let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        config.policy.mcp_commands,
+        vec![
+            McpCommandRule::Command("uvx".into()),
+            McpCommandRule::Prefix(args(&["npx", "-y", "some-mcp"])),
+        ]
+    );
+    assert_eq!(config.policy.mcp_urls, vec!["https://mcp.example.com/"]);
+    assert_eq!(config.policy.mcp_secrets, vec!["MOBILE_TOKEN"]);
+    // A string entry allows the command with any arguments; an array entry only with its
+    // prefix, and does not count for `allows_mcp_command`.
+    assert!(config.policy.allows_mcp_command("uvx"));
+    assert!(config.policy.allows_mcp_server("uvx", &args(&["anything"])));
+    assert!(!config.policy.allows_mcp_command("npx"));
+    assert!(
+        config
+            .policy
+            .allows_mcp_server("npx", &args(&["-y", "some-mcp", "--x"]))
+    );
+    assert!(
+        !config
+            .policy
+            .allows_mcp_server("npx", &args(&["-y", "evil"]))
+    );
+
+    assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [[]]\n").is_err());
+    assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [\"\"]\n").is_err());
+    assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [[\"\", \"-y\"]]\n").is_err());
+    assert!(NodeConfig::from_toml_str("[policy]\nmcp_commands = [1]\n").is_err());
 }

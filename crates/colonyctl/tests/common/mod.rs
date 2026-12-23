@@ -14,7 +14,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use colonyctl_protocol::Timestamp;
-use colonyctl_protocol::api::{ApiError, ErrorDetail, JobUntrusted, JobView};
+use colonyctl_protocol::api::{
+    ApiError, ErrorDetail, JobUntrusted, JobUsage, JobUsageSource, JobView,
+};
 use colonyctl_protocol::domain::{JobState, Outcome, RuntimeId, Verdict};
 use colonyctl_protocol::ids::{AgentName, JobId, NodeName, TaskId};
 use serde_json::Value;
@@ -211,6 +213,10 @@ pub fn finished_job(id: u64) -> JobView {
         last_activity_at: None,
         quiet_since: None,
         tokens: None,
+        usage: JobUsage {
+            source: JobUsageSource::None,
+            reconciled: None,
+        },
         waiting_for: None,
         last_rejection: None,
         stop: None,

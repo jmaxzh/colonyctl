@@ -1126,6 +1126,7 @@ impl Executor {
                         working_directory: path(&working_dir),
                         transcript_path: transcript.as_deref().map(path),
                         model: model.clone(),
+                        quota_start: None,
                     })
                 }
                 SessionEvent::Step(draft) => {
@@ -1331,6 +1332,7 @@ impl Executor {
             error: error.clone(),
             tree_gone: end.tree_gone,
             truncated,
+            quota_end: None,
         };
         let event = KnownEvent::JobFinished(finished);
         let mut finished_value = serde_json::to_value(&event).unwrap_or(Value::Null);
@@ -1512,6 +1514,12 @@ impl Executor {
                     .await;
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
+                // Nothing to upload yet: the node has no telemetry receiver whose
+                // requests it would archive. Not a notice, since the hub asks again on
+                // every connection for a week.
+                CollectItem::Otel => {
+                    tracing::debug!(job = %ids.job, "no telemetry archive to collect");
+                }
                 _ => {}
             }
         }
