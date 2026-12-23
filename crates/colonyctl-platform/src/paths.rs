@@ -161,7 +161,7 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
 /// Why `name` is not a file name that means the same file on every platform, or `None`
 /// when it is one. Refused, on every platform: an empty name, `.` and `..`, `/`, `\`,
 /// `:` and control characters, a name that ends in a dot or a space, and Windows device
-/// names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, also with
+/// names (`CON`, `CONIN$`, `CONOUT$`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, also with
 /// superscript digits ¹ ² ³), in any case and also with an extension (`nul.txt`).
 /// Windows opens the device for such a name, drops the trailing dots and spaces (so two
 /// names give one file) and reads `name:stream` as a stream of `name`; elsewhere they are
@@ -188,7 +188,7 @@ pub fn portable_name_problem(name: &str) -> Option<&'static str> {
     let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = base.to_uppercase();
     let device = match upper.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" => true,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
         _ => ["COM", "LPT"].iter().any(|prefix| {
             upper.strip_prefix(prefix).is_some_and(|digit| {
                 matches!(digit, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
@@ -314,6 +314,8 @@ mod tests {
             ("aux.tar.gz", "is a Windows device name"),
             ("NUL", "is a Windows device name"),
             ("nul .md", "is a Windows device name"),
+            ("conin$", "is a Windows device name"),
+            ("CONOUT$.txt", "is a Windows device name"),
             ("COM1", "is a Windows device name"),
             ("com9.log", "is a Windows device name"),
             ("LPT5", "is a Windows device name"),

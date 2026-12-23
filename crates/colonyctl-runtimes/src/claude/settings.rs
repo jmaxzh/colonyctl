@@ -159,9 +159,13 @@ pub(crate) fn read(path: &Path) -> Read {
         ));
     }
     match std::fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(value) => Read::Settings(value),
-            Err(e) => Read::Unreadable(format!("not JSON: {e}")),
+        // An editor's byte order mark is no part of the JSON, and an empty file sets nothing.
+        Ok(text) => match text.trim_start_matches('\u{feff}').trim() {
+            "" => Read::Settings(Value::Object(serde_json::Map::new())),
+            text => match serde_json::from_str(text) {
+                Ok(value) => Read::Settings(value),
+                Err(e) => Read::Unreadable(format!("not JSON: {e}")),
+            },
         },
         Err(e) => Read::Unreadable(e.to_string()),
     }
@@ -695,6 +699,17 @@ mod tests {
         std::fs::write(&bad, "{ // comment\n}").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(read(&temp.path().join("missing.json")), Read::Missing);
         assert!(matches!(read(&bad), Read::Unreadable(_)));
+        let odd = temp.path().join("odd.json");
+        for (text, expected) in [
+            ("", serde_json::json!({})),
+            (
+                "\u{feff}{\"model\":\"m\"}\r\n",
+                serde_json::json!({"model": "m"}),
+            ),
+        ] {
+            std::fs::write(&odd, text).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(read(&odd), Read::Settings(expected));
+        }
         assert!(matches!(read(temp.path()), Read::Unreadable(_)));
         let Read::Settings(settings) = read(&good) else {
             panic!("not read");

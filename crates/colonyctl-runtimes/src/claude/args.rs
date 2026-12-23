@@ -604,6 +604,7 @@ pub(crate) fn mcp_config(
             ));
         }
         let mut vars = BTreeMap::new();
+        let mut clash: Option<String> = None;
         let mut values = |table: &BTreeMap<String, String>| -> Map<String, Value> {
             table
                 .iter()
@@ -619,7 +620,9 @@ pub(crate) fn mcp_config(
                         Some(env_value) => {
                             let var = env_ref(name, key);
                             let reference = format!("${{{var}}}");
-                            vars.insert(var, env_value);
+                            if vars.insert(var, env_value).is_some() {
+                                clash = Some(key.clone());
+                            }
                             reference
                         }
                         None => value.clone(),
@@ -646,6 +649,15 @@ pub(crate) fn mcp_config(
                 )));
             }
         };
+        if let Some(key) = clash {
+            return Err(unsupported(
+                "mcp",
+                format!(
+                    "two keys of MCP server `{name}` differ only in case or punctuation (one is \
+                     `{key}`), so their values would share one variable; rename one"
+                ),
+            ));
+        }
         entries.insert(name.clone(), entry);
         mcp_env.insert(name.clone(), vars);
     }
@@ -1134,6 +1146,29 @@ mod tests {
     /// Claude Code expands `${VAR}` in the MCP configuration from the node's environment:
     /// a value with `$` reaches it only through a variable of its own, as literal text, and
     /// `${` where no variable can stand in is refused.
+    /// Two keys whose values would travel in one variable are refused: one value would
+    /// silently replace the other.
+    #[test]
+    fn mcp_keys_that_share_a_variable_are_refused() {
+        let server = |second: &str| SnapshotMcpServer {
+            url: Some("https://mcp.example.test/v1".into()),
+            headers: BTreeMap::from([
+                ("X-Key".into(), "${node:A}".into()),
+                (second.into(), "${node:B}".into()),
+            ]),
+            ..SnapshotMcpServer::default()
+        };
+        assert!(mcp_config(&BTreeMap::from([("s".into(), server("X-Other"))])).is_ok());
+        let error = mcp_config(&BTreeMap::from([("s".into(), server("X_Key"))]))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            error.contains("differ only in case or punctuation"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn mcp_values_never_expand_the_nodes_environment() {
         let mut definition = definition(Permissions::ReadOnly);
