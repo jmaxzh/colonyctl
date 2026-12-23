@@ -1514,6 +1514,12 @@ impl Executor {
                     .await;
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
+                // Nothing to upload yet: the node has no telemetry receiver whose
+                // requests it would archive. Not a notice, since the hub asks again on
+                // every connection for a week.
+                CollectItem::Otel => {
+                    tracing::debug!(job = %ids.job, "no telemetry archive to collect");
+                }
                 _ => {}
             }
         }

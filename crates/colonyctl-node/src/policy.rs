@@ -66,11 +66,14 @@ pub(crate) fn check_definition(
     }
     for (name, server) in &definition.mcp {
         if let Some(command) = &server.command
-            && !policy.allows_mcp_command(command)
+            && !policy.allows_mcp_server(command, &server.args)
         {
             return Err(Rejection::new(
                 RejectReason::PolicyDenied,
-                format!("MCP server `{name}`: command `{command}` is not allowed on this node"),
+                format!(
+                    "MCP server `{name}`: command `{command}` with its arguments is not allowed on \
+                     this node (`[policy] mcp_commands`)"
+                ),
             ));
         }
     }
@@ -349,12 +352,21 @@ mod tests {
     use super::*;
 
     fn snapshot(permissions: Permissions, command: Option<&str>) -> AgentDefSnapshot {
+        snapshot_with_args(permissions, command, &[])
+    }
+
+    fn snapshot_with_args(
+        permissions: Permissions,
+        command: Option<&str>,
+        args: &[&str],
+    ) -> AgentDefSnapshot {
         let mut mcp = std::collections::BTreeMap::new();
         if let Some(command) = command {
             mcp.insert(
                 "m".to_owned(),
                 SnapshotMcpServer {
                     command: Some(command.to_owned()),
+                    args: args.iter().map(|a| (*a).to_owned()).collect(),
                     ..SnapshotMcpServer::default()
                 },
             );
@@ -408,6 +420,34 @@ mod tests {
                 .map(|r| r.reason),
             Some(RejectReason::PolicyDenied)
         );
+    }
+
+    /// A string entry allows the command with any arguments (M1a), an array entry only
+    /// with its argument prefix.
+    #[test]
+    fn mcp_commands_with_an_argument_prefix() {
+        use colonyctl_protocol::config::McpCommandRule;
+        let mut config = config(Path::new("/"));
+        config.policy.mcp_commands.push(McpCommandRule::Prefix(vec![
+            "npx".into(),
+            "-y".into(),
+            "some-mcp".into(),
+        ]));
+        let reason = |command: &str, args: &[&str]| {
+            check_definition(
+                &config,
+                &snapshot_with_args(Permissions::ReadOnly, Some(command), args),
+            )
+            .err()
+            .map(|r| r.reason)
+        };
+        assert_eq!(reason("ok-mcp", &["--any", "thing"]), None);
+        assert_eq!(reason("npx", &["-y", "some-mcp", "--port", "1"]), None);
+        assert_eq!(
+            reason("npx", &["-y", "other-mcp"]),
+            Some(RejectReason::PolicyDenied)
+        );
+        assert_eq!(reason("npx", &[]), Some(RejectReason::PolicyDenied));
     }
 
     #[test]

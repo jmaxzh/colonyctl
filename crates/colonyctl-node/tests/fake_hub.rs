@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use colonyctl_node::{Node, NodeError, NodeHandle, NodeOptions};
 use colonyctl_platform::PlatformError;
-use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::config::{McpCommandRule, NodeConfig};
 use colonyctl_protocol::domain::{
     AgentDefSnapshot, Permissions, ResolvedAgentDef, RuntimeId, SnapshotRequirements, VerdictMode,
     WorkspaceSpec,
@@ -34,8 +34,8 @@ use colonyctl_protocol::node::auth::{
 use colonyctl_protocol::node::blob::{BlobState, BlobStatus};
 use colonyctl_protocol::node::{
     Ack, Authenticate, Challenge, Collect, CollectItem, ExitInfo, Hello, HubFrame,
-    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, RejectCode, Rejected, StartJob, StopJob,
-    StopReason, Welcome,
+    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected, StartJob,
+    StopJob, StopReason, Welcome,
 };
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_protocol::{Sha256Digest, Timestamp};
@@ -80,6 +80,8 @@ struct FakeHub {
     connections: mpsc::UnboundedReceiver<HubConn>,
     shared: Arc<Shared>,
     instance: InstanceId,
+    /// The version the hub announces in `challenge`.
+    version: ProtocolVersion,
 }
 
 impl FakeHub {
@@ -105,6 +107,7 @@ impl FakeHub {
             connections,
             shared,
             instance: InstanceId::new_random(),
+            version: PROTOCOL_VERSION,
         })
     }
 
@@ -130,12 +133,12 @@ impl FakeHub {
     ) -> (Hello, Authenticate) {
         let hello: Hello = conn.expect("hello").await;
         let hub_nonce = Nonce::random();
-        let transcript = transcript(&hello, hub_nonce, self.instance);
+        let transcript = transcript(&hello, hub_nonce, self.instance, self.version);
         let hub_proof = transcript
             .prove(key, AuthRole::Hub)
             .unwrap_or_else(|e| panic!("{e}"));
         conn.send(&HubFrame::Challenge(Challenge {
-            protocol: PROTOCOL_VERSION,
+            protocol: self.version,
             hub_instance: self.instance,
             hub_nonce,
             hub_proof,
@@ -149,7 +152,7 @@ impl FakeHub {
         );
         let mut answer = Welcome {
             node: NodeName::new("local"),
-            protocol: Some(PROTOCOL_VERSION),
+            protocol: ProtocolVersion::negotiate(self.version, hello.protocol),
             last_acked_seq: authenticate.acked_seq,
             accepts_new_work: true,
             paused_reason: None,
@@ -164,11 +167,16 @@ impl FakeHub {
     }
 }
 
-fn transcript(hello: &Hello, hub_nonce: Nonce, hub_instance: InstanceId) -> AuthTranscript {
+fn transcript(
+    hello: &Hello,
+    hub_nonce: Nonce,
+    hub_instance: InstanceId,
+    hub_version: ProtocolVersion,
+) -> AuthTranscript {
     AuthTranscript {
         token_id: hello.token_id.clone(),
         node_version: hello.protocol,
-        hub_version: PROTOCOL_VERSION,
+        hub_version,
         node_nonce: hello.node_nonce,
         hub_nonce,
         node_instance: hello.node_instance,
@@ -552,6 +560,8 @@ struct Setup {
     dir: tempfile::TempDir,
     token: NodeToken,
     runtime: Arc<FakeRuntime>,
+    /// `[policy] mcp_commands`.
+    mcp_commands: Vec<McpCommandRule>,
 }
 
 impl Setup {
@@ -566,6 +576,7 @@ impl Setup {
                 gate,
                 starts: AtomicUsize::new(0),
             }),
+            mcp_commands: Vec::new(),
         })
     }
 
@@ -586,6 +597,7 @@ impl Setup {
         config.policy.allowed_runtimes = vec![RuntimeId::Codex];
         config.policy.max_permissions = Permissions::WorkspaceWrite;
         config.policy.workspace_roots = vec![self.work()];
+        config.policy.mcp_commands = self.mcp_commands.clone();
         config.node.min_free_disk_bytes = 0;
         let mut runtimes = RuntimeRegistry::new();
         runtimes.register(self.runtime.clone());
@@ -720,7 +732,7 @@ async fn a_forged_hub_proof_gets_no_answer() -> TestResult {
     let mut conn = hub.connection().await;
     let hello: Hello = conn.expect("hello").await;
     // A party without K: a proof over the right transcript with another key.
-    let forged = transcript(&hello, Nonce::random(), hub.instance)
+    let forged = transcript(&hello, Nonce::random(), hub.instance, hub.version)
         .prove(&NodeAuthKey::from_bytes([7; 32]), AuthRole::Hub)?;
     conn.send(&HubFrame::Challenge(Challenge {
         protocol: PROTOCOL_VERSION,
@@ -836,7 +848,7 @@ async fn a_stale_stream_moves_unsent_events_to_a_new_stream() -> TestResult {
     let mut conn = hub.connection().await;
     let hello2: Hello = conn.expect("hello").await;
     let nonce = Nonce::random();
-    let t = transcript(&hello2, nonce, hub.instance);
+    let t = transcript(&hello2, nonce, hub.instance, hub.version);
     conn.send(&HubFrame::Challenge(Challenge {
         protocol: PROTOCOL_VERSION,
         hub_instance: hub.instance,
@@ -981,7 +993,8 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
         job: JobId::new(1),
         attempt: AttemptNo::FIRST,
         lease_epoch: LeaseEpoch::new(1),
-        items: vec![CollectItem::RawOutput],
+        // `otel` has nothing to upload yet; it does not keep the raw output back.
+        items: vec![CollectItem::Otel, CollectItem::RawOutput],
     }));
     let events = conn.events_until(|e| has_kind(e, "artifact")).await;
     let artifact = &events
@@ -1010,6 +1023,28 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     };
     assert_eq!(complete, Some(true));
     assert_eq!(stored, Some(archive));
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// `authenticate` reaches the hub before the version is negotiated: a hub of 1.0 gets no
+/// `mcp_commands` entry it could not read (protocol §5.1), a hub of 1.1 gets them all.
+#[tokio::test]
+async fn node_info_follows_the_hubs_version() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    hub.version = ProtocolVersion::new(1, 0);
+    let mut setup = Setup::new(Script::Complete, None)?;
+    let prefix = McpCommandRule::Prefix(vec!["npx".into(), "-y".into(), "some-mcp".into()]);
+    setup.mcp_commands = vec!["uvx".into(), prefix.clone()];
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (_, older) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(older.info.mcp_commands, vec![McpCommandRule::from("uvx")]);
+    conn.close();
+    hub.version = PROTOCOL_VERSION;
+    let mut conn = hub.connection().await;
+    let (_, current) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(current.info.mcp_commands, vec!["uvx".into(), prefix]);
     node.shutdown().await?;
     Ok(())
 }

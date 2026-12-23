@@ -1009,7 +1009,10 @@ struct Prepared {
 /// Masks known secrets in every string and key, then fits the event to
 /// [`MAX_EVENT_BYTES`]: output is cut step by step (and dropped if that is not enough),
 /// telemetry becomes a `dropped` marker, lifecycle free text is cut.
-fn prepare(event: NewEvent, redactor: &Redactor) -> Result<Prepared, DbError> {
+fn prepare(mut event: NewEvent, redactor: &Redactor) -> Result<Prepared, DbError> {
+    if let NodeEvent::Known(KnownEvent::SessionInfo(info)) = &mut event.event {
+        info.limit_fingerprint_json();
+    }
     let class = event.event.class();
     let priority = priority(class);
     let mut kind = event.event.kind().to_owned();

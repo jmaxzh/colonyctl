@@ -418,6 +418,37 @@ fn secrets_are_masked_in_strings_and_keys() {
     assert!(!stored(&store, 2).to_string().contains("s3cr3t"));
 }
 
+/// `session_info.envFingerprintJson` above its limit is left out and the event marked
+/// `truncated`; the rest of the event is kept (protocol §6.3, §10).
+#[test]
+fn an_oversized_fingerprint_is_left_out_of_session_info() {
+    let store = store();
+    let big = "x".repeat(colonyctl_protocol::node::limits::MAX_ENV_FINGERPRINT_JSON_BYTES);
+    let event = KnownEvent::SessionInfo(colonyctl_protocol::node::SessionInfoEvent {
+        job: JobId::new(1),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(1),
+        session_id: None,
+        cli_version: Some("2.3.4".into()),
+        model: None,
+        billing_mode: None,
+        account_hmac: None,
+        env_fingerprint: Some(colonyctl_protocol::Sha256Digest::of(b"env")),
+        env_fingerprint_json: serde_json::json!({ "big": big }).as_object().cloned(),
+        active_mcp: None,
+        truncated: false,
+    });
+    store
+        .append(vec![event.into()])
+        .unwrap_or_else(|e| panic!("{e}"));
+    let value = stored(&store, 1);
+    assert_eq!(value["kind"], "session_info");
+    assert!(value["envFingerprintJson"].is_null());
+    assert_eq!(value["truncated"], true);
+    assert_eq!(value["cliVersion"], "2.3.4");
+    assert!(value["envFingerprint"].is_string());
+}
+
 #[test]
 fn acks_delete_in_chunks_and_ignore_other_streams() {
     let store = store();
