@@ -610,8 +610,15 @@ async fn interrupt_ends_a_running_turn() -> TestResult {
     session.send("Wait forever.").await?;
     events_until(&mut events, tool_call).await?;
     session.interrupt().await?;
-    let seen = events_until(&mut events, turn_ended).await?;
-    assert!(!lifecycle_texts(&seen, lifecycle::INTERRUPT_SENT).is_empty());
+    let mut seen = events_until(&mut events, turn_ended).await?;
+    // `interrupt` queues its step before it returns, but the turn's end, read from Claude
+    // Code's answer meanwhile, may be queued first: the step is then among the rest.
+    seen.extend(drain(&mut events).await);
+    assert_eq!(
+        lifecycle_texts(&seen, lifecycle::INTERRUPT_SENT).len(),
+        1,
+        "{seen:#?}"
+    );
     assert_eq!(
         last_turn(&seen).map(|t| t.status),
         Some(TurnStatus::Interrupted)
