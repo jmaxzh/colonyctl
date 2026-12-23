@@ -41,6 +41,8 @@ struct FakeRuntime {
     gate: Option<Arc<Notify>>,
     starts: AtomicUsize,
     leak: Option<String>,
+    /// The telemetry endpoint of every job `prepare` saw.
+    telemetry_seen: std::sync::Mutex<Vec<Option<colonyctl_runtimes::TelemetryEndpoint>>>,
 }
 
 impl FakeRuntime {
@@ -51,6 +53,7 @@ impl FakeRuntime {
             gate: None,
             starts: AtomicUsize::new(0),
             leak: None,
+            telemetry_seen: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -85,6 +88,10 @@ impl Runtime for FakeRuntime {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
+        self.telemetry_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(job.telemetry.clone());
         let mcp_env = job
             .definition()
             .mcp
@@ -164,6 +171,10 @@ impl Runtime for FakeRuntime {
 
     async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
         Ok(Vec::new())
+    }
+
+    fn telemetry(&self) -> Option<Arc<dyn colonyctl_runtimes::TelemetryMapper>> {
+        Some(Arc::new(colonyctl_runtimes::codex::CodexTelemetry))
     }
 }
 
@@ -257,6 +268,41 @@ struct Harness {
 }
 
 fn harness_with(runtime: FakeRuntime, configure: impl FnOnce(&mut NodeConfig)) -> Harness {
+    let (ctx, runtime, work, dir) = harness_parts(runtime, configure);
+    let ctx = Arc::new(ctx);
+    Harness {
+        executor: Executor::new(ctx.clone()),
+        ctx,
+        runtime,
+        work,
+        _dir: dir,
+    }
+}
+
+/// A harness whose node runs a telemetry receiver.
+async fn telemetry_harness(script: Script) -> Harness {
+    let (ctx, runtime, work, dir) = harness_parts(FakeRuntime::new(script), |_| {});
+    let receiver = otlp::Receiver::start(
+        ctx.events.clone(),
+        ctx.store.clone(),
+        ctx.account_hmac_key.clone(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ctx = Arc::new(ctx.with_telemetry(receiver));
+    Harness {
+        executor: Executor::new(ctx.clone()),
+        ctx,
+        runtime,
+        work,
+        _dir: dir,
+    }
+}
+
+fn harness_parts(
+    runtime: FakeRuntime,
+    configure: impl FnOnce(&mut NodeConfig),
+) -> (Context, Arc<FakeRuntime>, PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let node_dir = dir.path().join("home").join("node");
     let work = dir.path().join("work");
@@ -285,21 +331,15 @@ fn harness_with(runtime: FakeRuntime, configure: impl FnOnce(&mut NodeConfig)) -
     let mut registry = RuntimeRegistry::new();
     registry.register(runtime.clone());
     let url = url::Url::parse("ws://127.0.0.1:9/v1/node").unwrap_or_else(|e| panic!("{e}"));
-    let ctx = Arc::new(Context::new(
+    let ctx = Context::new(
         store,
         events,
         config,
         node_dir,
         registry,
         BlobClient::new(&url),
-    ));
-    Harness {
-        executor: Executor::new(ctx.clone()),
-        ctx,
-        runtime,
-        work,
-        _dir: dir,
-    }
+    );
+    (ctx, runtime, work, dir)
 }
 
 fn harness(script: Script) -> Harness {
@@ -519,6 +559,128 @@ async fn a_stop_while_preparing_ends_the_attempt_unstarted() {
     h.settle().await;
     assert_eq!(h.kinds(), vec!["job_finished", "job_finished"]);
     assert_eq!(h.runtime.starts.load(Ordering::SeqCst), 0);
+}
+
+/// An attempt gets its own telemetry endpoint, named after it, which still takes the
+/// agent's last export after the attempt ended and closes 10 seconds later with the
+/// telemetry usage source reported complete. A node without a receiver gives none.
+#[tokio::test]
+async fn attempts_get_a_telemetry_endpoint_that_outlives_them_briefly() {
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use prost::Message as _;
+
+    let h = telemetry_harness(Script::Complete).await;
+    h.send(&h.start_job(1, 1)).await;
+    for _ in 0..200 {
+        h.ctx.events.flush().await;
+        if h.kinds().iter().any(|k| k == "job_finished") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let seen = h
+        .runtime
+        .telemetry_seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let endpoint = seen
+        .first()
+        .cloned()
+        .flatten()
+        .unwrap_or_else(|| panic!("no endpoint in {seen:?}"));
+    assert!(
+        endpoint.base_url.starts_with("http://127.0.0.1:") && endpoint.base_url.contains("/otlp/"),
+        "{}",
+        endpoint.base_url
+    );
+    assert_eq!(
+        endpoint.resource_attributes,
+        vec![
+            ("colonyctl.job_id".to_owned(), "1".to_owned()),
+            ("colonyctl.attempt".to_owned(), "1".to_owned()),
+        ]
+    );
+
+    let text = |key: &str, value: &str| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_owned())),
+        }),
+        ..KeyValue::default()
+    };
+    let int = |key: &str, value: i64| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::IntValue(value)),
+        }),
+        ..KeyValue::default()
+    };
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    attributes: vec![
+                        text("event.name", "codex.sse_event"),
+                        text("conversation.id", "thread-1"),
+                        int("input_token_count", 10),
+                        int("output_token_count", 2),
+                    ],
+                    ..LogRecord::default()
+                }],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let http = reqwest::Client::new();
+    let url = format!("{}/v1/logs", endpoint.base_url);
+    let post = || {
+        http.post(&url)
+            .header("content-type", "application/x-protobuf")
+            .body(request.encode_to_vec())
+            .send()
+    };
+    let status = post().await.map(|r| r.status().as_u16()).ok();
+    assert_eq!(status, Some(200), "still open after the attempt ended");
+
+    // The endpoint closes 10 seconds after the end (the clock is moved on).
+    tokio::time::pause();
+    h.settle().await;
+    tokio::time::resume();
+    let kinds = h.kinds();
+    let at = |kind: &str| kinds.iter().position(|k| k == kind);
+    assert!(at("job_finished") < at("otel"), "{kinds:?}");
+    assert_eq!(
+        kinds.last().map(String::as_str),
+        Some("usage_summary"),
+        "{kinds:?}"
+    );
+    let summary = h.of_kind("usage_summary");
+    assert_eq!(summary[0]["records"], 1);
+    let status = post().await.map(|r| r.status().as_u16()).ok();
+    assert_eq!(status, Some(404), "closed");
+    let dir = JobDir::for_attempt(
+        &h.ctx.data_dir,
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    let archive = std::fs::metadata(dir.telemetry_dir().join(otlp::ARCHIVE_FILE_NAME));
+    assert!(archive.is_ok_and(|m| m.len() > 0));
+
+    let plain = harness(Script::Complete);
+    plain.send(&plain.start_job(2, 2)).await;
+    plain.settle().await;
+    let seen = plain
+        .runtime
+        .telemetry_seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(seen, vec![None]);
 }
 
 #[tokio::test]

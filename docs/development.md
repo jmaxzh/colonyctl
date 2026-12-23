@@ -117,6 +117,9 @@ subdirectory, on the hub's machine and elsewhere.
    └─ worktrees/             git worktrees for jobs (after M1a)
 ```
 
+An attempt directory holds, among others, the raw archive `protocol.ndjson` and `otel/otlp.bin`, the telemetry its
+endpoint received (§4.2).
+
 A skill bundle is the skill directory packed as a deterministic POSIX `ustar` archive (regular files only,
 sorted paths, mode 0644, time 0, media type `application/x-tar`), so the same content always has the same digest;
 the hub stores it as a blob and `start_job.bundles` refers to it.
@@ -141,6 +144,14 @@ MOBILE_TOKEN = "..."
   reference the file does not hold rejects the attempt with `invalid_request`.
 - Values reach MCP servers through environment variables only and are masked in everything that leaves the node
   (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+
+### 4.2 Telemetry
+
+Unless `[node] telemetry = false` in `node.toml` (the default is `true`), `Node::start` also starts the node's OTLP
+receiver on `127.0.0.1`, on a free port (architecture §9.1). Each attempt gets an endpoint of its own while it is
+prepared, which the runtime hands to the agent (`JobSpec.telemetry`); it closes 10 s after the attempt ended. With
+`telemetry = false`, or when the receiver cannot bind, agents get no endpoint and their exporters stay off, as in
+M1a. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to the hub.
 
 ## 5. Tests
 
@@ -177,7 +188,12 @@ job's is active), `ignore-stdin` (keeps running when its input closes and leaves
 (exits at once). `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
 start time in `grandchild.pid`). Like Codex it refuses quoted `-c` keys; like Codex 0.180 it lists every MCP server of
 its `-c` overrides and configuration files in `mcpServerStatus/list`, switched-off ones included, and reports the
-overrides in `config/read`. It logs its command line, its pid and start time, colonyctl's environment variables and
+overrides in `config/read`. When `-c otel.exporter` names an `otlp-http` endpoint it sends OTLP logs there at the end
+of every turn, shaped like the Codex events of spikes S1 and S4: a `codex.user_prompt` record and one
+`codex.sse_event` record per response, whose token counts add up to the turn's usage (`success` adds a 2-token
+background request first), each with `conversation.id`, an account id and an e-mail address
+(`FAKE_CODEX_ACCOUNT_ID`, `FAKE_CODEX_EMAIL`), and when its input closes one metric data point to
+`-c otel.metrics_exporter`; it logs each export's answer. It logs its command line, its pid and start time, colonyctl's environment variables and
 every message it receives to `fake-codex.log` in `CODEX_HOME` (or `FAKE_CODEX_LOG`), so tests can check what colonyctl
 sent and how often an agent started. Tests check that a process is gone by pid and start time
 (`colonyctl_testkit::logged_process`, `grandchild_process`, `running_process`): operating systems reuse pids, Windows
@@ -194,6 +210,7 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 | Test | What it shows |
 |---|---|
 | `colonyctl-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills is refused until M1b; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
+| `colonyctl-testkit/tests/telemetry.rs` | a Codex job's telemetry reaches the hub through the attempt's endpoint: `otel_events` rows without the e-mail address or account id, `usage_requests` rows of source `otel` with derived ids, the `usage_sources` row once the endpoint closed, the `otel` artifact without personal values, and `sessions.account_hmac` set to the account's HMAC |
 | `colonyctl-testkit/tests/durability.rs` | during one job the hub, running as `test-hub`, stops cleanly once, is killed hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each time while it applies a backlog of events that piled up while it was down (fake-codex reports about 500 thinking steps a second; the hub applies the backlog in transactions of up to 128 events, back to back, so a kill almost always cuts one off): no event is lost or duplicated (sequence numbers and counts compared between `node.db` and `colonyctl.db`, every stored step applied), the agent starts once and no hub process is left; a job that ends while the hub is down (`HubHandle::crash` in the test process) is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
 | `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |
 | `colonyctl/tests/e2e_mcp.rs` | `colonyctl mcp` against a real hub: `dispatch_job` with Codex turn metadata groups the job under the thread, and from a server started with `CLAUDE_CODE_SESSION_ID` under that Claude Code session (`claude-code:<id>`); `wait_jobs` returns it, `get_job_steps` cuts text to 4 KiB, dispatch inside a job is refused |

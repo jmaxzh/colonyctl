@@ -1,0 +1,203 @@
+//! End to end: a Codex job's OpenTelemetry, sent by `fake-codex` to the attempt's
+//! endpoint on the node, reaches the hub without the account or the e-mail address.
+
+use std::time::Duration;
+
+use colonyctl_protocol::node::auth::AccountHmacKey;
+use colonyctl_testkit::{
+    FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, TEST_AGENT, TestCluster, TestResult, eventually,
+    fake_codex, write_fake_codex_scenario,
+};
+use serde_json::json;
+
+/// How long to wait for what arrives after the endpoint closed (10 s after the end).
+const AFTER_CLOSE: Duration = Duration::from_secs(60);
+
+/// The thread id `fake-codex` reports, which is its telemetry's `conversation.id`.
+const THREAD_ID: &str = "thr_fake";
+
+/// The job's `otel_events` rows: name and attributes, in arrival order.
+fn otel_events(cluster: &TestCluster, job: u64) -> Option<Vec<(String, String)>> {
+    let db = cluster.hub_db().ok()?;
+    let mut select = db
+        .prepare(
+            "SELECT name, attributes_json FROM otel_events WHERE job = ?1 AND attempt = 1
+              ORDER BY id",
+        )
+        .ok()?;
+    let rows = select
+        .query_map([job as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some(rows)
+}
+
+#[tokio::test]
+async fn codex_telemetry_reaches_the_hub_without_personal_data() -> TestResult {
+    let cluster = TestCluster::start(&fake_codex!()).await?;
+    write_fake_codex_scenario(&cluster.codex_home(), "success")?;
+    cluster.node_online().await?;
+    let api = cluster.api()?;
+    let repo = cluster.workspace().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    let job = api
+        .dispatch(TEST_AGENT, "Run the tests.", &repo, json!({}))
+        .await?;
+    let view = api.finished(job).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+
+    // fake-codex was pointed at the attempt's endpoint and tagged with the job.
+    let log = cluster.fake_codex_log();
+    let start = log
+        .iter()
+        .rev()
+        .find(|entry| entry["env"]["COLONYCTL_JOB_ID"].is_string())
+        .ok_or("fake-codex logged no job start")?;
+    assert_eq!(
+        start["env"]["OTEL_RESOURCE_ATTRIBUTES"],
+        format!("colonyctl.job_id={job},colonyctl.attempt=1"),
+        "{start}"
+    );
+    let argv = start["argv"].to_string();
+    assert!(argv.contains("otel.exporter={otlp-http="), "{argv}");
+    assert!(argv.contains(r#"protocol=\"binary\""#), "{argv}");
+    let exports: Vec<&serde_json::Value> = log.iter().filter(|e| e["otlp"].is_object()).collect();
+    assert!(
+        exports
+            .iter()
+            .any(|e| e["otlp"]["signal"] == "logs" && e["otlp"]["status"] == 200),
+        "{exports:?}"
+    );
+
+    // The records: a prompt, three responses and, sent on exit, one metric.
+    let events = eventually(AFTER_CLOSE, || async {
+        otel_events(&cluster, job).filter(|rows| rows.len() >= 5)
+    })
+    .await
+    .map_err(|e| format!("{e}: {:?}", otel_events(&cluster, job)))?;
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "codex.user_prompt",
+            "codex.sse_event",
+            "codex.sse_event",
+            "codex.sse_event",
+            "fake_codex.turns"
+        ]
+    );
+    for (_, attributes) in &events {
+        assert!(!attributes.contains(FAKE_CODEX_EMAIL), "{attributes}");
+        assert!(!attributes.contains(FAKE_CODEX_ACCOUNT_ID), "{attributes}");
+        assert!(!attributes.contains("user."), "{attributes}");
+    }
+    assert!(
+        events[1]
+            .1
+            .contains(&format!("\"conversation.id\":\"{THREAD_ID}\""))
+    );
+
+    // One usage row per response, ids derived from the conversation and position; Codex
+    // telemetry does not count for the job until it is matched to rollout records.
+    let usage = eventually(AFTER_CLOSE, || async {
+        let db = cluster.hub_db().ok()?;
+        let mut select = db
+            .prepare(
+                "SELECT request_id, role, input_uncached, cache_read, output FROM usage_requests
+                  WHERE job = ?1 AND source = 'otel' ORDER BY request_id",
+            )
+            .ok()?;
+        let rows = select
+            .query_map([job as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .ok()?
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        (rows.len() == 3).then_some(rows)
+    })
+    .await?;
+    let expected = |n: u32, input: i64, cached: i64, output: i64| {
+        (
+            format!("{THREAD_ID}:{n}"),
+            "auxiliary".to_owned(),
+            input,
+            cached,
+            output,
+        )
+    };
+    assert_eq!(
+        usage,
+        vec![
+            expected(1, 2, 0, 0),
+            expected(2, 800, 200, 50),
+            expected(3, 700, 300, 30)
+        ]
+    );
+    // The responses add up to the protocol totals (2000 in, 500 cached, 80 out).
+    assert_eq!(view["tokens"]["output"], 80, "{view}");
+
+    // Once the endpoint closed: the source is complete, and the raw requests are an
+    // `otel` artifact without the account or the e-mail address.
+    let (records, dropped) = eventually(AFTER_CLOSE, || async {
+        cluster
+            .hub_db()
+            .ok()?
+            .query_row(
+                "SELECT records, dropped FROM usage_sources
+                  WHERE job = ?1 AND attempt = 1 AND source = 'otel'",
+                [job as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .ok()
+    })
+    .await?;
+    assert_eq!((records, dropped), (3, 0));
+    let sha256 = eventually(AFTER_CLOSE, || async {
+        cluster
+            .hub_db()
+            .ok()?
+            .query_row(
+                "SELECT a.sha256 FROM artifacts a JOIN blobs b ON b.sha256 = a.sha256
+                  WHERE a.job = ?1 AND a.kind = 'otel'",
+                [job as i64],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+    })
+    .await
+    .map_err(|e| format!("no otel artifact: {e}"))?;
+    let archive = std::fs::read(cluster.data_dir().join("blobs").join(&sha256))?;
+    let contains = |needle: &str| {
+        archive
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    assert!(!contains(FAKE_CODEX_EMAIL) && !contains(FAKE_CODEX_ACCOUNT_ID));
+    assert!(contains(THREAD_ID) && contains("codex.sse_event"));
+    let header_len = u32::from_be_bytes(archive[..4].try_into()?) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&archive[4..4 + header_len])?;
+    assert_eq!(header["signal"], "logs");
+    assert_eq!(header["contentType"], "application/x-protobuf");
+
+    // The account is known to the hub only as its HMAC.
+    let key: AccountHmacKey =
+        std::fs::read_to_string(cluster.data_dir().join("secrets").join("account-hmac-key"))?
+            .trim()
+            .parse()?;
+    let account_hmac: Option<String> = cluster.hub_db()?.query_row(
+        "SELECT account_hmac FROM sessions WHERE job = ?1 AND attempt = 1",
+        [job as i64],
+        |row| row.get(0),
+    )?;
+    assert_eq!(account_hmac, Some(key.account_hmac(FAKE_CODEX_ACCOUNT_ID)?));
+
+    cluster.shutdown().await
+}

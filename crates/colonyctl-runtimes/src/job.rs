@@ -44,7 +44,8 @@ pub struct JobSpec {
     /// resolved plain form as the node passes it: the agent runs there and reports paths
     /// in that form, and the runtime shows paths inside it relative to it.
     pub working_dir: PathBuf,
-    /// Where the agent sends OpenTelemetry for this job (M1b); `None` disables it.
+    /// Where the agent sends OpenTelemetry for this attempt; `None` keeps the agent's
+    /// exporters off.
     pub telemetry: Option<TelemetryEndpoint>,
     /// The job's timeout, counted by the node from process start.
     pub timeout: Option<Duration>,
@@ -103,14 +104,15 @@ impl JobSpec {
     }
 }
 
-/// An OpenTelemetry receiver endpoint on the node, one per job, so that data is
-/// attributed by endpoint (architecture §9.1).
+/// An OpenTelemetry receiver endpoint on the node, one per attempt, so that data is
+/// attributed by endpoint (architecture §9.1). The node fills it while it prepares the
+/// attempt, unless `[node] telemetry = false`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelemetryEndpoint {
-    /// The base URL, for example `http://127.0.0.1:43117`; signals go to `/v1/logs`,
+    /// The base URL, `http://127.0.0.1:<port>/otlp/<token>`; signals go to `/v1/logs`,
     /// `/v1/metrics` and `/v1/traces` below it.
     pub base_url: String,
-    /// The resource attributes to attach, for example `colonyctl.job_id`.
+    /// The resource attributes to attach: `colonyctl.job_id` and `colonyctl.attempt`.
     pub resource_attributes: Vec<(String, String)>,
 }
 
@@ -126,7 +128,7 @@ pub struct TelemetryEndpoint {
 /// | `session.json` | the [`crate::SessionRef`] once the session started |
 /// | `skills/<name>/` | skill bundles, unpacked by the node before `prepare` |
 /// | `config/` | files the runtime generates (MCP configuration, output schemas) |
-/// | `otel/` | telemetry received for the job (M1b) |
+/// | `otel/` | telemetry the attempt's endpoint received (`otlp.bin`) |
 /// | `artifacts/` | files collected for upload |
 ///
 /// The working directory is separate (the dispatched directory or a git worktree).

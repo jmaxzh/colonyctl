@@ -64,6 +64,13 @@ The raw archive (`protocol.ndjson`, format `colonyctl-raw/1`) is not in the data
 `{"at": <node time>, "dir": "recv" | "sent" | "stderr", "text": <line>}` (or `"base64"` for lines that are not UTF-8),
 holding every line read from or written to the agent byte for byte except masked secrets.
 
+The telemetry archive (`otlp.bin`, uploaded as an `otel` artifact) is not in the database either. It holds the OTLP
+requests the attempt's telemetry endpoint accepted, in the order they arrived, each as a 4-byte big-endian header
+length, a JSON header (`signal`: `logs`, `metrics` or `traces`; `receivedAt`, node time; `contentType`:
+`application/x-protobuf` or `application/json`; `gzip`: whether the request was compressed), a 4-byte big-endian body
+length and the body, decompressed. The values of personal attributes (§3.3) and known secrets are masked byte for
+byte with `*`, which keeps every length, so the bodies still decode.
+
 ### 3.3 Usage, quota and telemetry
 
 | Table | One row per | Meaning |
@@ -72,7 +79,7 @@ holding every line read from or written to the agent byte for byte except masked
 | `usage_totals` | report | Cumulative totals a runtime reported (Codex protocol totals, Claude Code's `modelUsage` summed over models). For reconciliation only. |
 | `usage_sources` | attempt and source | Schema 2. A usage source the node reported complete for the attempt (`usage_summary`): it sent `records` usage records of the `source` and had to drop `dropped` more (backlog pressure). A repeated report replaces the row. The report overtakes the records, so `usage_requests` may hold fewer rows of the source for a while (§4). |
 | `rate_limits` | quota observation | One window of an agent account's quota as seen on a node: `limit_id`, `window_minutes`, `used`/`limit_units` or `used_percent`, `resets_at_ms`, and `status` (schema 2: `allowed`, `allowed_warning` or `rejected`, as Claude Code reports it; NULL when not reported). Account history: purging a job keeps these rows. |
-| `otel_events` | telemetry record | An agent's OpenTelemetry log record, metric data point or span (one row per record of an `otel` event): `signal`, `name` (the log record's event name, the metric's or the span's name), `node_at_ms` (the record's own time, else the event's node time), the allow-listed `attributes_json`, and `body_json` holding `{"value": ..., "body": ...}` with whichever the record has (NULL when neither). Attributed to an attempt by its per-attempt receiver endpoint; `job` is NULL for records that belong to none. The raw requests are the attempt's `otel` artifact. |
+| `otel_events` | telemetry record | An agent's OpenTelemetry log record, metric data point or span (one row per record of an `otel` event): `signal`, `name` (the log record's event name, the metric's or the span's name), `node_at_ms` (the record's own time, else the event's node time), the allow-listed `attributes_json`, and `body_json` holding `{"value": ..., "body": ...}` with whichever the record has (NULL when neither). Attributed to an attempt by its per-attempt receiver endpoint; `job` is NULL for records that belong to none. The raw requests are the attempt's `otel` artifact. Attributes are the resource's and the record's that the runtime's allow-list names, filtered on the node; strings are cut to 4 KiB. Never stored, whatever the runtime: `user.email`, `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*` (the account appears as `sessions.account_hmac`). Codex's allow-list: `event.name`, `event.kind`, `event.timestamp`, `conversation.id`, `app.version`, `auth_mode`, `terminal.type`, `model`, `slug`, `provider_name`, `reasoning_effort`, `reasoning_summaries`, `context_window`, `max_output_tokens`, `auto_compact_token_limit`, `approval_policy`, `sandbox_policy`, `mcp_servers`, `active_profile`, `attempt`, `duration_ms`, `http.response.status_code`, `error.message`, the token counts `input_token_count`, `output_token_count`, `cached_token_count`, `reasoning_token_count`, `tool_token_count`, and `prompt_length`, `tool_name`, `call_id`, `decision`, `source`, `success` (not prompts, tool arguments or tool output). A log record's body is kept only where the runtime allows it (Codex: never). |
 
 ### 3.4 Evaluation and experiments
 

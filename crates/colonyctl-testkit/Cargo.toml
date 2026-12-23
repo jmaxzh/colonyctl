@@ -28,6 +28,8 @@ colonyctl-node.workspace = true
 colonyctl-platform.workspace = true
 colonyctl-protocol.workspace = true
 colonyctl-runtimes.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
 # Plain HTTP to 127.0.0.1 only, as in the binary.
 reqwest = { workspace = true, features = ["json"] }
 rusqlite.workspace = true

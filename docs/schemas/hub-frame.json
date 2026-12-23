@@ -294,7 +294,7 @@
       ]
     },
     "CollectItem": {
-      "description": "Something `collect` can ask for.",
+      "description": "Something `collect` can ask for. A node skips items it does not know\n([`CollectItem::Unknown`]) and uploads the others.",
       "oneOf": [
         {
           "description": "The raw output archive (`protocol.ndjson`).",
@@ -310,6 +310,11 @@
           "description": "The raw OpenTelemetry requests the node's receiver archived for the attempt\n(protocol 1.1), uploaded as an `otel` artifact.",
           "type": "string",
           "const": "otel"
+        },
+        {
+          "description": "An item of a later version. Only received, never sent: the node skips it and\nstill uploads the items it knows.",
+          "type": "string",
+          "const": "unknown"
         }
       ]
     },

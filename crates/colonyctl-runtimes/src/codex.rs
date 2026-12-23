@@ -7,9 +7,9 @@
 //!   `[runtimes.codex] executable` in `node.toml`, through [`crate::default_registry`])
 //!   overrides it.
 //! - [`Runtime::prepare`] builds the command line validated in spike S1: per-job MCP
-//!   servers, every other configured MCP server switched off, apps, plugins, analytics and
-//!   telemetry exporters off, and the MCP servers' variables hidden from the agent's
-//!   commands.
+//!   servers, every other configured MCP server switched off, apps, plugins and analytics
+//!   off, the MCP servers' variables hidden from the agent's commands, and the log and
+//!   metric exporters sent to the job's telemetry endpoint (off without one).
 //! - Outside an interactive desktop session (Windows session 0, for example over SSH)
 //!   Codex's sandboxed commands time out (spike S1): [`Runtime::detect`] warns, and
 //!   [`Runtime::prepare`] refuses `read-only` and `workspace-write` jobs, before anything
@@ -23,8 +23,7 @@
 //!   leniently (parser `codex-app-server/1`); server requests are answered at once from
 //!   the [`crate::ApprovalPolicy`].
 //!
-//! `resume` (M3) is not implemented yet. Telemetry exporters stay off until M1b, when
-//! jobs get their own receiver.
+//! `resume` (M3) is not implemented yet.
 //!
 //! Tests point [`CodexOptions::executable`] at the `fake-codex` test double
 //! (`crates/colonyctl-testkit`) and [`CodexOptions::codex_home`] at a temporary
@@ -35,6 +34,9 @@ mod discover;
 mod parse;
 mod rpc;
 mod session;
+mod telemetry;
+
+pub use telemetry::CodexTelemetry;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -52,6 +54,7 @@ use crate::io::SessionIo;
 use crate::job::{JobDir, JobSpec};
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, Artifact, Runtime, SessionRef};
+use crate::telemetry::TelemetryMapper;
 
 /// The environment variable that names Codex's configuration directory (default
 /// `~/.codex`).
@@ -369,12 +372,14 @@ impl Runtime for CodexRuntime {
                 )));
             }
         }
+        let inherited_otel = args::inherited_otel_vars(std::env::vars_os().map(|(name, _)| name));
         args::build_plan(
             job,
             dir,
             &program,
             self.options.codex_home.as_deref(),
             &user,
+            &inherited_otel,
         )
     }
 
@@ -436,6 +441,12 @@ impl Runtime for CodexRuntime {
             path: file,
             media_type: Some("application/x-ndjson".to_owned()),
         }])
+    }
+
+    /// Codex's completed responses as telemetry usage (cross-checking only; the rollout
+    /// is authoritative) and its account id ([`CodexTelemetry`]).
+    fn telemetry(&self) -> Option<Arc<dyn TelemetryMapper>> {
+        Some(Arc::new(CodexTelemetry))
     }
 }
 

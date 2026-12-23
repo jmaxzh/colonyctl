@@ -88,6 +88,10 @@ pub struct NodeSection {
     /// The free space the data directory's disk must keep. Below it, the node rejects new
     /// attempts with `disk_full` and reduces its backlog as above.
     pub min_free_disk_bytes: u64,
+    /// Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one
+    /// random endpoint per attempt that the runtime points the agent at (Codex: its OTLP
+    /// exporters). `false` leaves the agents' exporters off, as in M1a.
+    pub telemetry: bool,
 }
 
 impl Default for NodeSection {
@@ -105,6 +109,7 @@ impl Default for NodeSection {
             labels: Vec::new(),
             max_outbox_bytes: 256 * 1024 * 1024,
             min_free_disk_bytes: 1024 * 1024 * 1024,
+            telemetry: true,
         }
     }
 }

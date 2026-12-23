@@ -7,6 +7,7 @@
 # max_parallel = 1                   # attempts that run at once
 # labels = ["android"]               # for scheduling
 # hub_url = "ws://127.0.0.1:7601/v1/node"   # used by `colonyctl node run`
+# telemetry = true                   # receive the agents' OpenTelemetry on 127.0.0.1, per job
 
 [policy]
 allowed_runtimes = ["codex"]

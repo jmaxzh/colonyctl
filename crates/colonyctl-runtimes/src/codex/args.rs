@@ -14,8 +14,17 @@
 //!   gets nothing, since switching it off would create an entry without a transport,
 //!   which stops Codex from starting. Keys are written bare: Codex splits `-c` keys at
 //!   dots and does not unquote them, so a quoted name would create a new, invalid entry.
-//! - ChatGPT apps, plugins and computer use are switched off, and so are analytics and the
-//!   telemetry exporters (job telemetry is redirected from M1b on).
+//! - ChatGPT apps, plugins and computer use are switched off, and so are analytics.
+//! - Telemetry: with an endpoint ([`JobSpec::telemetry`]), Codex's log and metric exporters
+//!   send OTLP/HTTP protobuf to `<endpoint>/v1/logs` and `<endpoint>/v1/metrics`
+//!   (`otel.exporter={otlp-http={endpoint=...,protocol="binary"}}`, the shape spike S1
+//!   verified with `protocol="json"`), traces stay off and prompts are not logged
+//!   (`otel.log_user_prompt=false`). The resource attributes go through
+//!   `OTEL_RESOURCE_ATTRIBUTES` in the environment, because Codex rejects
+//!   `otel.resource_attributes` through `-c`. Without an endpoint all three exporters are
+//!   `none`. Either way the `OTEL_*` variables the node inherited are removed from Codex's
+//!   environment ([`LaunchPlan::env_remove`]), so that, for example, a per-signal endpoint
+//!   in the user's environment cannot send the job's data elsewhere.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,8 +38,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::RuntimeError;
-use crate::job::{JOB_ENV_VAR, JobDir, JobSpec};
+use crate::job::{JOB_ENV_VAR, JobDir, JobSpec, TelemetryEndpoint};
 use crate::plan::{EnvValue, LaunchPlan};
+
+/// The environment variable that carries OpenTelemetry resource attributes.
+pub(crate) const OTEL_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
+
+/// The prefix of OpenTelemetry's environment variables, removed from Codex's environment.
+pub(crate) const OTEL_ENV_PREFIX: &str = "OTEL_";
 
 /// The Codex subcommand colonyctl runs.
 pub(crate) const APP_SERVER: &str = "app-server";
@@ -257,14 +272,16 @@ impl UserConfig {
 }
 
 /// Builds the launch plan for `job` from what `prepare` found: the program, Codex's
-/// configuration directory when colonyctl sets it, and the user's configuration. Pure:
-/// touches no files.
+/// configuration directory when colonyctl sets it, the user's configuration and the names
+/// of the `OTEL_*` variables in the node's environment ([`inherited_otel_vars`]). Pure:
+/// touches no files and reads no environment.
 pub(crate) fn build_plan(
     job: &JobSpec,
     dir: &JobDir,
     program: &Path,
     codex_home: Option<&Path>,
     user: &UserConfig,
+    inherited_otel: &[String],
 ) -> Result<LaunchPlan, RuntimeError> {
     let definition = job.definition();
     if definition.runtime != RuntimeId::Codex {
@@ -284,6 +301,20 @@ pub(crate) fn build_plan(
             EnvValue::Literal(home.to_string_lossy().into_owned()),
         );
     }
+    if let Some(telemetry) = &job.telemetry {
+        env.insert(
+            OTEL_RESOURCE_ATTRIBUTES.to_owned(),
+            EnvValue::Literal(resource_attributes(&telemetry.resource_attributes)),
+        );
+    }
+    // Removed before `env` is applied; a variable colonyctl sets itself is not listed.
+    let mut env_remove: Vec<String> = inherited_otel
+        .iter()
+        .filter(|name| !env.keys().any(|set| set.eq_ignore_ascii_case(name)))
+        .cloned()
+        .collect();
+    env_remove.sort();
+    env_remove.dedup();
 
     let mut args = Vec::new();
     let mut mcp_env = BTreeMap::new();
@@ -350,7 +381,7 @@ pub(crate) fn build_plan(
             "false".to_owned(),
         );
     }
-    args.extend(isolation_args());
+    args.extend(job_isolation_args(job.telemetry.as_ref()));
     // Codex's commands get the job id and the attempt marker whatever the user's
     // `shell_environment_policy` keeps (`inherit = "core"`, `include_only`): the node
     // finds a command's processes by the marker (on Unix they leave Codex's process
@@ -404,7 +435,7 @@ pub(crate) fn build_plan(
         args,
         env,
         mcp_env,
-        env_remove: Vec::new(),
+        env_remove,
         cwd,
         files: Vec::new(),
         session: serde_json::to_value(&session).map_err(|e| {
@@ -489,23 +520,79 @@ fn job_server_args(
 /// that writes only the working directory, without network access, whatever the
 /// user's or a project's `sandbox_workspace_write` says.
 pub(crate) fn isolation_args() -> Vec<String> {
+    job_isolation_args(None)
+}
+
+/// [`isolation_args`] for a job: with a telemetry endpoint, the log and metric exporters
+/// send OTLP/HTTP protobuf to it and prompts are not logged; traces stay off.
+fn job_isolation_args(telemetry: Option<&TelemetryEndpoint>) -> Vec<String> {
+    let exporter = |signal: &str| match telemetry {
+        Some(endpoint) => format!(
+            "{{otlp-http={{endpoint={},protocol=\"binary\"}}}}",
+            toml_str(&format!("{}/v1/{signal}", endpoint.base_url))
+        ),
+        None => toml_str("none"),
+    };
     let mut args = Vec::new();
     for (key, value) in [
-        ("features.apps", "false"),
-        ("features.plugins", "false"),
-        ("features.computer_use", "false"),
-        ("apps._default.enabled", "false"),
-        ("plugins._default.enabled", "false"),
-        ("analytics.enabled", "false"),
-        ("otel.exporter", "\"none\""),
-        ("otel.metrics_exporter", "\"none\""),
-        ("otel.trace_exporter", "\"none\""),
+        ("features.apps", "false".to_owned()),
+        ("features.plugins", "false".to_owned()),
+        ("features.computer_use", "false".to_owned()),
+        ("apps._default.enabled", "false".to_owned()),
+        ("plugins._default.enabled", "false".to_owned()),
+        ("analytics.enabled", "false".to_owned()),
+        ("otel.exporter", exporter("logs")),
+        ("otel.metrics_exporter", exporter("metrics")),
+        ("otel.trace_exporter", toml_str("none")),
+    ] {
+        push(&mut args, key, value);
+    }
+    if telemetry.is_some() {
+        push(&mut args, "otel.log_user_prompt", "false".to_owned());
+    }
+    for (key, value) in [
         ("sandbox_workspace_write.writable_roots", "[]"),
         ("sandbox_workspace_write.network_access", "false"),
     ] {
         push(&mut args, key, value.to_owned());
     }
     args
+}
+
+/// `OTEL_RESOURCE_ATTRIBUTES` for `attributes`: `key=value` pairs separated by commas,
+/// with every byte outside letters, digits and `-._~` percent-encoded (the variable's
+/// values are W3C Baggage values).
+pub(crate) fn resource_attributes(attributes: &[(String, String)]) -> String {
+    let encode = |text: &str| -> String {
+        text.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    attributes
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The names of the `OTEL_*` variables in `vars` (the node's environment), compared
+/// without regard to case as Windows does.
+pub(crate) fn inherited_otel_vars<K: AsRef<std::ffi::OsStr>>(
+    vars: impl IntoIterator<Item = K>,
+) -> Vec<String> {
+    vars.into_iter()
+        .filter_map(|name| name.as_ref().to_str().map(str::to_owned))
+        .filter(|name| {
+            name.get(..OTEL_ENV_PREFIX.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OTEL_ENV_PREFIX))
+        })
+        .collect()
 }
 
 fn push(args: &mut Vec<String>, key: &str, value: String) {
@@ -693,6 +780,7 @@ mod tests {
             Path::new(r"C:\bin\codex.exe"),
             None,
             &UserConfig::default(),
+            &[],
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(plan.cwd, PathBuf::from(r"C:\work\app"));
@@ -709,6 +797,7 @@ mod tests {
             Path::new("/bin/codex"),
             None,
             &UserConfig::default(),
+            &[],
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let mut expected: Vec<&str> = ISOLATION.to_vec();
@@ -764,6 +853,7 @@ mod tests {
             Path::new("/bin/codex"),
             Some(Path::new("/home/u/.codex")),
             &user,
+            &[],
         )
         .unwrap_or_else(|e| panic!("{e}"));
 
@@ -840,6 +930,107 @@ mod tests {
         assert_eq!(turn["input"], json!([{ "type": "text", "text": "go" }]));
     }
 
+    /// With a telemetry endpoint, Codex's log and metric exporters send protobuf to it,
+    /// prompts are not logged, traces stay off, the resource attributes go through the
+    /// environment, and inherited `OTEL_*` variables are removed.
+    #[test]
+    fn golden_args_with_a_telemetry_endpoint() {
+        let mut spec = job(definition());
+        spec.telemetry = Some(TelemetryEndpoint {
+            base_url: "http://127.0.0.1:43117/otlp/0a1b".into(),
+            resource_attributes: vec![
+                ("colonyctl.job_id".into(), "12".into()),
+                ("colonyctl.attempt".into(), "1".into()),
+            ],
+        });
+        let inherited = [
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT".to_owned(),
+            "otel_service_name".to_owned(),
+            "OTEL_RESOURCE_ATTRIBUTES".to_owned(),
+        ];
+        let plan = build_plan(
+            &spec,
+            &JobDir::new("/data/jobs/12-1-57"),
+            Path::new("/bin/codex"),
+            None,
+            &UserConfig::default(),
+            &inherited,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut expected: Vec<&str> = ISOLATION[..12].to_vec();
+        expected.extend([
+            "-c",
+            r#"otel.exporter={otlp-http={endpoint="http://127.0.0.1:43117/otlp/0a1b/v1/logs",protocol="binary"}}"#,
+            "-c",
+            r#"otel.metrics_exporter={otlp-http={endpoint="http://127.0.0.1:43117/otlp/0a1b/v1/metrics",protocol="binary"}}"#,
+            "-c",
+            r#"otel.trace_exporter="none""#,
+            "-c",
+            "otel.log_user_prompt=false",
+        ]);
+        expected.extend(&ISOLATION[18..]);
+        expected.extend(JOB_MARKERS);
+        expected.push("app-server");
+        assert_eq!(args_of(&plan), expected);
+        assert_eq!(
+            plan.env[OTEL_RESOURCE_ATTRIBUTES],
+            EnvValue::Literal("colonyctl.job_id=12,colonyctl.attempt=1".into())
+        );
+        // Removed before `env` is applied; the variable colonyctl sets is not listed.
+        assert_eq!(
+            plan.env_remove,
+            vec![
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT".to_owned(),
+                "otel_service_name".to_owned()
+            ]
+        );
+        // Every override is TOML that Codex parses, the exporter a table naming the URL.
+        for pair in plan.args.iter().filter(|a| a.contains('=')) {
+            let (key, value) = pair.split_once('=').unwrap_or_default();
+            let table: toml::Table = format!("v = {value}")
+                .parse()
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+            if key == "otel.metrics_exporter" {
+                let http = &table["v"]["otlp-http"];
+                assert_eq!(
+                    http["endpoint"].as_str(),
+                    Some("http://127.0.0.1:43117/otlp/0a1b/v1/metrics")
+                );
+                assert_eq!(http["protocol"].as_str(), Some("binary"));
+            }
+        }
+
+        // Without an endpoint the exporters stay off, and inherited variables still go.
+        let plan = build_plan(
+            &job(definition()),
+            &JobDir::new("/data/jobs/12-1-57"),
+            Path::new("/bin/codex"),
+            None,
+            &UserConfig::default(),
+            &inherited,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(args_of(&plan).starts_with(&ISOLATION));
+        assert!(!plan.env.contains_key(OTEL_RESOURCE_ATTRIBUTES));
+        assert_eq!(plan.env_remove.len(), 3);
+    }
+
+    #[test]
+    fn otel_variables_and_resource_attributes() {
+        let vars = ["PATH", "OTEL_X", "Otel_Y", "OTE", "XOTEL_", "OTEL_"];
+        assert_eq!(
+            inherited_otel_vars(vars),
+            vec!["OTEL_X".to_owned(), "Otel_Y".to_owned(), "OTEL_".to_owned()]
+        );
+        assert_eq!(
+            resource_attributes(&[
+                ("colonyctl.job_id".into(), "7".into()),
+                ("k".into(), "x y,z=%".into()),
+            ]),
+            "colonyctl.job_id=7,k=x%20y%2Cz%3D%25"
+        );
+    }
+
     #[test]
     fn skills_become_roots_and_input_items() {
         let mut definition = definition();
@@ -855,6 +1046,7 @@ mod tests {
             Path::new("codex"),
             None,
             &UserConfig::default(),
+            &[],
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let session = SessionPlan::from_plan(&plan).unwrap_or_else(|e| panic!("{e}"));
@@ -879,7 +1071,7 @@ mod tests {
             ..SnapshotMcpServer::default()
         };
         let build = |definition: ResolvedAgentDef, user: &UserConfig| {
-            build_plan(&job(definition), &dir, Path::new("codex"), None, user)
+            build_plan(&job(definition), &dir, Path::new("codex"), None, user, &[])
         };
 
         let mut quoted = definition();

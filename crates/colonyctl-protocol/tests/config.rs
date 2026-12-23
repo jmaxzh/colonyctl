@@ -138,6 +138,7 @@ fn parses_node_config_with_restrictive_defaults() {
     assert_eq!(empty.node.hub_url, "ws://127.0.0.1:7601/v1/node");
     assert!(empty.node.max_outbox_bytes > 0);
     assert!(empty.node.min_free_disk_bytes > 0);
+    assert!(empty.node.telemetry);
 
     let root = if cfg!(windows) { "C:/work" } else { "/work" };
     let text = format!(
@@ -146,6 +147,7 @@ fn parses_node_config_with_restrictive_defaults() {
 max_parallel = 2
 worktree_root = "D:/worktrees"
 labels = ["android"]
+telemetry = false
 
 [policy]
 allowed_runtimes = ["codex", "claude-code"]
@@ -165,6 +167,7 @@ executable = "{root}/tools/codex/codex"
     let config = NodeConfig::from_toml_str(&text).unwrap_or_else(|e| panic!("{e}"));
     assert!(config.policy.allows_directory_workspaces());
     assert_eq!(config.node.max_parallel, 2);
+    assert!(!config.node.telemetry);
     assert!(config.policy.allows_runtime(&RuntimeId::ClaudeCode));
     assert!(
         !config
