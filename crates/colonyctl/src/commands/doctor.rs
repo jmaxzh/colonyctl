@@ -1,6 +1,6 @@
-//! `colonyctl doctor`: checks the data directory and its locks, the configuration, the
-//! interactive session, Codex (through the runtime's own detection), the ports and the
-//! API (architecture §11).
+//! `colonyctl doctor`: checks the data directory and its locks, the configuration (and
+//! which agent MCP servers the local node's policy refuses), the interactive session,
+//! Codex (through the runtime's own detection), the ports and the API (architecture §11).
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
@@ -9,7 +9,8 @@ use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
 use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
 use colonyctl_platform::{DataDirLock, PlatformError, interactive_session, is_private_file};
 use colonyctl_protocol::api::ErrorDetail;
-use colonyctl_protocol::config::HubConfig;
+use colonyctl_protocol::config::{HubConfig, NodePolicy};
+use colonyctl_protocol::domain::SnapshotMcpServer;
 use colonyctl_runtimes::{CodexOptions, CodexRuntime, LoginState, Runtime};
 use serde::Serialize;
 use serde_json::json;
@@ -195,7 +196,8 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
             HubConfig::default()
         }
     };
-    match home.read_node_config() {
+    // The policy the local node runs with: the defaults when node.toml is missing.
+    let policy = match home.read_node_config() {
         Ok(Some(config)) => {
             if config.runtimes.codex.executable.is_some() {
                 codex = colonyctl_runtimes::codex_options(&config);
@@ -222,13 +224,23 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
                     wire(&config.policy.max_permissions)
                 ),
             ));
+            Some(config.policy)
         }
-        Ok(None) => checks.push(check(
-            "node.toml",
-            Status::Warn,
-            "missing: the local node allows no runtime (`colonyctl init` writes one)",
-        )),
-        Err(e) => checks.push(check("node.toml", Status::Fail, format!("{e:#}"))),
+        Ok(None) => {
+            checks.push(check(
+                "node.toml",
+                Status::Warn,
+                "missing: the local node allows no runtime (`colonyctl init` writes one)",
+            ));
+            Some(NodePolicy::default())
+        }
+        Err(e) => {
+            checks.push(check("node.toml", Status::Fail, format!("{e:#}")));
+            None
+        }
+    };
+    if let Some(policy) = &policy {
+        checks.extend(mcp_policy_checks(&hub_config, policy));
     }
 
     // Interactive session.
@@ -344,6 +356,42 @@ pub async fn run_checks(home: &Home, codex: CodexOptions) -> Vec<Check> {
     checks
 }
 
+/// One warning for everything the local node's `policy` refuses about an agent's MCP
+/// server, with the entry that would allow it; one `ok` when it refuses nothing; nothing
+/// when no agent uses MCP servers.
+fn mcp_policy_checks(config: &HubConfig, policy: &NodePolicy) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let mut servers = 0usize;
+    for (agent, def) in &config.agents {
+        for name in &def.mcp {
+            let Some(server) = config.mcp.get(name) else {
+                continue;
+            };
+            servers += 1;
+            for refusal in policy.mcp_refusals(&SnapshotMcpServer::from(server)) {
+                checks.push(check(
+                    "mcp policy",
+                    Status::Warn,
+                    format!(
+                        "agent `{agent}`, MCP server `{name}`: {refusal} is not allowed by \
+                         node.toml; add {} to `[policy] {}`",
+                        refusal.entry(),
+                        refusal.policy_key()
+                    ),
+                ));
+            }
+        }
+    }
+    if checks.is_empty() && servers > 0 {
+        checks.push(check(
+            "mcp policy",
+            Status::Ok,
+            format!("node.toml allows every agent's MCP servers ({servers})"),
+        ));
+    }
+    checks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +494,82 @@ mod tests {
             .find(|c| c.name == "api port")
             .map(|c| c.status);
         assert_eq!(api_port, Some(Status::Fail));
+    }
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    const HUB: &str = r#"
+[agents.tester]
+runtime = "codex"
+mcp = ["mobile", "issues"]
+
+[mcp.mobile]
+command = "npx"
+args = ["-y", "some-mobile-mcp"]
+env = { TOKEN = "${node:MOBILE_TOKEN}" }
+
+[mcp.issues]
+url = "https://issues.example.com/mcp"
+headers = { Authorization = "Bearer ${node:ISSUES_TOKEN}" }
+"#;
+
+    /// Every MCP server the local node would refuse is named with the entry to add.
+    #[tokio::test]
+    async fn names_what_the_node_policy_refuses() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = Home {
+            dir: dir.path().join("h"),
+            from_env: true,
+        };
+        std::fs::create_dir_all(home.node_dir()).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(home.hub_config_path(), HUB).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            home.node_config_path(),
+            "[policy]\nmcp_secrets = [\"MOBILE_TOKEN\"]\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let codex = || CodexOptions::new().with_executable(dir.path().join("no-codex"));
+        let checks = run_checks(&home, codex()).await;
+        let mcp: Vec<&Check> = checks.iter().filter(|c| c.name == "mcp policy").collect();
+        assert_eq!(mcp.len(), 3, "{mcp:?}");
+        assert!(mcp.iter().all(|c| c.status == Status::Warn));
+        let details: Vec<&str> = mcp.iter().map(|c| c.detail.as_str()).collect();
+        assert!(
+            details.iter().any(|d| d.contains("MCP server `mobile`")
+                && d.contains(
+                    r#"add ["npx", "-y", "some-mobile-mcp"] to `[policy] mcp_commands`"#
+                )),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|d| d.contains("MCP server `issues`")
+                && d.contains(r#"add "https://issues.example.com/mcp" to `[policy] mcp_urls`"#)),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains(r#"add "ISSUES_TOKEN" to `[policy] mcp_secrets`"#)),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|d| d.contains("MOBILE_TOKEN")),
+            "{details:?}"
+        );
+
+        std::fs::write(
+            home.node_config_path(),
+            "[policy]\nmcp_commands = [[\"npx\", \"-y\", \"some-mobile-mcp\"]]\n\
+             mcp_urls = [\"https://issues.example.com/\"]\n\
+             mcp_secrets = [\"MOBILE_TOKEN\", \"ISSUES_TOKEN\"]\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let checks = run_checks(&home, codex()).await;
+        let mcp: Vec<&Check> = checks.iter().filter(|c| c.name == "mcp policy").collect();
+        assert_eq!(mcp.len(), 1, "{mcp:?}");
+        assert_eq!(mcp[0].status, Status::Ok);
     }
 }

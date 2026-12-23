@@ -169,7 +169,8 @@ MOBILE_TOKEN = "..."
   ```
 
   `mcp_urls` and `mcp_secrets` are empty by default, so URL servers and secrets are refused until the owner lists
-  them.
+  them; `colonyctl init` writes both empty, with a comment, and `colonyctl doctor` names every agent MCP server the
+  local node's policy would refuse and the entry to add (`mcp policy`).
 
 ## 5. Tests
 
