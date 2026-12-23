@@ -85,7 +85,7 @@ These tables keep the hub running. They are documented so they can be inspected;
 
 | Table | Meaning |
 |---|---|
-| `hub_meta` | Facts about this installation: its `instance_id`, and `state_lost_at_ms` when it last found it had lost state (a node reported more than it knew; [protocol §7.1](protocol.md#71-on-every-connection)), which also replaces the instance id. |
+| `hub_meta` | Facts about this installation: its `instance_id`, and `state_lost_at_ms` when it last found it had lost state (a node reported more than it knew; [protocol §7.1](protocol.md#71-on-every-connection)), which also replaces the instance id. `reconcile_pending` holds the nodes that showed the loss and that the hub has not reconciled with yet, as a JSON array of `{"node": ..., "sinceMs": ...}` (hub clock), in the order they showed it; absent when there are none. While it is not empty the hub assigns no new work to any node. |
 | `hub_counters` | The next job id and the next lease epoch (one counter for all jobs), raised above what nodes report after a restore. |
 | `nodes` | Known nodes: name, whether it is the hub's own machine (`local`), the instance and boot last seen, whether it takes new work, the latest `node_info`, estimated clock skew, when it was last seen. |
 | `node_tokens` | Which token id belongs to which node, when it was created and revoked. The derived key `K` is not here but in `secrets/node-keys` (§1). |

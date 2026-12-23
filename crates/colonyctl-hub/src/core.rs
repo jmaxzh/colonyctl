@@ -87,6 +87,9 @@ pub(crate) enum Change {
     Job(u64),
     /// A node.
     Node(String),
+    /// The nodes the hub waits to reconcile with changed (`BoardSnapshot.hubPaused`, and
+    /// every node's `pausedReason`).
+    HubPaused,
     /// A new step of a job.
     Step {
         /// The job.
@@ -113,6 +116,8 @@ pub(crate) struct Effects {
     pub finished: bool,
     /// Something changed that may allow new assignments.
     pub kick: bool,
+    /// The nodes the hub waits to reconcile with changed.
+    pub hub_paused: bool,
 }
 
 impl Effects {
@@ -385,6 +390,9 @@ impl Core {
         }
         for (job, attempt, seq) in fx.steps {
             self.publish(Change::Step { job, attempt, seq });
+        }
+        if fx.hub_paused {
+            self.publish(Change::HubPaused);
         }
         for (node, frame) in fx.frames {
             self.send_frame(&node, frame);

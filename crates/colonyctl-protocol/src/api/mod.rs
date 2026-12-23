@@ -15,7 +15,7 @@ mod wait;
 
 pub use board::{
     BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardEvent, BoardLoginLink,
-    BoardSnapshot,
+    BoardSnapshot, HubPause,
 };
 pub use dispatch::{
     DISPATCH_HASH_DOMAIN, DispatchRequest, DispatchResponse, JobActionResponse, JobList,

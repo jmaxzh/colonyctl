@@ -1,7 +1,8 @@
 //! `GET /api/v1/events`: server-sent board events (`docs/api.md` §5). Every connection
 //! starts with a full snapshot; then `job`, `task`, `node` and `counts` updates follow,
 //! and with `?job=<id>` the job's new steps. A comment every 15 seconds keeps the
-//! connection open. A subscriber that falls behind gets a fresh snapshot.
+//! connection open. A subscriber that falls behind gets a fresh snapshot, and so does
+//! every subscriber when the hub's pause (`hubPaused`) begins, changes or ends.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -61,6 +62,11 @@ impl Feed {
     }
 
     fn change(&mut self, id: u64, change: Change) -> Result<(), Fail> {
+        if change == Change::HubPaused {
+            // Rare (after a restore from a backup): a fresh snapshot carries the pause and
+            // every node's `pausedReason`.
+            return self.snapshot();
+        }
         let core = Arc::clone(&self.core);
         let mut out = Vec::new();
         core.read(|conn| {
@@ -84,6 +90,7 @@ impl Feed {
                         out.push(BoardEvent::Node { node });
                     }
                 }
+                Change::HubPaused => {}
                 Change::Step { job, attempt, seq } => {
                     if self.job == Some(*job)
                         && let Some(step) = views::step(conn, *job, *attempt, *seq)?

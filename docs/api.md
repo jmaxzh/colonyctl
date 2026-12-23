@@ -212,8 +212,9 @@ Clients treat codes they do not know as `other` and rely on the status and messa
 increasing `id`. The first message of every connection (including reconnects with `Last-Event-ID`) is a full
 `snapshot`; after that the hub sends `job`, `task` and `node` updates, each replacing the object with the same id, and
 `counts` when the top-bar counts change. A job also gets a `job` event when it becomes quiet or stops being quiet, and
-the jobs of a node when it goes offline or comes back. With `?job=<id>` the stream also carries that job's new
-`step`s. The hub sends an SSE comment every 15 seconds to keep the connection open.
+the jobs of a node when it goes offline or comes back. When the hub's pause (`hubPaused`, below) begins, changes or
+ends, every stream gets a fresh `snapshot`. With `?job=<id>` the stream also carries that job's new `step`s. The hub
+sends an SSE comment every 15 seconds to keep the connection open.
 
 **Snapshot scope.** `BoardSnapshot` holds the tasks with unfinished jobs or with activity in the last 3 days, each
 with all its unfinished jobs and its latest 3 finished ones; `TaskView.counts` (with `quiet`, `byOutcome`,
@@ -222,6 +223,12 @@ with all its unfinished jobs and its latest 3 finished ones; `TaskView.counts` (
 with an outcome other than `completed` and `stopped`, or with verdict `failed`). `quietAfterS` is the hub's
 threshold. Older tasks ("Earlier") and the board's `?s=<session>` links use `GET /api/v1/tasks` (`session`, paging
 with `before`).
+
+**The hub's pause.** `hubPaused` is set while the hub assigns no new work to any node because it waits to reconcile with
+nodes that showed it lost state, for example after a restore from a backup (protocol §7.1): `nodes` names them, in the
+order they showed it, and `since` is when the first did (hub clock). Meanwhile every `NodeView` has
+`acceptsNewWork: false` and `pausedReason: reconciling`, and queued jobs have `waitingFor: null`; the board's top bar
+names the nodes. Otherwise `hubPaused` is `null` and `pausedReason` is an online node's own reason, if it is paused.
 
 ## 6. Dispatcher identity and tasks
 

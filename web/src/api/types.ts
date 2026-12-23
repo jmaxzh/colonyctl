@@ -9,6 +9,7 @@ export type { BoardSnapshot } from '../generated/BoardSnapshot';
 export type { Dispatcher } from '../generated/Dispatcher';
 export type { DispatcherKind } from '../generated/DispatcherKind';
 export type { FileChangeKind } from '../generated/FileChangeKind';
+export type { HubPause } from '../generated/HubPause';
 export type { JobActionResponse } from '../generated/JobActionResponse';
 export type { JobId } from '../generated/JobId';
 export type { JobList } from '../generated/JobList';

@@ -150,7 +150,8 @@ cc-connect or Orca) speak this protocol.
   (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely
   on its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest
   job id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new
-  instance id and reconciles. Lease epochs come from one hub-wide counter, so an epoch identifies an attempt on a node
+  instance id and reconciles, assigning no new work to any node until it has reconciled with the node that showed the
+  loss (or that node is lost). Lease epochs come from one hub-wide counter, so an epoch identifies an attempt on a node
   even when a restored hub hands out a job id again.
 - **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
   events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.

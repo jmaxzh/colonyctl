@@ -285,13 +285,36 @@ After authentication, in this order:
 |---|---|
 | `authenticate.ackedSeq` > the hub's `acked_seq` for the stream | The node already deleted `(hub acked_seq, ackedSeq]` because a hub acknowledged them, so this hub lost them: it records the range in `node_stream_gaps`, raises its ack to `ackedSeq`, and has lost state (below). This is the only rule that records lost events. |
 | `authenticate.highestLeaseEpoch` or `highestJobId` above what the hub has assigned | The hub has lost state (below). Values above 2^53 - 1, there or in `running`, are refused with `protocol_error`: raising the hub's counters to them would make them overflow. |
-| The hub has lost state | It raises its job id and lease epoch counters above every value nodes report, replaces its instance id with a new one, records when, and pauses new work on this node (`reconciling`) until its view matches the attempts the node reports. From M1b on it pauses new work on every node until then ([ADR 0022](adr/0022-m1a-review-decisions.md)). |
+| The hub has lost state | It raises its job id and lease epoch counters above every value nodes report, replaces its instance id with a new one, records when, and pauses new work on this node (`reconciling`) until its view matches the attempts the node reports. Until then it assigns no new work to any node (below). |
 | the hub has received a higher `seq` on this stream than `authenticate.highestSeq` | The node's outbox was restored or copied: `rejected stale_stream`. The node starts a new stream (new `streamId`, generation 1), moves its unsent events to it with new sequence numbers and `movedFrom` set, and reconnects. The same applies when a resent event's content differs from what the hub stored. |
 | `rejected stale_generation` (after authentication) | Another process already spoke for this stream with a higher generation. Since the data directory is locked, that was an earlier run of this node program; the node starts a new stream as above and reconnects. |
 | `welcome.lastAckedSeq` (at least `ackedSeq`) is below the node's highest seq | the node treats it as an `ack` (deletes the rows up to it), resends every event after it, then continues |
 | `welcome.lastAckedSeq` is `null` | the hub has nothing from this stream: the node sends its whole outbox |
-| `hubInstance` differs from the one the node last saw (new hub data directory, or the hub found it lost state) | the node keeps everything and resends from `lastAckedSeq`; the hub pauses new work on this node (`reconciling`) until its view matches the reported attempts (from M1b on, on every node when the hub has lost state, as above) |
+| `hubInstance` differs from the one the node last saw (new hub data directory, or the hub found it lost state) | the node keeps everything and resends from `lastAckedSeq`; the hub pauses new work on this node (`reconciling`) until its view matches the reported attempts (and on every node when the hub has lost state, as above) |
 | `nodeInstance` differs from the one the hub knows | the hub pauses new work on this node (`reconciling`); attempts it believed running on the old instance become `lost` once the new instance reports it does not run them |
+
+**Lost state pauses new work on every node** ([ADR 0022](adr/0022-m1a-review-decisions.md),
+[ADR 0024](adr/0024-m1b-hub-hardening.md)). A node whose `authenticate` shows that the hub lost state may still run jobs
+that are queued in the hub's records (a backup from before they were assigned); another node given such a job would run
+it a second time. So the hub keeps the nodes that showed a loss in a set stored in its database
+(`hub_meta.reconcile_pending`, [data model §3.5](data-model.md#35-nodes-and-operations)), written in the transaction
+that records the loss, and assigns no new work to any node while the set is not empty; a restarted hub reads the set and
+keeps pausing. The API shows it: every node has `acceptsNewWork: false` and `pausedReason: reconciling`, and the board
+snapshot's `hubPaused` names the nodes the hub waits for (api.md §5). `welcome` and `config` still carry only each
+node's own pause; the hub simply sends no `start_job`. A node leaves the set when:
+
+- the hub has reconciled with it: its backlog is applied and the attempts it reports are compared (§7.2), on this or a
+  later connection. A node of an incompatible version is not reconciled (§5), so it leaves the set only as below;
+- it stayed offline beyond `[hub] lost_after_s` and its live attempts ended as `lost`. Jobs that end `lost` are not
+  assigned again; without this, one node that never returns would stop all work.
+
+Two windows remain:
+
+- After a restore, a node that did not run the lost attempts can connect before the node that did. Nothing has shown
+  the loss yet, so the hub can give such a job to the first node, and the job then runs twice.
+- When the pause ends because a node stayed offline beyond `lost_after_s`, the jobs that node ran without the hub
+  knowing are still queued in the hub's records and can go to another node; if the node still runs them, cut off from
+  the hub, they run twice (when it reconnects, the hub revokes its attempts, §7.2).
 
 ### 7.2 Running attempts
 

@@ -1023,6 +1023,123 @@ async fn an_unknown_attempt_above_the_reported_highest_epoch_is_not_adopted() ->
     hub.shutdown().await
 }
 
+/// What the board snapshot says about the hub's pause.
+async fn hub_paused(hub: &TestHub) -> TestResult<serde_json::Value> {
+    let board: serde_json::Value = hub.api.get("/api/v1/board").await?;
+    Ok(board["hubPaused"].clone())
+}
+
+/// Asserts that every node shows that it takes no new work because the hub reconciles.
+async fn every_node_paused(hub: &TestHub) -> TestResult {
+    let nodes: Vec<serde_json::Value> = hub.api.get("/api/v1/nodes").await?;
+    assert!(!nodes.is_empty());
+    for node in &nodes {
+        assert_eq!(node["pausedReason"], "reconciling", "{node}");
+        assert_eq!(node["acceptsNewWork"], false, "{node}");
+    }
+    Ok(())
+}
+
+/// Two nodes, `node-b` preferred, so that a job goes to `node-b` once the pause ends.
+fn two_nodes_config(extra: &str) -> String {
+    format!(
+        "{}\n[nodes.node-b]\npriority = 10\n{extra}",
+        common::DEFAULT_CONFIG
+    )
+}
+
+/// Once a node shows that the hub lost state (a restore from a backup), the hub assigns
+/// no new work to any node until it has reconciled with that node, also across a restart
+/// of the hub: that node may still run jobs that are queued in the restored records
+/// (protocol §7.1).
+#[tokio::test]
+async fn lost_state_pauses_new_work_on_every_node_until_reconciled() -> TestResult {
+    let config = two_nodes_config("");
+    let hub = TestHub::start_with(&config).await?;
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    let b_spec = b.spec.clone();
+    // node-a shows the loss and still has events 11 and 12 to send: not reconciled yet.
+    let token = hub.provision("node-a").await?;
+    let mut a_spec = NodeSpec::new(token, node_info(&[]));
+    a_spec.highest_seq = Some(12);
+    a_spec.acked_seq = Some(10);
+    a_spec.highest_lease_epoch = Some(100);
+    let a = connect(&hub, a_spec.clone()).await?;
+    assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
+
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    b.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(500)).await?;
+    assert_eq!(hub_paused(&hub).await?["nodes"], json!(["node-a"]));
+    every_node_paused(&hub).await?;
+
+    // The pause is stored: a restarted hub keeps it.
+    drop((a, b));
+    let TestHub {
+        hub: handle, dir, ..
+    } = hub;
+    handle.shutdown().await?;
+    let hub = TestHub::start_in(dir, &config).await?;
+    assert_eq!(hub_paused(&hub).await?["nodes"], json!(["node-a"]));
+    let mut b = connect(&hub, b_spec).await?;
+    b.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(500)).await?;
+    every_node_paused(&hub).await?;
+
+    // node-a comes back without showing anything new; once its backlog is in, the hub
+    // has reconciled with it and node-b gets the job.
+    let mut a = connect(&hub, a_spec).await?;
+    b.no_command(Duration::from_millis(300)).await?;
+    a.send_raw_events(vec![(11, notice("k")), (12, notice("l"))])
+        .await?;
+    let start = start_job(&mut b).await?;
+    assert_eq!(start.job.get(), job);
+    assert!(hub_paused(&hub).await?.is_null());
+    let nodes: Vec<serde_json::Value> = hub.api.get("/api/v1/nodes").await?;
+    assert!(
+        nodes.iter().all(|n| n["pausedReason"].is_null()),
+        "{nodes:?}"
+    );
+    hub.shutdown().await
+}
+
+/// A node that showed the loss and then stays offline beyond `lost_after_s` no longer
+/// holds up new work: its running attempts end as `lost` (never assigned again), and the
+/// pause ends.
+#[tokio::test]
+async fn the_pause_ends_when_the_node_that_showed_the_loss_is_lost() -> TestResult {
+    let config = two_nodes_config("\n[hub]\nlost_after_s = 1\n");
+    let hub = TestHub::start_with(&config).await?;
+    // node-a runs a job the hub knows.
+    let mut a = hub.node("node-a", node_info(&[])).await?;
+    let known = hub.api.dispatch_ok("tester", "known").await?;
+    let first = start_job(&mut a).await?;
+    let acked = a.events(vec![accepted(&first), started(&first)]).await?;
+    let mut spec = a.spec.clone();
+    a.close().await?;
+    // It comes back showing that the hub lost state, with a backlog it never sends.
+    spec.highest_seq = Some(acked + 2);
+    spec.acked_seq = Some(acked);
+    spec.highest_lease_epoch = Some(100);
+    spec.running = vec![running(&first, AttemptPhase::Running)];
+    let a = connect(&hub, spec).await?;
+    assert_eq!(a.welcome.paused_reason, Some(PauseReason::Reconciling));
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    b.heartbeat(vec![]).await?;
+    b.no_command(Duration::from_millis(300)).await?;
+    assert_eq!(hub_paused(&hub).await?["nodes"], json!(["node-a"]));
+
+    // node-a goes away for good.
+    a.close().await?;
+    let start = start_job(&mut b).await?;
+    assert_eq!(start.job.get(), job);
+    let view = hub.api.job(known).await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    assert!(hub_paused(&hub).await?.is_null());
+    hub.shutdown().await
+}
+
 fn start_template() -> serde_json::Value {
     json!({
         "name": "tester",

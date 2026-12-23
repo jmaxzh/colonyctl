@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use super::ProtocolVersion;
 use super::auth::{AccountHmacKey, AuthProof, BlobToken, Nonce, TokenId};
@@ -123,8 +124,8 @@ pub struct Welcome {
 }
 
 /// Why new work is paused. A node treats any value, `Unknown` included, as "paused" and
-/// keeps uploading its backlog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// keeps uploading its backlog. The API shows it as `NodeView.pausedReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PauseReason {

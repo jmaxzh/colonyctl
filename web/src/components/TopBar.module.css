@@ -48,6 +48,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* The hub assigns no new work while it reconciles; same tone as the "stuck" count. */
+.paused {
+  min-width: 0;
+  overflow: hidden;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(var(--semi-orange-5), 0.12);
+  color: rgba(var(--semi-orange-8), 1);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .counts {
   display: flex;
   align-items: center;
@@ -128,8 +141,9 @@
     padding: 8px 8px 4px 16px;
   }
 
+  /* A zero basis lets the pause notice shrink instead of pushing the theme toggle down. */
   .brand {
-    flex: 1 1 auto;
+    flex: 1 1 0;
   }
 
   .liveAge {

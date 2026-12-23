@@ -9,7 +9,7 @@ use crate::domain::{
     VerdictMode,
 };
 use crate::ids::{AgentName, AttemptNo, JobId, Label, NodeName, ResourceName, TaskId};
-use crate::node::{RejectReason, ResourceState};
+use crate::node::{PauseReason, RejectReason, ResourceState};
 use crate::steps::StepPayload;
 use crate::usage::{RateLimitSnapshot, TokenCounts};
 use crate::{Sha256Digest, Timestamp};
@@ -241,6 +241,11 @@ pub struct NodeView {
     pub running: u32,
     /// Whether it takes new work.
     pub accepts_new_work: bool,
+    /// Why it takes no new work: `reconciling` for every node, online or not, while the hub
+    /// waits to reconcile with a node that showed that the hub lost state (`hubPaused` in
+    /// the board snapshot); otherwise the reason of an online node that is paused itself
+    /// (for example `incompatible_version`), else `null`.
+    pub paused_reason: Option<PauseReason>,
     /// Its labels.
     pub labels: Vec<Label>,
     /// Its resources.

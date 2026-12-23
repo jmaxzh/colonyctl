@@ -87,7 +87,7 @@ function NodeItem({
         )}
         {node.online && !node.acceptsNewWork && (
           <Tag size="small" color="grey" type="light">
-            draining
+            {node.pausedReason === 'reconciling' ? 'reconciling' : 'draining'}
           </Tag>
         )}
         <span className={styles.load}>

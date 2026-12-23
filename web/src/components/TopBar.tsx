@@ -2,8 +2,8 @@ import type { ReactNode } from 'react';
 import { Badge, Button, Tooltip } from '@douyinfe/semi-ui-19';
 import { IconMoonStroked, IconSunStroked } from '@douyinfe/semi-icons';
 import type { ConnectionStatus } from '../api/client';
-import type { BoardCounts } from '../api/types';
-import { activeRunning, type CountKind } from '../lib/board';
+import type { BoardCounts, HubPause } from '../api/types';
+import { activeRunning, pauseNotice, type CountKind } from '../lib/board';
 import { formatAgo, formatSpan } from '../lib/format';
 import type { ThemeMode } from '../hooks/useThemeMode';
 import { STATUS_META } from './statusMeta';
@@ -15,6 +15,8 @@ interface TopBarProps {
   status: ConnectionStatus;
   /** Time since the last update, `null` before the first. */
   syncedAgoMs: number | null;
+  /** Set while the hub assigns no new work to any node. */
+  hubPaused: HubPause | null;
   mock: boolean;
   theme: ThemeMode;
   followsSystem: boolean;
@@ -78,6 +80,7 @@ export function TopBar({
   quietAfterS,
   status,
   syncedAgoMs,
+  hubPaused,
   mock,
   theme,
   followsSystem,
@@ -87,6 +90,7 @@ export function TopBar({
   const connection = connectionText(status, mock);
   const live = connection.ok && status === 'live';
   const next = theme === 'dark' ? 'light' : 'dark';
+  const paused = pauseNotice(hubPaused);
   return (
     <header className={styles.bar}>
       <div className={styles.brand}>
@@ -98,6 +102,16 @@ export function TopBar({
             {syncedAgoMs !== null && <span className={styles.liveAge}> · updated {formatAgo(syncedAgoMs)}</span>}
           </span>
         </span>
+        {paused !== null && (
+          <Tooltip
+            content="The hub found that it lost state, for example after a restore from a backup. It assigns no new work to any node until it has reconciled with these nodes, or until they stay offline longer than lost_after_s."
+            position="bottom"
+          >
+            <span className={styles.paused} role="status">
+              {paused}
+            </span>
+          </Tooltip>
+        )}
       </div>
       <nav className={styles.counts} aria-label="Job counts">
         <Count

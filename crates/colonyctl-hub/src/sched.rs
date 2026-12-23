@@ -599,10 +599,16 @@ pub(crate) fn node_states(
 }
 
 /// One assignment pass: offers every queued job, in dispatch order, to the best node that
-/// can take it now.
+/// can take it now. Assigns nothing while the hub waits to reconcile with a node that
+/// showed it lost state ([`store::reconcile_pending`]): that node may still run jobs that
+/// are queued in the hub's records, and another node would run them a second time
+/// (protocol §7.1).
 pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
     let now = now_ms();
     let waiting = core.write(|tx, fx| {
+        if !store::reconcile_pending(tx)?.is_empty() {
+            return Ok(HashMap::new());
+        }
         let caps = load_caps(core, tx)?;
         let mut states = node_states(core, tx)?;
         let mut waiting = HashMap::new();
@@ -753,7 +759,8 @@ pub(crate) fn any_eligible_node(core: &Core, tx: &Connection, job: &JobCore) -> 
     }))
 }
 
-/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`,
+/// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`
+/// (and such a node no longer holds up new work if the hub waited to reconcile with it),
 /// running jobs become quiet, and jobs past their timeout are stopped.
 pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     let now = now_ms();
@@ -773,15 +780,17 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     let known_live: HashSet<String> = core.live().keys().cloned().collect();
     core.write(|tx, fx| {
         // Nodes that never connected since the hub started count from the hub's start.
+        let gone = |node: &str| {
+            offline.iter().any(|n| n == node)
+                || (!known_live.contains(node) && now - core.started_ms >= lost_after_ms)
+        };
         let mut stmt = tx.prepare("SELECT DISTINCT node FROM attempts WHERE phase IN ('assigned', 'launching', 'running', 'stopping')")?;
         let busy: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<_, _>>()?;
         drop(stmt);
         for node in busy {
-            let gone = offline.contains(&node)
-                || (!known_live.contains(&node) && now - core.started_ms >= lost_after_ms);
-            if !gone {
+            if !gone(&node) {
                 continue;
             }
             for attempt in store::live_attempts(tx, &node)? {
@@ -792,6 +801,22 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
                     store::Unreported::NodeUnreachable,
                     now,
                 )?;
+            }
+        }
+        // A node that showed the hub lost state and then stayed offline beyond
+        // `lost_after_s` no longer holds up new work: its attempts the hub knows ended as
+        // `lost` above and are never assigned again. Jobs it ran without the hub knowing
+        // can now go to another node (a window protocol §7.1 documents); without this,
+        // one node that never returns would stop all work.
+        for pending in store::reconcile_pending(tx)? {
+            if gone(&pending.node) && store::remove_reconcile_pending(tx, &pending.node)? {
+                tracing::warn!(
+                    node = %pending.node,
+                    "a node that showed lost state stayed offline beyond lost_after_s: \
+                     no longer waiting to reconcile with it"
+                );
+                fx.hub_paused = true;
+                fx.kick = true;
             }
         }
         quiet(core, tx, fx, now)?;

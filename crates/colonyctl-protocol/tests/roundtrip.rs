@@ -6,10 +6,10 @@ use std::fmt::Debug;
 
 use colonyctl_protocol::api::{
     AgentView, ApiError, BoardCounts, BoardEvent, BoardSnapshot, DispatchRequest, DispatchResponse,
-    ErrorDetail, JobActionResponse, JobList, JobUntrusted, JobView, ListJobsQuery, ListTasksQuery,
-    MissingRequirement, NodeView, Rejection, RequirementKind, ResourceView, RuntimeView,
-    StepKindList, StepList, StepView, StepsQuery, StopInfo, StopRequest, TaskCounts, TaskList,
-    TaskView, WaitMode, WaitReason, WaitRequest, WaitResponse, WaitingFor, mcp,
+    ErrorDetail, HubPause, JobActionResponse, JobList, JobUntrusted, JobView, ListJobsQuery,
+    ListTasksQuery, MissingRequirement, NodeView, Rejection, RequirementKind, ResourceView,
+    RuntimeView, StepKindList, StepList, StepView, StepsQuery, StopInfo, StopRequest, TaskCounts,
+    TaskList, TaskView, WaitMode, WaitReason, WaitRequest, WaitResponse, WaitingFor, mcp,
 };
 use colonyctl_protocol::domain::{
     AgentDefSnapshot, Dispatcher, DispatcherKind, Effort, JobState, Outcome, ParseRuntimeIdError,
@@ -878,6 +878,7 @@ fn node_view() -> NodeView {
         max_parallel: 2,
         running: 1,
         accepts_new_work: true,
+        paused_reason: None,
         labels: vec![Label::new("android")],
         resources: vec![ResourceView {
             name: ResourceName::new("phone"),
@@ -1034,8 +1035,24 @@ fn api_types_round_trip() {
         tasks: vec![task_view()],
         jobs: vec![job_view(), queued_job_view()],
         nodes: vec![node_view()],
+        hub_paused: None,
     };
     round_trip(&snapshot);
+    let paused = BoardSnapshot {
+        nodes: vec![NodeView {
+            accepts_new_work: false,
+            paused_reason: Some(PauseReason::Reconciling),
+            ..node_view()
+        }],
+        hub_paused: Some(HubPause {
+            nodes: vec![NodeName::new("win-laptop")],
+            since: ts("2026-12-22T15:12:00Z"),
+        }),
+        ..snapshot.clone()
+    };
+    let value = round_trip(&paused);
+    assert_eq!(value["hubPaused"]["nodes"][0], "win-laptop");
+    assert_eq!(value["nodes"][0]["pausedReason"], "reconciling");
     for event in [
         BoardEvent::Snapshot { snapshot },
         BoardEvent::Job { job: job_view() },
