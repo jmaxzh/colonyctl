@@ -43,7 +43,7 @@
 colonyctl 启动的是你自己装好、登录好的 `claude` 命令行（无界面的 stream-json 模式，`claude -p`），不用 Agent SDK（[ADR 0007](docs/adr/0007-launch-users-claude-cli.md)）。每个任务有自己的 MCP（`--mcp-config` 加 `--strict-mcp-config`）、打包成插件的技能、事先定好的会话 id，权限按定义收窄。
 
 - **原生 Windows**：Claude Code 的沙箱不支持原生 Windows，所以 `workspace-write` 任务能改文件，但没有命令行工具。请装原生版（`claude.exe`）：npm 装的 `claude.cmd` 要经过 `cmd.exe`，`colonyctl doctor` 会提醒。
-- **你自己的 Claude Code 设置**：如果它会让 `workspace-write` 任务改到工作区外面，节点会拒绝这个任务，并说明要改哪个文件、哪个键；`colonyctl doctor` 也会列出来。涉及的设置有：
+- **你自己的 Claude Code 设置**：如果它会让 `workspace-write` 任务改到工作区外面，节点会拒绝这个任务，并说明要改哪个文件、哪个键。`colonyctl doctor` 会查你自己的设置和 `workspace_roots` 里列出的目录，但不查这些目录下面的各个仓库。涉及的设置有：
   - `permissions.additionalDirectories`；
   - 不带路径，或者路径是绝对路径、`~`、含 `..` 的 `Edit`、`Write` 允许规则；
   - macOS 和 Linux 上还有 `sandbox.excludedCommands`，以及指向工作区外的 `sandbox.filesystem.allowWrite`。
@@ -141,7 +141,7 @@ runtime = "claude-code"
 permissions = "workspace-write"
 ```
 
-`colonyctl doctor` 会显示用的是哪个 `claude`、登录了没有、怎么计费，以及哪些设置会让节点拒绝任务。设置了 `ANTHROPIC_API_KEY` 时，Claude Code 会把任务记在这个 key 的账上，而不走你的订阅。
+`colonyctl doctor` 会显示用的是哪个 `claude`、登录了没有、怎么计费，以及你的哪些设置会让节点拒绝任务（见[上文](#claude-code-的支持和测试方式)）。设置了 `ANTHROPIC_API_KEY` 时，Claude Code 会把任务记在这个 key 的账上，而不走你的订阅。
 
 ### 技能和 MCP
 

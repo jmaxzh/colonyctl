@@ -79,7 +79,8 @@ jobs on the same account itself, since one account can be used on several nodes.
 ## Consequences
 
 - Claude Code usage depends on telemetry reaching the node. Managed settings can turn it off; then a job has only its
-  cumulative total and is shown as such. `doctor` warns when user or managed settings set OTel variables.
+  cumulative total and is shown as such. `doctor` warns about OTel variables in
+  managed settings, and about those in other settings that a job's own settings do not replace.
 - The Claude Code reconciliation rule follows the documentation and cannot be confirmed against the real CLI
   (ADR 0018); a mismatch is visible, and the raw stream, the transcripts and the raw OTLP requests are archived so the
   usage can be rebuilt later.

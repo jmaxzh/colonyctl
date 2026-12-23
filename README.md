@@ -55,9 +55,10 @@ not use the Agent SDK ([ADR 0007](docs/adr/0007-launch-users-claude-cli.md)). Ea
 (`--mcp-config` with `--strict-mcp-config`), its skills as a plugin, a session id chosen up front, and permissions
 narrowed to its definition. Claude Code's sandbox does not run on native Windows, so there `workspace-write` jobs can
 edit files but get no shell tool. If your Claude Code settings would let a `workspace-write` job edit outside its
-workspace (`permissions.additionalDirectories`, or allow rules for `Edit` or `Write` with an absolute path, `~` or
-`..`; on macOS and Linux also `sandbox.excludedCommands` or `sandbox.filesystem.allowWrite` paths outside the
-workspace), the node refuses such jobs and says which file and key to change; `colonyctl doctor` lists them. On Windows,
+workspace, the node refuses such jobs and says which file and key to change. That is `permissions.additionalDirectories`;
+an allow rule for `Edit` or `Write` without a path, or with an absolute path, `~` or `..`; and on macOS and Linux also
+`sandbox.excludedCommands` and `sandbox.filesystem.allowWrite` paths outside the workspace. `colonyctl doctor` lists
+them for your own settings and for the directories in `workspace_roots`, not for repositories below those. On Windows,
 install the native build (`claude.exe`): npm's `claude.cmd` runs through `cmd.exe`, and `colonyctl doctor` warns
 about it.
 
@@ -183,8 +184,8 @@ runtime = "claude-code"
 permissions = "workspace-write"
 ```
 
-`colonyctl doctor` shows which `claude` is used, whether it is logged in and how it is billed, and the settings that
-would make the node refuse a job. If `ANTHROPIC_API_KEY` is set, Claude Code bills jobs to that key rather than to your
+`colonyctl doctor` shows which `claude` is used, whether it is logged in and how it is billed, and settings of yours
+that would make the node refuse a job ([above](#claude-code-support-and-how-it-is-tested)). If `ANTHROPIC_API_KEY` is set, Claude Code bills jobs to that key rather than to your
 subscription.
 
 ### Skills and MCP servers
