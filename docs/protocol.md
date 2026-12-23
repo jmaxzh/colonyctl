@@ -486,7 +486,8 @@ otel}` if the runtime reads usage from telemetry. These events may arrive after 
 | `attempts.node_outcome`, `verdict`, `verdict_summary`, `exit_*`, `process_end`, `error`, `stop_requested`, `duration_ms`, `tree_gone` | `job_finished` | 1.0 |
 | `steps.*` | `step` | 1.0 |
 | `turns.*`, `steps.turn` | `turn_ended`, `step.turnId` | 1.0 |
-| `usage_requests.*`, `usage_totals.*` | `usage`, `usage_totals` (Codex rollout records from M1b); `role` from the record's source, the job's runtime and (1.1) `requestIdDerived` ([data model §4](data-model.md#4-usage-one-row-per-api-request)) | 1.0 |
+| `usage_requests.*`, `usage_totals.*` | `usage`, `usage_totals` (Codex rollout records from M1b); `role` from the record's source, the job's runtime and (1.1) `requestIdDerived`, then for Codex telemetry `role` and `matches` from reconciliation ([data model §4](data-model.md#4-usage-one-row-per-api-request)) | 1.0 |
+| `attempts.usage_reconciled`, `attempts.usage_mismatch_json` | computed by the hub from the attempt's `usage`, `usage_totals`, `usage_summary`, `job_finished` and `dropped` markers of `usage` events, whenever one of them arrives | 1.1 |
 | `rate_limits.*` | `rate_limit` | 1.0 |
 | `rate_limits.status` | `rate_limit.snapshot.status` | 1.1 |
 | `artifacts.*` | `artifact` | 1.0 |

@@ -181,14 +181,18 @@ sends a `job` event when it changes. `waitingFor` explains why a queued job wait
 `node_offline`, `rejected`).
 
 `tokens` is the job's token use: per attempt, the sum of its `authoritative` usage records if it has any, otherwise
-its latest cumulative totals; summed over the attempts. In M1a, Codex jobs only have cumulative totals (per-request
-records from the Codex rollout file come with M1b, also for earlier jobs whose rollout path was recorded).
+its latest cumulative totals; summed over the attempts. Codex jobs get per-request records from the rollout file once
+the node uploaded it, shortly after the job finished; jobs of M1a only have cumulative totals unless their node still
+has the rollout and reconnects within 7 days of their end.
 
 `usage` says what the latest attempt's counts are made of: `source` is `per_request` when it has authoritative
 per-request records, `totals_only` when it has only cumulative totals, `none` when no usage arrived (yet);
-`reconciled` is `true` when the per-request records add up to the cumulative totals exactly, class by class, `false`
-when they do not, and `null` while that was not checked
-([data model §4](data-model.md#4-usage-one-row-per-api-request)).
+`reconciled` is `true` when the per-request records add up to the cumulative totals exactly, class by class (for
+Codex, also when the protocol totals lag the rollout by whole records, as a stopped turn leaves them), `false` when
+they do not or a record was dropped, and `null` while that was not checked: the attempt has not ended, its records
+are still arriving, or it has no per-request records or no totals
+([data model §4](data-model.md#4-usage-one-row-per-api-request)). The details are in the database
+(`attempts.usage_mismatch_json`).
 
 ### 3.3 Stop and cancel
 
