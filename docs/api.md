@@ -235,7 +235,9 @@ Every error has the body `ApiError`: `{"code": "...", "message": "...", ...detai
 | `hub_unreachable` | (503) | produced by the CLI and the MCP server: the API could not be reached |
 | `hub_unverified` | (503) | produced by the CLI and the MCP server: what answers on the API port could not prove that it is this data directory's hub (§2), so the token was not sent; the message says how to replace a token that may have leaked |
 
-Clients treat codes they do not know as `other` and rely on the status and message.
+Clients treat codes they do not know as `other` and rely on the status and message. Likewise they read an
+`unsatisfiable_requirements` entry whose `requirement` they do not know as `other` and rely on its `value`; the hub
+never sends `other` itself.
 
 ## 5. Server-sent events
 

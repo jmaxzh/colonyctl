@@ -168,7 +168,8 @@ pub struct MissingRequirement {
     pub nodes_with_it: Vec<NodeName>,
 }
 
-/// A kind of requirement.
+/// A kind of requirement. Clients read a kind they do not know (one a later hub
+/// produces) as [`RequirementKind::Other`] and rely on the value and the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -194,4 +195,7 @@ pub enum RequirementKind {
     /// A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any
     /// node's `mcp_secrets`).
     McpSecret,
+    /// A kind this version does not know. Read only; the hub never produces it.
+    #[serde(other)]
+    Other,
 }
