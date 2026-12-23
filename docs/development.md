@@ -235,6 +235,26 @@ pnpm build          # type checks and builds web/dist
 pnpm test           # unit tests of the browsing rules, the event stream parser and the links (vitest)
 ```
 
+The board in a browser under the hub's Content-Security-Policy (CI's board CSP job, on Linux only):
+
+```sh
+cd web && pnpm build && cd ..                     # first: the hub embeds web/dist at build time
+cargo build --bin colonyctl --bin fake-codex
+cd web && pnpm csp-check
+```
+
+`web/scripts/csp-check.mjs` runs `colonyctl init` and `colonyctl up` in a temporary data directory, with `fake-codex`
+as the node's Codex (no real agent runs), and dispatches four jobs through the CLI: one completes, one crashes, one
+runs until the board stops it and one waits in the queue until the board cancels it. It logs in with the one-time link
+and drives Google Chrome (through `playwright-core`; nothing is downloaded) through the board: signed out, the job
+table and the nodes panel, tooltips, the top bar's counts, the job drawer with its step log for the completed, the
+crashed and the running job (one opened from a `?job=` link), dark mode, cancel and stop with their confirmations,
+Earlier, a `?task=` link and the narrow layout. It fails on any `securitypolicyviolation` event, listened for before
+the board's own scripts run, and on console errors that mention the Content Security Policy. To show that it would
+see one, it ends by injecting an inline style itself, which must be reported. `CHROME_PATH` runs another
+Chromium-based browser instead, for example Microsoft Edge; `COLONYCTL_BIN` names another `colonyctl` binary, with
+`fake-codex` next to it.
+
 ## 7. Running locally
 
 Use a separate data directory for development so your real one stays untouched; `/.colonyctl/` in the repository is
@@ -263,7 +283,9 @@ board uses fixture data is decided at build time: `pnpm build` (what the hub emb
 
 The board's page loads `theme-init.js` (from `web/public/`) before its bundle, as a file rather than an inline
 script, because the hub's `Content-Security-Policy` (`default-src 'self'`) blocks inline scripts; the hub serves
-every file of `web/dist`.
+every file of `web/dist`. The policy also blocks `<style>` elements and `style` attributes in markup or set with
+`setAttribute`, as some libraries do at run time (React's `style` property is allowed); `pnpm csp-check` (§6) finds
+them.
 
 Design-review screenshots of the board, with fixture data: `pnpm build:mock`, then see
 `web/scripts/screenshots.mjs`.
