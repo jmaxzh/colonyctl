@@ -17,7 +17,10 @@ use rusqlite::Connection;
 pub const DB_FILE_NAME: &str = "colonyctl.db";
 
 /// The migrations in order; migration `i` (0-based) brings the schema to version `i + 1`.
-pub const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+pub const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_m1b.sql"),
+];
 
 /// The schema version this build writes and reads.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -130,6 +133,7 @@ mod tests {
         "steps",
         "usage_requests",
         "usage_totals",
+        "usage_sources",
         "rate_limits",
         "otel_events",
         "evaluations",
@@ -188,6 +192,41 @@ mod tests {
             })
             .unwrap_or(-1);
         assert_eq!(problems, 0);
+    }
+
+    /// A database of schema 1 (M1a) is migrated in place: rows stay, the new column is
+    /// NULL, the new table exists and its constraints hold.
+    #[test]
+    fn migrates_a_schema_1_database() {
+        let mut conn = Connection::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
+        configure(&conn).unwrap_or_else(|e| panic!("{e}"));
+        conn.execute_batch(MIGRATIONS[0])
+            .unwrap_or_else(|e| panic!("{e}"));
+        conn.pragma_update(None, "user_version", 1)
+            .unwrap_or_else(|e| panic!("{e}"));
+        seed(&conn);
+        conn.execute_batch(
+            "INSERT INTO rate_limits (node, runtime, limit_id, node_observed_at_ms, received_at_ms)
+                 VALUES ('win-laptop', 'codex', 'primary', 1, 1);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
+        assert_eq!(SCHEMA_VERSION, 2);
+        let status: Option<String> = conn
+            .query_row("SELECT status FROM rate_limits", [], |row| row.get(0))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(status, None);
+        assert!(exec(&conn, "UPDATE rate_limits SET status = 'allowed_warning'").is_ok());
+        assert!(exec(&conn, "UPDATE rate_limits SET status = 'throttled'").is_err());
+        assert!(exec(&conn, "UPDATE steps SET parent_call_id = 'call-1'").is_ok());
+        let source =
+            "INSERT INTO usage_sources (job, attempt, source, records, dropped, received_at_ms)
+                      VALUES (1, ?1, ?2, 3, 0, 5)";
+        assert!(conn.execute(source, params![1, "otel"]).is_ok());
+        assert!(conn.execute(source, params![1, "otel"]).is_err());
+        assert!(conn.execute(source, params![1, "telemetry"]).is_err());
+        // Only attempts that exist.
+        assert!(conn.execute(source, params![2, "codex_rollout"]).is_err());
     }
 
     #[test]

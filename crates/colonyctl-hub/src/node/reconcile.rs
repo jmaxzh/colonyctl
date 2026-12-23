@@ -2,12 +2,12 @@
 //! §7.2). Runs once the backlog of a new connection is applied (with the attempts from
 //! `authenticate`), and on every heartbeat after that. Commands are re-sent only on a new
 //! connection: within one connection the WebSocket delivers every command. A new
-//! connection also re-sends `collect` for raw output archives that have not arrived.
+//! connection also re-sends `collect` for attempt files that have not arrived.
 
 use std::collections::{HashMap, HashSet};
 
 use colonyctl_protocol::domain::JobState;
-use colonyctl_protocol::node::{AttemptPhase, RunningAttempt, StopReason};
+use colonyctl_protocol::node::{AttemptPhase, CollectItem, RunningAttempt, StopReason};
 use rusqlite::{Connection, params};
 
 use crate::core::{Core, Effects, Fail};
@@ -24,13 +24,18 @@ pub(crate) fn reconcile(
 ) -> Result<(), Fail> {
     let now = now_ms();
     let grace = core.config.hub.stop_grace_s;
-    let already_revoked: HashSet<u64> = core
+    let (already_revoked, protocol): (HashSet<u64>, _) = core
         .live()
         .get(node)
         .and_then(|n| n.conn.as_ref())
         .filter(|c| c.id == conn_id)
-        .map(|c| c.revoked_sent.clone())
+        .map(|c| (c.revoked_sent.clone(), c.protocol))
         .unwrap_or_default();
+    // Only the items the connection's version defines (protocol §5.1).
+    let collect_items: Vec<CollectItem> = CollectItem::ALL
+        .into_iter()
+        .filter(|item| protocol.is_some_and(|v| item.introduced_in() <= v))
+        .collect();
     let revoked = core.write(|tx, fx| {
         let mut revoked = Vec::new();
         let reported: HashMap<u64, &RunningAttempt> =
@@ -83,11 +88,19 @@ pub(crate) fn reconcile(
             }
         }
         if new_connection {
-            // Commands are not queued: ask again for raw output archives that have not
-            // arrived (the hub may have stopped before it sent `collect`, or the node
-            // before it uploaded).
-            for (job, attempt, epoch) in store::uncollected_attempts(tx, node, now)? {
-                fx.send(node, store::collect_frame(job, attempt, epoch));
+            // Commands are not queued: ask again for the files that have not arrived
+            // (the hub may have stopped before it sent `collect`, or the node before it
+            // uploaded).
+            for missing in store::uncollected_attempts(tx, node, now, &collect_items)? {
+                fx.send(
+                    node,
+                    store::collect_frame(
+                        missing.job,
+                        missing.attempt,
+                        missing.lease_epoch,
+                        missing.items,
+                    ),
+                );
             }
         }
         Ok(revoked)

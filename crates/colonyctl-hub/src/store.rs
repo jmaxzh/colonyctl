@@ -440,49 +440,94 @@ pub(crate) fn stop_job_frame(
     })
 }
 
-/// `collect` of an attempt's raw output archive (protocol §8.2). The hub asks for it
-/// when it applies the `job_finished` of an attempt whose process started, and again on
-/// every new connection of the node until the `raw_output` artifact has arrived
-/// ([`uncollected_attempts`]).
-pub(crate) fn collect_frame(job: u64, attempt: u32, lease_epoch: u64) -> HubFrame {
+/// `collect` of an attempt's files (protocol §8.2): the raw output archive, the agent's
+/// transcript and the archived telemetry. The hub asks for every item when it applies
+/// the `job_finished` of an attempt whose process started, and again on every new
+/// connection of the node for the items that have not arrived ([`uncollected_attempts`]).
+/// [`crate::core::Core::send_frame`] leaves out items the node's protocol version does not
+/// define.
+pub(crate) fn collect_frame(
+    job: u64,
+    attempt: u32,
+    lease_epoch: u64,
+    items: Vec<CollectItem>,
+) -> HubFrame {
     HubFrame::Collect(Collect {
         job: JobId::new(job),
         attempt: AttemptNo::new(attempt),
         lease_epoch: LeaseEpoch::new(lease_epoch),
-        items: vec![CollectItem::RawOutput],
+        items,
     })
 }
 
-/// How long after its end the hub keeps asking a node for an attempt's raw output.
+/// How long after its end the hub keeps asking a node for an attempt's files.
 pub(crate) const COLLECT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// The most attempts [`uncollected_attempts`] returns per item.
+const UNCOLLECTED_PER_ITEM: i64 = 100;
+
+/// An attempt with the `collect` items whose artifact has not arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Uncollected {
+    pub job: u64,
+    pub attempt: u32,
+    pub lease_epoch: u64,
+    pub items: Vec<CollectItem>,
+}
+
 /// The attempts of `node` that the node reported ended after their process started,
-/// within [`COLLECT_WINDOW_MS`] before `now`, and whose raw output has not arrived:
-/// `(job, attempt, lease_epoch)`, at most 100, oldest first.
+/// within [`COLLECT_WINDOW_MS`] before `now`, with those of `items` whose artifact has not
+/// arrived, oldest first. Each item is looked up on
+/// its own, at most [`UNCOLLECTED_PER_ITEM`] attempts each, so attempts that never get an
+/// item (no transcript, no telemetry) do not keep the others from being asked for.
 pub(crate) fn uncollected_attempts(
     conn: &Connection,
     node: &str,
     now: i64,
-) -> Result<Vec<(u64, u32, u64)>, Fail> {
+    items: &[CollectItem],
+) -> Result<Vec<Uncollected>, Fail> {
     let mut stmt = conn.prepare(
         "SELECT a.job, a.attempt, a.lease_epoch FROM attempts a
           WHERE a.node = ?1 AND a.node_outcome IS NOT NULL
             AND coalesce(a.process_end, 'unknown') <> 'not_started'
             AND coalesce(a.ended_at_ms, a.assigned_at_ms) >= ?2
             AND NOT EXISTS (SELECT 1 FROM artifacts f
-                             WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = 'raw_output')
-          ORDER BY a.lease_epoch LIMIT 100",
+                             WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = ?3)
+          ORDER BY a.lease_epoch LIMIT ?4",
     )?;
-    let rows = stmt
-        .query_map(params![node, now - COLLECT_WINDOW_MS], |r| {
-            Ok((
-                u64_of(r.get::<_, i64>(0)?),
-                u32_of(r.get::<_, i64>(1)?),
-                u64_of(r.get::<_, i64>(2)?),
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    let mut missing: std::collections::BTreeMap<u64, (u64, u32, Vec<CollectItem>)> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        let kind = enum_str(&item.artifact_kind());
+        let rows = stmt
+            .query_map(
+                params![node, now - COLLECT_WINDOW_MS, kind, UNCOLLECTED_PER_ITEM],
+                |r| {
+                    Ok((
+                        u64_of(r.get::<_, i64>(0)?),
+                        u32_of(r.get::<_, i64>(1)?),
+                        u64_of(r.get::<_, i64>(2)?),
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (job, attempt, epoch) in rows {
+            missing
+                .entry(epoch)
+                .or_insert_with(|| (job, attempt, Vec::new()))
+                .2
+                .push(*item);
+        }
+    }
+    Ok(missing
+        .into_iter()
+        .map(|(lease_epoch, (job, attempt, items))| Uncollected {
+            job,
+            attempt,
+            lease_epoch,
+            items,
+        })
+        .collect())
 }
 
 /// Takes the next value of a hub counter (`job` or `lease_epoch`).
