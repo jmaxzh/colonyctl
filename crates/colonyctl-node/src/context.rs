@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::node::auth::AccountHmacKey;
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use colonyctl_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
@@ -115,6 +116,21 @@ impl Context {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, snapshot);
+    }
+
+    /// The latest quota snapshot of each window of `runtime`'s account, for
+    /// `job_started.quotaStart` and `job_finished.quotaEnd`; `None` when the node holds
+    /// none.
+    pub fn rate_limits_of(&self, runtime: &RuntimeId) -> Option<Vec<RateLimitSnapshot>> {
+        let snapshots: Vec<RateLimitSnapshot> = self
+            .rate_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|snapshot| snapshot.runtime == *runtime)
+            .cloned()
+            .collect();
+        (!snapshots.is_empty()).then_some(snapshots)
     }
 
     /// The latest quota snapshots.

@@ -368,9 +368,26 @@ health (planned vs valid per arm, deviation rate, error rate).
 
 ### 9.6 Confounders
 
-Each attempt records an environment fingerprint: hashes of user-level agent configuration (with secrets removed), visible
-skills and plugins, MCP inventory, worktree commit and dirtiness, and Claude's `system/init` message. Experiment mode
-disables Codex cross-session memory and loads only project settings for Claude, and records that it did.
+Each attempt records an environment fingerprint ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)): a JSON
+object of labels, digests, sizes, counts and names, never file contents or the user's paths, and its SHA-256 digest
+under the domain `colonyctl env fingerprint v1` ([protocol §1.1](protocol.md#11-canonical-json)). The node gathers it
+while the agent starts and sends it in `session_info` once the session reported what it loaded (§8):
+
+| Part | Content |
+|---|---|
+| `colonyctl`, `os`, `runtime` | colonyctl's version, the platform and architecture, the runtime |
+| `cli` | the CLI version and the SHA-256 of the executable's path |
+| `git` | the workspace's commit, branch, and numbers of changed and untracked files (`git status --porcelain=v2`, 10 s timeout); left out when the workspace is not a repository or `git` does not answer |
+| `inputs` | the runtime's `fingerprint_inputs` (§8): a file as `{label, sha256, size}`; a directory as `{label, sha256, files, entries}`, its files' relative names with digests and sizes (sorted, at most 200 listed, the digest covers all; links are named, never followed); `missing`, or an `error` (`unparsable`, `unreadable`, `too_large` above 8 MiB) without a digest |
+| `report` | what the agent says it loaded (§8) |
+
+Secrets are masked before anything is hashed, so that changing a secret does not change the fingerprint and no digest
+of a secret leaves the node: TOML and JSON files are parsed, every value under a key named `env`, `headers` or
+`http_headers`, or a key containing `token`, `key`, `secret` or `password` (without regard to case), becomes
+`<masked>`, known secret values are masked, and the canonical JSON is hashed. A file that does not parse gets no
+digest. Plain text is hashed with known secret values masked. Credential files (`auth.json`, `.credentials.json`) and
+`.env` files are never read. Experiment mode disables Codex cross-session memory and loads only project settings for
+Claude, and records that it did.
 
 ### 9.7 Scope and privacy
 
