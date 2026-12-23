@@ -26,15 +26,17 @@ use colonyctl_protocol::domain::{
     WorkspaceSpec,
 };
 use colonyctl_protocol::ids::{
-    AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, NodeName, Seq, SessionId, TaskId,
+    AgentName, ArtifactName, AttemptNo, InstanceId, JobId, LeaseEpoch, NodeName, Seq, SessionId,
+    TaskId,
 };
 use colonyctl_protocol::node::auth::{
     AuthRole, AuthTranscript, BlobToken, NodeAuthKey, NodeToken, Nonce,
 };
 use colonyctl_protocol::node::blob::{BlobState, BlobStatus};
 use colonyctl_protocol::node::{
-    Ack, Authenticate, Challenge, ExitInfo, Hello, HubFrame, PROTOCOL_VERSION, ProcessEnd,
-    ProcessIdentity, ProtocolVersion, RejectCode, Rejected, StartJob, StopJob, StopReason, Welcome,
+    Ack, ArtifactKind, Authenticate, Challenge, ExitInfo, Hello, HubFrame, PROTOCOL_VERSION,
+    ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected, StartJob, StopJob,
+    StopReason, Welcome,
 };
 use colonyctl_protocol::steps::StepPayload;
 use colonyctl_protocol::{Sha256Digest, Timestamp};
@@ -42,7 +44,7 @@ use colonyctl_runtimes::io::VerdictOutcome;
 use colonyctl_runtimes::{
     AgentRequest, AgentSession, Artifact, Decision, JobDir, JobSpec, LaunchPlan, LoginState,
     QuotaSnapshot, Runtime, RuntimeError, RuntimeInfo, RuntimeRegistry, SessionEvent, SessionExit,
-    SessionIo, SessionRef, TurnEnd, TurnStatus,
+    SessionIo, SessionRef, TranscriptUsage, TurnEnd, TurnStatus,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -474,10 +476,36 @@ impl Runtime for FakeRuntime {
         Err(RuntimeError::NotImplemented("resume"))
     }
 
-    async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
-        Ok(Vec::new())
+    /// `rollout.jsonl` in the job directory, once a test wrote it.
+    async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
+        let path = session.job_dir.join(ROLLOUT_FILE_NAME);
+        Ok(if path.is_file() {
+            vec![Artifact {
+                kind: ArtifactKind::Transcript,
+                name: ArtifactName::new(ROLLOUT_FILE_NAME),
+                path,
+                media_type: Some("application/x-ndjson".into()),
+            }]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn transcript_usage(
+        &self,
+        session: &SessionRef,
+        _artifact: &Artifact,
+        bytes: &[u8],
+    ) -> Option<TranscriptUsage> {
+        Some(colonyctl_runtimes::codex::rollout_usage(
+            bytes,
+            Some(&session.session_id),
+        ))
     }
 }
+
+/// The transcript the fake runtime collects, when a test writes it into the job directory.
+const ROLLOUT_FILE_NAME: &str = "rollout.jsonl";
 
 #[async_trait]
 impl AgentSession for FakeSession {
@@ -1024,6 +1052,94 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     };
     assert_eq!(complete, Some(true));
     assert_eq!(stored, Some(archive));
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// `collect {transcript}` uploads the runtime's transcript and sends the usage the runtime
+/// reads from it: the records, a summary of the source and, last, the artifact, so that a
+/// node stopping in between is asked again. An unreadable line becomes a notice.
+#[tokio::test]
+async fn collect_sends_the_usage_of_a_transcript() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let record = |id: &str, input: u64| {
+        serde_json::json!({
+            "timestamp": "2026-12-22T10:00:00Z", "type": "token_usage_record",
+            "payload": { "thread_id": "thread-1", "response_id": id,
+                         "usage": { "input_tokens": input, "cached_input_tokens": 0, "output_tokens": 3 } }
+        })
+        .to_string()
+    };
+    let rollout = [
+        record("resp_a", 10),
+        "not json".to_owned(),
+        record("resp_b", 20),
+    ]
+    .join("\n");
+    let dir = JobDir::for_attempt(
+        &setup.node_dir(),
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    std::fs::write(dir.path().join(ROLLOUT_FILE_NAME), rollout)?;
+    conn.send_value(&serde_json::json!({
+        "type": "collect", "job": 1, "attempt": 1, "leaseEpoch": 1, "items": ["transcript"],
+    }));
+    let events = conn
+        .events_until(|e| has_kind(e, "artifact") && count_kind(e, "usage") == 2)
+        .await;
+    let seq_of = |kind: &str| -> Vec<u64> {
+        events
+            .iter()
+            .filter(|e| e["event"]["kind"] == kind)
+            .filter_map(|e| e["seq"].as_u64())
+            .collect()
+    };
+    let usage: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "usage")
+        .map(|e| &e["event"]["record"])
+        .collect();
+    assert_eq!(usage[0]["source"], "codex_rollout");
+    assert_eq!(usage[0]["requestId"], "resp_a");
+    assert_eq!(usage[1]["inputUncached"], 20);
+    let summary = events
+        .iter()
+        .find(|e| e["event"]["kind"] == "usage_summary")
+        .map(|e| e["event"].clone())
+        .unwrap_or_default();
+    assert_eq!(summary["source"], "codex_rollout");
+    assert_eq!(
+        (summary["records"].as_u64(), summary["dropped"].as_u64()),
+        (Some(2), Some(0))
+    );
+    let (usage_seqs, summary_seq, artifact_seq) =
+        (seq_of("usage"), seq_of("usage_summary"), seq_of("artifact"));
+    assert!(
+        usage_seqs.iter().all(|s| summary_seq.iter().all(|t| s < t))
+            && summary_seq
+                .iter()
+                .all(|s| artifact_seq.iter().all(|t| s < t)),
+        "usage {usage_seqs:?}, summary {summary_seq:?}, artifact {artifact_seq:?}"
+    );
+    let notice = events
+        .iter()
+        .find(|e| e["event"]["code"] == "transcript_unreadable")
+        .map(|e| {
+            e["event"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .unwrap_or_default();
+    assert!(notice.contains("line 2"), "{notice}");
     node.shutdown().await?;
     Ok(())
 }
