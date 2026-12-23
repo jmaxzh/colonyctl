@@ -138,7 +138,11 @@ How a definition is applied per job (items marked *spike* are verified before im
   and the key, when one lists additional directories or an allow rule for `Edit`, `Write`, `NotebookEdit` or
   `MultiEdit` that names no path, an absolute path (`//path`, a drive or UNC path), the home directory (`~`), a `..`
   component, or, in user or managed settings, a `/path` (which starts at the configuration directory there, not at the
-  workspace). A settings file that cannot be read as JSON refuses it too. Rules relative to the workspace are fine;
+  workspace). On macOS and Linux, where its Bash runs in Claude Code's sandbox, it is also refused when a layer lists
+  `sandbox.excludedCommands` (those commands run outside the sandbox), a `sandbox.filesystem.allowWrite` entry outside
+  the workspace (absolute, `~`, a `..` component, or, in user or managed settings, a relative path, which starts at the
+  configuration directory there), or, in user or managed settings, `sandbox.filesystem.disabled`. A settings file
+  that cannot be read as JSON refuses it too. Rules relative to the workspace are fine;
   `read-only` (`dontAsk` without edit tools) and `full-access` jobs are not checked. Managed settings delivered by
   other means (MDM, the registry, the server) are not read. `doctor` reports the same findings for the local node's
   workspace roots.

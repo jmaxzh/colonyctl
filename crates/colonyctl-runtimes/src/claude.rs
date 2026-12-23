@@ -223,19 +223,20 @@ impl ClaudeCodeRuntime {
     }
 
     /// The settings Claude Code would load for a job in `working_dir` (managed, user,
-    /// project and local) that would let a `workspace-write` job edit outside its
-    /// workspace: `permissions.additionalDirectories`, or allow rules for file-editing tools
-    /// that name no path, an absolute path, the home directory or `..` (the `settings`
-    /// module's rules). [`Runtime::prepare`] refuses such jobs with
-    /// [`RuntimeError::PolicyDenied`]. Reads settings files only.
+    /// project and local) that would let a `workspace-write` job edit or write outside its
+    /// workspace: `permissions.additionalDirectories`, allow rules for file-editing tools
+    /// that name no path, an absolute path, the home directory or `..`, and, on macOS and
+    /// Linux, where Bash runs in Claude Code's sandbox, `sandbox.excludedCommands`,
+    /// `sandbox.filesystem.allowWrite` entries outside the workspace and
+    /// `sandbox.filesystem.disabled` (the `settings` module's rules). [`Runtime::prepare`]
+    /// refuses such jobs with [`RuntimeError::PolicyDenied`]. Reads settings files only.
     pub fn widening_settings(&self, working_dir: &Path) -> Vec<WideningSetting> {
         let config = self.config_dir();
         let managed = self.managed_settings_dir();
-        settings::widening_settings(&settings::settings_files(
-            config.as_deref(),
-            managed.as_deref(),
-            &[working_dir],
-        ))
+        settings::widening_settings(
+            &settings::settings_files(config.as_deref(), managed.as_deref(), &[working_dir]),
+            sandboxed(),
+        )
     }
 
     /// What `colonyctl doctor` reports beyond [`Runtime::detect`] ([`Self::diagnose_in`]
@@ -274,7 +275,7 @@ impl ClaudeCodeRuntime {
             },
             api_key_variables: discover::api_key_variables(),
             settings_warnings,
-            widening_settings: settings::widening_settings(&files),
+            widening_settings: settings::widening_settings(&files, sandboxed()),
         }
     }
 }
@@ -535,6 +536,12 @@ impl Runtime for ClaudeCodeRuntime {
     }
 }
 
+/// Whether a `workspace-write` job's Bash runs in Claude Code's sandbox here (macOS and
+/// Linux); on native Windows it gets no shell tool.
+fn sandboxed() -> bool {
+    args::Host::current() == args::Host::Unix
+}
+
 /// The most widening settings a refusal names.
 const MAX_NAMED_SETTINGS: usize = 5;
 
@@ -556,11 +563,12 @@ fn refuse_widening(found: &[WideningSetting]) -> Result<(), RuntimeError> {
     }
     Err(RuntimeError::PolicyDenied {
         detail: format!(
-            "Claude Code's settings would let this `workspace-write` job edit outside its \
+            "Claude Code's settings would let this `workspace-write` job write outside its \
              workspace (in `acceptEdits` mode Claude Code approves edits in additional working \
-             directories by itself, and allow rules apply): {}. Remove these entries or narrow \
-             the rules to paths inside the workspace (rules relative to it, without `..`, are \
-             fine), or give the agent `read-only` or `full-access`",
+             directories by itself, allow rules apply, and sandboxed commands write wherever \
+             the sandbox settings let them): {}. Remove these entries or narrow the rules and \
+             paths to the workspace (paths relative to it, without `..`, are fine), or give the \
+             agent `read-only` or `full-access`",
             named.join("; ")
         ),
     })

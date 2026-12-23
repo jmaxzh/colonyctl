@@ -516,7 +516,7 @@ async fn claude_checks(
             NAME,
             Status::Warn,
             format!(
-                "{setting}: it would let `workspace-write` jobs edit outside their workspace, so \
+                "{setting}: it would let `workspace-write` jobs write outside their workspace, so \
                  such Claude Code jobs are refused while it is set"
             ),
         ));
@@ -674,7 +674,7 @@ mod tests {
         let settings = work.join(".claude").join("settings.json");
         std::fs::write(
             &settings,
-            r#"{"permissions":{"additionalDirectories":["../shared"]}}"#,
+            r#"{"permissions":{"additionalDirectories":["../shared"]},"sandbox":{"excludedCommands":["docker"]}}"#,
         )
         .unwrap_or_else(|e| panic!("{e}"));
         // An executable that does not exist, and directories of the test's own.
@@ -698,6 +698,12 @@ mod tests {
             widening[0].detail.contains(&settings.display().to_string()),
             "{widening:?}"
         );
+        // Sandbox settings count where Bash runs in Claude Code's sandbox.
+        let sandbox = checks
+            .iter()
+            .filter(|c| c.name == "claude-code" && c.detail.contains("sandbox.excludedCommands"))
+            .count();
+        assert_eq!(sandbox, usize::from(!cfg!(windows)), "{checks:?}");
     }
 }
 

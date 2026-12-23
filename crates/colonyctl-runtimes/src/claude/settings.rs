@@ -29,6 +29,20 @@
 //!   `/path` rules of project and local settings (which start at the working directory), are
 //!   fine.
 //!
+//! Where Bash runs in Claude Code's sandbox (macOS and Linux; a `workspace-write` job gets
+//! no shell on native Windows), sandbox settings count too (settings reference, sandbox
+//! reference):
+//!
+//! - `sandbox.excludedCommands` with any entry: those commands run outside the sandbox;
+//! - a `sandbox.filesystem.allowWrite` entry outside the workspace: an absolute path (`/`
+//!   and `//` both are, in sandbox paths), the home directory (`~`), a `..` component, or,
+//!   in user or managed settings, a relative path, which starts at the configuration
+//!   directory there (and at a place the documentation does not give for managed
+//!   settings); relative paths of project and local settings start at the project and are
+//!   fine;
+//! - `sandbox.filesystem.disabled` set to `true` in user or managed settings (the only
+//!   layers that can set it): filesystem isolation is off.
+//!
 //! A settings file that exists but cannot be read as JSON counts too: what it would allow
 //! cannot be told.
 
@@ -241,13 +255,15 @@ impl fmt::Display for WideningSetting {
     }
 }
 
-/// The settings among `files` that would widen a `workspace-write` job, in file order.
-pub(crate) fn widening_settings(files: &[SettingsFile]) -> Vec<WideningSetting> {
+/// The settings among `files` that would widen a `workspace-write` job, in file order;
+/// `sandboxed`: the job runs Bash in Claude Code's sandbox (macOS and Linux), so sandbox
+/// settings count too.
+pub(crate) fn widening_settings(files: &[SettingsFile], sandboxed: bool) -> Vec<WideningSetting> {
     let mut found = Vec::new();
     for file in files {
         let problems = match read(&file.path) {
             Read::Missing => continue,
-            Read::Settings(value) => widening(&value, file.layer),
+            Read::Settings(value) => widening(&value, file.layer, sandboxed),
             Read::Unreadable(e) => vec![(
                 "(file)".to_owned(),
                 format!(
@@ -266,8 +282,8 @@ pub(crate) fn widening_settings(files: &[SettingsFile]) -> Vec<WideningSetting> 
 }
 
 /// What a settings file of `layer` holds that would widen a `workspace-write` job: the key
-/// and the problem.
-pub(crate) fn widening(settings: &Value, layer: Layer) -> Vec<(String, String)> {
+/// and the problem. Sandbox settings count only when the job is `sandboxed`.
+pub(crate) fn widening(settings: &Value, layer: Layer, sandboxed: bool) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let permissions = settings.get("permissions");
     let directories = permissions.and_then(|p| p.get("additionalDirectories"));
@@ -299,7 +315,105 @@ pub(crate) fn widening(settings: &Value, layer: Layer) -> Vec<(String, String)> 
             ));
         }
     }
+    if sandboxed {
+        found.extend(sandbox_widening(settings.get("sandbox"), layer));
+    }
     found
+}
+
+/// What the `sandbox` object of a settings file of `layer` holds that would let a
+/// `workspace-write` job's Bash commands write outside the workspace ([`widening`]).
+fn sandbox_widening(sandbox: Option<&Value>, layer: Layer) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let Some(sandbox) = sandbox else {
+        return found;
+    };
+    let excluded = match sandbox.get("excludedCommands") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(entries)) => !entries.is_empty(),
+        Some(Value::String(entry)) => !entry.is_empty(),
+        Some(_) => true,
+    };
+    if excluded {
+        found.push((
+            "sandbox.excludedCommands".to_owned(),
+            "lists commands that run outside Claude Code's sandbox, where they can write outside \
+             the workspace"
+                .to_owned(),
+        ));
+    }
+    let filesystem = sandbox.get("filesystem");
+    let paths = filesystem
+        .and_then(|f| f.get("allowWrite"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    for path in paths {
+        if let Some(reason) = sandbox_path_widens(path, layer) {
+            found.push((
+                "sandbox.filesystem.allowWrite".to_owned(),
+                format!("has `{path}`, which {reason}"),
+            ));
+        }
+    }
+    let disabled = filesystem
+        .and_then(|f| f.get("disabled"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if disabled && matches!(layer, Layer::User | Layer::Managed) {
+        found.push((
+            "sandbox.filesystem.disabled".to_owned(),
+            "turns off the sandbox's filesystem isolation, so sandboxed commands can write \
+             anywhere"
+                .to_owned(),
+        ));
+    }
+    found
+}
+
+/// Whether a path is absolute in Windows form: a drive (`C:`) or a path from the root of
+/// the current drive or a share (`\`).
+fn windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Whether a path has a `..` component.
+fn has_parent_component(path: &str) -> bool {
+    path.split(['/', '\\']).any(|component| component == "..")
+}
+
+/// Why a `sandbox.filesystem.allowWrite` entry of `layer` lies outside the workspace, if it
+/// does (settings reference, "Sandbox path prefixes": `/` and `//` are absolute, `~/` is the
+/// home directory, other paths start at the project root in project settings and at
+/// `~/.claude` in user settings).
+pub(crate) fn sandbox_path_widens(path: &str, layer: Layer) -> Option<&'static str> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    if path.starts_with('/') || windows_absolute(path) {
+        return Some("is an absolute path");
+    }
+    if path.starts_with('~') {
+        return Some("is in the home directory");
+    }
+    if has_parent_component(path) {
+        return Some("can leave the workspace with `..`");
+    }
+    match layer {
+        Layer::User => Some(
+            "is relative to Claude Code's configuration directory, where a relative sandbox path \
+             of user settings starts",
+        ),
+        Layer::Managed => Some(
+            "is a relative sandbox path of managed settings, which the documentation does not \
+             anchor in the workspace",
+        ),
+        Layer::Project | Layer::Local => None,
+    }
 }
 
 /// Why an allow rule would let a file-editing tool work outside the workspace, if it
@@ -319,16 +433,13 @@ pub(crate) fn rule_widens(rule: &str, layer: Layer) -> Option<&'static str> {
         }
         Some(path) => path,
     };
-    let bytes = path.as_bytes();
-    let windows_absolute = path.starts_with("\\")
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
-    if path.starts_with("//") || windows_absolute {
+    if path.starts_with("//") || windows_absolute(path) {
         return Some("allows edits at an absolute path");
     }
     if path.starts_with('~') {
         return Some("allows edits in the home directory");
     }
-    if path.split(['/', '\\']).any(|component| component == "..") {
+    if has_parent_component(path) {
         return Some("can leave the workspace with `..`");
     }
     if path.starts_with('/') {
@@ -451,7 +562,7 @@ mod tests {
                 "deny": ["Edit"]
             }
         });
-        let found = widening(&settings, Layer::Project);
+        let found = widening(&settings, Layer::Project, true);
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0].0, "permissions.additionalDirectories");
         assert_eq!(found[1].0, "permissions.allow");
@@ -459,12 +570,80 @@ mod tests {
         assert!(
             widening(
                 &json!({"permissions": {"additionalDirectories": []}}),
-                Layer::User
+                Layer::User,
+                true
             )
             .is_empty()
         );
-        assert!(widening(&json!({"permissions": {"deny": ["Edit"]}}), Layer::User).is_empty());
-        assert!(widening(&json!({}), Layer::Managed).is_empty());
+        assert!(
+            widening(
+                &json!({"permissions": {"deny": ["Edit"]}}),
+                Layer::User,
+                true
+            )
+            .is_empty()
+        );
+        assert!(widening(&json!({}), Layer::Managed, true).is_empty());
+    }
+
+    /// Where Bash runs in the sandbox, sandbox settings that let commands write outside the
+    /// workspace count; elsewhere (native Windows, no shell) they do not.
+    #[test]
+    fn sandbox_settings_that_widen_workspace_write() {
+        let settings = json!({ "sandbox": {
+            "excludedCommands": ["docker"],
+            "filesystem": {
+                "allowWrite": ["./build", "out", "/tmp/build", "//srv/x", "~/.kube", "../shared",
+                               "C:\\cache", "", "src/../.."],
+                "disabled": true
+            }
+        }});
+        let keys = |layer| -> Vec<String> {
+            widening(&settings, layer, true)
+                .into_iter()
+                .map(|(key, problem)| format!("{key}: {problem}"))
+                .collect()
+        };
+        let project = keys(Layer::Project);
+        assert_eq!(project.len(), 7, "{project:#?}");
+        assert!(project[0].starts_with("sandbox.excludedCommands: lists commands"));
+        for (found, path) in project[1..].iter().zip([
+            "/tmp/build",
+            "//srv/x",
+            "~/.kube",
+            "../shared",
+            "C:\\cache",
+            "src/../..",
+        ]) {
+            assert!(
+                found.starts_with(&format!("sandbox.filesystem.allowWrite: has `{path}`")),
+                "{found}"
+            );
+        }
+        // `disabled` counts only where it can be set; relative paths of user and managed
+        // settings start outside the workspace.
+        for layer in [Layer::User, Layer::Managed] {
+            let found = keys(layer);
+            assert_eq!(found.len(), 10, "{layer:?}: {found:#?}");
+            assert!(
+                found
+                    .iter()
+                    .any(|f| f.starts_with("sandbox.filesystem.disabled"))
+            );
+            assert!(found.iter().any(|f| f.contains("`./build`")));
+            assert!(found.iter().any(|f| f.contains("`out`")));
+        }
+        assert!(widening(&settings, Layer::Local, false).is_empty());
+        assert!(
+            widening(
+                &json!({"sandbox": {"excludedCommands": [], "filesystem": {"allowWrite": ["dist"], "disabled": false}}}),
+                Layer::Project,
+                true
+            )
+            .is_empty()
+        );
+        assert_eq!(sandbox_path_widens("./build", Layer::Local), None);
+        assert!(sandbox_path_widens("/build", Layer::Local).is_some());
     }
 
     #[test]
@@ -489,7 +668,7 @@ mod tests {
                 path: temp.path().join("missing.json"),
             },
         ];
-        let found = widening_settings(&files);
+        let found = widening_settings(&files, true);
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0].file, user);
         assert_eq!(found[0].key, "permissions.allow");

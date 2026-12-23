@@ -1176,6 +1176,49 @@ async fn prepare_refuses_settings_that_widen_workspace_write() -> TestResult {
         }
         std::fs::remove_file(&file)?;
     }
+    // Sandbox settings count where Bash runs in the sandbox (macOS and Linux); on native
+    // Windows a `workspace-write` job has no shell, so they do not.
+    for (text, key, shown) in [
+        (
+            r#"{"sandbox":{"excludedCommands":["docker"]}}"#,
+            "sandbox.excludedCommands",
+            "outside Claude Code's sandbox",
+        ),
+        (
+            r#"{"sandbox":{"filesystem":{"allowWrite":["~/.kube"]}}}"#,
+            "sandbox.filesystem.allowWrite",
+            "~/.kube",
+        ),
+        (
+            r#"{"sandbox":{"filesystem":{"disabled":true}}}"#,
+            "sandbox.filesystem.disabled",
+            "isolation",
+        ),
+    ] {
+        std::fs::write(&user, text)?;
+        match refusal(&attempt).await {
+            Some(error) if !cfg!(windows) => {
+                let detail = error.to_string();
+                for needle in [&user.display().to_string(), key, shown] {
+                    assert!(detail.contains(needle), "{needle} not in {detail}");
+                }
+            }
+            None if cfg!(windows) => {}
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    // A relative path of the project's settings stays in the workspace.
+    std::fs::write(
+        &user,
+        r#"{"sandbox":{"excludedCommands":[],"filesystem":{"disabled":false}}}"#,
+    )?;
+    std::fs::write(
+        project.join("settings.json"),
+        r#"{"sandbox":{"filesystem":{"allowWrite":["./build"]}}}"#,
+    )?;
+    assert!(refusal(&attempt).await.is_none());
+    std::fs::remove_file(project.join("settings.json"))?;
+    std::fs::remove_file(&user)?;
     // Nothing was started for the refused attempts.
     assert!(attempt.log().is_err());
 
