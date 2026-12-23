@@ -283,6 +283,7 @@ impl Connector {
         };
         tracing::info!(node = %welcome.node, "connected to the hub");
         self.ctx.blobs.set_token(Some(welcome.blob_token));
+        self.ctx.set_account_hmac_key(welcome.account_hmac_key);
         match store.welcome(welcome.last_acked_seq) {
             Ok(AckOutcome::Acked { upto, .. }) => self.executor.on_ack(upto),
             Ok(_) => {}

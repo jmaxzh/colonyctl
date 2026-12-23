@@ -396,7 +396,7 @@ backlog are applied first).
 | `ack` | §6.2 | |
 | `start_job` | `job`, `task`, `attempt`, `leaseEpoch`, `agent` (the immutable definition snapshot with its hash, §1.1; secrets stay `${node:NAME}`), `workspace` (`directory` or `git_worktree`), `prompt` (≤ 512 KiB, passed on stdin), `bundles` (blob refs to fetch first), `resources`, `timeoutS`. The encoded frame is at most 1 MiB; the hub refuses a dispatch that would exceed it. | `job_accepted` or `job_rejected`, then `job_started`, steps, `job_finished` |
 | `stop_job` | `job`, `attempt`, `leaseEpoch`, `reason` (`requested`, `timeout`, `lease_revoked`), `graceS` | `job_finished` |
-| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`, and from 1.1 `otel`: the raw requests the node's telemetry receiver archived). The hub sends `collect {raw_output, transcript, otel}` (the items the negotiated version defines) when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days, with the items whose artifact has not arrived (at most 100 attempts per item). The node ignores a `collect` for an attempt whose collection is in progress, uploads nothing for an item it has nothing for, and skips an item it does not know (one of a later version, read as `unknown`) while it still uploads the others. | uploads, then `artifact` events |
+| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`, and from 1.1 `otel`: the raw requests the node's telemetry receiver archived, uploaded once the attempt's endpoint is closed, as `otlp.bin` in the format of [data model §3.2](data-model.md#32-what-happened-inside-an-attempt)). The hub sends `collect {raw_output, transcript, otel}` (the items the negotiated version defines) when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days, with the items whose artifact has not arrived (at most 100 attempts per item). The node ignores a `collect` for an attempt whose collection is in progress, uploads nothing for an item it has nothing for, and skips an item it does not know (one of a later version, read as `unknown`) while it still uploads the others. | uploads, then `artifact` events |
 | `probe` | `probeId`, `resources` (empty = all), `runtimes` | `probe_result` |
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 
@@ -426,6 +426,20 @@ Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional
 | `dropped` | lifecycle | §6.3 |
 | `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
 | `usage_summary` | lifecycle | 1.1. `source` (a usage source), `records` (how many `usage` records of that source the node sent for the attempt), `dropped` (how many it had to drop): the source is complete for the attempt. Sent once per source and attempt, for example when the rollout file is read or the telemetry endpoint is closed. It overtakes the records (lifecycle before telemetry), so the hub waits until it holds `records` rows before it reconciles |
+
+The node's telemetry receiver ([architecture §9.1](architecture.md#91-sources-and-keys)) produces `otel` events: one per
+export request it accepted on an attempt's endpoint, split into several when it would exceed the event limit. A record
+is a log record (`name` its `event.name` attribute, else its event name), a metric data point (`value` a gauge's or
+sum's value, or a histogram's or summary's sum, with `{count, min, max}` or `{count}` as `body`) or a span (`time` its
+start, `body` `{durationMs}`). `attributes` are the resource's and then the record's attributes that the runtime's
+allow-list names ([data model §3.3](data-model.md#33-usage-quota-and-telemetry)), never `user.email`, `user.id`,
+`user.account_id`, `user.account_uuid`, `organization.id` or `enduser.*`. Strings are cut to 4 KiB, a log record's body
+is kept only where the runtime allows it and when it is at most 1 KiB, and a record that alone exceeds the event limit
+loses its attributes and body; any of these marks the request's events `truncated`. The same records may give `usage`
+events (source `otel`; where the agent gives no request id, the id is `<session id>:<position>` with
+`requestIdDerived`) and one `session_info` with only `accountHmac`, sent once the node knows both an account id and
+`welcome.accountHmacKey`. The endpoint closes 10 s after the attempt ended; then the node sends `usage_summary {source:
+otel}` if the runtime reads usage from telemetry. These events may arrive after the attempt's `job_finished`.
 
 ### 8.4 Where the hub's columns come from
 

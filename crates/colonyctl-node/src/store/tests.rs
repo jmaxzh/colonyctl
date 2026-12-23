@@ -290,6 +290,54 @@ fn backlog_drops_telemetry_first_then_cuts_output_never_lifecycle() {
     assert_eq!(store.stats().map(|s| s.dropped_events).ok(), Some(2));
 }
 
+fn usage(epoch: u64, request: &str) -> NewEvent {
+    KnownEvent::Usage(colonyctl_protocol::node::UsageEvent {
+        job: JobId::new(1),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(epoch),
+        record: colonyctl_protocol::usage::UsageRecord {
+            source: colonyctl_protocol::usage::UsageSource::Otel,
+            request_id: request.to_owned(),
+            session_id: None,
+            turn_id: None,
+            at: None,
+            model_requested: None,
+            model_served: None,
+            tokens: colonyctl_protocol::usage::TokenCounts::default(),
+            raw_usage_json: serde_json::json!({ "pad": "u".repeat(1024) }),
+            request_id_derived: true,
+        },
+    })
+    .into()
+}
+
+/// The `usage_summary` of a source reports how many of its records were dropped: the
+/// store counts the `usage` events it replaced by markers, per attempt and source.
+#[test]
+fn dropped_usage_is_counted_per_attempt_and_source() {
+    let limits = OutboxLimits {
+        max_bytes: 4 * 1024,
+        ..OutboxLimits::default()
+    };
+    let store = store_with(limits, Redactor::default());
+    store
+        .append(vec![usage(7, "a"), usage(7, "b"), usage(8, "c")])
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A lifecycle event alone over the limit: every usage event is replaced.
+    let text = "z".repeat(4 * 1024);
+    store
+        .append(vec![finished(&text)])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(stored(&store, 1)["kind"], "dropped");
+    assert_eq!(stored(&store, 1)["originalKind"], "usage");
+    use colonyctl_protocol::usage::UsageSource::{CodexRollout, Otel};
+    let take = |epoch, source| store.take_dropped_usage(LeaseEpoch::new(epoch), source);
+    assert_eq!(take(7, Otel), 2);
+    assert_eq!(take(7, Otel), 0, "taken");
+    assert_eq!(take(8, CodexRollout), 0);
+    assert_eq!(take(8, Otel), 1);
+}
+
 #[test]
 fn sent_events_are_never_rewritten() {
     let limits = OutboxLimits {

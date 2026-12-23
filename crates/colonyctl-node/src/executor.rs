@@ -9,6 +9,10 @@
 //! agent's events are pumped into the outbox (masked and limited), and `job_finished`
 //! is committed with the end of the launch record once the process tree is gone.
 //!
+//! Unless `[node] telemetry = false`, preparing also opens the attempt's telemetry
+//! endpoint ([`crate::otlp`]), which the runtime points the agent at; it is closed 10
+//! seconds after the attempt ended, and `collect {otel}` uploads its archive after that.
+//!
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
 
@@ -46,6 +50,7 @@ use tokio::time::Instant;
 
 use crate::blob::{UploadOwner, digest_file};
 use crate::context::Context;
+use crate::otlp::{self, Registration};
 use crate::policy::{self, Rejection};
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{LaunchRow, NewEvent};
@@ -131,6 +136,8 @@ struct Prepared {
     spec: JobSpec,
     dir: JobDir,
     plan: LaunchPlan,
+    /// The attempt's telemetry endpoint; dropping it closes the endpoint.
+    telemetry: Option<Registration>,
 }
 
 enum PrepareEnd {
@@ -596,7 +603,7 @@ impl Executor {
                 Err(rejection) => PrepareEnd::Rejected(rejection),
             },
         };
-        let prepared = match end {
+        let mut prepared = match end {
             PrepareEnd::Rejected(rejection) => {
                 tracing::info!(job = %ids.job, reason = ?rejection.reason, "attempt rejected");
                 let event = self.rejected(ids, &rejection);
@@ -610,11 +617,17 @@ impl Executor {
             }
             PrepareEnd::Ready(prepared) => prepared,
         };
+        // Kept open past the end, so that the agent's last export arrives; closed at once
+        // if the attempt is not accepted.
+        let telemetry = prepared.telemetry.take();
         if !self.accept(&command, &prepared).await {
             return;
         }
         let end = self.run_launched(ids, *prepared, stop).await;
         self.finish(ids, end).await;
+        if let Some(telemetry) = telemetry {
+            self.spawn(telemetry.retire_after(otlp::RETIRE_DELAY));
+        }
         let pending = self
             .attempts()
             .get_mut(&ids.epoch.get())
@@ -709,7 +722,16 @@ impl Executor {
             &self.ctx.store.instance_id().to_string(),
             command.lease_epoch.get(),
         );
-        let spec = JobSpec::from_start_job(command, working_dir, None, marker);
+        let telemetry = self.ctx.telemetry.as_ref().map(|receiver| {
+            let owner = otlp::Owner {
+                job: command.job,
+                attempt: command.attempt,
+                epoch: command.lease_epoch,
+            };
+            receiver.register(owner, &dir, runtime.telemetry())
+        });
+        let endpoint = telemetry.as_ref().map(Registration::endpoint);
+        let spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
         let plan = runtime
             .prepare(&spec, &dir)
             .await
@@ -731,6 +753,7 @@ impl Executor {
             spec,
             dir,
             plan,
+            telemetry,
         })
     }
 
@@ -853,6 +876,7 @@ impl Executor {
             spec,
             dir,
             plan,
+            telemetry: _,
         } = prepared;
         let stop_requested_now =
             |stop: &watch::Receiver<Option<StopRequest>>| stop.borrow().is_some();
@@ -1500,7 +1524,11 @@ impl Executor {
             epoch: command.lease_epoch,
         };
         let dir = JobDir::for_attempt(&self.ctx.data_dir, ids.job, ids.attempt, ids.epoch);
-        for item in command.items {
+        // `otel` last: it waits until the attempt's telemetry endpoint is closed, which
+        // must not hold back the other items.
+        let mut items = command.items;
+        items.sort_by_key(|item| *item == CollectItem::Otel);
+        for item in items {
             match item {
                 CollectItem::RawOutput => {
                     let name = ArtifactName::new(JobDir::RAW_ARCHIVE_FILE_NAME);
@@ -1514,12 +1542,7 @@ impl Executor {
                     .await;
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
-                // Nothing to upload yet: the node has no telemetry receiver whose
-                // requests it would archive. Not a notice, since the hub asks again on
-                // every connection for a week.
-                CollectItem::Otel => {
-                    tracing::debug!(job = %ids.job, "no telemetry archive to collect");
-                }
+                CollectItem::Otel => self.collect_telemetry(ids, &dir).await,
                 // An item of a later version: the others are still uploaded.
                 _ => tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped"),
             }
@@ -1582,6 +1605,57 @@ impl Executor {
             )
             .await;
         }
+    }
+
+    /// Uploads the attempt's telemetry archive once its endpoint is closed, as a masked
+    /// copy (secrets registered since the requests arrived are masked too). Nothing when
+    /// the agent sent nothing; not a notice, since the hub asks again on every connection
+    /// for a week until an artifact arrives.
+    async fn collect_telemetry(&self, ids: AttemptIds, dir: &JobDir) {
+        if let Some(receiver) = &self.ctx.telemetry {
+            receiver.wait_closed(ids.epoch).await;
+        }
+        let archive = dir.telemetry_dir().join(otlp::ARCHIVE_FILE_NAME);
+        let bytes = match std::fs::read(&archive) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(_) => {
+                tracing::debug!(job = %ids.job, "no telemetry to collect");
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(job = %ids.job, "no telemetry to collect");
+                return;
+            }
+            Err(e) => {
+                let notice = self.notice(
+                    NoticeLevel::Warning,
+                    "collect_failed",
+                    &format!("cannot read `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
+                    Some(ids),
+                );
+                self.ctx.events.push(notice).await;
+                return;
+            }
+        };
+        let copy = dir.artifacts_dir().join(otlp::ARCHIVE_FILE_NAME);
+        if let Err(e) = std::fs::write(&copy, self.ctx.redactor().redact(&bytes)) {
+            let notice = self.notice(
+                NoticeLevel::Warning,
+                "collect_failed",
+                &format!("cannot copy `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
+                Some(ids),
+            );
+            self.ctx.events.push(notice).await;
+            return;
+        }
+        self.upload_artifact(
+            ids,
+            &copy,
+            ArtifactKind::Otel,
+            ArtifactName::new(otlp::ARCHIVE_FILE_NAME),
+            Some(otlp::ARCHIVE_MEDIA_TYPE.to_owned()),
+        )
+        .await;
     }
 
     /// Uploads a file through the blob endpoint, resuming and retrying on every new

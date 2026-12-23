@@ -117,6 +117,9 @@ subdirectory, on the hub's machine and elsewhere.
    └─ worktrees/             git worktrees for jobs (after M1a)
 ```
 
+An attempt directory holds, among others, the raw archive `protocol.ndjson` and `otel/otlp.bin`, the telemetry its
+endpoint received (§4.2).
+
 A skill bundle is the skill directory packed as a deterministic POSIX `ustar` archive (regular files only,
 sorted paths, mode 0644, time 0, media type `application/x-tar`), so the same content always has the same digest;
 the hub stores it as a blob and `start_job.bundles` refers to it.
@@ -141,6 +144,14 @@ MOBILE_TOKEN = "..."
   reference the file does not hold rejects the attempt with `invalid_request`.
 - Values reach MCP servers through environment variables only and are masked in everything that leaves the node
   (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+
+### 4.2 Telemetry
+
+Unless `[node] telemetry = false` in `node.toml` (the default is `true`), `Node::start` also starts the node's OTLP
+receiver on `127.0.0.1`, on a free port (architecture §9.1). Each attempt gets an endpoint of its own while it is
+prepared, which the runtime hands to the agent (`JobSpec.telemetry`); it closes 10 s after the attempt ended. With
+`telemetry = false`, or when the receiver cannot bind, agents get no endpoint and their exporters stay off, as in
+M1a. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to the hub.
 
 ## 5. Tests
 

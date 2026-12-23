@@ -10,7 +10,7 @@
 //! I/O.
 //!
 //! Whatever a mapper allows, attributes that identify people ([`is_personal_attribute`])
-//! never leave the node, and a record's body leaves it only when the mapper says so.
+//! never leave the node, and a log record's body leaves it only when the mapper says so.
 
 use std::fmt;
 
@@ -130,8 +130,9 @@ pub trait TelemetryMapper: Send + Sync + fmt::Debug {
     /// says.
     fn keep_attribute(&self, name: &str) -> bool;
 
-    /// Whether a record's body may leave the node. Defaults to `false`: bodies are free
-    /// form and may hold anything.
+    /// Whether a log record's body may leave the node. Defaults to `false`: log bodies
+    /// are free form and may hold anything. (Metric and span bodies hold numbers the
+    /// node builds, and always may.)
     fn keep_body(&self, _record: &TelemetryRecord) -> bool {
         false
     }

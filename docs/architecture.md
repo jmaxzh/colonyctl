@@ -278,8 +278,26 @@ Keys: job, attempt, agent session id (chosen up front for Claude), node, definit
 Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.attempt` through
 `OTEL_RESOURCE_ATTRIBUTES`, set in its environment and in the `env` of its per-job settings file
 ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Codex gets `colonyctl.job_id` through the same
-environment variable (Codex 0.179 rejects `otel.resource_attributes` via `-c`). The receiver accepts protobuf:
-JSON-encoded metrics from a single short turn reached 845 KB.
+environment variable (Codex 0.179 rejects `otel.resource_attributes` via `-c`).
+
+**Telemetry receiver.** The node serves OTLP over HTTP on `127.0.0.1` (any free port), unless `[node] telemetry =
+false` in `node.toml`. While it prepares an attempt it opens an endpoint for it, `http://127.0.0.1:<port>/otlp/<token>`
+with a random 32-byte token (`JobSpec.telemetry`), and the runtime points the agent's exporters there; they add
+`/v1/logs`, `/v1/metrics` and `/v1/traces`. Records belong to the attempt whose endpoint they arrive on, whatever they
+say. The receiver takes protobuf (JSON-encoded metrics from a single short turn reached 845 KB) and tolerates JSON,
+decompresses `Content-Encoding: gzip`, refuses bodies above 4 MiB (also once decompressed) and answers an unknown
+token with 404; otherwise it answers like a collector, with an empty `Export*ServiceResponse`. There is no gRPC. Each
+request is
+
+1. appended to the attempt's `otel/otlp.bin`, decompressed, with the values of personal attributes and known secrets
+   masked (format in [data model §3.2](data-model.md#32-what-happened-inside-an-attempt));
+2. sent as `otel` events with the attributes the runtime allows (§9.7, [protocol §8.3](protocol.md#83-events-event_batch-envelopes-tagged-by-kind));
+3. read by the runtime (`Runtime::telemetry`): API requests become `usage` records of source `otel`, and an account id
+   becomes `session_info.accountHmac`.
+
+The endpoint is closed 10 seconds after the attempt ended, so that the agent's last export still arrives (Codex sends
+its last metrics only when it exits gracefully). Then the node reports the source complete (`usage_summary`) and
+`collect {otel}` uploads the archive as an `otel` artifact.
 
 ### 9.2 Usage: one row per API request
 
@@ -329,8 +347,12 @@ disables Codex cross-session memory and loads only project settings for Claude, 
 - By default only jobs dispatched by colonyctl are captured. Per node, two opt-in switches collect *all* agent sessions:
   metadata and usage, and full text. Non-dispatched sessions are stored separately with their origin. Only session
   directories are read; credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`) never are.
-- Telemetry attributes are allow-listed; accounts are stored as HMACs with a per-installation key. Known secret values are
-  replaced before data leaves the node. Retention is configurable; `colonyctl purge` deletes by age or job.
+- Telemetry attributes are allow-listed per runtime ([data model §3.3](data-model.md#33-usage-quota-and-telemetry)), and
+  log record bodies leave the node only where the runtime allows. Attributes that identify people (`user.email`,
+  `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*`) never leave it, whatever a runtime
+  allows; in the uploaded telemetry archive their values are masked. Accounts are stored as HMACs with a
+  per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Retention
+  is configurable; `colonyctl purge` deletes by age or job.
 - Reported costs are client-side estimates; for subscription users the real cost is quota.
 
 ### 9.8 Analysis
@@ -356,6 +378,7 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP command allow-list, whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` allows any code (MCP servers run outside the agent's sandbox); M1b adds argument prefixes and allow-lists for MCP URLs and secret names |
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
+| Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7) |
 | Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files) |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
 | Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |

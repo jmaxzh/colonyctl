@@ -1,15 +1,18 @@
 //! What the node program's parts share: the store, the event writer, the configuration,
-//! the runtimes and the hub's blob endpoint.
+//! the runtimes, the hub's blob endpoint, the telemetry receiver and the hub's account
+//! HMAC key.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::node::auth::AccountHmacKey;
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use colonyctl_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
 
 use crate::blob::BlobClient;
+use crate::otlp;
 use crate::store::Store;
 use crate::writer::EventQueue;
 
@@ -28,6 +31,11 @@ pub(crate) struct Context {
     pub runtimes: RuntimeRegistry,
     /// The hub's blob endpoint.
     pub blobs: BlobClient,
+    /// The telemetry receiver, unless `[node] telemetry = false` or it could not start.
+    pub telemetry: Option<Arc<otlp::Receiver>>,
+    /// The hub's key for account HMACs (`welcome.accountHmacKey`), shared with the
+    /// telemetry receiver; `None` until a hub of protocol 1.1 sent one.
+    pub account_hmac_key: Arc<RwLock<Option<AccountHmacKey>>>,
     /// What the runtimes reported when last detected.
     detected: RwLock<Vec<RuntimeInfo>>,
     /// The latest quota snapshot per runtime and limit.
@@ -50,9 +58,25 @@ impl Context {
             data_dir,
             runtimes,
             blobs,
+            telemetry: None,
+            account_hmac_key: Arc::new(RwLock::new(None)),
             detected: RwLock::new(Vec::new()),
             rate_limits: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Uses `receiver` for the attempts' telemetry; it shares `account_hmac_key`.
+    pub fn with_telemetry(mut self, receiver: Arc<otlp::Receiver>) -> Self {
+        self.telemetry = Some(receiver);
+        self
+    }
+
+    /// Records the account HMAC key of the hub just connected (`None` from a hub of 1.0).
+    pub fn set_account_hmac_key(&self, key: Option<AccountHmacKey>) {
+        *self
+            .account_hmac_key
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = key;
     }
 
     /// The redactor every event and archive is masked with.

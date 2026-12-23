@@ -14,6 +14,7 @@
         "max_outbox_bytes": 268435456,
         "max_parallel": 1,
         "min_free_disk_bytes": 1073741824,
+        "telemetry": true,
         "token_file": null,
         "worktree_root": null
       }
@@ -192,6 +193,11 @@
           "format": "uint64",
           "default": 1073741824,
           "minimum": 0
+        },
+        "telemetry": {
+          "description": "Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one\nrandom endpoint per attempt that the runtime points the agent at (Codex: its OTLP\nexporters). `false` leaves the agents' exporters off, as in M1a.",
+          "type": "boolean",
+          "default": true
         },
         "token_file": {
           "description": "The file holding the node token (readable only by the user); defaults to\n`node-token` in the data directory.",
