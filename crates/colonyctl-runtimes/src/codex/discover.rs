@@ -15,9 +15,10 @@ use tokio::process::Command;
 /// How long `codex --version` may take.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The Codex minor version colonyctl was validated with (spike S1). Other versions work
-/// with a warning.
-pub(crate) const TESTED_VERSION: (u64, u64) = (0, 179);
+/// The Codex minor versions colonyctl was validated with: 0.179 in spike S1, 0.180 (as
+/// 0.180.0-alpha.5) in the quickstart with a real Codex on Windows and macOS. A version is
+/// added when a check with a real Codex passes. Other versions work with a warning.
+pub(crate) const TESTED_VERSIONS: &[(u64, u64)] = &[(0, 179), (0, 180)];
 
 /// A Codex installation and the version it reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,13 +108,22 @@ pub(crate) fn choose(found: Vec<Installation>) -> Discovery {
 /// A warning for a version colonyctl was not validated with.
 pub(crate) fn version_warning(version: &str) -> Option<String> {
     match parse_version(version) {
-        Some((major, minor, _)) if (major, minor) == TESTED_VERSION => None,
+        Some((major, minor, _)) if TESTED_VERSIONS.contains(&(major, minor)) => None,
         _ => Some(format!(
-            "Codex {version} has not been tested with colonyctl (tested: {}.{}); jobs run, but \
+            "Codex {version} has not been tested with colonyctl (tested: {}); jobs run, but \
              its protocol may differ",
-            TESTED_VERSION.0, TESTED_VERSION.1
+            tested_versions()
         )),
     }
+}
+
+/// The tested minor versions as text, for example `0.179, 0.180`.
+fn tested_versions() -> String {
+    TESTED_VERSIONS
+        .iter()
+        .map(|(major, minor)| format!("{major}.{minor}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `major.minor.patch` of a version such as `0.179.0` or `0.180.0-alpha.2`.
@@ -356,6 +366,19 @@ mod tests {
         let untested = choose(vec![at("/app/codex", "0.181.0-alpha.1")]);
         assert!(untested.warnings[0].contains("not been tested"));
         assert_eq!(choose(Vec::new()), Discovery::default());
+    }
+
+    #[test]
+    fn only_versions_outside_the_tested_list_warn() {
+        for tested in ["0.179.0", "0.179.3", "0.180.0", "0.180.0-alpha.5"] {
+            assert_eq!(version_warning(tested), None, "{tested}");
+        }
+        for untested in ["0.178.9", "0.181.0-alpha.1", "1.180.0", "unknown"] {
+            let warning = version_warning(untested).expect(untested);
+            assert!(warning.contains(&format!("Codex {untested} has not been tested")));
+            assert!(warning.contains("(tested: 0.179, 0.180)"), "{warning}");
+            assert!(warning.contains("jobs run"), "{warning}");
+        }
     }
 
     #[test]
