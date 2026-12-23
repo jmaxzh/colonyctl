@@ -157,7 +157,9 @@ so the order of arrival does not matter, and it never corrects anything.
   the attempt's `authoritative` rows must equal its latest `usage_totals` exactly. For Codex the rollout records must
   add up exactly to the last record's `thread_token_usage` (the rollout's own running total), and the protocol totals
   must equal either that sum or the sum of the first records in order: a turn that is stopped can leave the protocol
-  totals one request behind the rollout without anything being lost, so such a lag is recorded, not a mismatch.
+  totals one request behind the rollout without anything being lost, so such a lag is recorded, not a mismatch. The
+  records' order is the rollout's, by their running totals, not the order their rows arrived in: a record dropped
+  under backlog pressure and sent again after a reconnect arrives after the records that followed it.
   `thread_token_usage` counts the whole thread: an attempt that resumes an earlier attempt's thread (M3) must have the
   earlier attempts' records subtracted first.
 - **Result.** `usage_reconciled` is 1 when the rule holds and 0 otherwise. `usage_mismatch_json` holds the details
@@ -168,9 +170,9 @@ so the order of arrival does not matter, and it never corrects anything.
   normalised; `null` when it has none), `rolloutAddsUp` and `totalsLag` (how many records the protocol totals lag;
   `null` when they match no prefix), and, once matched, `telemetry` (`matched` and `unmatched` telemetry requests).
 - **Codex telemetry.** Once `codex_rollout` and `otel` are both complete, each `otel` row of the attempt, in the order
-  of its position, is matched to the next rollout record of the same conversation with equal token values; matched
-  rows become `cross_check`, the others stay `auxiliary`. A rollout record without a telemetry request is no mismatch:
-  telemetry may be off.
+  of its position, is matched to the next rollout record (in the rollout's order) of the same conversation with
+  equal token values; matched rows become `cross_check`, the others stay `auxiliary`. A rollout record without a
+  telemetry request is no mismatch: telemetry may be off.
 
 A mismatch means a record was lost or double-counted and is reported, not corrected silently; filter on
 `usage_reconciled = 1` to keep only attempts whose per-request rows are complete.

@@ -28,13 +28,14 @@
 //!    must add up exactly to the last record's `thread_token_usage` (the rollout's own
 //!    running total, when it has one), and the protocol totals must equal either their
 //!    sum or the sum of the first records in order; the number of records they lag is
-//!    recorded and is no mismatch. `thread_token_usage` counts the whole thread: when an
+//!    recorded and is no mismatch. The order is the rollout's, by the records' running
+//!    totals, not the order they arrived in ([`rollout_records`]). `thread_token_usage` counts the whole thread: when an
 //!    attempt resumes an earlier attempt's thread (M3), the earlier attempts' records
 //!    must be subtracted first. Agreement gives `usage_reconciled = 1`, anything else
 //!    `0`; `usage_mismatch_json` holds the details either way ([`details`]).
 //! 4. Codex telemetry is matched once the rollout and the telemetry are both complete:
 //!    in each session, telemetry requests in their order are matched to the next rollout
-//!    record with equal token counts. Matched rows become `cross_check` with `matches`
+//!    record, in the rollout's order, with equal token counts. Matched rows become `cross_check` with `matches`
 //!    pointing at the rollout row, the others stay `auxiliary` (spike S4's background
 //!    request). A rollout record without telemetry is no mismatch: telemetry may be off.
 
@@ -265,11 +266,7 @@ struct CodexCheck {
 /// Checks a Codex attempt's rollout records against the rollout's own running total and
 /// the protocol `totals` (rule 3 of the module documentation).
 fn codex_totals(usage: &AttemptUsage, totals: TokenCounts) -> CodexCheck {
-    let records: Vec<&Row> = usage
-        .rows
-        .iter()
-        .filter(|r| r.source == CODEX_ROLLOUT)
-        .collect();
+    let records = rollout_records(&usage.rows);
     let sum = records
         .iter()
         .fold(TokenCounts::default(), |sum, r| sum + r.tokens);
@@ -290,6 +287,27 @@ fn codex_totals(usage: &AttemptUsage, totals: TokenCounts) -> CodexCheck {
         adds_up,
         lag,
     }
+}
+
+/// The Codex rollout records among `rows`, in the rollout's order: by the thread's
+/// running total after each (`thread_token_usage`), which grows with every response, then
+/// by row id. Row ids give the order the records arrived in, which is not the rollout's
+/// when the node dropped a record under backlog pressure and sent it again after a
+/// reconnect. Records without a running total keep their stored order, before the
+/// others.
+fn rollout_records(rows: &[Row]) -> Vec<&Row> {
+    let mut records: Vec<&Row> = rows.iter().filter(|r| r.source == CODEX_ROLLOUT).collect();
+    records.sort_by_key(|r| (r.cumulative.as_ref().map(grand_total), r.id));
+    records
+}
+
+/// The sum of the reconciled classes, for ordering running totals.
+fn grand_total(counts: &TokenCounts) -> u64 {
+    counts
+        .input_uncached
+        .saturating_add(counts.cache_read)
+        .saturating_add(counts.cache_write)
+        .saturating_add(counts.output)
 }
 
 /// Whether two counts agree in every class that is reconciled (reasoning is part of
@@ -404,11 +422,11 @@ fn same_tokens(a: &TokenCounts, b: &TokenCounts) -> bool {
 }
 
 /// Matches Codex telemetry requests to rollout records: per session, telemetry in its
-/// order, each to the next rollout record (in stored order) with the same tokens.
-/// Returns the rollout row of every matched telemetry row.
+/// order, each to the next rollout record (in the rollout's order, [`rollout_records`])
+/// with the same tokens. Returns the rollout row of every matched telemetry row.
 fn match_telemetry(rows: &[Row]) -> BTreeMap<i64, i64> {
     let mut rollout: BTreeMap<Option<&str>, Vec<&Row>> = BTreeMap::new();
-    for row in rows.iter().filter(|r| r.source == CODEX_ROLLOUT) {
+    for row in rollout_records(rows) {
         rollout.entry(row.session.as_deref()).or_default().push(row);
     }
     let mut telemetry: Vec<&Row> = rows.iter().filter(|r| r.source == OTEL).collect();
@@ -657,6 +675,33 @@ mod tests {
         );
         assert_eq!(details["rolloutAddsUp"], true);
         assert_eq!(details["totalsLag"], 0);
+    }
+
+    /// A rollout record the node dropped under backlog pressure and sent again after a
+    /// reconnect is stored after the records that followed it: its running total, not its
+    /// row id, gives its place, for the running total, the lag and the telemetry match.
+    #[test]
+    fn codex_rollout_records_stored_out_of_order_keep_the_rollouts_order() {
+        let mut usage = codex();
+        // resp_1 arrived after resp_2.
+        usage.rows[3].id = 6;
+        usage.rows.swap(3, 4);
+        let result = reconcile(&usage);
+        assert_eq!(result.reconciled, Some(true), "{:?}", result.details);
+        assert_eq!(details(&result)["rolloutAddsUp"], true);
+        assert_eq!(details(&result)["totalsLag"], 0);
+        assert_eq!(
+            result.telemetry,
+            vec![
+                (1, AUXILIARY, None),
+                (2, CROSS_CHECK, Some(6)),
+                (3, CROSS_CHECK, Some(5)),
+            ]
+        );
+        usage.totals = Some(tokens(800, 200, 50));
+        let result = reconcile(&usage);
+        assert_eq!(result.reconciled, Some(true));
+        assert_eq!(details(&result)["totalsLag"], 1);
     }
 
     /// A stopped turn can leave the protocol totals behind the rollout: equal to the sum
