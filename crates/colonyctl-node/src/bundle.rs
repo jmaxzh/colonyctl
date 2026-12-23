@@ -30,11 +30,11 @@ use crate::blob::{DownloadError, digest_file};
 use crate::context::Context;
 use crate::policy::Rejection;
 
-/// The most bytes a bundle may have.
-pub(crate) const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+/// The most bytes a bundle may have (protocol §10; the hub refuses to pack more).
+pub(crate) const MAX_BUNDLE_BYTES: u64 = colonyctl_protocol::node::limits::MAX_SKILL_BUNDLE_BYTES;
 
-/// The most files a bundle may hold.
-pub(crate) const MAX_BUNDLE_FILES: usize = 4096;
+/// The most files a bundle may hold (protocol §10; the hub refuses to pack more).
+pub(crate) const MAX_BUNDLE_FILES: usize = colonyctl_protocol::node::limits::MAX_SKILL_BUNDLE_FILES;
 
 /// The cache's directory in the node's data directory.
 pub(crate) const BUNDLES_DIR_NAME: &str = "bundles";

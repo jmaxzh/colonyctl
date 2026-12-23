@@ -98,6 +98,11 @@ pub mod limits {
     pub const MAX_PROMPT_BYTES: usize = 512 * 1024;
     /// The largest blob (attachment or skill bundle).
     pub const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    /// The largest skill bundle a node unpacks. The hub refuses to pack a larger one, so
+    /// the agent's configuration fails when the hub starts and at dispatch.
+    pub const MAX_SKILL_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+    /// The most files a skill bundle may hold (directories do not count).
+    pub const MAX_SKILL_BUNDLE_FILES: usize = 4096;
     /// The largest body of one blob upload request.
     pub const MAX_BLOB_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
     /// How long either side waits for the next handshake frame, in seconds.

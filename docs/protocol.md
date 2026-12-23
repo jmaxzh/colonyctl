@@ -553,6 +553,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | `session_info.envFingerprintJson` | 64 KiB serialised (then left out, `truncated: true`) |
 | Inline prompt | 512 KiB |
 | Blob | 4 GiB |
+| Skill bundle | 64 MiB packed and 4,096 files; the hub refuses to pack a larger skill (the agent's configuration fails at start and at dispatch), and the node refuses to unpack one |
 | Blob chunk | 8 MiB |
 | Handshake step | 10 s |
 | Unauthenticated connections / handshakes per second | 16 / 10 |

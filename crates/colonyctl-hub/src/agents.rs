@@ -16,6 +16,7 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::AgentName;
 use colonyctl_protocol::node::blob::BlobRef;
+use colonyctl_protocol::node::limits;
 
 /// The directory of skill bundles in the hub's data directory.
 pub(crate) const SKILLS_DIR_NAME: &str = "skills";
@@ -153,14 +154,33 @@ fn is_plain_name(name: &str) -> bool {
         && name.len() <= 100
 }
 
-/// Packs the regular files under `dir` into a deterministic ustar archive.
+/// Packs the regular files under `dir` into a deterministic ustar archive, refusing a
+/// bundle that nodes would refuse to unpack (protocol §10): more than
+/// [`limits::MAX_SKILL_BUNDLE_FILES`] files or more than [`limits::MAX_SKILL_BUNDLE_BYTES`]
+/// bytes packed. The agent's configuration then fails at start and at dispatch, instead of
+/// every job of the agent ending as `infra_error` on the node.
 pub(crate) fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
+    pack_dir_within(
+        dir,
+        limits::MAX_SKILL_BUNDLE_BYTES,
+        limits::MAX_SKILL_BUNDLE_FILES,
+    )
+}
+
+fn pack_dir_within(dir: &Path, max_bytes: u64, max_files: usize) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
     let mut files = Vec::new();
     collect(dir, "", &mut files)?;
+    if files.len() > max_files {
+        return Err(format!(
+            "{} holds {} files; a skill may hold at most {max_files}",
+            dir.display(),
+            files.len()
+        ));
+    }
     files.sort();
     let mut out = Vec::new();
     for relative in files {
@@ -170,8 +190,20 @@ pub(crate) fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&data);
         let pad = (512 - data.len() % 512) % 512;
         out.extend(std::iter::repeat_n(0u8, pad));
+        if out.len() as u64 > max_bytes {
+            return Err(format!(
+                "{} packs to more than {max_bytes} bytes, the most a node unpacks",
+                dir.display()
+            ));
+        }
     }
     out.extend(std::iter::repeat_n(0u8, 1024));
+    if out.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} packs to more than {max_bytes} bytes, the most a node unpacks",
+            dir.display()
+        ));
+    }
     Ok(out)
 }
 
@@ -250,6 +282,22 @@ fn write_octal(field: &mut [u8], value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundles_nodes_would_refuse_are_not_packed() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let skill = dir.path().join("s");
+        std::fs::create_dir_all(&skill).unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..3 {
+            std::fs::write(skill.join(format!("f{i}.md")), "x".repeat(600))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(pack_dir_within(&skill, 1 << 20, 3).is_ok());
+        let files = pack_dir_within(&skill, 1 << 20, 2).unwrap_err();
+        assert!(files.contains("holds 3 files"), "{files}");
+        let bytes = pack_dir_within(&skill, 4096, 3).unwrap_err();
+        assert!(bytes.contains("more than 4096 bytes"), "{bytes}");
+    }
 
     #[test]
     fn bundles_are_deterministic_ustar() {
