@@ -124,7 +124,10 @@ How a definition is applied per job (items marked *spike* are verified before im
   CLI. The project's spikes and tests do not run the `claude` CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)).
 - A Claude Code job gets a settings file of its own (`--settings`, which ranks above user, project and local settings
   and below managed ones) whose `env` sets `DISABLE_AUTOUPDATER=1`, `DISABLE_ERROR_REPORTING=1` and the job's
-  telemetry variables; the same variables are set in its process, where inherited `OTEL_*` variables are removed. For
+  telemetry variables, including every signal's own endpoint, protocol and headers (settings merge `env` by key, and a
+  per-signal variable in the user's or a project's settings would otherwise win over the generic one and send the
+  job's telemetry elsewhere); the same variables are set in its process, where inherited `OTEL_*` variables (compared
+  without regard to case) are removed. For
   `workspace-write` on macOS and Linux it also switches on the sandbox (`enabled`, `autoAllowBashIfSandboxed`,
   `allowUnsandboxedCommands = false`, `failIfUnavailable`) without network domains.
 - Claude Code reports its session in `system/init`, which may come after the first prompt; the runtime reports it
@@ -470,8 +473,10 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 `doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
 Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
-`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and user or managed
-settings that set telemetry variables or sandbox network domains), free disk space and data-directory location.
+`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files
+that matter for jobs: managed settings that set telemetry variables, user, project or local settings (of the local
+node's workspace roots) that set telemetry variables a job's settings do not replace, and sandbox network domains),
+free disk space and data-directory location.
 Claude Code's sandbox runs on macOS, Linux and WSL2, not on native Windows, where `workspace-write` Claude Code jobs
 edit files but get no shell tool. A node outside the
 interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's

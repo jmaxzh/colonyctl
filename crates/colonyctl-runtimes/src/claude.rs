@@ -29,6 +29,7 @@ mod args;
 mod discover;
 mod parse;
 mod session;
+mod settings;
 mod telemetry;
 
 use std::collections::BTreeMap;
@@ -70,9 +71,6 @@ pub const DOCS_CHECKED: &str = "2026-12-23";
 /// How long a `claude auth status` answer is reused: the documentation does not say
 /// whether the command goes online, so it is not run for every attempt.
 const AUTH_CACHE: Duration = Duration::from_secs(60);
-
-/// The largest settings file `doctor` reads.
-const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
 
 /// How the Claude Code runtime finds `claude` and its configuration.
 ///
@@ -223,22 +221,28 @@ impl ClaudeCodeRuntime {
         Ok(status)
     }
 
-    /// What `colonyctl doctor` reports beyond [`Runtime::detect`]: whether Claude Code's
-    /// sandbox can run here, and warnings about the user's and managed settings files
-    /// (telemetry variables or network domains that would override or widen a job's).
-    /// Reads settings files only, never credential files, and runs nothing.
+    /// What `colonyctl doctor` reports beyond [`Runtime::detect`] ([`Self::diagnose_in`]
+    /// without workspaces: the managed and user settings only).
     pub fn diagnose(&self) -> Diagnosis {
-        let mut files = Vec::new();
-        if let Some(dir) = self.config_dir() {
-            files.push(dir.join("settings.json"));
-        }
-        files.extend(managed_settings_files(
-            self.managed_settings_dir().as_deref(),
-        ));
+        self.diagnose_in(&[])
+    }
+
+    /// What `colonyctl doctor` reports beyond [`Runtime::detect`]: whether Claude Code's
+    /// sandbox can run here, and warnings about the settings files Claude Code would load
+    /// for a job in one of `workspaces` (managed, user, and each workspace's project and
+    /// local settings): telemetry variables a job's settings do not replace, or that
+    /// managed settings force, and sandbox network domains, which merge into a job's.
+    /// Reads settings files only, never credential files, and runs nothing.
+    pub fn diagnose_in(&self, workspaces: &[PathBuf]) -> Diagnosis {
+        let workspaces: Vec<&Path> = workspaces.iter().map(PathBuf::as_path).collect();
+        let config = self.config_dir();
+        let managed = self.managed_settings_dir();
         let mut settings_warnings = Vec::new();
-        for file in files {
-            if let Some(warning) = settings_warning(&file) {
-                settings_warnings.push(warning);
+        for file in settings::settings_files(config.as_deref(), managed.as_deref(), &workspaces) {
+            if let settings::Read::Settings(value) = settings::read(&file.path)
+                && let Some(found) = settings_findings(&value, file.layer)
+            {
+                settings_warnings.push(format!("{}: {found}", file.path.display()));
             }
         }
         Diagnosis {
@@ -272,8 +276,9 @@ pub struct Diagnosis {
     /// jobs then bill the API key.
     pub api_key_variables: Vec<&'static str>,
     /// Settings files that set telemetry variables (`OTEL_*`,
-    /// `CLAUDE_CODE_ENABLE_TELEMETRY`) or sandbox network domains, which jobs cannot
-    /// override (managed settings) or which are merged into theirs (domains).
+    /// `CLAUDE_CODE_ENABLE_TELEMETRY`) that jobs cannot override (managed settings) or that
+    /// their settings do not replace, or sandbox network domains, which are merged into
+    /// theirs.
     pub settings_warnings: Vec<String>,
 }
 
@@ -289,58 +294,42 @@ pub enum SandboxSupport {
     NotOnNativeWindows,
 }
 
-/// The managed settings files in `dir` (settings page): `managed-settings.json` and the
-/// `.json` files of `managed-settings.d/` in name order. They rank above a job's
-/// `--settings`.
-fn managed_settings_files(dir: Option<&Path>) -> Vec<PathBuf> {
-    let Some(dir) = dir else {
-        return Vec::new();
-    };
-    let mut files = vec![dir.join("managed-settings.json")];
-    if let Ok(entries) = std::fs::read_dir(dir.join("managed-settings.d")) {
-        let mut more: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
-        more.sort();
-        files.extend(more);
-    }
-    files
-}
-
-/// A warning when the settings file `path` sets telemetry variables in its `env` or
-/// sandbox network domains. Missing, unreadable or oversized files give none.
-fn settings_warning(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    settings_findings(&text).map(|found| format!("{}: {found}", path.display()))
-}
-
-/// What a settings file's text sets that matters for jobs, if anything.
-fn settings_findings(text: &str) -> Option<String> {
-    let settings: serde_json::Value = serde_json::from_str(text).ok()?;
-    let mut found: Vec<String> = settings
-        .get("env")
-        .and_then(serde_json::Value::as_object)
-        .map(|env| {
-            env.keys()
-                .filter(|k| k.starts_with("OTEL_") || *k == "CLAUDE_CODE_ENABLE_TELEMETRY")
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+/// What a settings file of `layer` sets that matters for jobs, if anything: telemetry
+/// variables (managed settings rank above a job's settings and decide its telemetry; in the
+/// other layers, the variables a job's settings do not set,
+/// [`args::TELEMETRY_ENV_NAMES`], still apply to it) and sandbox network domains (arrays
+/// merge into the job's settings).
+fn settings_findings(settings: &serde_json::Value, layer: settings::Layer) -> Option<String> {
+    let keys = settings::telemetry_env_keys(settings);
     let mut notes = Vec::new();
-    if !found.is_empty() {
-        found.sort();
-        notes.push(format!(
-            "sets {} in `env`; managed settings override a job's telemetry, user settings are \
-             overridden by it",
-            found.join(", ")
-        ));
+    if layer == settings::Layer::Managed {
+        if !keys.is_empty() {
+            notes.push(format!(
+                "sets {} in `env`; managed settings rank above a job's own settings, so Claude \
+                 Code jobs' telemetry follows them and may go elsewhere or stop (then jobs have \
+                 only their usage totals)",
+                keys.join(", ")
+            ));
+        }
+    } else {
+        let kept: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| {
+                !args::TELEMETRY_ENV_NAMES
+                    .iter()
+                    .any(|set| set.eq_ignore_ascii_case(key))
+                    && !key.eq_ignore_ascii_case("OTEL_RESOURCE_ATTRIBUTES")
+            })
+            .collect();
+        if !kept.is_empty() {
+            notes.push(format!(
+                "sets {} in `env`, which a job's own settings do not replace (they set the \
+                 exporters, endpoints, protocols, headers, intervals and resource attributes), \
+                 so it applies to Claude Code jobs' telemetry too",
+                kept.join(", ")
+            ));
+        }
     }
     let domains = settings
         .pointer("/sandbox/network/allowedDomains")
@@ -676,20 +665,74 @@ mod tests {
 
     #[test]
     fn settings_that_matter_for_jobs_are_reported() {
-        assert_eq!(settings_findings(r#"{"model":"x"}"#), None);
-        assert_eq!(settings_findings("not json"), None);
-        let otel = settings_findings(
-            r#"{"env":{"OTEL_EXPORTER_OTLP_ENDPOINT":"http://collector","CLAUDE_CODE_ENABLE_TELEMETRY":"1","X":"y"}}"#,
+        use serde_json::json;
+        use settings::Layer;
+
+        assert_eq!(settings_findings(&json!({"model": "x"}), Layer::User), None);
+        let otel = json!({"env": {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://collector/v1/logs",
+            "otel_exporter_otlp_logs_headers": "a=b",
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+            "X": "y"
+        }});
+        // Managed settings decide a job's telemetry.
+        let managed = settings_findings(&otel, Layer::Managed).unwrap_or_default();
+        assert!(
+            managed.contains("CLAUDE_CODE_ENABLE_TELEMETRY, OTEL_EXPORTER_OTLP_ENDPOINT")
+                && managed.contains("rank above"),
+            "{managed}"
+        );
+        // Elsewhere a job's settings replace the endpoints, protocols and headers ...
+        for layer in [Layer::User, Layer::Project, Layer::Local] {
+            assert_eq!(settings_findings(&otel, layer), None, "{layer:?}");
+        }
+        // ... but not the other variables.
+        let kept = json!({"env": {
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector",
+            "OTEL_METRICS_INCLUDE_ACCOUNT_UUID": "false",
+            "OTEL_LOG_USER_PROMPTS": "1"
+        }});
+        let found = settings_findings(&kept, Layer::Project).unwrap_or_default();
+        assert!(
+            found.starts_with("sets OTEL_LOG_USER_PROMPTS, OTEL_METRICS_INCLUDE_ACCOUNT_UUID in")
+                && !found.contains("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            "{found}"
+        );
+        let domains = settings_findings(
+            &json!({"sandbox": {"network": {"allowedDomains": ["example.test"]}}}),
+            Layer::Project,
         )
         .unwrap_or_default();
-        assert!(
-            otel.contains("CLAUDE_CODE_ENABLE_TELEMETRY, OTEL_EXPORTER_OTLP_ENDPOINT"),
-            "{otel}"
-        );
-        let domains =
-            settings_findings(r#"{"sandbox":{"network":{"allowedDomains":["example.test"]}}}"#)
-                .unwrap_or_default();
         assert!(domains.contains("network domains"), "{domains}");
+    }
+
+    /// `doctor` reads the workspaces' project and local settings too.
+    #[test]
+    fn diagnose_reads_the_workspaces_settings() {
+        let temp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = temp.path().join("claude");
+        let work = temp.path().join("work");
+        std::fs::create_dir_all(work.join(".claude")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(&config).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            work.join(".claude").join("settings.json"),
+            r#"{"env":{"OTEL_LOG_TOOL_DETAILS":"1"}}"#,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let runtime = ClaudeCodeRuntime::new(
+            ClaudeOptions::new()
+                .with_executable("fake-claude")
+                .with_config_dir(&config)
+                .with_managed_settings_dir(temp.path().join("managed")),
+        );
+        assert!(runtime.diagnose().settings_warnings.is_empty());
+        let warnings = runtime.diagnose_in(std::slice::from_ref(&work)).settings_warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("OTEL_LOG_TOOL_DETAILS"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

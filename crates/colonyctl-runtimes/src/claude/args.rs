@@ -35,7 +35,9 @@
 //!   `DISABLE_ERROR_REPORTING` and the job's telemetry variables in its `env`, because a
 //!   settings file's `env` replaces variables inherited from the process; the same
 //!   variables are set in the process environment too, where inherited `OTEL_*` variables
-//!   are removed first.
+//!   are removed first. The telemetry variables include every signal's own endpoint,
+//!   protocol and headers ([`TELEMETRY_ENV_NAMES`]), since settings merge `env` by key and
+//!   a per-signal variable wins over the generic one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -458,22 +460,66 @@ pub(crate) fn build_plan(
     Ok(plan)
 }
 
+/// The OpenTelemetry variables a job with a telemetry endpoint sets, in its settings file
+/// and its process ([`telemetry_env`]). Settings merge `env` by key, and the OpenTelemetry
+/// exporters prefer a signal's own endpoint, protocol and headers to the generic ones, so
+/// every one of them is set: a per-signal variable in the user's, a project's or local
+/// settings would otherwise send the job's telemetry elsewhere. Only managed settings rank
+/// above the job's.
+pub(crate) const TELEMETRY_ENV_NAMES: [&str; 17] = [
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_LOGS_EXPORT_INTERVAL",
+    "OTEL_METRIC_EXPORT_INTERVAL",
+];
+
 /// The OpenTelemetry variables of a job's receiver (monitoring page, plan §3.3): logs and
-/// metrics over OTLP/HTTP with protobuf to the job's own endpoint, tagged with the
-/// endpoint's resource attributes.
+/// metrics over OTLP/HTTP with protobuf to the job's own endpoint, every signal's own
+/// endpoint (with its path, as per-signal endpoints are used as given) and protocol set to
+/// the same, and no headers ([`TELEMETRY_ENV_NAMES`]); tagged with the endpoint's resource
+/// attributes. Traces are not switched on, but if a settings file switches them on they go
+/// to the job's endpoint too.
 pub(crate) fn telemetry_env(telemetry: &TelemetryEndpoint) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = [
-        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
-        ("OTEL_LOGS_EXPORTER", "otlp"),
-        ("OTEL_METRICS_EXPORTER", "otlp"),
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", telemetry.base_url.as_str()),
-        ("OTEL_LOGS_EXPORT_INTERVAL", "1000"),
-        ("OTEL_METRIC_EXPORT_INTERVAL", "10000"),
-    ]
-    .iter()
-    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-    .collect();
+    let base = telemetry.base_url.trim_end_matches('/');
+    let signal = |path: &str| format!("{base}/v1/{path}");
+    let protocol = "http/protobuf".to_owned();
+    let values: [String; 17] = [
+        "1".to_owned(),
+        "otlp".to_owned(),
+        "otlp".to_owned(),
+        protocol.clone(),
+        protocol.clone(),
+        protocol.clone(),
+        protocol,
+        base.to_owned(),
+        signal("logs"),
+        signal("metrics"),
+        signal("traces"),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "1000".to_owned(),
+        "10000".to_owned(),
+    ];
+    let mut env: Vec<(String, String)> = TELEMETRY_ENV_NAMES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .zip(values)
+        .collect();
     if !telemetry.resource_attributes.is_empty() {
         let attributes: Vec<String> = telemetry
             .resource_attributes
@@ -983,7 +1029,7 @@ mod tests {
     fn telemetry_goes_into_the_settings_file_and_the_process() {
         let mut spec = job(definition(Permissions::ReadOnly));
         spec.telemetry = Some(TelemetryEndpoint {
-            base_url: "http://127.0.0.1:43117/otlp/abc".into(),
+            base_url: "http://127.0.0.1:43117/otlp/abc/".into(),
             resource_attributes: vec![
                 ("colonyctl.job_id".into(), "12".into()),
                 ("colonyctl.note".into(), "a,b=c d".into()),
@@ -1008,6 +1054,8 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let settings = json_file(&plan, SETTINGS_FILE);
+        // Every signal's own endpoint, protocol and headers too: a settings file's
+        // per-signal variable would otherwise win over the generic one.
         let expected = json!({
             "DISABLE_AUTOUPDATER": "1",
             "DISABLE_ERROR_REPORTING": "1",
@@ -1015,7 +1063,17 @@ mod tests {
             "OTEL_LOGS_EXPORTER": "otlp",
             "OTEL_METRICS_EXPORTER": "otlp",
             "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
             "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:43117/otlp/abc",
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://127.0.0.1:43117/otlp/abc/v1/logs",
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": "http://127.0.0.1:43117/otlp/abc/v1/metrics",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:43117/otlp/abc/v1/traces",
+            "OTEL_EXPORTER_OTLP_HEADERS": "",
+            "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "",
             "OTEL_LOGS_EXPORT_INTERVAL": "1000",
             "OTEL_METRIC_EXPORT_INTERVAL": "10000",
             "OTEL_RESOURCE_ATTRIBUTES": "colonyctl.job_id=12,colonyctl.note=a%2Cb%3Dc%20d"

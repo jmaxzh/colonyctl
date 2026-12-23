@@ -919,9 +919,28 @@ fn log_records(request: &[u8]) -> Vec<BTreeMap<String, Value>> {
 /// Runs `scenario` with telemetry sent to a local endpoint; returns the usage totals and
 /// what the endpoint received.
 async fn run_with_telemetry(scenario: &str) -> TestResult<(TokenCounts, Vec<Received>, Value)> {
+    let (totals, received, start, _) = run_with_telemetry_and_settings(scenario, None).await?;
+    Ok((totals, received, start))
+}
+
+/// Like [`run_with_telemetry`], with `settings` as the user's settings file and the
+/// workspace's project settings file when given; also returns fake-claude's log.
+async fn run_with_telemetry_and_settings(
+    scenario: &str,
+    settings: Option<Value>,
+) -> TestResult<(TokenCounts, Vec<Received>, Value, Vec<Value>)> {
     let mut definition = definition();
     definition.mcp.clear();
     let mut attempt = Attempt::new(scenario, definition)?;
+    if let Some(settings) = settings {
+        std::fs::write(
+            attempt.config_dir().join("settings.json"),
+            settings.to_string(),
+        )?;
+        let project = attempt.spec.working_dir.join(".claude");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join("settings.json"), settings.to_string())?;
+    }
     let (url, mut requests) = otlp_endpoint().await?;
     attempt.spec.telemetry = Some(TelemetryEndpoint {
         base_url: url,
@@ -943,7 +962,30 @@ async fn run_with_telemetry(scenario: &str) -> TestResult<(TokenCounts, Vec<Rece
         received.push(request);
     }
     let (start, _) = attempt.log()?;
-    Ok((totals, received, start))
+    Ok((totals, received, start, attempt.log_entries()))
+}
+
+/// A per-signal endpoint, protocol or headers variable in the user's or the project's
+/// settings does not send the job's telemetry elsewhere: the job's settings set them too.
+#[tokio::test]
+async fn settings_cannot_send_the_jobs_telemetry_elsewhere() -> TestResult {
+    let elsewhere = "http://127.0.0.1:9/elsewhere/v1/logs";
+    let settings = json!({ "env": {
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": elsewhere,
+        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/json",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "authorization=x",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9/elsewhere"
+    }});
+    let (_, received, _, log) = run_with_telemetry_and_settings("success", Some(settings)).await?;
+    assert_eq!(received.len(), 1, "one export to the job's endpoint");
+    assert_eq!(received[0].0, "/otlp/t0k3n/v1/logs");
+    let urls: Vec<&str> = log
+        .iter()
+        .filter_map(|entry| entry["otlp"]["url"].as_str())
+        .collect();
+    assert_eq!(urls.len(), 1, "{log:?}");
+    assert!(urls[0].ends_with("/otlp/t0k3n/v1/logs"), "{urls:?}");
+    Ok(())
 }
 
 #[tokio::test]

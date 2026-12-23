@@ -264,9 +264,12 @@ covered in three ways:
   command line, checks that `--session-id` is a UUID and that the files colonyctl names exist and parse, answers
   `--version` and `auth status`, reads stream-json on stdin, writes messages shaped after the Agent SDK types,
   answers the `interrupt` control request, writes a transcript of its own format to
-  `projects/<encoded directory>/<session id>.jsonl` in its `CLAUDE_CONFIG_DIR`, and, when telemetry is switched on
-  the way the runtime does it, sends `claude_code.api_request` log records over OTLP/HTTP with protobuf to
-  `OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, with token counts that add up to the result's `modelUsage`. It reads its
+  `projects/<encoded directory>/<session id>.jsonl` in its `CLAUDE_CONFIG_DIR`, and, when telemetry is switched on,
+  sends `claude_code.api_request` log records over OTLP/HTTP with protobuf to `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, else
+  to `OTEL_EXPORTER_OTLP_ENDPOINT/v1/logs`, with token counts that add up to the result's `modelUsage`; like Claude
+  Code it reads these variables from the `env` of the settings files (the user's `settings.json` in its
+  `CLAUDE_CONFIG_DIR`, the working directory's `.claude/settings.json` and `settings.local.json`, then `--settings`)
+  before its environment. It reads its
   scenario from `fake-claude.json` in its `CLAUDE_CONFIG_DIR` (`colonyctl_testkit::write_fake_claude_scenario`;
   `FAKE_CLAUDE_SCENARIO` overrides it for manual runs) and logs its command line, the names of its environment
   variables (values only of colonyctl's own non-secret ones), whether each MCP server's `${VAR}` references resolve,
