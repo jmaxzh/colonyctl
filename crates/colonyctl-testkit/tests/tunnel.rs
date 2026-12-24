@@ -13,7 +13,7 @@ use colonyctl_protocol::config::{HubConfig, NodeConfig};
 use colonyctl_protocol::ids::NodeName;
 use colonyctl_protocol::node::NODE_WS_PATH;
 use colonyctl_runtimes::RuntimeRegistry;
-use colonyctl_testkit::{Api, TestResult, eventually, logged_process};
+use colonyctl_testkit::{Api, TestResult, eventually, logged_process, running_process};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -141,6 +141,7 @@ async fn a_killed_tunnel_comes_back_and_ends_with_the_hub() -> TestResult {
     let args = setup.runs()[0]["args"].clone();
     let forward = format!("127.0.0.1:7601:127.0.0.1:{}", setup.hub.node_addr().port());
     assert!(args.to_string().contains(&forward), "{args}");
+    assert_eq!(setup.runs()[0]["askpass"], "never");
     assert_eq!(
         args.as_array().and_then(|a| a.last()),
         Some(&json!(format!("me@{NODE}")))
@@ -197,6 +198,86 @@ async fn failures_are_shown_and_tried_again() -> TestResult {
     gone(ssh).await?;
     setup.hub.shutdown().await?;
     Ok(())
+}
+
+/// The user's own forwards for the destination would open with the tunnel: it is refused, and
+/// says which.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_own_forwards_are_not_opened() -> TestResult {
+    let setup = Setup::start("works").await?;
+    let config = |lines: &[&str]| {
+        let text = json!({ "mode": "works", "listen": setup.port, "config": lines });
+        std::fs::write(setup.bin().join("fake-ssh.json"), text.to_string())
+    };
+    config(&["localforward 8080 [localhost]:80"])?;
+    setup.hub.provision_node(&NodeName::new(NODE)).await?;
+    let view = setup.until("down", false).await?;
+    let error = view["tunnel"]["lastError"].as_str().unwrap_or_default();
+    assert!(error.contains("localforward 8080"), "{view}");
+    assert!(setup.runs().is_empty(), "{:?}", setup.runs());
+    config(&[])?;
+    setup.until("up", false).await?;
+    setup.hub.shutdown().await?;
+    Ok(())
+}
+
+/// A hub that was killed left its `ssh` behind: the next one ends it, but not a process that
+/// has the pid of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_killed_hub_left_behind_is_ended() -> TestResult {
+    let setup = Setup::start("works").await?;
+    let home = setup.dir.path().join("home");
+    let record = home.join("tunnels.json");
+    setup.hub.provision_node(&NodeName::new(NODE)).await?;
+    setup.until("up", false).await?;
+    let running: Value = serde_json::from_str(&std::fs::read_to_string(&record)?)?;
+    let ssh = setup.last_run()?;
+    assert_eq!(running[NODE]["pid"], ssh.pid, "{running}");
+    assert_eq!(running[NODE]["startTime"], ssh.start_time, "{running}");
+    setup.hub.shutdown().await?;
+    gone(ssh).await?;
+    assert_eq!(std::fs::read_to_string(&record)?, "{}");
+
+    // Two processes of the test's own, recorded as such a hub would have.
+    let mut left = [spawn_silent(&setup.dir, 1)?, spawn_silent(&setup.dir, 2)?];
+    let identity =
+        |child: &std::process::Child| running_process(child.id()).ok_or("the process does not run");
+    let (orphan, other) = (identity(&left[0])?, identity(&left[1])?);
+    let mut records = running.clone();
+    let boot = &running[NODE]["bootId"];
+    records[NODE] = json!({ "pid": orphan.pid, "startTime": orphan.start_time, "bootId": boot,
+        "marker": "none" });
+    records["reused"] = json!({ "pid": other.pid, "startTime": other.start_time - 1,
+        "bootId": boot, "marker": "none" });
+    std::fs::write(&record, records.to_string())?;
+    colonyctl_hub::end_left_behind_tunnels(&home).await;
+    let _ = left[0].wait();
+    let survived = other.is_running();
+    left[1].kill()?;
+    left[1].wait()?;
+    assert!(!orphan.is_running());
+    assert!(survived, "a process with a reused pid was ended");
+    assert!(!record.exists());
+    Ok(())
+}
+
+/// A `fake-ssh` that runs until it is killed, in a process group of its own.
+fn spawn_silent(dir: &tempfile::TempDir, n: u8) -> TestResult<std::process::Child> {
+    let bin = dir.path().join(format!("left{n}"));
+    std::fs::create_dir(&bin)?;
+    let ssh = bin.join(format!("ssh{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-ssh"), &ssh)?;
+    write_mode(&bin, "silent", 0)?;
+    let mut command = std::process::Command::new(ssh);
+    command
+        .args(["-R", "127.0.0.1:7601:127.0.0.1:1"])
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    Ok(command.spawn()?)
 }
 
 /// An `ssh` that never says that it forwards the port: the connected node proves it.

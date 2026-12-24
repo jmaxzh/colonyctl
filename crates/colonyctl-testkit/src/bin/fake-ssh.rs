@@ -11,6 +11,9 @@
 //! - `silent`: the same without saying anything.
 //! - `port-taken`: the node's sshd refuses the port (exit code 255).
 //! - `unknown-host`: the host key is not known (exit code 255).
+//!
+//! `-G` (what would ssh do?) prints the lines of `"config"` in `fake-ssh.json` and is not
+//! logged.
 
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -31,9 +34,17 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
+    if args.first().is_some_and(|a| a == "-G") {
+        println!("hostname 192.0.2.1\nforwardagent no");
+        for line in scenario["config"].as_array().into_iter().flatten() {
+            println!("{}", line.as_str().unwrap_or_default());
+        }
+        return ExitCode::SUCCESS;
+    }
     let pid = std::process::id();
     let start = colonyctl_testkit::running_process(pid).map(|p| p.start_time);
-    let entry = json!({ "pid": pid, "startTime": start, "args": args });
+    let entry = json!({ "pid": pid, "startTime": start, "args": args,
+        "askpass": std::env::var("SSH_ASKPASS_REQUIRE").ok() });
     if let Ok(mut log) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

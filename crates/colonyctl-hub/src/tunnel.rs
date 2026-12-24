@@ -10,16 +10,25 @@
 //! `ssh` runs with `LogLevel=DEBUG1`, because only then it says that the port is forwarded.
 //! Its output names hosts, users and keys, so nothing of it is kept or logged but the last
 //! line that is an error.
+//!
+//! `ssh` also reads the user's configuration, and would open every port that is forwarded there
+//! for the destination. No option switches those off without ours, so the hub asks `ssh -G`
+//! (which connects to nothing) first and refuses such a destination ([`other_forwards`]).
+//!
+//! The processes are recorded in [`TUNNELS_FILE_NAME`]: where nothing ends them with a hub that
+//! was killed (Unix), the next start does ([`end_left_behind`]).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use colonyctl_platform::{AttemptMarker, ProcessTree, RecordedLaunch};
+use colonyctl_platform::{AttemptMarker, ProcessIdentity, ProcessTree, RecordedLaunch};
 use colonyctl_protocol::api::{TunnelState, TunnelView};
 use colonyctl_protocol::node::DEFAULT_NODE_PORT;
 use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch};
@@ -27,6 +36,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::core::{Change, Core};
+use crate::layout::TUNNELS_FILE_NAME;
 use crate::util::{now_ms, ts};
 
 /// The first wait before `ssh` is started again; it doubles up to [`MAX_WAIT`].
@@ -45,6 +55,14 @@ const EXIT_POLL: Duration = Duration::from_secs(1);
 
 /// How long the processes of an ended tunnel may take to go.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `ssh -G` may take. It only reads files, unless the user's configuration runs a
+/// command (`Match exec`).
+const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Never ask anyone: neither `ssh` nor one it starts itself for a jump host, which gets the
+/// environment but not our options.
+const ENVIRONMENT: (&str, &str) = ("SSH_ASKPASS_REQUIRE", "never");
 
 /// The longest line of `ssh`'s output that is looked at; the rest of the line is dropped.
 const MAX_LINE: usize = 4096;
@@ -85,6 +103,10 @@ fn shown(tunnel: &Tunnel, online_since_ms: Option<i64>) -> TunnelView {
 /// Starts the supervisors. `ssh` is the program to run; `node_port` the port the hub listens
 /// on for nodes. They end when the hub shuts down, and their `ssh` with them.
 pub(crate) fn start(core: &Arc<Core>, ssh: &Path, node_port: u16) -> Vec<JoinHandle<()>> {
+    let records = Arc::new(Records {
+        file: core.data_dir.join(TUNNELS_FILE_NAME),
+        running: Mutex::default(),
+    });
     core.config
         .nodes
         .iter()
@@ -101,6 +123,8 @@ pub(crate) fn start(core: &Arc<Core>, ssh: &Path, node_port: u16) -> Vec<JoinHan
                 node,
                 program: ssh.to_path_buf(),
                 args: arguments(&destination, node_port),
+                destination,
+                records: Arc::clone(&records),
             };
             tokio::spawn(supervisor.run())
         })
@@ -113,7 +137,18 @@ pub(crate) fn start(core: &Arc<Core>, ssh: &Path, node_port: u16) -> Vec<JoinHan
 /// this process.
 fn arguments(destination: &str, node_port: u16) -> Vec<String> {
     let mut args = vec!["-N".to_owned()];
-    for option in [
+    args.extend(options());
+    args.extend([
+        "-R".to_owned(),
+        format!("127.0.0.1:{DEFAULT_NODE_PORT}:127.0.0.1:{node_port}"),
+        "--".to_owned(),
+        destination.to_owned(),
+    ]);
+    args
+}
+
+fn options() -> impl Iterator<Item = String> {
+    [
         "BatchMode=yes",
         "ExitOnForwardFailure=yes",
         "ConnectTimeout=10",
@@ -122,16 +157,165 @@ fn arguments(destination: &str, node_port: u16) -> Vec<String> {
         "ControlMaster=no",
         "ControlPath=none",
         "LogLevel=DEBUG1",
-    ] {
-        args.extend(["-o".to_owned(), option.to_owned()]);
+    ]
+    .into_iter()
+    .flat_map(|option| ["-o".to_owned(), option.to_owned()])
+}
+
+/// The ports the user's own `ssh` configuration forwards for `destination`, as `ssh -G` prints
+/// them (`localforward 8080 [localhost]:80`). It connects to nothing. An error says why `ssh`
+/// could not tell.
+pub async fn other_forwards(ssh: &Path, destination: &str) -> Result<Vec<String>, String> {
+    let mut command = Command::new(ssh);
+    command
+        .arg("-G")
+        .args(options())
+        .args(["--", destination])
+        .env(ENVIRONMENT.0, ENVIRONMENT.1)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut tree = ProcessTree::spawn(command).map_err(|e| e.to_string())?;
+    let (stdout, stderr) = (tree.take_stdout(), tree.take_stderr());
+    let forwards = async {
+        let mut forwards = Vec::new();
+        if let Some(stdout) = stdout {
+            let mut lines = Lines::new(stdout);
+            while let Some(line) = lines.next().await {
+                forwards.extend(forward_line(&line));
+            }
+        }
+        forwards
+    };
+    let error = async {
+        let mut last = None;
+        if let Some(stderr) = stderr {
+            let mut lines = Lines::new(stderr);
+            while let Some(line) = lines.next().await {
+                last = error_line(&line).or(last);
+            }
+        }
+        last
+    };
+    let ended = tokio::time::timeout(QUERY_TIMEOUT, async {
+        let (forwards, error) = tokio::join!(forwards, error);
+        (forwards, error, tree.wait().await)
+    })
+    .await;
+    match ended {
+        Ok((forwards, _, Ok(status))) if status.success() => Ok(forwards),
+        Ok((_, error, status)) => Err(error.unwrap_or_else(|| match status {
+            Ok(status) => format!("ssh -G ended ({status})"),
+            Err(e) => format!("ssh -G ended ({e})"),
+        })),
+        Err(_) => Err(format!(
+            "ssh -G did not end within {} s",
+            QUERY_TIMEOUT.as_secs()
+        )),
     }
-    args.extend([
-        "-R".to_owned(),
-        format!("127.0.0.1:{DEFAULT_NODE_PORT}:127.0.0.1:{node_port}"),
-        "--".to_owned(),
-        destination.to_owned(),
-    ]);
-    args
+}
+
+/// A line of `ssh -G` that sets a forwarded port.
+fn forward_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    let (key, _) = line.split_once(' ')?;
+    ["localforward", "remoteforward", "dynamicforward"]
+        .contains(&key.to_ascii_lowercase().as_str())
+        .then(|| line.chars().take(MAX_ERROR_CHARS).collect())
+}
+
+/// Why no tunnel is opened to a destination for which the user's configuration forwards
+/// `forwards`.
+fn refusal(destination: &str, forwards: &[String]) -> String {
+    format!(
+        "your ssh configuration also forwards ports for `{destination}` ({}), which a tunnel would \
+         open; give the hub a host of its own without them",
+        forwards.join(", ")
+    )
+}
+
+/// The `ssh` processes that run, by node, on disk.
+struct Records {
+    file: PathBuf,
+    running: Mutex<BTreeMap<String, RecordedSsh>>,
+}
+
+/// One of them. As for attempts, pid and start time are only comparable within one boot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedSsh {
+    pid: u32,
+    start_time: u64,
+    boot_id: String,
+    marker: String,
+}
+
+impl Records {
+    /// Records the process of `node`, or that none runs.
+    fn set(&self, node: &str, ssh: Option<RecordedSsh>) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        match ssh {
+            Some(ssh) => running.insert(node.to_owned(), ssh),
+            None => running.remove(node),
+        };
+        let written = serde_json::to_vec(&*running)
+            .map_err(std::io::Error::from)
+            .and_then(|text| {
+                colonyctl_platform::write_private_file(&self.file, &text)
+                    .map_err(std::io::Error::other)
+            });
+        if let Err(e) = written {
+            tracing::warn!(node, error = %e, "cannot record the tunnel's process");
+        }
+    }
+}
+
+/// Takes a process out of the record when its tunnel ends, however it ends.
+struct Recorded<'a> {
+    records: &'a Records,
+    node: &'a str,
+}
+
+impl Drop for Recorded<'_> {
+    fn drop(&mut self) {
+        self.records.set(self.node, None);
+    }
+}
+
+/// Ends the `ssh` processes that a hub which was killed left behind; they would hold the nodes'
+/// ports. (On Windows they ended with it.) A process that merely has the pid of one is left
+/// alone. For a data directory whose hub does not run.
+pub async fn end_left_behind(data_dir: &Path) {
+    let file = data_dir.join(TUNNELS_FILE_NAME);
+    let recorded: BTreeMap<String, RecordedSsh> = std::fs::read(&file)
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default();
+    if recorded.is_empty() {
+        return;
+    }
+    let Ok(boot) = colonyctl_platform::boot_id() else {
+        return;
+    };
+    let mut ended = true;
+    for (node, ssh) in recorded {
+        let launch = RecordedLaunch {
+            root: Some(ProcessIdentity {
+                pid: ssh.pid,
+                start_time: ssh.start_time,
+            }),
+            boot_id: ssh.boot_id,
+            marker: AttemptMarker::from_value(ssh.marker),
+        };
+        let killed = colonyctl_platform::kill_recorded_tree(&launch, &boot, KILL_TIMEOUT).await;
+        if let Err(e) = killed {
+            tracing::warn!(node, error = %e, "cannot end the ssh of an earlier run");
+            ended = false;
+        }
+    }
+    if ended {
+        let _ = std::fs::remove_file(&file);
+    }
 }
 
 /// The waits between two starts of `ssh`.
@@ -155,14 +339,15 @@ struct Supervisor {
     node: String,
     program: PathBuf,
     args: Vec<String>,
+    destination: String,
     marker: AttemptMarker,
+    records: Arc<Records>,
 }
 
 impl Supervisor {
     async fn run(self) {
         let mut shutdown = self.core.shutdown_rx();
         let mut changes = self.core.subscribe();
-        self.end_orphan().await;
         let mut waits = Waits(FIRST_WAIT);
         loop {
             if !self.registered() {
@@ -192,9 +377,20 @@ impl Supervisor {
     /// Runs `ssh` until it ends; returns why it did.
     async fn ssh(&self) -> String {
         self.set(TunnelState::Connecting);
+        match other_forwards(&self.program, &self.destination).await {
+            Ok(forwards) if forwards.is_empty() => {}
+            Ok(forwards) => return refusal(&self.destination, &forwards),
+            Err(e) => return e,
+        }
+        // Dropped after the process.
+        let _recorded = Recorded {
+            records: &self.records,
+            node: &self.node,
+        };
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
+            .env(ENVIRONMENT.0, ENVIRONMENT.1)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -203,6 +399,15 @@ impl Supervisor {
             Ok(tree) => tree.with_marker(self.marker.clone()),
             Err(e) => return e.to_string(),
         };
+        self.records.set(
+            &self.node,
+            Some(RecordedSsh {
+                pid: tree.pid(),
+                start_time: tree.identity().start_time,
+                boot_id: colonyctl_platform::boot_id().unwrap_or_default(),
+                marker: self.marker.value().to_owned(),
+            }),
+        );
         let mut last_error = None;
         if let Some(stderr) = tree.take_stderr() {
             let mut lines = Lines::new(stderr);
@@ -313,23 +518,6 @@ impl Supervisor {
             }
         }
     }
-
-    /// Unix: ends the `ssh` a hub that was killed left behind; it would hold the node's port.
-    /// (On Windows it ended with the hub.)
-    async fn end_orphan(&self) {
-        let Ok(boot) = colonyctl_platform::boot_id() else {
-            return;
-        };
-        let recorded = RecordedLaunch {
-            root: None,
-            boot_id: boot.clone(),
-            marker: self.marker.clone(),
-        };
-        if let Err(e) = colonyctl_platform::kill_recorded_tree(&recorded, &boot, KILL_TIMEOUT).await
-        {
-            tracing::warn!(node = self.node, error = %e, "cannot end the ssh of an earlier run");
-        }
-    }
 }
 
 async fn down(shutdown: &mut watch::Receiver<bool>) {
@@ -413,6 +601,55 @@ mod tests {
              -o ControlPath=none -o LogLevel=DEBUG1 \
              -R 127.0.0.1:7601:127.0.0.1:7611 -- me@win-laptop"
         );
+    }
+
+    /// What OpenSSH 9.5 and 10.6 print for a host with every kind of forward.
+    #[test]
+    fn forwards_are_found_in_what_ssh_says() {
+        let text = "host x\nclearallforwardings no\nexitonforwardfailure yes\nforwardx11 no\n\
+                    gatewayports yes\ndynamicforward 1080\nlocalforward 8080 [localhost]:80\n\
+                    localforward /tmp/a.sock [localhost]:81\nremoteforward 9001 [socks]:0\n\
+                    forwardagent no\n";
+        let forwards: Vec<String> = text.lines().filter_map(forward_line).collect();
+        assert_eq!(
+            forwards,
+            [
+                "dynamicforward 1080",
+                "localforward 8080 [localhost]:80",
+                "localforward /tmp/a.sock [localhost]:81",
+                "remoteforward 9001 [socks]:0",
+            ]
+        );
+        let text = refusal("me@x", &forwards[..1]);
+        assert!(text.contains("dynamicforward 1080"), "{text}");
+    }
+
+    /// The machine's own `ssh`, if it has one, with a configuration of the test's: `-G` prints
+    /// what it would do and connects to nothing.
+    #[test]
+    fn the_real_ssh_says_what_it_would_forward() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host with\n  LocalForward 8080 localhost:80\n  RemoteForward 9000 localhost:90\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let forwards = |host: &str| {
+            let output = std::process::Command::new("ssh")
+                .args(["-G", "-F"])
+                .arg(&config)
+                .args(options())
+                .args(["--", host])
+                .output()
+                .ok()?;
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            Some(text.lines().filter_map(forward_line).count())
+        };
+        // Without ssh there is nothing to check.
+        assert!(matches!(forwards("with.invalid"), None | Some(0)));
+        assert!(matches!(forwards("with"), None | Some(2)));
     }
 
     #[test]

@@ -37,3 +37,4 @@ mod views;
 
 pub use error::HubError;
 pub use hub::{Hub, HubHandle, HubOptions, LOCAL_NODE_NAME};
+pub use tunnel::{end_left_behind as end_left_behind_tunnels, other_forwards};

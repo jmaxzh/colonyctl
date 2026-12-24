@@ -173,6 +173,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
     tasks.push(tokio::spawn(async move {
         sched::run(scheduler_core, files_interval).await;
     }));
+    tunnel::end_left_behind(&core.data_dir).await;
     tasks.extend(tunnel::start(&core, &ssh, node_addr.port()));
     Ok(HubHandle {
         core,
