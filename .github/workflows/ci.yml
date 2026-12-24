@@ -70,3 +70,56 @@ jobs:
       # GitHub's Ubuntu runners have Google Chrome installed.
       - run: pnpm csp-check
         working-directory: web
+
+  # What `colonyctl node install` puts on a machine without a Rust toolchain. Not a release:
+  # the artifacts are gone after a week (docs/development.md §6).
+  binaries:
+    name: Binaries (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            packages: -p colonyctl -p colonyctl-background
+            # Without the Visual C++ runtime, which not every machine has.
+            rustflags: -C target-feature=+crt-static
+            files: |
+              target/x86_64-pc-windows-msvc/release/colonyctl.exe
+              target/x86_64-pc-windows-msvc/release/colonyctl-background.exe
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            packages: -p colonyctl
+            rustflags: ""
+            files: target/aarch64-apple-darwin/release/colonyctl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - run: pnpm build
+        working-directory: web
+      # After the board: the hub embeds web/dist at build time.
+      - run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.packages }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: colonyctl-${{ matrix.name }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          retention-days: 7
