@@ -467,6 +467,10 @@ async fn what_the_owner_or_git_holds_keeps_it() {
         ));
     })
     .await;
+    f.keeps("is in the way", |w| {
+        check(std::fs::create_dir(removed_form(w)));
+    })
+    .await;
     // Not the worktree the node made any more.
     f.keeps("`.git` file was replaced", |w| {
         check(std::fs::remove_file(w.join(".git")));
@@ -503,6 +507,19 @@ async fn whatever_cannot_be_checked_keeps_it() {
         check(std::fs::write(w.join(".git"), "gitdir: /nowhere\n"));
     })
     .await;
+}
+
+/// Removing by force is only for worktrees no agent used, whoever asks for it.
+#[tokio::test]
+async fn a_used_worktree_is_never_discarded() {
+    let f = fixture();
+    let used = f.worktree(1, 1000);
+    let unused = f.worktree(2, 1000);
+    f.sql("DELETE FROM launches WHERE lease_epoch = 2");
+    assert!(!worktree::discard_unused(&f.ctx, LeaseEpoch::new(1)).await);
+    assert!(worktree::discard_unused(&f.ctx, LeaseEpoch::new(2)).await);
+    assert!(used.join("a.txt").is_file() && f.recorded(&used));
+    assert!(!unused.exists() && !f.recorded(&unused));
 }
 
 /// Processes of an ended attempt that could not be ended, also from an earlier run of the

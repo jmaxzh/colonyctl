@@ -149,10 +149,14 @@ async fn a_branch_is_fetched_and_checked_out_in_a_worktree_of_its_own() {
     // The owner has work of their own in the checkout.
     std::fs::write(f.repo.app.join("a.txt"), "mine\n").unwrap_or_else(|e| panic!("{e}"));
     let hooks = f.repo.app.join(".git").join("hooks");
+    let hook_ran = f.repo.app.with_file_name("hook-ran");
     std::fs::create_dir_all(&hooks).unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(
         hooks.join("post-checkout"),
-        "#!/bin/sh\necho ran > \"$GIT_DIR/hook-ran\"\n",
+        format!(
+            "#!/bin/sh\necho ran > '{}'\n",
+            hook_ran.to_string_lossy().replace('\\', "/")
+        ),
     )
     .unwrap_or_else(|e| panic!("{e}"));
     #[cfg(unix)]
@@ -184,7 +188,7 @@ async fn a_branch_is_fetched_and_checked_out_in_a_worktree_of_its_own() {
     assert_eq!(f.git.run(&dir, &["status", "--porcelain"]), "");
     let git_dir = f.repo.app.join(".git").join("worktrees").join("app-7-7");
     assert!(git_dir.join("HEAD").is_file());
-    assert!(!git_dir.join("hook-ran").exists(), "a hook ran");
+    assert!(!hook_ran.exists(), "a hook ran");
     let rows = worktree::all(&f.h.ctx.store).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].state, rows[0].used), (State::Ready, true));

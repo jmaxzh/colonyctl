@@ -1048,7 +1048,8 @@ mod tests {
         let young = stored(&core, "young", 2, &[2])?;
         let shared = stored(&core, "a young job has it too", 5, &[5, 1])?;
         let uploader_young = stored(&core, "its uploader is young", 1, &[5])?;
-        let running = stored(&core, "running", 6, &[6])?;
+        let running = stored(&core, "running, not reported", 6, &[])?;
+        let running_too = stored(&core, "a running job has it too", 4, &[6])?;
         let just_answered = stored(&core, "just answered", 4, &[4])?;
         let bundle = stored(&core, "also a skill bundle", 4, &[4])?;
         core.write(|tx, _| {
@@ -1071,6 +1072,7 @@ mod tests {
             &shared,
             &uploader_young,
             &running,
+            &running_too,
             &just_answered,
             &bundle,
         ] {
@@ -1084,7 +1086,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
         })?;
-        assert_eq!((rows, stored), (9, 6));
+        assert_eq!((rows, stored), (10, 7));
         // A day after the answer nothing holds that one.
         round(&core, NOW + DAY)?;
         assert!(!there(&core, &just_answered));
