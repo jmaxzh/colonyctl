@@ -31,8 +31,8 @@
   `rate_limits.status`, `steps.parent_call_id` and the table `usage_sources`; schema 3 (`0003_indexes.sql`) adds
   only indexes; schema 4 (`0004_m2.sql`) adds what several machines and protocol 1.2 need: `jobs.target_node`,
   `nodes.draining` and `forgotten_at_ms`, `blobs.removed_at_ms`, `attempts.git_commit` and the reject reason
-  `repo_unavailable`, credits in `rate_limits`, and indexes on `blobs`. The rest of M2 fills in the columns that
-  dispatching to a node, draining, forgetting and removing files need.
+  `repo_unavailable`, credits in `rate_limits`, and indexes on `blobs`. `blobs.removed_at_ms`
+  is not filled in yet.
 
 ## 2. Conventions
 

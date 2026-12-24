@@ -169,12 +169,12 @@ How a definition is applied per job (items marked *spike* are verified before im
 
 ## 5. Scheduling
 
-- Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
-  has any; platform and labels match; resources present; under the concurrency limit. Order by
-  priority (the hub's own machine is lowest), then by fewest running jobs.
-- From M2 the filter also asks for the node the dispatch names, the registered repository its workspace names, a node
-  that allows the user's plugins if the agent uses them, and a node that is not draining. The named node is compared
-  with the name from the node's token, not with a label, which nodes choose themselves.
+- Filter nodes: the node the dispatch names, if it names one; online; runtime installed and logged in; the runtime runs
+  skills (`capabilities`, §8) if the agent has any; platform and labels match; resources present; the registered
+  repository the workspace names; a node that allows the user's plugins if the agent uses them; not draining; quota left;
+  under the concurrency limit. Order by quota (nodes that only have credits left come last), then by priority (the hub's
+  own machine is lowest), then by fewest running jobs. The named node is compared with the name from the node's token, not
+  with a label, which nodes choose themselves.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
@@ -183,9 +183,15 @@ How a definition is applied per job (items marked *spike* are verified before im
   wait of 15 s that doubles with each further rejection in a row, up to 10 minutes; lasting ones (missing resource or
   runtime, policy, workspace, invalid request) keep that node away from the job, and a job no node is left for ends as
   `infra_error`, so one machine does not reject the same job at every heartbeat.
-- Nodes report agent quota in heartbeats. The scheduler does not use it yet. From M2 on it looks at the main limit of the
-  job's runtime: a node whose window is used up gets no new jobs of the runtime until it resets, unless the account has
-  credits, when the node is ranked last; one at its spending limit gets none. Not knowing the quota keeps no node away.
+- **Quota.** Nodes report the quota of their agent accounts in heartbeats and, while a job runs, as events. Only windows of
+  the account's main limit count, and only until they reset, or for 30 minutes when no reset time is known. A node whose
+  window is used up gets no new jobs of the runtime until it resets, unless the account has credits, when the node is
+  ranked last; one at its spending limit gets none, credits or not. A waiting job says so, with the reset time
+  (`waitingFor.reason = quota`). Not knowing the quota keeps no node away. A hub that just started uses the last quota it
+  stored until the node's first heartbeat.
+- **Draining and forgetting nodes.** `node drain` keeps new jobs off a node until `node resume`; it is stored apart from the
+  connection's pause. `node forget` revokes the token, ends the node's attempts as `lost`, and ends the queued jobs that
+  no other node can run, with the reason.
 
 ## 6. Node protocol
 

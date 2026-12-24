@@ -2,19 +2,23 @@
 //! Every function here runs inside a transaction and records what changed in
 //! [`Effects`].
 
+use std::collections::HashMap;
+
 use colonyctl_protocol::domain::{
-    AgentDefSnapshot, JobState, Outcome, Requirements, ResolvedAgentDef, Verdict, WorkspaceSpec,
+    AgentDefSnapshot, JobState, Outcome, Requirements, ResolvedAgentDef, RuntimeId, Verdict,
+    WorkspaceSpec,
 };
 use colonyctl_protocol::ids::{AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::{
     Collect, CollectItem, HubFrame, RunningAttempt, StartJob, StopJob, StopReason,
 };
+use colonyctl_protocol::usage::{CreditsSnapshot, RateLimitSnapshot, RateLimitStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
 use crate::core::{Effects, Fail};
-use crate::util::{enum_str, i64_of, parse_enum, u32_of, u64_of};
+use crate::util::{enum_str, i64_of, parse_enum, ts, u32_of, u64_of};
 
 /// Attempt phases in which an attempt holds its node (`attempts.phase`).
 pub(crate) const LIVE_PHASES: &str = "('assigned', 'launching', 'running', 'stopping')";
@@ -34,11 +38,13 @@ pub(crate) struct JobCore {
     pub timeout_s: Option<u64>,
     pub state: JobState,
     pub attempts: u32,
+    /// The only node that may run the job, if the dispatch named one.
+    pub target_node: Option<String>,
 }
 
 impl JobCore {
     const COLUMNS: &'static str = "id, task, agent, agent_def, inline_definition, runtime, prompt, \
-        workspace_json, requires_json, timeout_s, state, attempts";
+        workspace_json, requires_json, timeout_s, state, attempts, target_node";
 
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let state: String = row.get(10)?;
@@ -55,6 +61,7 @@ impl JobCore {
             timeout_s: row.get::<_, Option<i64>>(9)?.map(u64_of),
             state: parse_enum(&state).unwrap_or(JobState::Queued),
             attempts: u32_of(row.get(11)?),
+            target_node: row.get(12)?,
         })
     }
 
@@ -654,6 +661,62 @@ pub(crate) fn uncollected_attempts(
             items,
         })
         .collect())
+}
+
+/// The latest stored snapshot of every quota window that has not reset at `now`, by node:
+/// what the hub knows of the nodes' quotas after it started, until their first heartbeat. A
+/// node whose account is used up would otherwise get a job the moment it connects.
+pub(crate) fn latest_rate_limits(
+    conn: &Connection,
+    now: i64,
+) -> Result<HashMap<String, Vec<RateLimitSnapshot>>, Fail> {
+    // With one `max()`, SQLite takes the other columns from the row that has it.
+    let mut stmt = conn.prepare(
+        "SELECT node, runtime, limit_id, max(node_observed_at_ms), plan, window_minutes, used, limit_units,
+                used_percent, resets_at_ms, status, has_credits, unlimited_credits, spend_limit_reached, main_limit
+           FROM rate_limits
+          WHERE resets_at_ms > ?1 AND node IN (SELECT name FROM nodes WHERE forgotten_at_ms IS NULL)
+          GROUP BY node, runtime, limit_id",
+    )?;
+    let rows = stmt.query_map([now], |r| {
+        let credits: (Option<bool>, Option<bool>) = (r.get(11)?, r.get(12)?);
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            RateLimitSnapshot {
+                runtime: RuntimeId::Codex,
+                limit_id: r.get(2)?,
+                observed_at: ts(r.get(3)?),
+                plan: r.get(4)?,
+                window_minutes: r.get(5)?,
+                used: r.get::<_, Option<i64>>(6)?.map(u64_of),
+                limit: r.get::<_, Option<i64>>(7)?.map(u64_of),
+                used_percent: r.get(8)?,
+                resets_at: r.get::<_, Option<i64>>(9)?.map(ts),
+                status: r
+                    .get::<_, Option<String>>(10)?
+                    .and_then(|s| parse_enum::<RateLimitStatus>(&s)),
+                credits: credits.0.map(|has_credits| CreditsSnapshot {
+                    has_credits,
+                    unlimited: credits.1.unwrap_or(false),
+                }),
+                spend_limit_reached: r.get(13)?,
+                main: r.get(14)?,
+            },
+        ))
+    })?;
+    let mut latest: HashMap<String, Vec<RateLimitSnapshot>> = HashMap::new();
+    for row in rows {
+        let (node, runtime, snapshot) = row?;
+        let Ok(runtime) = runtime.parse() else {
+            continue;
+        };
+        latest.entry(node).or_default().push(RateLimitSnapshot {
+            runtime,
+            ..snapshot
+        });
+    }
+    Ok(latest)
 }
 
 /// Takes the next value of a hub counter (`job` or `lease_epoch`).

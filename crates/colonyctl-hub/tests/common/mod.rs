@@ -22,6 +22,7 @@ use colonyctl_protocol::node::{
     ResourceInfo, ResourceStatus, RunningAttempt, RuntimeInfo, Software, Welcome, decode_frame,
     encode_frame,
 };
+use colonyctl_protocol::usage::RateLimitSnapshot;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -554,13 +555,27 @@ impl FakeNode {
         running: Vec<RunningAttempt>,
         resources: Vec<ResourceStatus>,
     ) -> TestResult {
+        self.send_heartbeat(running, resources, vec![]).await
+    }
+
+    /// A heartbeat of an idle node that reports these quotas.
+    pub async fn heartbeat_quota(&mut self, rate_limits: Vec<RateLimitSnapshot>) -> TestResult {
+        self.send_heartbeat(vec![], vec![], rate_limits).await
+    }
+
+    async fn send_heartbeat(
+        &mut self,
+        running: Vec<RunningAttempt>,
+        resources: Vec<ResourceStatus>,
+        rate_limits: Vec<RateLimitSnapshot>,
+    ) -> TestResult {
         let frame = NodeFrame::Heartbeat(Heartbeat {
             node_time: Timestamp::now(),
             boot_id: self.spec.boot.clone(),
             running,
             resources,
             free_disk_bytes: None,
-            rate_limits: vec![],
+            rate_limits,
             outbox: OutboxStats::default(),
             draining: false,
         });

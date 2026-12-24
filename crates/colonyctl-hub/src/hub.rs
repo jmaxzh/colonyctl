@@ -162,7 +162,7 @@ impl HubHandle {
         if self.core.shutting_down() {
             return Err(HubError::ShutDown);
         }
-        crate::startup::provision(&self.core, name)
+        crate::nodes::provision(&self.core, name)
     }
 
     /// Stops the hub: stops accepting connections, sends `rejected hub_shutting_down` to

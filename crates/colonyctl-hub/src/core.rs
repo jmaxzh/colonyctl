@@ -8,7 +8,7 @@
 //! Frames are queued before the database is released, so nodes get commands in the order
 //! their transactions committed.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use colonyctl_protocol::Sha256Digest;
 use colonyctl_protocol::api::{ApiError, ErrorDetail, WaitingFor};
 use colonyctl_protocol::config::HubConfig;
+use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::{JobId, ResourceName};
 use colonyctl_protocol::node::auth::{AccountHmacKey, BlobToken};
 use colonyctl_protocol::node::{
@@ -27,6 +28,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::keys::NodeKeys;
+use crate::quota::{self, Quota};
 use crate::util::now_ms;
 
 /// How often nodes send heartbeats, in seconds (`welcome.heartbeatIntervalS`).
@@ -193,16 +195,45 @@ pub(crate) struct NodeLive {
     /// The resources whose state in `resources` a probe result reported after the latest
     /// heartbeat.
     probed: HashSet<ResourceName>,
-    /// Quotas from the latest heartbeat.
+    /// Quotas from the latest heartbeat and the events since; until the first heartbeat after
+    /// the hub started, those it stored ([`crate::store::latest_rate_limits`]).
     pub rate_limits: Vec<RateLimitSnapshot>,
-    /// Whether the node is draining.
+    /// Whether the node says it is draining itself (`node drain` is in the database).
     pub draining: bool,
+    /// How far the node's clock is ahead of the hub's, from the latest heartbeat.
+    pub clock_skew_ms: i64,
 }
 
 impl NodeLive {
     /// Whether the node is connected.
     pub(crate) fn online(&self) -> bool {
         self.conn.is_some()
+    }
+
+    /// The quota of the node's agent accounts at `now` (hub clock).
+    pub(crate) fn quota(&self, now: i64) -> BTreeMap<RuntimeId, Quota> {
+        quota::by_runtime(&self.rate_limits, now, self.clock_skew_ms)
+    }
+
+    /// Takes one window that an event reported; one that is older than what is known
+    /// (events wait in the node's outbox, heartbeats do not) changes nothing. Returns whether
+    /// it was taken.
+    pub(crate) fn take_rate_limit(&mut self, snapshot: &RateLimitSnapshot) -> bool {
+        let known = self
+            .rate_limits
+            .iter_mut()
+            .find(|s| s.runtime == snapshot.runtime && s.limit_id == snapshot.limit_id);
+        match known {
+            Some(known) if known.observed_at > snapshot.observed_at => false,
+            Some(known) => {
+                known.clone_from(snapshot);
+                true
+            }
+            None => {
+                self.rate_limits.push(snapshot.clone());
+                true
+            }
+        }
     }
 
     /// Takes the resource states of a heartbeat; returns whether they changed.

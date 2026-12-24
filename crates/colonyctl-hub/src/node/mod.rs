@@ -317,6 +317,13 @@ async fn handshake(
     let negotiated = ProtocolVersion::negotiate(PROTOCOL_VERSION, hello.protocol);
     let conn_id = core.next_conn_id();
     let blob_token = BlobToken::random();
+    let token_revoked = || {
+        End::Reject(
+            RejectCode::AuthFailed,
+            "the node's token was revoked".into(),
+            None,
+        )
+    };
     let outcome = authenticated(core, &node, &hello, &auth, negotiated.is_some()).map_err(|e| {
         tracing::warn!(node = %node, error = %e, "cannot record the node's connection");
         End::Reject(
@@ -326,6 +333,7 @@ async fn handshake(
         )
     })?;
     let welcome_state = match outcome {
+        AuthOutcome::Reject(RejectCode::AuthFailed, _) => return Err(token_revoked()),
         AuthOutcome::Reject(code, message) => {
             return Err(End::Reject(
                 code,
@@ -358,6 +366,13 @@ async fn handshake(
             lost_state_sign: welcome_state.lost_state || welcome_state.instance_changed,
             highest_lease_epoch: auth.highest_lease_epoch.map_or(0, |e| e.get()),
         });
+    }
+    // A token revoked since `authenticated` looked (`node forget`) found no connection to
+    // close then: it is this one.
+    if !matches!(core.read(|conn| token_node(conn, hello.token_id.as_str())), Ok(Some(n)) if n == node)
+    {
+        disconnected(core, &node, conn_id);
+        return Err(token_revoked());
     }
     let welcome = HubFrame::Welcome(Welcome {
         node: colonyctl_protocol::ids::NodeName::new(node.clone()),
@@ -468,6 +483,13 @@ fn authenticated(
             return Ok(AuthOutcome::Reject(
                 RejectCode::NodeDisabled,
                 "the node is disabled on the hub".into(),
+            ));
+        }
+        // Revoked during the handshake, perhaps for a new registration of the same name.
+        if token_node(tx, hello.token_id.as_str())?.as_deref() != Some(node) {
+            return Ok(AuthOutcome::Reject(
+                RejectCode::AuthFailed,
+                "the node's token was revoked".into(),
             ));
         }
         let stream = hello.stream_id.to_string();
@@ -805,24 +827,26 @@ fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
 
 fn on_heartbeat(core: &Arc<Core>, session: &mut Session, heartbeat: Heartbeat) {
     let now = now_ms();
-    let resources_changed = {
+    let skew = ms_of(&heartbeat.node_time) - now;
+    let changed = {
         let mut live = core.live();
         let entry = live.entry(session.node.clone()).or_default();
         let changed = entry.take_heartbeat_resources(&heartbeat.resources)
-            || entry.draining != heartbeat.draining;
+            || entry.draining != heartbeat.draining
+            || entry.rate_limits != heartbeat.rate_limits;
         entry.rate_limits = heartbeat.rate_limits.clone();
         entry.draining = heartbeat.draining;
+        entry.clock_skew_ms = skew;
         entry.last_heartbeat_ms = now;
         changed
     };
-    let skew = ms_of(&heartbeat.node_time) - now;
     let node = session.node.clone();
     let _ = core.write(|tx, fx| {
         tx.execute(
             "UPDATE nodes SET last_seen_at_ms = ?2, clock_skew_ms = ?3 WHERE name = ?1",
             params![node, now, skew],
         )?;
-        if resources_changed {
+        if changed {
             fx.nodes.insert(node.clone());
         }
         fx.kick = true;

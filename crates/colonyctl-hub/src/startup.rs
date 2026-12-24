@@ -1,17 +1,14 @@
-//! Starting the hub ([`crate::Hub::start`]) and provisioning nodes.
+//! Starting the hub ([`crate::Hub::start`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use colonyctl_platform::lock::HUB_LOCK_FILE_NAME;
 use colonyctl_platform::{DataDirLock, create_private_dir};
-use colonyctl_protocol::ids::{InstanceId, NodeName};
-use colonyctl_protocol::node::auth::NodeToken;
-use colonyctl_protocol::node::{RejectCode, Rejected};
-use rusqlite::params;
+use colonyctl_protocol::ids::InstanceId;
 
-use crate::core::{Core, CoreParts, Effects, Outgoing, wait_shutdown};
-use crate::hub::{HubHandle, HubOptions, LOCAL_NODE_NAME};
+use crate::core::{Core, CoreParts, Effects, wait_shutdown};
+use crate::hub::{HubHandle, HubOptions};
 use crate::layout::{ACCOUNT_HMAC_KEY_FILE, API_TOKEN_FILE_NAME, NODE_KEYS_FILE, SECRETS_DIR_NAME};
 use crate::util::now_ms;
 use crate::{HubError, agents, api, blobs, db, keys, node, sched, store};
@@ -20,7 +17,7 @@ fn invalid(message: impl Into<String>) -> HubError {
     HubError::InvalidOptions(message.into())
 }
 
-fn db_fail(e: crate::core::Fail) -> HubError {
+pub(crate) fn db_fail(e: crate::core::Fail) -> HubError {
     match e {
         crate::core::Fail::Sql(e) => HubError::Db(db::DbError::Sqlite(e)),
         other => invalid(other.to_string()),
@@ -132,6 +129,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         .iter()
         .map(|b| (b.snapshot.name.to_string(), b.snapshot.hash))
         .collect();
+    let rate_limits = store::latest_rate_limits(&db, now).map_err(db_fail)?;
     let core = Arc::new(Core::new(CoreParts {
         data_dir,
         config,
@@ -144,6 +142,9 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         job_at_start,
         agent_hashes,
     }));
+    for (node, rate_limits) in rate_limits {
+        core.live().entry(node).or_default().rate_limits = rate_limits;
+    }
 
     let mut tasks = Vec::new();
     let api_router = api::router(Arc::clone(&core));
@@ -177,61 +178,4 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         tasks,
         lock: Some(lock),
     })
-}
-
-fn valid_node_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-pub(crate) fn provision(core: &Core, name: &NodeName) -> Result<NodeToken, HubError> {
-    if !valid_node_name(name.as_str()) {
-        return Err(invalid(format!(
-            "invalid node name `{name}`: use 1-64 letters, digits, `.`, `_` or `-`"
-        )));
-    }
-    let token = NodeToken::generate();
-    let now = now_ms();
-    let node = name.as_str().to_owned();
-    let revoked = core
-        .write(|tx, fx| {
-            tx.execute(
-                "INSERT INTO nodes (name, local, created_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO NOTHING",
-                params![node, i64::from(node == LOCAL_NODE_NAME), now],
-            )?;
-            let mut stmt =
-                tx.prepare("SELECT token_id FROM node_tokens WHERE node = ?1 AND revoked_at_ms IS NULL")?;
-            let revoked: Vec<String> = stmt
-                .query_map([&node], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            drop(stmt);
-            tx.execute(
-                "UPDATE node_tokens SET revoked_at_ms = ?2 WHERE node = ?1 AND revoked_at_ms IS NULL",
-                params![node, now],
-            )?;
-            tx.execute(
-                "INSERT INTO node_tokens (token_id, node, created_at_ms) VALUES (?1, ?2, ?3)",
-                params![token.id().as_str(), node, now],
-            )?;
-            store::log_event(tx, "node", &node, "provisioned", None, now)?;
-            fx.nodes.insert(node.clone());
-            Ok(revoked)
-        })
-        .map_err(db_fail)?;
-    core.node_keys
-        .replace(&revoked, token.id().as_str(), token.auth_key())?;
-    if !revoked.is_empty() {
-        let live = core.live();
-        if let Some(conn) = live.get(&node).and_then(|n| n.conn.as_ref()) {
-            let _ = conn.tx.send(Outgoing::Close(Rejected {
-                code: RejectCode::AuthFailed,
-                message: "the node's token was replaced".into(),
-                retry_after_s: None,
-            }));
-        }
-    }
-    Ok(token)
 }
