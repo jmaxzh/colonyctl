@@ -103,7 +103,7 @@ impl BillingMode {
 }
 
 /// An agent account's quota as seen on this node ([`crate::Runtime::quota`]). Reported in
-/// heartbeats; nodes close to their quota are ranked last, exhausted ones get no work.
+/// heartbeats.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaSnapshot {
     /// The runtime whose account this is.
