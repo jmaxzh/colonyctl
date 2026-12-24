@@ -31,7 +31,7 @@ const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.mo
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
         (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled,
-        a.working_directory
+        a.working_directory, j.target_node, a.git_commit
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -60,6 +60,8 @@ struct JobRow {
     skew_ms: Option<i64>,
     usage_reconciled: Option<bool>,
     working_directory: Option<String>,
+    target_node: Option<String>,
+    git_commit: Option<String>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -90,6 +92,8 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         skew_ms: row.get(22)?,
         usage_reconciled: row.get(23)?,
         working_directory: row.get(24)?,
+        target_node: row.get(25)?,
+        git_commit: row.get(26)?,
     })
 }
 
@@ -142,9 +146,9 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         } else {
             r.node.map(NodeName::new)
         },
-        target_node: None,
+        target_node: r.target_node.map(NodeName::new),
         working_directory: r.working_directory,
-        commit: None,
+        commit: r.git_commit,
         state: r.state,
         outcome: r.outcome,
         node_outcome: r.node_outcome.filter(|o| Some(*o) != r.outcome),
@@ -495,11 +499,20 @@ fn node_view(
     name: &str,
     hub_paused: bool,
 ) -> Result<Option<NodeView>, Fail> {
-    type NodeRow = (bool, bool, Option<String>, Option<String>, Option<i64>, i64);
+    type NodeRow = (
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        bool,
+    );
     let row: Option<NodeRow> = conn
         .query_row(
             "SELECT local, accepts_new_work, paused_reason, info_json, last_seen_at_ms,
-                    (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping'))
+                    (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
+                    draining
              FROM nodes n WHERE name = ?1",
             [name],
             |r| {
@@ -510,11 +523,12 @@ fn node_view(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get::<_, i64>(6)? != 0,
                 ))
             },
         )
         .optional()?;
-    let Some((local, accepts, own_pause, info_json, last_seen, running)) = row else {
+    let Some((local, accepts, own_pause, info_json, last_seen, running, draining)) = row else {
         return Ok(None);
     };
     let info: Option<NodeInfo> = info_json.and_then(|j| serde_json::from_str(&j).ok());
@@ -569,7 +583,7 @@ fn node_view(
         } else {
             None
         },
-        draining: false,
+        draining,
         tunnel: None,
         labels: caps.labels,
         resources,

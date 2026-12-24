@@ -544,6 +544,8 @@ then the node sends `usage_summary {source: otel}` if the runtime reads usage fr
 | `attempts.usage_reconciled`, `attempts.usage_mismatch_json` | computed by the hub from the attempt's `usage`, `usage_totals`, `usage_summary`, `job_finished` and `dropped` markers of `usage` events, whenever one of them arrives | 1.1 |
 | `rate_limits.*` | `rate_limit` | 1.0 |
 | `rate_limits.status` | `rate_limit.snapshot.status` | 1.1 |
+| `rate_limits.has_credits`, `unlimited_credits`, `spend_limit_reached`, `main_limit` | `rate_limit.snapshot.credits`, `spendLimitReached`, `main` | 1.2 |
+| `attempts.git_commit` | `job_started.commit` | 1.2 |
 | `artifacts.*` | `artifact` | 1.0 |
 | `steps.parent_call_id` | `step.parentCallId` | 1.1 |
 | `otel_events.*` | `otel`, one row per record | 1.1 |

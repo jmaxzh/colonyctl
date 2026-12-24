@@ -501,7 +501,7 @@ fn apply(
                 "UPDATE attempts SET session_id = ?3, pid = ?4, process_start_time = ?5, runtime_version = ?6,
                         working_directory = ?7, node_started_at_ms = ?8,
                         accepted_at_ms = coalesce(accepted_at_ms, ?9),
-                        quota_start_json = coalesce(?10, quota_start_json),
+                        quota_start_json = coalesce(?10, quota_start_json), git_commit = ?11,
                         phase = CASE WHEN phase IN ('assigned', 'launching') THEN 'running' ELSE phase END
                  WHERE job = ?1 AND attempt = ?2",
                 params![
@@ -514,7 +514,8 @@ fn apply(
                     e.working_directory,
                     node_time,
                     now,
-                    quota_start
+                    quota_start,
+                    e.commit
                 ],
             )?;
             let job = store::job(tx, a.job)?;
@@ -683,8 +684,8 @@ fn apply(
             tx.execute(
                 "INSERT INTO rate_limits (node, runtime, limit_id, plan, window_minutes, used, limit_units,
                                           used_percent, resets_at_ms, node_observed_at_ms, received_at_ms, job, attempt,
-                                          status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                          status, has_credits, unlimited_credits, spend_limit_reached, main_limit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     node,
                     s.runtime.to_string(),
@@ -702,7 +703,11 @@ fn apply(
                     // A status of a later version is not stored (the column's CHECK).
                     s.status
                         .filter(|status| *status != RateLimitStatus::Unknown)
-                        .map(|status| enum_str(&status))
+                        .map(|status| enum_str(&status)),
+                    s.credits.map(|c| c.has_credits),
+                    s.credits.map(|c| c.unlimited),
+                    s.spend_limit_reached,
+                    s.main
                 ],
             )?;
             Ok(true)

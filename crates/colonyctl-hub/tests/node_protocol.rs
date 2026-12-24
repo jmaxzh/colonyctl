@@ -392,6 +392,25 @@ async fn start_job_is_resent_only_on_a_new_connection() -> TestResult {
     hub.shutdown().await
 }
 
+/// A repository that cannot be fetched now is a temporary reason (protocol 1.2): the job
+/// goes back to the queue and to the same node at its next heartbeat.
+#[tokio::test]
+async fn a_repository_that_cannot_be_fetched_is_tried_again() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let first = start_job(&mut node).await?;
+    node.events(vec![rejected(&first, RejectReason::RepoUnavailable)])
+        .await?;
+    let view = hub.api.job(job).await?;
+    assert_eq!(view["state"], "queued", "{view}");
+    assert_eq!(view["lastRejection"]["reason"], "repo_unavailable");
+    node.heartbeat(vec![]).await?;
+    let second = start_job(&mut node).await?;
+    assert_eq!(second.attempt.get(), first.attempt.get() + 1);
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn rejections_are_handled_by_reason() -> TestResult {
     let hub = TestHub::start().await?;
