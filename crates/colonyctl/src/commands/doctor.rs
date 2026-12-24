@@ -1,5 +1,6 @@
 //! `colonyctl doctor`: checks the data directory and its locks, the configuration (and
-//! which agent MCP servers the local node's policy refuses), the interactive session,
+//! which agent MCP servers the local node's policy refuses), the worktrees the node keeps
+//! although they are old, room for nodes' files on the hub, the interactive session,
 //! Codex and Claude Code (through the runtimes' own detection), the ports and the API
 //! (architecture §11).
 
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
 use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
 use colonyctl_platform::{DataDirLock, PlatformError, interactive_session, is_private_file};
-use colonyctl_protocol::api::ErrorDetail;
+use colonyctl_protocol::api::{ErrorDetail, StorageWarning, StorageWarningKind};
 use colonyctl_protocol::config::{HubConfig, NodePolicy};
 use colonyctl_protocol::domain::{RuntimeId, SnapshotMcpServer};
 use colonyctl_runtimes::claude::SandboxSupport;
@@ -256,6 +257,7 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
     if let Some(policy) = &policy {
         checks.extend(mcp_policy_checks(&hub_config, policy));
     }
+    checks.extend(worktree_checks(&home.node_dir()));
 
     // Interactive session.
     checks.push(match interactive_session() {
@@ -346,6 +348,7 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
     }
 
     // API.
+    let mut storage = Vec::new();
     checks.push(match home.api_client() {
         Err(failure) if hub_running != Held::Yes => {
             check("api", Status::Warn, failure.error.message)
@@ -363,14 +366,17 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
             ),
             Err(failure) => check("api", Status::Fail, failure.to_string()),
             Ok(()) => match client.get(&["api", "v1", "agents"], &[]).await {
-                Ok(_) => check(
-                    "api",
-                    Status::Ok,
-                    format!(
-                        "{} proves it is this data directory's hub and accepts the token",
-                        client.base_url()
-                    ),
-                ),
+                Ok(_) => {
+                    storage = storage_checks(&client).await;
+                    check(
+                        "api",
+                        Status::Ok,
+                        format!(
+                            "{} proves it is this data directory's hub and accepts the token",
+                            client.base_url()
+                        ),
+                    )
+                }
                 Err(failure) => check(
                     "api",
                     Status::Fail,
@@ -379,8 +385,75 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
             },
         },
     });
+    checks.extend(storage);
 
     checks
+}
+
+/// One warning for every worktree the node on this machine keeps although it is old enough
+/// to be removed, with the reason.
+fn worktree_checks(node_dir: &Path) -> Vec<Check> {
+    match colonyctl_node::kept_worktrees(node_dir) {
+        Ok(kept) => kept
+            .iter()
+            .map(|worktree| {
+                check(
+                    "worktree kept",
+                    Status::Warn,
+                    format!("{}: {}", worktree.path.display(), worktree.reason),
+                )
+            })
+            .collect(),
+        Err(e) => vec![check(
+            "worktree kept",
+            Status::Warn,
+            format!("the node's database cannot be read: {e}"),
+        )],
+    }
+}
+
+/// One warning for every limit that keeps the running hub from storing nodes' files.
+async fn storage_checks(client: &crate::client::ApiClient) -> Vec<Check> {
+    let board = match client.get(&["api", "v1", "board"], &[]).await {
+        Ok(value) => value,
+        Err(failure) => {
+            return vec![check(
+                "storage",
+                Status::Warn,
+                format!("cannot be checked: {failure}"),
+            )];
+        }
+    };
+    let warnings: Vec<StorageWarning> = board
+        .get("storageWarnings")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    warnings
+        .iter()
+        .map(|warning| check("storage", Status::Warn, storage_text(warning)))
+        .collect()
+}
+
+fn storage_text(warning: &StorageWarning) -> String {
+    let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30));
+    let what = match (warning.kind, &warning.node) {
+        (StorageWarningKind::DiskLow, _) => format!(
+            "the hub's disk has {} free and keeps {}",
+            gib(warning.bytes),
+            gib(warning.limit)
+        ),
+        (_, node) => format!(
+            "the hub stores {} of node `{}` and takes at most {}",
+            gib(warning.bytes),
+            node.as_ref().map_or("?", |name| name.as_str()),
+            gib(warning.limit)
+        ),
+    };
+    format!(
+        "{what}: it refuses files (raw output, transcripts, telemetry); jobs go on and the nodes \
+         keep the files for two weeks. Free space, or lower `[hub] keep_files_days`"
+    )
 }
 
 /// One warning for everything the local node's `policy` refuses about an agent's MCP
@@ -526,6 +599,45 @@ async fn claude_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_warnings_name_the_limit() {
+        let gib = 1u64 << 30;
+        let disk = storage_text(&StorageWarning {
+            kind: StorageWarningKind::DiskLow,
+            node: None,
+            bytes: gib / 2,
+            limit: gib,
+        });
+        assert!(disk.contains("0.5 GiB free and keeps 1.0 GiB"), "{disk}");
+        let node = storage_text(&StorageWarning {
+            kind: StorageWarningKind::NodeLimit,
+            node: Some(colonyctl_protocol::ids::NodeName::new("win-laptop")),
+            bytes: 64 * gib,
+            limit: 64 * gib,
+        });
+        assert!(node.contains("64.0 GiB of node `win-laptop`"), "{node}");
+    }
+
+    /// The worktrees the node recorded a reason for, and no others.
+    #[test]
+    fn kept_worktrees_are_listed_with_their_reason() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        assert!(worktree_checks(dir.path()).is_empty());
+        let conn = colonyctl_node::db::open(&dir.path().join(colonyctl_node::db::DB_FILE_NAME))
+            .unwrap_or_else(|e| panic!("{e}"));
+        conn.execute_batch(
+            "INSERT INTO worktrees (path, repo, lease_epoch, git_commit, state, created_at_ms,
+                                    ready_at_ms, kept_reason)
+             VALUES ('/wt/app-1-1', 'app', 1, 'c0ffee', 'ready', 1, 1, 'it is locked'),
+                    ('/wt/app-2-2', 'app', 2, 'c0ffee', 'ready', 1, 1, NULL);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let checks = worktree_checks(dir.path());
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].detail, "/wt/app-1-1: it is locked");
+        assert_eq!(checks[0].status, Status::Warn);
+    }
 
     #[tokio::test]
     async fn checks_without_a_hub() {

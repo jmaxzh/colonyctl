@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use colonyctl_protocol::api::StepKindList;
 use colonyctl_protocol::domain::{JobState, Platform};
 use colonyctl_protocol::ids::{
-    AgentName, AttemptNo, ClientRequestId, JobId, Label, ResourceName, TaskId,
+    AgentName, AttemptNo, ClientRequestId, JobId, Label, RepoName, ResourceName, TaskId,
 };
 use serde::de::DeserializeOwned;
 
@@ -164,6 +164,18 @@ pub struct DispatchArgs {
     /// under one of the node's `workspace_roots`.
     #[arg(long, short)]
     pub workspace: Option<PathBuf>,
+    /// Run in this git repository, by the name the nodes register it under (`[repos.<name>]`
+    /// in node.toml), in a new worktree of the job's own.
+    #[arg(long, value_name = "NAME", conflicts_with = "workspace", value_parser = parse_checked::<RepoName>)]
+    pub repo: Option<RepoName>,
+    /// The branch of the remote, tag or commit to check out (default: the remote's default
+    /// branch).
+    #[arg(long = "ref", value_name = "REF", requires = "repo")]
+    pub git_ref: Option<String>,
+    /// Run in the node's checkout of the repository itself, as it is, without a worktree; for
+    /// jobs that change no code.
+    #[arg(long, requires = "repo", conflicts_with = "git_ref")]
+    pub no_worktree: bool,
     /// An extra exclusive resource, for example `phone` (repeatable).
     #[arg(long = "resource", value_name = "NAME", value_parser = parse_checked::<ResourceName>)]
     pub resources: Vec<ResourceName>,
@@ -379,6 +391,32 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["dispatch", "--agent", "a", "-p", "x", "--platform", "beos"]).is_err());
+    }
+
+    #[test]
+    fn dispatch_in_a_repository() {
+        let args = |extra: &[&str]| {
+            let mut all = vec!["dispatch", "--agent", "a", "-p", "x"];
+            all.extend(extra);
+            parse(&all).map(|cli| match cli.command {
+                Command::Dispatch(args) => args,
+                _ => panic!("not dispatch"),
+            })
+        };
+        let given =
+            args(&["--repo", "app", "--ref", "feature/x"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(given.repo, Some(RepoName::new("app")));
+        assert_eq!(given.git_ref.as_deref(), Some("feature/x"));
+        assert!(args(&["--repo", "app", "--no-worktree"]).is_ok_and(|a| a.no_worktree));
+        for bad in [
+            &["--repo", "app", "--workspace", "/w"][..],
+            &["--ref", "main"],
+            &["--no-worktree"],
+            &["--repo", "app", "--ref", "main", "--no-worktree"],
+            &["--repo", "../app"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

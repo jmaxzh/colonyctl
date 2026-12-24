@@ -101,7 +101,9 @@ impl ColonyMcp {
             }
             tools::DISPATCH_JOB => {
                 let params: DispatchJobParams = parse(name, arguments)?;
-                let mut request = params.into_request(self.env.mcp_dispatcher(meta));
+                let mut request = params
+                    .into_request(self.env.mcp_dispatcher(meta))
+                    .map_err(|message| Failure::invalid(Some("workspace"), message))?;
                 crate::client::check_prompt(&request.prompt)?;
                 if let WorkspaceSpec::Directory { path } = &mut request.workspace {
                     *path = crate::client::local_workspace_form(path);
@@ -203,8 +205,9 @@ pub fn tool_list() -> Vec<Tool> {
         .annotate(read_only()),
         tool(
             tools::DISPATCH_JOB,
-            "Dispatch a named agent (see list_agents) with a prompt, in a directory on a node. \
-             Returns the job id at once; wait for it with wait_jobs. Fails at once when no node \
+            "Dispatch a named agent (see list_agents) with a prompt, in a directory on a node \
+             (workspace) or in a git repository registered on the nodes (repo, with ref for a \
+             branch, tag or commit: the job gets a new worktree of its own). Returns the job id at once; wait for it with wait_jobs. Fails at once when no node \
              can ever satisfy the requirements. Pass client_request_id (a UUID) so that a retry \
              returns the same job.",
             input(schema_for_input::<DispatchJobParams>()),

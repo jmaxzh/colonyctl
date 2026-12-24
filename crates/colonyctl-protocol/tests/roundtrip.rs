@@ -1714,6 +1714,66 @@ fn dispatch_idempotency_ignores_the_turn_only() {
     assert_ne!(other_prompt.idempotency_hash().ok(), Some(hash));
 }
 
+/// `dispatch_job` takes a directory, or a repository's name with `ref` or `no_worktree`.
+#[test]
+fn mcp_dispatch_names_a_directory_or_a_repository() {
+    let workspace = |fields: serde_json::Value| {
+        let mut params = json!({ "agent": "android-tester", "prompt": "x" });
+        if let (Some(params), Some(fields)) = (params.as_object_mut(), fields.as_object()) {
+            params.extend(fields.clone());
+        }
+        serde_json::from_value::<mcp::DispatchJobParams>(params)
+            .map_err(|e| e.to_string())?
+            .into_request(Dispatcher {
+                kind: DispatcherKind::Codex,
+                session_id: None,
+                turn_id: None,
+            })
+            .map(|request| request.workspace)
+            .map_err(str::to_owned)
+    };
+    let directory = json!({ "kind": "directory", "path": "/work/app" });
+    let repo = RepoName::new("app");
+    for (fields, expected) in [
+        (
+            json!({ "workspace": directory, "repo": null, "ref": null }),
+            WorkspaceSpec::Directory {
+                path: "/work/app".into(),
+            },
+        ),
+        (
+            json!({ "repo": "app" }),
+            WorkspaceSpec::GitWorktree {
+                repo: repo.clone(),
+                git_ref: None,
+            },
+        ),
+        (
+            json!({ "repo": "app", "ref": "feature/x", "workspace": null }),
+            WorkspaceSpec::GitWorktree {
+                repo: repo.clone(),
+                git_ref: Some("feature/x".into()),
+            },
+        ),
+        (
+            json!({ "repo": "app", "no_worktree": true }),
+            WorkspaceSpec::Repository { repo },
+        ),
+    ] {
+        assert_eq!(workspace(fields.clone()), Ok(expected), "{fields}");
+    }
+    for bad in [
+        json!({}),
+        json!({ "workspace": directory, "repo": "app" }),
+        json!({ "workspace": directory, "ref": "main" }),
+        json!({ "workspace": directory, "no_worktree": true }),
+        json!({ "repo": "app", "ref": "main", "no_worktree": true }),
+        json!({ "repo": "https://example.com/app.git" }),
+    ] {
+        assert!(workspace(bad.clone()).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn mcp_params_use_snake_case_and_convert() {
     let params: mcp::DispatchJobParams = serde_json::from_value(json!({
@@ -1725,11 +1785,13 @@ fn mcp_params_use_snake_case_and_convert() {
         "timeout_s": 600
     }))
     .unwrap_or_else(|e| panic!("{e}"));
-    let request = params.into_request(Dispatcher {
-        kind: DispatcherKind::Codex,
-        session_id: Some(SessionId::new("thread-1")),
-        turn_id: None,
-    });
+    let request = params
+        .into_request(Dispatcher {
+            kind: DispatcherKind::Codex,
+            session_id: Some(SessionId::new("thread-1")),
+            turn_id: None,
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(request.client_request_id, Some(ClientRequestId::new("abc")));
     assert_eq!(request.timeout_s, Some(600));
     let wait: mcp::WaitJobsParams =

@@ -201,7 +201,7 @@ agent started, and `commit` the commit the node checked out there for a `git_wor
 `tokens` is the job's token use: per attempt, the sum of its `authoritative` usage records if it has any, otherwise
 its latest cumulative totals; summed over the attempts. Codex jobs get per-request records from the rollout file once
 the node uploaded it, shortly after the job finished; jobs of M1a only have cumulative totals unless their node still
-has the rollout and reconnects within 7 days of their end.
+has the rollout and reconnects within 14 days of their end.
 
 `usage` says what the latest attempt's counts are made of: `source` is `per_request` when it has authoritative
 per-request records, `totals_only` when it has only cumulative totals, `none` when no usage arrived (yet);
@@ -296,7 +296,10 @@ is not known either.
 transcripts, telemetry): `disk_low` (`bytes` free, `limit` kept free) or `node_limit` (`bytes` stored for `node`, `limit`
 per node). Jobs go on, and the nodes keep the files.
 
-The hub does not fill in `draining`, `tunnel`, `quota` and `storageWarnings` yet; the rest of M2 does.
+A file that did not fit keeps the warning until there is room for it, for at most a day.
+Subscribers of the event stream get a new snapshot when the warnings change.
+
+The hub does not fill in `draining`, `tunnel` and `quota` yet; the rest of M2 does.
 
 ## 6. Dispatcher identity and tasks
 
@@ -340,7 +343,7 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `list_jobs` | `task?`, `state?`, `limit?` (default 20), `before?` | `JobList`; each `untrusted` text cut to 1 KiB (`untrusted.truncated`, `finalMessageTruncated`); `get_job` has it whole |
 | `get_job` | `job` | `JobView` |
 | `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
-| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace`, `requires?`, `timeout_s?` | `DispatchResponse` |
+| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `requires?`, `timeout_s?` | `DispatchResponse` |
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `timeout_s` (≤ 280) | `WaitResponse` |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
@@ -398,7 +401,9 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
   and `hub_unreachable` (a restarting hub) until the timeout, but not through `hub_unverified`; a hub that cannot be
   reached at all on the first call fails at once (`colonyctl up` is not running).
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
-  current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1).
+  current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1). `--repo <name>`
+  names a registered repository instead (`git_worktree`, at `--ref` if given); with `--no-worktree` the job runs in the
+  node's checkout itself (`repository`). `dispatch_job` has the same as `repo`, `ref` and `no_worktree`.
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
 - Commands that later milestones add (`down`, `node add|install|uninstall|drain|resume|forget`, `up --install`, `label`,
   `exp`, `reprocess`, `purge`, `self-update`) fail with `invalid_request` (exit 2). `up`, `node run`, `init` and

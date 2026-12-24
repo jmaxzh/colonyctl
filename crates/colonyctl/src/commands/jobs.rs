@@ -181,7 +181,33 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         })?,
         (None, None) => return Err(Failure::invalid(Some("prompt"), "a prompt is required")),
     };
-    let workspace = match args.workspace {
+    let workspace = match args.repo {
+        Some(repo) => WorkspaceSpec::of_repo(repo, args.git_ref, args.no_worktree)
+            .ok_or_else(|| Failure::invalid(Some("ref"), "--ref does not go with --no-worktree"))?,
+        None => directory_workspace(args.workspace)?,
+    };
+    Ok(DispatchRequest {
+        agent: args.agent,
+        prompt,
+        title: args.title,
+        task: args.task,
+        task_title: args.task_title,
+        dispatcher: env.cli_dispatcher(),
+        client_request_id: args.client_request_id,
+        workspace,
+        node: None,
+        requires: Requirements {
+            resources: args.resources,
+            platform: args.platform,
+            labels: args.labels,
+        },
+        timeout_s: args.timeout_s,
+    })
+}
+
+/// The directory workspace at `path`, or at the current directory.
+fn directory_workspace(path: Option<std::path::PathBuf>) -> Result<WorkspaceSpec, Failure> {
+    let workspace = match path {
         Some(path) => path,
         None => std::env::current_dir().map_err(|e| {
             Failure::invalid(
@@ -202,24 +228,8 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
             format!("the workspace path is not UTF-8: {}", workspace.display()),
         ));
     };
-    Ok(DispatchRequest {
-        agent: args.agent,
-        prompt,
-        title: args.title,
-        task: args.task,
-        task_title: args.task_title,
-        dispatcher: env.cli_dispatcher(),
-        client_request_id: args.client_request_id,
-        workspace: WorkspaceSpec::Directory {
-            path: crate::client::local_workspace_form(path),
-        },
-        node: None,
-        requires: Requirements {
-            resources: args.resources,
-            platform: args.platform,
-            labels: args.labels,
-        },
-        timeout_s: args.timeout_s,
+    Ok(WorkspaceSpec::Directory {
+        path: crate::client::local_workspace_form(path),
     })
 }
 
