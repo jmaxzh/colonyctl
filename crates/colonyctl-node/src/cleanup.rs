@@ -585,6 +585,9 @@ async fn remove(ctx: &Context, row: &Worktree, git_dir: &Path, now: i64) -> Opti
 
 /// Goes on with a removal a crash or an error interrupted.
 async fn continue_removal(ctx: &Context, row: &Worktree) -> Option<String> {
+    if !row.path.parent().is_some_and(Path::is_dir) {
+        return Some("its removal is not finished, and the worktree root is not there".to_owned());
+    }
     let renamed = removed_form(&row.path);
     if renamed.symlink_metadata().is_err() && row.path.symlink_metadata().is_ok() {
         // Marked, but not renamed. Someone may have used it since: examined again next time.

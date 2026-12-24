@@ -598,13 +598,17 @@ async fn a_worktree_that_is_gone_is_forgotten_only_while_its_root_is_there() {
     let f = fixture();
     let gone = f.worktree(1, 8);
     check(std::fs::remove_dir_all(&gone));
+    let half = f.worktree(2, 8);
+    check(std::fs::rename(&half, removed_form(&half)));
+    f.sql("UPDATE worktrees SET state = 'removing', removing_at_ms = 5 WHERE lease_epoch = 2");
     let away = f.root.with_file_name("root-away");
     check(std::fs::rename(&f.root, &away));
     f.pass().await;
-    assert!(f.recorded(&gone));
+    assert!(f.recorded(&gone) && f.recorded(&half));
     check(std::fs::rename(&away, &f.root));
     f.pass().await;
     assert!(!f.recorded(&gone));
+    assert!(!f.recorded(&half) && !removed_form(&half).exists());
 }
 
 // ---- job directories ----
