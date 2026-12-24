@@ -53,6 +53,10 @@ pub struct HubOptions {
     /// are not run again (ADR 0025). Every start with it ends the jobs that are queued then,
     /// so it is not for ordinary starts.
     pub after_restore: bool,
+    /// How often the hub removes expired files and asks nodes for missing ones; an hour. A
+    /// file is removed when two looks this far apart both find it expired. Shorter only in
+    /// tests.
+    pub files_interval: std::time::Duration,
 }
 
 impl HubOptions {
@@ -66,6 +70,7 @@ impl HubOptions {
             node_addr: SocketAddr::new(loopback, config.hub.node_port),
             config,
             after_restore: false,
+            files_interval: crate::blobs::HOUSEKEEPING,
         }
     }
 }

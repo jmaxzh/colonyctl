@@ -82,7 +82,7 @@ async fn an_expired_file_says_so_and_can_be_uploaded_again() -> TestResult {
     let file = hub.data_dir().join("blobs").join(&sha);
     assert!(file.is_file());
 
-    // 31 days later the hub starts again, which begins with a round of cleaning up.
+    // 31 days later the hub starts again and looks twice.
     let day = 24 * 3600 * 1000i64;
     hub.write_db(&format!(
         "UPDATE attempts SET phase = 'ended', outcome = 'completed',
@@ -94,7 +94,10 @@ async fn an_expired_file_says_so_and_can_be_uploaded_again() -> TestResult {
     ))?;
     let TestHub { hub, dir, .. } = hub;
     hub.shutdown().await?;
-    let hub = TestHub::start_in(dir, DEFAULT_CONFIG).await?;
+    let hub = TestHub::start_changed(dir, DEFAULT_CONFIG, |options| {
+        options.files_interval = Duration::from_millis(100);
+    })
+    .await?;
     let deadline = tokio::time::Instant::now() + WAIT;
     while file.exists() {
         assert!(tokio::time::Instant::now() < deadline, "the file stays");
