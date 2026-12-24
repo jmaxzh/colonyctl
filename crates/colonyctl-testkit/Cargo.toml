@@ -19,6 +19,10 @@ name = "fake-claude"
 path = "src/bin/fake-claude.rs"
 
 [[bin]]
+name = "fake-program"
+path = "src/bin/fake-program.rs"
+
+[[bin]]
 name = "test-node"
 path = "src/bin/test-node.rs"
 
@@ -41,3 +45,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# fake-program reports whether it has a console window.
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }

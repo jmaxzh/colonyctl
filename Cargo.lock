@@ -293,6 +293,7 @@ dependencies = [
  "colonyctl-testkit",
  "reqwest",
  "rmcp",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -300,6 +301,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "colonyctl-background"
+version = "0.0.0"
+dependencies = [
+ "colonyctl-platform",
+ "colonyctl-testkit",
+ "serde_json",
+ "tempfile",
  "windows-sys 0.101.0",
 ]
 
@@ -364,10 +376,12 @@ name = "colonyctl-platform"
 version = "0.0.0"
 dependencies = [
  "directories",
+ "insta",
  "libc",
  "process-wrap",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "windows-sys 0.101.0",
 ]
@@ -428,6 +442,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

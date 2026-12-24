@@ -108,6 +108,12 @@ fn is_own_directory(path: &Path) -> Result<bool, PlatformError> {
             .any(|name| OWN_ENTRIES.contains(&name.as_str())))
 }
 
+/// The current user's security identifier as text (`S-1-5-21-...`).
+#[cfg(windows)]
+pub(crate) fn current_user_sid() -> Result<String, PlatformError> {
+    imp::current_user_sid()
+}
+
 fn temp_path(dir: &Path, target: &Path) -> PathBuf {
     let name = target
         .file_name()
@@ -186,7 +192,7 @@ mod imp {
         HANDLE, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
@@ -258,6 +264,22 @@ mod imp {
             // SAFETY: the buffer was filled by GetTokenInformation(TokenUser) and is
             // aligned for TOKEN_USER; the SID it points to lives inside the buffer.
             unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    pub(super) fn current_user_sid() -> Result<String, PlatformError> {
+        let user = TokenUserBuf::current()?;
+        let mut text = null_mut();
+        // SAFETY: the SID is valid while `user` lives; `text` is a valid out pointer.
+        if unsafe { ConvertSidToStringSidW(user.sid(), &mut text) } == 0 {
+            return Err(PlatformError::last_os("ConvertSidToStringSidW"));
+        }
+        // SAFETY: on success `text` is a NUL-terminated string, freed once with LocalFree.
+        unsafe {
+            let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast::<c_void>());
+            Ok(sid)
         }
     }
 

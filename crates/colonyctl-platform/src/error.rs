@@ -46,6 +46,17 @@ pub enum PlatformError {
         /// The lock file.
         path: PathBuf,
     },
+    /// A command of the operating system failed.
+    #[error("`{command}` {problem}")]
+    Command {
+        /// The command, for example `schtasks /Create`.
+        command: String,
+        /// How it ended and what it printed.
+        problem: String,
+    },
+    /// colonyctl does not start programs at login on this platform.
+    #[error("colonyctl installs nothing on this platform; run the program yourself")]
+    NoService,
     /// The process tree did not end within the time allowed.
     #[error("the process tree of pid {pid} was still running after {waited_ms} ms")]
     TreeStillRunning {
