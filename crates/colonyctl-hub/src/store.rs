@@ -807,17 +807,30 @@ pub(crate) struct PendingNode {
     pub highest_lease_epoch: u64,
 }
 
+/// The value of a fact about this installation (`hub_meta`), if it is recorded.
+pub(crate) fn meta(conn: &Connection, key: &str) -> Result<Option<String>, Fail> {
+    Ok(conn
+        .query_row("SELECT value FROM hub_meta WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+/// Records a fact about this installation, replacing an earlier value.
+fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), Fail> {
+    conn.execute(
+        "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [key, value],
+    )?;
+    Ok(())
+}
+
 /// The nodes the hub waits to reconcile with, in the order they showed the loss. A value
 /// the hub cannot read is an error: treating it as empty would assign work during a
 /// reconciliation.
 pub(crate) fn reconcile_pending(conn: &Connection) -> Result<Vec<PendingNode>, Fail> {
-    let text: Option<String> = conn
-        .query_row(
-            "SELECT value FROM hub_meta WHERE key = ?1",
-            [RECONCILE_PENDING_KEY],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let text = meta(conn, RECONCILE_PENDING_KEY)?;
     match text {
         None => Ok(Vec::new()),
         Some(text) => serde_json::from_str(&text).map_err(|e| {
@@ -835,10 +848,10 @@ fn store_reconcile_pending(conn: &Connection, pending: &[PendingNode]) -> Result
             [RECONCILE_PENDING_KEY],
         )?;
     } else {
-        conn.execute(
-            "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![RECONCILE_PENDING_KEY, serde_json::to_string(pending)?],
+        set_meta(
+            conn,
+            RECONCILE_PENDING_KEY,
+            &serde_json::to_string(pending)?,
         )?;
     }
     Ok(())
@@ -886,13 +899,7 @@ pub(crate) const RESTORE_SKIP: u64 = 100_000;
 
 /// The restore cutoff, if the database was ever restored.
 pub(crate) fn restore_cutoff(conn: &Connection) -> Result<Option<u64>, Fail> {
-    let text: Option<String> = conn
-        .query_row(
-            "SELECT value FROM hub_meta WHERE key = ?1",
-            [RESTORE_CUTOFF_KEY],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let text = meta(conn, RESTORE_CUTOFF_KEY)?;
     text.map(|text| {
         text.parse()
             .map_err(|_| Fail::Other(format!("hub_meta.{RESTORE_CUTOFF_KEY} is not a job id")))
@@ -918,11 +925,7 @@ pub(crate) fn record_lost_state(
         ("state_lost_at_ms", now.to_string()),
         (RESTORE_CUTOFF_KEY, cutoff.to_string()),
     ] {
-        conn.execute(
-            "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            [key, &value],
-        )?;
+        set_meta(conn, key, &value)?;
     }
     let mut stmt = conn.prepare("SELECT name FROM nodes WHERE enabled = 1 ORDER BY name")?;
     let nodes: Vec<String> = stmt
@@ -993,13 +996,7 @@ impl MayHaveRun {
 
 /// The nodes that may have run jobs since the backup.
 pub(crate) fn may_have_run(conn: &Connection) -> Result<MayHaveRun, Fail> {
-    let text: Option<String> = conn
-        .query_row(
-            "SELECT value FROM hub_meta WHERE key = ?1",
-            [MAY_HAVE_RUN_KEY],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let text = meta(conn, MAY_HAVE_RUN_KEY)?;
     match text {
         None => Ok(MayHaveRun::default()),
         Some(text) => serde_json::from_str(&text)
@@ -1008,11 +1005,7 @@ pub(crate) fn may_have_run(conn: &Connection) -> Result<MayHaveRun, Fail> {
 }
 
 fn store_may_have_run(conn: &Connection, ran: &MayHaveRun) -> Result<(), Fail> {
-    conn.execute(
-        "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![MAY_HAVE_RUN_KEY, serde_json::to_string(ran)?],
-    )?;
+    set_meta(conn, MAY_HAVE_RUN_KEY, &serde_json::to_string(ran)?)?;
     Ok(())
 }
 
