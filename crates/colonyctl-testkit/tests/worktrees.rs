@@ -159,8 +159,9 @@ impl Fixture {
         Ok(format!("sh '{}'", plain(&path)))
     }
 
-    fn env(&self) -> [(&'static str, &Path); 2] {
+    fn env(&self) -> [(&'static str, &Path); 3] {
         [
+            ("TEST_NODE_CLEANUP_MS", Path::new("300")),
             ("GIT_CONFIG_GLOBAL", self.config.as_path()),
             ("GIT_CONFIG_NOSYSTEM", Path::new("1")),
         ]
@@ -235,6 +236,7 @@ impl Fixture {
         // Nothing else is left: no directory, no record, nothing in git.
         let left: Vec<PathBuf> = std::fs::read_dir(&self.root)?
             .map(|entry| entry.map(|e| e.path()))
+            .filter(|path| !matches!(path, Ok(path) if path.ends_with(".colonyctl-worktrees")))
             .collect::<Result<_, _>>()?;
         assert_eq!(left, [dir]);
         let rows: i64 = self.cluster.node_db()?.query_row(
@@ -364,7 +366,8 @@ async fn a_job_in_a_repository_runs_on_the_node_it_names() -> TestResult {
     assert_eq!(status, 200, "{body}");
     let view = f.finished(never).await?;
     assert_eq!(view["outcome"], "infra_error", "{view}");
-    assert_eq!(std::fs::read_dir(&root)?.count(), 2);
+    // The two worktrees and the root's marker.
+    assert_eq!(std::fs::read_dir(&root)?.count(), 3);
     assert!(dir.join("b.txt").is_file());
 
     other.stop(Duration::from_secs(30))?;

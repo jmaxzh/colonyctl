@@ -593,8 +593,8 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 - Uploads name the attempt they belong to (`kind` is optional). The hub accepts them only if that attempt is assigned
   to the node the token belongs to, and counts the bytes against the job's and the node's budgets (`413 too_large`
   when exceeded, or when the hub's disk is almost full).
-- The hub removes uploaded files some time after the last attempt they belong to ended (`[hub] keep_files_days`), never
-  within a day of answering `complete` for them. A removed blob counts against no budget, its status is `missing`, a
+- The hub removes uploaded files some time after the last attempt they belong to ended (`[hub] keep_files_days`, found by
+  two looks an hour apart), never within a day of answering `complete` for them. A removed blob counts against no budget, its status is `missing`, a
   download answers `410 expired`, and it can be uploaded again. Skill bundles are not removed.
 - Uploads are resumable and kept per node until verified: ask for the status, then send chunks starting at
   `received`. `offset` must equal `received` (otherwise `409 offset_mismatch` with the current status) and `size` must

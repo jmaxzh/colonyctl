@@ -120,10 +120,17 @@ there.
 | job directories on nodes | after 7 days, once their files are uploaded; after 14 days (or the configured time, if that is longer) also when the hub never took them, with a note on the job |
 | directories and worktrees of attempts that were never accepted | at once |
 | uploaded files on the hub (raw output, transcripts, telemetry) | after 30 days; the database keeps steps, usage and results |
-| worktrees colonyctl created | after 7 days, and only when `git status` shows no changed or untracked file, every commit that was ever checked out in it can be reached from a branch or remote, no repository or worktree lies inside, it has no submodules, and no job uses it or is about to |
+| worktrees colonyctl created | after 7 days, and only when no file in it is changed (compared by content) or untracked, every commit that was ever checked out in it can be reached from a branch or remote, no repository, worktree or mounted disk lies inside, it has no submodules, it still belongs to the registered repository, no job uses it or is about to, and no process of an earlier one may still run |
 
 - A worktree that fails one of these conditions stays, and `doctor` lists it with the reason. Ignored files (build
-  output) do not keep it. Only directories the node recorded are ever removed.
+  output) do not keep it; only the `.gitignore` files in the worktree say what is ignored, not the user's or the
+  repository's private lists. Only directories the node recorded are ever removed.
+- Something is old when two looks an hour apart both find it old. A clock that jumps ahead would otherwise make everything
+  old at once, also job directories whose files were never saved.
+- A worktree that is not where it was recorded is gone only while a marker file in the worktree root shows that the root
+  is there, and not the empty directory its disk is mounted at.
+- What an agent can write decides nothing: the `.git` file of a worktree must lead to the registered repository before git
+  reads files with that repository's configuration.
 - The node removes a worktree itself: it marks its record and renames the directory, which on Windows fails while a program
   uses it, then deletes it, without following links, and removes git's record of this one worktree last. An interrupted
   deletion goes on later. Not `git worktree prune`: it also drops the owner's worktrees whose disk is not there.
