@@ -116,6 +116,24 @@ fn the_scheduled_tasks_commands() {
 }
 
 #[test]
+fn a_path_that_names_a_variable_is_refused() {
+    let recorder = Recorder::default();
+    for (dir, good) in [
+        (r"C:\100% mine", true),
+        (r"C:\%TEMP%\colonyctl", false),
+        (r"C:\a%b%c", false),
+    ] {
+        let spec = ServiceSpec::new(BackgroundProgram::Node, dir);
+        let task = TaskScheduler::new(spec, SID, &recorder);
+        assert_eq!(task.check().is_ok(), good, "{dir}");
+        if !good {
+            assert!(task.register().is_err(), "{dir}");
+        }
+    }
+    assert!(recorder.calls().is_empty());
+}
+
+#[test]
 fn a_task_that_does_not_exist() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let recorder = Recorder::answering(&[("schtasks", &[1])]);

@@ -135,6 +135,11 @@ impl ServiceSpec {
 
 /// Starts a program at login and now, and ends it.
 pub trait Service: Send + Sync {
+    /// Whether the program can be registered at all, before anything is changed for it.
+    fn check(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     /// Whether the start at login is registered.
     fn registered(&self) -> Result<bool, PlatformError>;
 
@@ -343,12 +348,28 @@ fn quote_argument(text: &str) -> String {
 }
 
 impl<R: CommandRunner> Service for TaskScheduler<R> {
+    /// The Task Scheduler replaces `%NAME%` by a variable's value and cannot be told not to.
+    fn check(&self) -> Result<(), PlatformError> {
+        let path = self.spec.data_dir.to_string_lossy();
+        if path.matches('%').count() < 2 {
+            return Ok(());
+        }
+        Err(PlatformError::Command {
+            command: "Task Scheduler".to_owned(),
+            problem: format!(
+                "reads `%...%` in a path as a variable, so nothing can be started from {path}; \
+                 use another data directory (COLONYCTL_HOME)"
+            ),
+        })
+    }
+
     fn registered(&self) -> Result<bool, PlatformError> {
         let name = self.task_name();
         Ok(run(&self.runner, SCHTASKS, &["/Query", "/TN", &name])?.success())
     }
 
     fn register(&self) -> Result<(), PlatformError> {
+        self.check()?;
         let name = self.task_name();
         let file = self.spec.data_dir.join(format!("{name}.xml"));
         // `schtasks` reads UTF-16 with a byte order mark, whatever the path contains.
