@@ -143,6 +143,52 @@ permissions = "workspace-write"
 
 `colonyctl doctor` 会显示用的是哪个 `claude`、登录了没有、怎么计费，以及你的哪些设置会让节点拒绝任务（见[上文](#claude-code-的支持和测试方式)）。设置了 `ANTHROPIC_API_KEY` 时，Claude Code 会把任务记在这个 key 的账上，而不走你的订阅。
 
+### 登录后自动启动
+
+`colonyctl up` 随终端一起结束。在 Windows 和 macOS 上运行 `colonyctl up --install`，它会把 colonyctl 拷到数据目录，在后台运行调度端和本机节点（不弹窗口），以后每次登录自动启动。看板登录链接用 `colonyctl board` 打印，运行状态用 `colonyctl doctor` 查看，日志在数据目录的 `logs/` 里。`colonyctl down` 停止运行并取消自动启动。Windows 上还需要 `colonyctl.exe` 旁边有 `colonyctl-background.exe`：`cargo install --path crates/colonyctl-background --locked`。Linux 上请自己用 systemd 用户服务运行 `colonyctl up`。
+
+### 添加另一台机器
+
+前提：调度端所在的机器能用密钥 SSH 登录那台机器（不用输密码），并且那台机器上的账号已登录桌面，agent 就在那个桌面会话里运行。
+
+1. 在调度端登记节点，并在 `colonyctl.toml` 里写明怎么连过去，然后重启调度端：
+
+   ```powershell
+   colonyctl node add mac-mini --token-file mac-mini.token
+   ```
+
+   ```toml
+   # colonyctl.toml
+   [nodes.mac-mini]
+   ssh = "me@mac-mini"       # 和 ssh 命令后面写的一样
+   ```
+
+   先手工连一次（`ssh me@mac-mini`），让本机记住对方的主机密钥。之后调度端会一直维护一条 SSH 隧道，节点从隧道连回来，两边都不用开放端口。
+
+2. 把 colonyctl（Windows 上还有 `colonyctl-background.exe`）和令牌文件拷到那台机器。程序可以在那台机器上编译，也可以从 CI 的产物里下载（macOS 上要 `chmod +x colonyctl`）。
+
+3. 在那台机器上写配置，按快速上手第 3 步修改，再安装节点：
+
+   ```sh
+   ./colonyctl init --workspace-root ~/src
+   ./colonyctl node install --token-file mac-mini.token
+   ```
+
+   装好后删掉两边的令牌文件。以后每次登录，节点自动启动。想换数据目录，就在运行这两条命令时设置 `COLONYCTL_HOME`，装好的节点会一直用它。
+
+4. 在那台机器的 sshd 配置（`/etc/ssh/sshd_config`，Windows 上是 `C:\ProgramData\ssh\sshd_config`）里，第一个 `Match` 行的上面加两行，然后重启 sshd。不加的话，突然断网可能让隧道几个小时连不回来。colonyctl 不会改这个文件；在那台机器上运行 `colonyctl doctor` 会检查它。
+
+   ```text
+   ClientAliveInterval 15
+   ClientAliveCountMax 3
+   ```
+
+`colonyctl status --nodes` 和看板会显示每个节点的状态，以及隧道出了什么问题。
+
+**升级节点**：把新版本的文件拷过去，在调度端运行 `colonyctl node drain mac-mini --wait`，在那台机器上运行 `./colonyctl node install`，再回调度端运行 `colonyctl node resume mac-mini`。新版本启动不了时，会自动换回旧程序和旧数据库，并说明原因。macOS 的屏幕录制等权限只授予某个版本的程序，升级后可能要重新授权。调度端用 `colonyctl up --install` 升级，做法相同。
+
+**移除节点**：在那台机器上运行 `colonyctl node uninstall`（数据保留），在调度端运行 `colonyctl node forget mac-mini`。
+
 ### 技能和 MCP
 
 把技能放进数据目录的 `skills/<名字>/`（里面要有 `SKILL.md`），再写进 agent 的 `skills`。任务只加载它的 agent 点名的 MCP，不会加载你自己的。哪些 MCP 可以用，由节点主人在 `node.toml` 里决定：`mcp_commands`（一个命令，或者命令加上参数必须以什么开头）、`mcp_urls`、`mcp_secrets`。三项默认都是空的，也就是都不允许；`colonyctl doctor` 会指出每个 MCP 需要加哪一项（见 [docs/development.md §4](docs/development.md#4-data-directory)）。

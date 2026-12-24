@@ -1,11 +1,13 @@
 //! The commands that run or prepare programs on this machine: `up`, `node run` and
-//! `init` (`docs/development.md` §3).
+//! `init` (`docs/development.md` §3). Both programs run in the foreground, or in the
+//! background as `up --install` and `node install` start them.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use colonyctl_hub::{Hub, HubHandle, HubOptions, LOCAL_NODE_NAME};
 use colonyctl_node::{Node, NodeHandle, NodeOptions};
+use colonyctl_platform::service::BackgroundProgram;
 use colonyctl_platform::{create_private_dir, write_private_file};
 use colonyctl_protocol::config::{HubConfig, NodeConfig};
 use colonyctl_protocol::ids::NodeName;
@@ -13,10 +15,12 @@ use colonyctl_protocol::node::auth::NodeToken;
 use colonyctl_runtimes::default_registry;
 use serde_json::json;
 
-use crate::cli::InitArgs;
+use crate::cli::{InitArgs, UpArgs};
+use crate::commands::install::upgrade;
 use crate::failure::Failure;
 use crate::home::Home;
 use crate::output::Output;
+use crate::program::{Reporter, stop_requested};
 
 /// The commented starting `colonyctl.toml`.
 pub const HUB_SAMPLE: &str = include_str!("../samples/colonyctl.toml");
@@ -24,9 +28,45 @@ pub const HUB_SAMPLE: &str = include_str!("../samples/colonyctl.toml");
 /// The commented starting `node.toml`; `{workspace_roots}` is replaced.
 const NODE_SAMPLE: &str = include_str!("../samples/node.toml");
 
+/// Runs `serve` as `programs`, keeping their status files: `serve` calls
+/// [`Reporter::ready`] once the program runs, and returns when it was asked to stop.
+async fn reported(
+    home: &Home,
+    programs: &[BackgroundProgram],
+    background: bool,
+    serve: impl AsyncFnOnce(&mut Reporter) -> Result<(), Failure>,
+) -> Result<u8, Failure> {
+    let mut reporter = Reporter::starting(home, programs, background);
+    let result = serve(&mut reporter).await;
+    match &result {
+        Ok(()) => reporter.stopped(),
+        Err(failure) => {
+            if background {
+                tracing::error!("{failure}");
+            }
+            reporter.failed(&failure.error.message);
+        }
+    }
+    result.map(|()| 0)
+}
+
 /// `colonyctl up`: the hub and its built-in node `local`, in the foreground until Ctrl+C;
-/// `after_restore` for the first start after a restore from a backup.
-pub async fn up(home: &Home, after_restore: bool, out: Output) -> Result<u8, Failure> {
+/// `--after-restore` for the first start after a restore from a backup, `--background` as
+/// `up --install` starts it.
+pub async fn up(home: &Home, args: UpArgs, out: Output) -> Result<u8, Failure> {
+    let programs = [BackgroundProgram::Hub, BackgroundProgram::Node];
+    reported(home, &programs, args.background, async |reporter| {
+        serve_hub(home, &args, out, reporter).await
+    })
+    .await
+}
+
+async fn serve_hub(
+    home: &Home,
+    args: &UpArgs,
+    out: Output,
+    reporter: &mut Reporter,
+) -> Result<(), Failure> {
     let hub_config = home.read_hub_config()?;
     let node_config = home.read_node_config()?;
     if hub_config.is_none() || node_config.is_none() {
@@ -45,7 +85,7 @@ pub async fn up(home: &Home, after_restore: bool, out: Output) -> Result<u8, Fai
     }
 
     let mut options = HubOptions::new(&home.dir, hub_config);
-    options.after_restore = after_restore;
+    options.after_restore = args.after_restore;
     let hub = Hub::start(options).await.context("cannot start the hub")?;
     let node = match start_local_node(home, &hub, node_config).await {
         Ok(node) => node,
@@ -56,6 +96,26 @@ pub async fn up(home: &Home, after_restore: bool, out: Output) -> Result<u8, Fai
             return Err(e.into());
         }
     };
+    is_ready(home, reporter)?;
+    if args.background {
+        // Not the login link: the log is a file.
+        tracing::info!("the hub runs on {}", hub.api_url());
+    } else {
+        print_started(home, &hub, out);
+    }
+
+    wait_for_stop(home, args.background.then_some(BackgroundProgram::Hub)).await;
+    if !out.json && !args.background {
+        println!("Stopping...");
+    }
+    let node_result = node.shutdown().await;
+    let hub_result = hub.shutdown().await;
+    node_result.context("stopping the node")?;
+    hub_result.context("stopping the hub")?;
+    Ok(())
+}
+
+fn print_started(home: &Home, hub: &HubHandle, out: Output) {
     let login = hub.board_login_url();
     if out.json {
         out.print_json(&json!({
@@ -78,16 +138,19 @@ pub async fn up(home: &Home, after_restore: bool, out: Output) -> Result<u8, Fai
         }
         println!("Press Ctrl+C to stop.");
     }
+}
 
-    wait_for_ctrl_c().await;
-    if !out.json {
-        println!("Stopping...");
+/// The program runs: its status says so, and if it is what an upgrade installed, it stays.
+/// What the upgrade replaced goes at the next start.
+fn is_ready(home: &Home, reporter: &mut Reporter) -> anyhow::Result<()> {
+    if upgrade::undecided(home) {
+        // Undecided, a later `install` would put the old database over this program's.
+        upgrade::commit(home)?;
+    } else {
+        upgrade::clean(home);
     }
-    let node_result = node.shutdown().await;
-    let hub_result = hub.shutdown().await;
-    node_result.context("stopping the node")?;
-    hub_result.context("stopping the hub")?;
-    Ok(0)
+    reporter.ready();
+    Ok(())
 }
 
 async fn start_local_node(
@@ -110,8 +173,21 @@ async fn start_local_node(
 }
 
 /// `colonyctl node run`: this machine's node program, connecting to `[node] hub_url`
-/// with the token from `[node] token_file`.
-pub async fn node_run(home: &Home, out: Output) -> Result<u8, Failure> {
+/// with the token from `[node] token_file`; `background` as `node install` starts it.
+pub async fn node_run(home: &Home, background: bool, out: Output) -> Result<u8, Failure> {
+    let programs = [BackgroundProgram::Node];
+    reported(home, &programs, background, async |reporter| {
+        serve_node(home, background, out, reporter).await
+    })
+    .await
+}
+
+async fn serve_node(
+    home: &Home,
+    background: bool,
+    out: Output,
+    reporter: &mut Reporter,
+) -> Result<(), Failure> {
     let config = home.read_node_config()?.unwrap_or_default();
     let token_path = home.node_token_path(&config);
     let text = std::fs::read_to_string(&token_path).with_context(|| {
@@ -135,14 +211,31 @@ pub async fn node_run(home: &Home, out: Output) -> Result<u8, Failure> {
     ))
     .await
     .context("cannot start the node")?;
-    if out.json {
+    is_ready(home, reporter)?;
+    if background {
+        tracing::info!("the node connects to {hub_url}");
+    } else if out.json {
         out.print_json(&json!({"dataDir": home.node_dir(), "hubUrl": hub_url}));
     } else {
         println!("colonyctl node connecting to {hub_url}. Press Ctrl+C to stop.");
     }
-    wait_for_ctrl_c().await;
+    wait_for_stop(home, background.then_some(BackgroundProgram::Node)).await;
     node.shutdown().await.context("stopping the node")?;
-    Ok(0)
+    Ok(())
+}
+
+/// Waits for a request to stop: a signal, or for a program in the background also its file.
+async fn wait_for_stop(home: &Home, background: Option<BackgroundProgram>) {
+    let requested = async {
+        match background {
+            Some(program) => stop_requested(home, program).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = wait_for_ctrl_c() => {}
+        () = requested => {}
+    }
 }
 
 /// Waits for a request to stop: Ctrl+C, also Ctrl+Break on Windows (the console event a

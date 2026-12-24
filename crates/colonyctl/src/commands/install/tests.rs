@@ -1,0 +1,561 @@
+//! The whole installation against a service of the test's own: "programs" are text files that
+//! say how the program behaves, and starting one does that inside the test's process. Nothing
+//! is registered and no process is started or ended.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use super::*;
+use crate::program::Reporter;
+
+const NODE: BackgroundProgram = BackgroundProgram::Node;
+const HUB: BackgroundProgram = BackgroundProgram::Hub;
+
+/// What the fake operating system has: its registration, the program that "runs" (its locks)
+/// and what it was asked to do.
+#[derive(Default)]
+struct Machine {
+    calls: Vec<&'static str>,
+    registered: bool,
+    /// What `register` fails with.
+    refuses: bool,
+    running: Vec<DataDirLock>,
+    /// The programs that were started, by content.
+    started: Vec<String>,
+}
+
+struct FakeService {
+    home: Home,
+    program: BackgroundProgram,
+    state: Mutex<Machine>,
+}
+
+impl FakeService {
+    fn state(&self) -> MutexGuard<'_, Machine> {
+        self.state.lock().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.state().calls)
+    }
+
+    fn started(&self) -> Vec<String> {
+        std::mem::take(&mut self.state().started)
+    }
+
+    fn runs(&self) -> bool {
+        !self.state().running.is_empty()
+    }
+}
+
+/// Adds what a newer version would to the database and leaves its version there.
+fn migrate(home: &Home) {
+    let path = home.node_dir().join(NODE_DB_FILE_NAME);
+    let conn = rusqlite::Connection::open(path).unwrap_or_else(|e| panic!("{e}"));
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS newer (x); PRAGMA user_version = 99;")
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn database_version(home: &Home) -> u32 {
+    let path = home.node_dir().join(NODE_DB_FILE_NAME);
+    let conn = rusqlite::Connection::open(path).unwrap_or_else(|e| panic!("{e}"));
+    colonyctl_node::db::schema_version(&conn).unwrap_or_else(|e| panic!("{e}"))
+}
+
+impl Service for FakeService {
+    fn registered(&self) -> Result<bool, PlatformError> {
+        Ok(self.state().registered)
+    }
+
+    fn register(&self) -> Result<(), PlatformError> {
+        let mut state = self.state();
+        state.calls.push("register");
+        if state.refuses {
+            return Err(PlatformError::NoService);
+        }
+        state.registered = true;
+        Ok(())
+    }
+
+    fn unregister(&self) -> Result<(), PlatformError> {
+        let mut state = self.state();
+        state.calls.push("unregister");
+        state.registered = false;
+        Ok(())
+    }
+
+    fn start(&self) -> Result<(), PlatformError> {
+        let mut state = self.state();
+        state.calls.push("start");
+        let program = self.home.dir.join("bin").join(PROGRAM_FILE_NAME);
+        let program = std::fs::read_to_string(program).unwrap_or_default();
+        state.started.push(program.clone());
+        if program.contains("silent") {
+            return Ok(());
+        }
+        let programs: &[BackgroundProgram] = match self.program {
+            HUB => &[HUB, NODE],
+            NODE => &[NODE],
+        };
+        let mut reporter = Reporter::starting(&self.home, programs, true);
+        for program in programs {
+            let (dir, file) = lock_of(&self.home, *program);
+            let lock = DataDirLock::acquire(&dir, file).unwrap_or_else(|e| panic!("{e}"));
+            state.running.push(lock);
+        }
+        if program.contains("migrates") {
+            migrate(&self.home);
+        }
+        if program.contains("fails") {
+            state.running.clear();
+            reporter.failed("the new version is broken");
+        } else if program.contains("hangs") {
+        } else {
+            upgrade::commit(&self.home).unwrap_or_else(|e| panic!("{e}"));
+            // Ready a moment too late, or in time.
+            if !program.contains("late") {
+                reporter.ready();
+            }
+        }
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), PlatformError> {
+        let mut state = self.state();
+        state.calls.push("stop");
+        state.running.clear();
+        Ok(())
+    }
+}
+
+/// A data directory with a node database of this version, and the fake service.
+struct Setup {
+    dir: tempfile::TempDir,
+    service: FakeService,
+}
+
+impl Setup {
+    fn new() -> Self {
+        Self::with(NODE)
+    }
+
+    fn with(program: BackgroundProgram) -> Self {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = Home {
+            dir: dir.path().join("h"),
+            from_env: true,
+        };
+        create_private_dir(&home.dir).unwrap_or_else(|e| panic!("{e}"));
+        create_private_dir(&home.node_dir()).unwrap_or_else(|e| panic!("{e}"));
+        drop(
+            colonyctl_node::db::open(&home.node_dir().join(NODE_DB_FILE_NAME))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let service = FakeService {
+            home,
+            program,
+            state: Mutex::default(),
+        };
+        Self { dir, service }
+    }
+
+    fn home(&self) -> &Home {
+        &self.service.home
+    }
+
+    fn installer(&self) -> Installer<'_> {
+        Installer {
+            home: self.home(),
+            spec: ServiceSpec::new(self.service.program, &self.home().dir),
+            service: &self.service,
+            times: Times {
+                // The test's process is the program's, so it never ends when asked to.
+                stop: Duration::from_millis(50),
+                release: Duration::from_millis(200),
+                first_status: Duration::from_millis(200),
+                ready: Duration::from_millis(300),
+                poll: Duration::from_millis(10),
+            },
+        }
+    }
+
+    /// A program that behaves as `text` says, as a file to install.
+    fn files(&self, text: &str) -> Vec<NewFile> {
+        [PROGRAM_FILE_NAME, "helper"]
+            .iter()
+            .map(|name| {
+                let from = self.dir.path().join(format!("{name} from elsewhere"));
+                std::fs::write(&from, text).unwrap_or_else(|e| panic!("{e}"));
+                NewFile {
+                    from,
+                    name: (*name).to_owned(),
+                }
+            })
+            .collect()
+    }
+
+    async fn install(&self, text: &str) -> Result<Installed, Failure> {
+        self.installer()
+            .install(&self.files(text), None, false)
+            .await
+    }
+
+    /// The installed programs' contents.
+    fn installed(&self) -> [String; 2] {
+        [PROGRAM_FILE_NAME, "helper"].map(|name| {
+            std::fs::read_to_string(self.home().dir.join("bin").join(name)).unwrap_or_default()
+        })
+    }
+
+    /// Files an upgrade left in the data directory.
+    fn leftovers(&self) -> Vec<String> {
+        let names = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        names(&self.home().dir)
+            .into_iter()
+            .chain(names(&self.home().dir.join("bin")))
+            .chain(names(&self.home().node_dir()))
+            .filter(|n| n.contains("upgrade") || n.contains(".new-") || n.contains(".old-"))
+            .collect()
+    }
+
+    /// Everything is as it was with the program `text`, which runs again.
+    fn assert_back(&self, text: &str) {
+        assert_eq!(self.installed(), [text, text]);
+        assert_eq!(
+            database_version(self.home()),
+            colonyctl_node::db::SCHEMA_VERSION
+        );
+        assert_eq!(self.leftovers(), [""; 0]);
+        assert!(self.service.runs());
+        assert!(self.service.state().registered);
+    }
+}
+
+fn message<T>(result: Result<T, Failure>) -> String {
+    match result {
+        Ok(_) => panic!("it succeeded"),
+        Err(failure) => failure.error.message,
+    }
+}
+
+fn ok<T>(result: Result<T, Failure>) -> T {
+    result.unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[tokio::test]
+async fn install_upgrade_and_uninstall() {
+    let setup = Setup::new();
+    let token = NodeToken::generate();
+    let files = setup.files("v1");
+    let done = ok(setup.installer().install(&files, Some(&token), false).await);
+    assert!(!done.upgraded);
+    assert_eq!(setup.installed(), ["v1", "v1"]);
+    assert_eq!(setup.service.calls(), ["stop", "register", "start"]);
+    let stored = std::fs::read_to_string(setup.home().node_dir().join("node-token"));
+    assert_eq!(stored.unwrap_or_default(), token.expose());
+
+    // The upgrade keeps the token, and what it replaced stays for the next start.
+    upgrade::clean(setup.home());
+    let done = ok(setup.install("v2 migrates").await);
+    assert!(done.upgraded);
+    assert_eq!(setup.installed(), ["v2 migrates", "v2 migrates"]);
+    assert_eq!(database_version(setup.home()), 99);
+    assert!(!upgrade::undecided(setup.home()));
+    assert_eq!(setup.leftovers().len(), 3, "{:?}", setup.leftovers());
+    upgrade::clean(setup.home());
+    assert_eq!(setup.leftovers(), [""; 0]);
+
+    setup.service.calls();
+    let (changed, left) = ok(setup.installer().uninstall(false).await);
+    assert!(changed && left.is_empty());
+    assert_eq!(setup.service.calls(), ["stop", "unregister"]);
+    assert!(!setup.service.runs());
+    assert_eq!(database_version(setup.home()), 99, "the data stays");
+    assert_eq!(read_status(setup.home(), NODE), None);
+    let (changed, _) = ok(setup.installer().uninstall(false).await);
+    assert!(!changed);
+}
+
+/// Uninstalling where nothing ever was creates nothing.
+#[tokio::test]
+async fn nothing_to_uninstall() {
+    let setup = Setup::new();
+    std::fs::remove_dir_all(&setup.home().dir).unwrap_or_else(|e| panic!("{e}"));
+    let (changed, _) = ok(setup.installer().uninstall(false).await);
+    assert!(!changed && !setup.home().dir.exists());
+    assert_eq!(setup.service.calls(), [""; 0]);
+}
+
+/// Each way a new version can fail to become ready, also after it migrated the database.
+#[tokio::test]
+async fn a_new_version_that_does_not_start_is_replaced_by_the_old_one() {
+    for (new, why) in [
+        ("v2 fails", "the new version is broken"),
+        ("v2 migrates fails", "the new version is broken"),
+        ("v2 migrates hangs", "not ready"),
+        ("v2 silent", "no sign of life"),
+    ] {
+        let setup = Setup::new();
+        ok(setup.install("v1").await);
+        setup.service.started();
+        let text = message(setup.install(new).await);
+        assert!(text.contains(why), "{new}: {text}");
+        assert!(text.contains("it runs again"), "{new}: {text}");
+        assert_eq!(setup.service.started(), [new, "v1"]);
+        setup.assert_back("v1");
+    }
+}
+
+/// The write-ahead log belongs to the database: what is only there is backed up, and the new
+/// version's log does not stay with the old database.
+#[test]
+fn the_write_ahead_log_is_part_of_the_backup() {
+    let setup = Setup::new();
+    let home = setup.home();
+    let wal = home.node_dir().join("node.db-wal");
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text).unwrap_or_else(|e| panic!("{e}"));
+    };
+    let database = PathBuf::from("node").join("node.db");
+    let files = setup.files("v2");
+    let stage = || Upgrade::stage(home, &files).unwrap_or_else(|e| panic!("{e:#}"));
+
+    write(&home.dir.join(&database), "old");
+    write(&wal, "old log");
+    let mut new = stage();
+    new.apply(home, std::slice::from_ref(&database))
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    write(&home.dir.join(&database), "new");
+    write(&wal, "new log");
+    new.undo(home).unwrap_or_else(|e| panic!("{e:#}"));
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
+    assert_eq!(read(&home.dir.join(&database)), "old");
+    assert_eq!(read(&wal), "old log");
+
+    let _ = std::fs::remove_file(&wal);
+    let mut new = stage();
+    new.apply(home, std::slice::from_ref(&database))
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    write(&wal, "new log");
+    new.undo(home).unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(!wal.exists());
+}
+
+/// Failures before the new version is started.
+#[tokio::test]
+async fn failures_on_the_way_change_nothing() {
+    let setup = Setup::new();
+    ok(setup.install("v1").await);
+    setup.service.calls();
+
+    // The new program cannot be read: the old one is not even stopped.
+    let mut files = setup.files("v2");
+    files[1].from = setup.dir.path().join("missing");
+    let text = message(setup.installer().install(&files, None, false).await);
+    assert!(text.contains("cannot copy"), "{text}");
+    assert_eq!(setup.service.calls(), [""; 0]);
+    assert!(setup.service.runs());
+    assert_eq!(setup.installed(), ["v1", "v1"]);
+
+    // The database cannot be backed up (its log is a directory here).
+    let wal = setup.home().node_dir().join("node.db-wal");
+    let _ = std::fs::remove_file(&wal);
+    std::fs::create_dir(&wal).unwrap_or_else(|e| panic!("{e}"));
+    // Forced: nor can the running jobs be counted then.
+    let failed = setup
+        .installer()
+        .install(&setup.files("v2"), None, true)
+        .await;
+    std::fs::remove_dir(&wal).unwrap_or_else(|e| panic!("{e}"));
+    let text = message(failed);
+    assert!(text.contains("cannot back up"), "{text}");
+    setup.assert_back("v1");
+
+    // The second program cannot be moved in, after the first one was.
+    let helper = setup.home().dir.join("bin").join("helper");
+    std::fs::remove_file(&helper).unwrap_or_else(|e| panic!("{e}"));
+    let files = setup.files("v2");
+    let mut new = Upgrade::stage(setup.home(), &files).unwrap_or_else(|e| panic!("{e:#}"));
+    std::fs::create_dir(&helper).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(helper.join("x"), "").unwrap_or_else(|e| panic!("{e}"));
+    assert!(new.apply(setup.home(), &[]).is_err());
+    new.undo(setup.home()).unwrap_or_else(|e| panic!("{e:#}"));
+    std::fs::remove_dir_all(&helper).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(setup.installed(), ["v1", ""]);
+
+    // The start at login cannot be registered.
+    ok(setup.install("v1").await);
+    setup.service.state().refuses = true;
+    let text = message(setup.install("v2 migrates").await);
+    assert!(text.contains("cannot register"), "{text}");
+    upgrade::clean(setup.home());
+    setup.assert_back("v1");
+}
+
+/// The installing command itself was interrupted (an SSH connection that broke): the next one
+/// starts from the old version, wherever the first one stopped.
+#[tokio::test]
+async fn an_interrupted_upgrade_is_undone_first() {
+    let database = PathBuf::from("node").join("node.db");
+    for applied in [false, true] {
+        let setup = Setup::new();
+        ok(setup.install("v1").await);
+        setup.service.stop().unwrap_or_else(|e| panic!("{e}"));
+        let mut interrupted =
+            Upgrade::stage(setup.home(), &setup.files("v2")).unwrap_or_else(|e| panic!("{e:#}"));
+        if applied {
+            interrupted
+                .apply(setup.home(), std::slice::from_ref(&database))
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            migrate(setup.home());
+            assert_eq!(setup.installed(), ["v2", "v2"]);
+        }
+        // The next version fails too: what comes back is v1 with its database, not v2's.
+        let text = message(setup.install("v3 fails").await);
+        assert!(text.contains("it runs again"), "{text}");
+        setup.assert_back("v1");
+    }
+}
+
+/// The new version became ready when the command had already given up: its database counts,
+/// and the old one must not come back over it.
+#[tokio::test]
+async fn a_late_start_is_not_undone() {
+    let setup = Setup::new();
+    ok(setup.install("v1").await);
+    let done = setup.install("v2 migrates late").await;
+    // The fake never says it is ready, so the command reports a failure, but keeps v2.
+    let text = message(done);
+    assert!(text.contains("The new program stays"), "{text}");
+    assert_eq!(setup.installed()[0], "v2 migrates late");
+    assert_eq!(database_version(setup.home()), 99);
+}
+
+#[tokio::test]
+async fn a_first_installation_that_fails_registers_nothing() {
+    let setup = Setup::new();
+    let text = message(setup.install("v1 fails").await);
+    assert!(text.contains("the new version is broken"), "{text}");
+    assert!(text.contains("Nothing starts at login"), "{text}");
+    assert!(!setup.service.state().registered);
+    assert!(!setup.service.runs());
+    assert!(!upgrade::undecided(setup.home()));
+    // Once solved, it works.
+    ok(setup.install("v1").await);
+}
+
+/// The installed program itself runs `install` (after a change of the configuration).
+#[tokio::test]
+async fn the_installed_program_only_restarts() {
+    let setup = Setup::new();
+    ok(setup.install("v1").await);
+    setup.service.started();
+    upgrade::clean(setup.home());
+    let done = ok(setup.installer().install(&[], None, false).await);
+    assert!(!done.upgraded);
+    assert_eq!(setup.service.started(), ["v1"]);
+    setup.assert_back("v1");
+}
+
+#[tokio::test]
+async fn running_jobs_are_not_interrupted_unless_forced() {
+    let setup = Setup::new();
+    ok(setup.install("v1").await);
+    let path = setup.home().node_dir().join(NODE_DB_FILE_NAME);
+    let conn = rusqlite::Connection::open(path).unwrap_or_else(|e| panic!("{e}"));
+    conn.execute(
+        "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state, boot_id, marker, accepted_at_ms)
+         VALUES (1, 1, 1, 't', 'codex', 'running', 'an earlier boot', 'm', 1)",
+        [],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    drop(conn);
+    setup.service.calls();
+    let refused = setup.install("v2").await;
+    assert_eq!(
+        refused.as_ref().err().map(Failure::code).as_deref(),
+        Some("conflict")
+    );
+    assert!(message(refused).contains("1 job(s) run on this machine"));
+    assert!(message(setup.installer().uninstall(false).await).contains("--force"));
+    assert_eq!(setup.service.calls(), [""; 0]);
+    assert!(setup.service.runs());
+
+    let files = setup.files("v2");
+    ok(setup.installer().install(&files, None, true).await);
+    assert_eq!(setup.installed()[0], "v2");
+    // Records of a program that does not run are of a crash; nothing is running.
+    setup.service.stop().unwrap_or_else(|e| panic!("{e}"));
+    ok(setup.install("v3").await);
+}
+
+/// A program somebody started in a terminal is not stopped, and hub and node do not mix.
+#[tokio::test]
+async fn programs_started_by_hand_are_left_alone() {
+    let setup = Setup::new();
+    let (dir, file) = lock_of(setup.home(), NODE);
+    let by_hand = DataDirLock::acquire(&dir, file).unwrap_or_else(|e| panic!("{e}"));
+    let mut reporter = Reporter::starting(setup.home(), &[NODE], false);
+    reporter.ready();
+    assert!(message(setup.install("v1").await).contains("started by hand"));
+    assert!(message(setup.installer().uninstall(false).await).contains("started by hand"));
+    drop(by_hand);
+
+    let (dir, file) = lock_of(setup.home(), HUB);
+    let hub = DataDirLock::acquire(&dir, file).unwrap_or_else(|e| panic!("{e}"));
+    assert!(message(setup.install("v1").await).contains("the hub runs"));
+    drop(hub);
+    assert_eq!(setup.service.calls(), [""; 0]);
+
+    let setup = Setup::with(HUB);
+    let (dir, file) = lock_of(setup.home(), NODE);
+    let node = DataDirLock::acquire(&dir, file).unwrap_or_else(|e| panic!("{e}"));
+    assert!(message(setup.install("v1").await).contains("node uninstall"));
+    drop(node);
+}
+
+/// The hub's upgrade covers both databases.
+#[tokio::test]
+async fn the_hub_with_its_local_node() {
+    let setup = Setup::with(HUB);
+    let hub_db = setup.home().dir.join(HUB_DB_FILE_NAME);
+    std::fs::write(&hub_db, "the hub's").unwrap_or_else(|e| panic!("{e}"));
+    ok(setup.install("v1").await);
+    let text = message(setup.install("v2 migrates fails").await);
+    assert!(text.contains("it runs again"), "{text}");
+    setup.assert_back("v1");
+    let hub = std::fs::read_to_string(&hub_db);
+    assert_eq!(hub.ok().as_deref(), Some("the hub's"));
+    let (changed, _) = ok(setup.installer().uninstall(false).await);
+    assert!(changed);
+    assert_eq!(read_status(setup.home(), HUB), None);
+}
+
+#[tokio::test]
+async fn one_installation_at_a_time() {
+    let setup = Setup::new();
+    let _other = DataDirLock::acquire(&setup.home().dir, INSTALL_LOCK_FILE_NAME)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(message(setup.install("v1").await).contains("another command"));
+}
+
+#[test]
+fn tokens_are_read_from_a_file() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let file = dir.path().join("t");
+    let token = NodeToken::generate();
+    std::fs::write(&file, format!("{}\r\n", token.expose())).unwrap_or_else(|e| panic!("{e}"));
+    let read = ok(read_token(&file));
+    assert_eq!(read.expose(), token.expose());
+    std::fs::write(&file, "secret stuff").unwrap_or_else(|e| panic!("{e}"));
+    let text = message(read_token(&file));
+    assert!(!text.contains("secret"), "{text}");
+    assert!(message(read_token(&dir.path().join("none"))).contains("cannot read"));
+}

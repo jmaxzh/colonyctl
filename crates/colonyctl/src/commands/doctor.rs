@@ -1,15 +1,20 @@
-//! `colonyctl doctor`: checks the data directory and its locks, the configuration (and
-//! which agent MCP servers the local node's policy refuses), the interactive session,
-//! Codex and Claude Code (through the runtimes' own detection), the ports and the API
-//! (architecture §11).
+//! `colonyctl doctor`: checks the data directory, the hub and node programs (their locks and
+//! status files), the configuration (and which agent MCP servers the local node's policy
+//! refuses), the session, Codex and Claude Code (through the runtimes' own detection), the
+//! ports, the API and the tunnels, the start at login and, on a node, sshd (architecture §11).
+//!
+//! A machine that only runs a node gets no checks of the hub ([`is_node_only`]).
+
+mod sshd;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use colonyctl_hub::layout::HUB_LOCK_FILE_NAME;
-use colonyctl_node::layout::NODE_LOCK_FILE_NAME;
-use colonyctl_platform::{DataDirLock, PlatformError, interactive_session, is_private_file};
-use colonyctl_protocol::api::ErrorDetail;
+use colonyctl_hub::layout::{DB_FILE_NAME as HUB_DB_FILE_NAME, HUB_LOCK_FILE_NAME};
+use colonyctl_node::layout::{DB_FILE_NAME as NODE_DB_FILE_NAME, NODE_LOCK_FILE_NAME};
+use colonyctl_platform::service::BackgroundProgram;
+use colonyctl_platform::{PlatformError, interactive_session, is_private_file};
+use colonyctl_protocol::api::{ErrorDetail, NodeView, TunnelState};
 use colonyctl_protocol::config::{HubConfig, NodePolicy};
 use colonyctl_protocol::domain::{RuntimeId, SnapshotMcpServer};
 use colonyctl_runtimes::claude::SandboxSupport;
@@ -19,9 +24,12 @@ use colonyctl_runtimes::{
 use serde::Serialize;
 use serde_json::json;
 
+use crate::client::{ApiClient, decode};
+use crate::commands::install::service_of;
 use crate::failure::Failure;
 use crate::home::Home;
 use crate::output::{Output, wire};
+use crate::program::{Held, ProgramStatus, State, lock_of, lock_state, read_status};
 
 /// The result of one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -54,32 +62,14 @@ fn check(name: &'static str, status: Status, detail: impl Into<String>) -> Check
     }
 }
 
-/// Whether a lock is held by another process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Held {
-    Yes,
-    No,
-    Unknown,
-}
-
-fn lock_state(dir: &Path, file: &str) -> Held {
-    if !dir.is_dir() {
-        return Held::No;
-    }
-    match DataDirLock::acquire(dir, file) {
-        Ok(lock) => {
-            drop(lock);
-            Held::No
-        }
-        Err(PlatformError::Locked { .. }) => Held::Yes,
-        Err(_) => Held::Unknown,
-    }
-}
-
 /// Runs every check, finding Codex and Claude Code the way the node does; exits with 1
 /// when one failed.
 pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
-    let checks = run_checks(home, CodexOptions::new(), ClaudeOptions::new()).await;
+    let mut checks = run_checks(home, CodexOptions::new(), ClaudeOptions::new()).await;
+    checks.extend(login_check(home));
+    if is_node_only(home) {
+        checks.extend(sshd::keep_alive_check(&sshd::config_file()));
+    }
     let failed = checks.iter().any(|c| c.status == Status::Fail);
     if out.json {
         out.print_json(&json!({ "checks": checks }));
@@ -96,6 +86,109 @@ pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
     Ok(u8::from(failed))
 }
 
+/// Whether this machine only runs a node of a hub elsewhere: it has what a node has, and no
+/// hub ever ran here. (`init` writes `colonyctl.toml` on nodes too.)
+fn is_node_only(home: &Home) -> bool {
+    let token = home.node_token_path(&home.read_node_config().ok().flatten().unwrap_or_default());
+    !home.dir.join(HUB_DB_FILE_NAME).exists()
+        && (token.exists() || home.node_dir().join(NODE_DB_FILE_NAME).exists())
+}
+
+/// What starts at login. Nothing where colonyctl installs nothing.
+fn login_check(home: &Home) -> Option<Check> {
+    const NAME: &str = "start at login";
+    let mut installed = Vec::new();
+    for program in [BackgroundProgram::Hub, BackgroundProgram::Node] {
+        let registered = match service_of(home, program) {
+            Ok((_, service)) => service.registered(),
+            Err(PlatformError::NoService) => return None,
+            Err(e) => Err(e),
+        };
+        match registered {
+            Ok(true) => installed.push(program),
+            Ok(false) => {}
+            Err(e) => {
+                return Some(check(NAME, Status::Warn, format!("cannot be checked: {e}")));
+            }
+        }
+    }
+    Some(match installed.as_slice() {
+        [] => check(
+            NAME,
+            Status::Ok,
+            "nothing is installed (`colonyctl up --install`, `colonyctl node install`)",
+        ),
+        [program, ..] => {
+            let (dir, file) = lock_of(home, *program);
+            let name = program.name();
+            if lock_state(&dir, file) == Held::No {
+                check(
+                    NAME,
+                    Status::Warn,
+                    format!("the {name} is installed, but not running"),
+                )
+            } else {
+                check(NAME, Status::Ok, format!("the {name} is installed"))
+            }
+        }
+    })
+}
+
+/// Whether a program runs, from its lock, and what its status file adds.
+fn program_check(name: &'static str, held: Held, status: Option<&ProgramStatus>) -> Check {
+    let program = name.trim_end_matches(" lock");
+    let error = status
+        .and_then(|s| s.last_error.as_ref())
+        .map(|e| format!("; latest error ({}): {}", e.at, e.message))
+        .unwrap_or_default();
+    match (held, status) {
+        (Held::Unknown, _) => check(name, Status::Warn, "cannot be checked"),
+        (Held::Yes, Some(status)) if status.is_running() => check(
+            name,
+            if status.state == State::Ready {
+                Status::Ok
+            } else {
+                Status::Warn
+            },
+            format!(
+                "held: the {program} {} runs {} since {} (pid {}), {}{error}",
+                status.version,
+                if status.background {
+                    "in the background"
+                } else {
+                    "in a terminal"
+                },
+                status.started_at,
+                status.pid,
+                wire(&status.state)
+            ),
+        ),
+        (Held::Yes, _) => check(
+            name,
+            Status::Ok,
+            format!("held: a {program} program is running on this directory"),
+        ),
+        (Held::No, Some(status)) => check(
+            name,
+            Status::Warn,
+            format!(
+                "free: no {program} program is running; the last one (pid {}) {}{error}",
+                status.pid,
+                if status.state == State::Failed {
+                    "could not start"
+                } else {
+                    "ended without being stopped"
+                }
+            ),
+        ),
+        (Held::No, None) => check(
+            name,
+            Status::Ok,
+            format!("free: no {program} program is running on this directory"),
+        ),
+    }
+}
+
 /// The checks. Codex and Claude Code are found the way the node finds them: the
 /// executables `node.toml` sets in `[runtimes.codex] executable` and
 /// `[runtimes.claude-code] executable`, otherwise with `codex` and `claude` (the default
@@ -107,6 +200,7 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
     let mut claude_source = "found automatically";
     let mut claude_allowed = false;
     let mut checks = Vec::new();
+    let node_only = is_node_only(home);
 
     // Data directory.
     let source = if home.from_env {
@@ -151,27 +245,21 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
 
     // Locks.
     let hub_running = lock_state(&home.dir, HUB_LOCK_FILE_NAME);
-    checks.push(match hub_running {
-        Held::Yes => check(
-            "hub lock",
-            Status::Ok,
-            "held: a hub is running on this directory",
-        ),
-        Held::No => check(
-            "hub lock",
-            Status::Ok,
-            "free: no hub is running on this directory",
-        ),
-        Held::Unknown => check("hub lock", Status::Warn, "cannot be checked"),
-    });
-    checks.push(match lock_state(&home.node_dir(), NODE_LOCK_FILE_NAME) {
-        Held::Yes => check("node lock", Status::Ok, "held: the node program is running"),
-        Held::No => check("node lock", Status::Ok, "free: no node program is running"),
-        Held::Unknown => check("node lock", Status::Warn, "cannot be checked"),
-    });
+    if !node_only {
+        let status = read_status(home, BackgroundProgram::Hub);
+        checks.push(program_check("hub lock", hub_running, status.as_ref()));
+    }
+    let node_running = lock_state(&home.node_dir(), NODE_LOCK_FILE_NAME);
+    let node_status = read_status(home, BackgroundProgram::Node);
+    checks.push(program_check(
+        "node lock",
+        node_running,
+        node_status.as_ref(),
+    ));
 
     // Configuration.
     let hub_config = match home.read_hub_config() {
+        _ if node_only => HubConfig::default(),
         Ok(Some(config)) => {
             let names: Vec<&str> = config.agents.keys().map(|a| a.as_str()).collect();
             checks.push(check(
@@ -257,17 +345,34 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
         checks.extend(mcp_policy_checks(&hub_config, policy));
     }
 
-    // Interactive session.
-    checks.push(match interactive_session() {
-        Some(true) => check("session", Status::Ok, "interactive"),
-        Some(false) => check(
-            "session",
-            Status::Fail,
-            "not interactive (Windows session 0): Codex's sandboxed commands time out; \
+    // The session of the node program, if it runs, since it starts the agents; otherwise of
+    // this command, as the best guess where a program started from here would run.
+    let node_session = node_status
+        .filter(|status| node_running == Held::Yes && status.is_running())
+        .and_then(|status| status.session_id);
+    checks.push(
+        match node_session.map(|id| id != 0).or(interactive_session()) {
+            Some(true) if node_session.is_some() => check(
+                "session",
+                Status::Ok,
+                "the node runs in the desktop session",
+            ),
+            Some(true) => check("session", Status::Ok, "interactive"),
+            Some(false) if node_session.is_none() && node_only => check(
+                "session",
+                Status::Warn,
+                "the node does not run, and this command runs outside the desktop session (over \
+             SSH?), so where the node will run cannot be told",
+            ),
+            Some(false) => check(
+                "session",
+                Status::Fail,
+                "not interactive (Windows session 0): Codex's sandboxed commands time out; \
              run colonyctl in the desktop session",
-        ),
-        None => check("session", Status::Warn, "cannot be checked"),
-    });
+            ),
+            None => check("session", Status::Warn, "cannot be checked"),
+        },
+    );
 
     // Codex, found the way the node finds it.
     let configured = codex.executable.clone();
@@ -320,6 +425,9 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
         &workspaces,
     )
     .await;
+    if node_only {
+        return checks;
+    }
 
     // Ports.
     for (name, port) in [
@@ -346,6 +454,7 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
     }
 
     // API.
+    let mut tunnels = Vec::new();
     checks.push(match home.api_client() {
         Err(failure) if hub_running != Held::Yes => {
             check("api", Status::Warn, failure.error.message)
@@ -363,14 +472,17 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
             ),
             Err(failure) => check("api", Status::Fail, failure.to_string()),
             Ok(()) => match client.get(&["api", "v1", "agents"], &[]).await {
-                Ok(_) => check(
-                    "api",
-                    Status::Ok,
-                    format!(
-                        "{} proves it is this data directory's hub and accepts the token",
-                        client.base_url()
-                    ),
-                ),
+                Ok(_) => {
+                    tunnels = tunnel_checks(&hub_config, &client).await;
+                    check(
+                        "api",
+                        Status::Ok,
+                        format!(
+                            "{} proves it is this data directory's hub and accepts the token",
+                            client.base_url()
+                        ),
+                    )
+                }
                 Err(failure) => check(
                     "api",
                     Status::Fail,
@@ -380,7 +492,77 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
         },
     });
 
+    checks.extend(tunnels);
     checks
+}
+
+/// The tunnels the running hub should keep: every `[nodes.<name>] ssh`.
+async fn tunnel_checks(config: &HubConfig, client: &ApiClient) -> Vec<Check> {
+    const NAME: &str = "tunnel";
+    let wanted: Vec<_> = config
+        .nodes
+        .iter()
+        .filter(|(_, entry)| entry.ssh.is_some())
+        .map(|(name, _)| name)
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let nodes: Result<Vec<NodeView>, _> = client
+        .get(&["api", "v1", "nodes"], &[])
+        .await
+        .and_then(decode);
+    let nodes = match nodes {
+        Ok(nodes) => nodes,
+        Err(failure) => return vec![check(NAME, Status::Warn, failure.to_string())],
+    };
+    wanted
+        .into_iter()
+        .map(|name| {
+            let Some(node) = nodes.iter().find(|node| node.name == *name) else {
+                return check(
+                    NAME,
+                    Status::Warn,
+                    format!(
+                        "colonyctl.toml sets `[nodes.{name}] ssh`, but no node `{name}` is \
+                         registered (`colonyctl node add {name} --token-file <file>`)"
+                    ),
+                );
+            };
+            match &node.tunnel {
+                Some(tunnel) if tunnel.state == TunnelState::Up => check(
+                    NAME,
+                    Status::Ok,
+                    format!(
+                        "{name}: up{}",
+                        if node.online {
+                            ""
+                        } else {
+                            ", but its node program is not connected"
+                        }
+                    ),
+                ),
+                Some(tunnel) => check(
+                    NAME,
+                    Status::Warn,
+                    format!(
+                        "{name}: {}{}",
+                        wire(&tunnel.state),
+                        tunnel
+                            .last_error
+                            .as_ref()
+                            .map(|e| format!("; latest error: {e}"))
+                            .unwrap_or_default()
+                    ),
+                ),
+                None => check(
+                    NAME,
+                    Status::Warn,
+                    format!("{name}: the hub keeps none; restart it after changing `ssh`"),
+                ),
+            }
+        })
+        .collect()
 }
 
 /// One warning for everything the local node's `policy` refuses about an agent's MCP
@@ -783,5 +965,122 @@ headers = { Authorization = "Bearer ${node:ISSUES_TOKEN}" }
         let mcp: Vec<&Check> = checks.iter().filter(|c| c.name == "mcp policy").collect();
         assert_eq!(mcp.len(), 1, "{mcp:?}");
         assert_eq!(mcp[0].status, Status::Ok);
+    }
+}
+
+#[cfg(test)]
+mod node_tests {
+    use std::time::Duration;
+
+    use colonyctl_hub::{Hub, HubOptions};
+    use colonyctl_platform::DataDirLock;
+    use colonyctl_protocol::ids::NodeName;
+
+    use super::*;
+    use crate::program::Reporter;
+
+    fn home(dir: &tempfile::TempDir) -> Home {
+        let home = Home {
+            dir: dir.path().join("h"),
+            from_env: true,
+        };
+        std::fs::create_dir_all(home.node_dir()).unwrap_or_else(|e| panic!("{e}"));
+        home
+    }
+
+    async fn checks(home: &Home, dir: &tempfile::TempDir) -> Vec<Check> {
+        // Executables that do not exist: no real Codex or Claude Code runs in tests.
+        let codex = CodexOptions::new().with_executable(dir.path().join("no-codex"));
+        let claude = ClaudeOptions::new().with_executable(dir.path().join("no-claude"));
+        run_checks(home, codex, claude).await
+    }
+
+    fn find<'a>(checks: &'a [Check], name: &str) -> &'a Check {
+        checks
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("no check {name}: {checks:?}"))
+    }
+
+    /// A machine that only runs a node: nothing about a hub, and what the node says itself.
+    #[tokio::test]
+    async fn a_node_machine() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = home(&dir);
+        // As `init` writes on every machine.
+        std::fs::write(home.hub_config_path(), "").unwrap_or_else(|e| panic!("{e}"));
+        assert!(!is_node_only(&home), "nothing ran here yet");
+        std::fs::write(home.node_dir().join("node-token"), "x").unwrap_or_else(|e| panic!("{e}"));
+        assert!(is_node_only(&home));
+
+        Reporter::starting(&home, &[BackgroundProgram::Node], true).failed("the disk is full");
+        let found = checks(&home, &dir).await;
+        for of_the_hub in ["hub lock", "colonyctl.toml", "api port", "node port", "api"] {
+            assert!(!found.iter().any(|c| c.name == of_the_hub), "{found:?}");
+        }
+        let node = find(&found, "node lock");
+        assert_eq!(node.status, Status::Warn);
+        assert!(node.detail.contains("the disk is full"), "{node:?}");
+
+        let mut reporter = Reporter::starting(&home, &[BackgroundProgram::Node], true);
+        let _lock = DataDirLock::acquire(&home.node_dir(), NODE_LOCK_FILE_NAME)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            find(&checks(&home, &dir).await, "node lock").status,
+            Status::Warn,
+            "starting"
+        );
+        reporter.ready();
+        let found = checks(&home, &dir).await;
+        let node = find(&found, "node lock");
+        assert_eq!(node.status, Status::Ok);
+        assert!(node.detail.contains("in the background"), "{node:?}");
+        if cfg!(windows) {
+            let session = find(&found, "session").detail.clone();
+            let own = interactive_session() == Some(true);
+            assert_eq!(session.contains("the node runs"), own, "{session}");
+        }
+
+        std::fs::write(home.dir.join(HUB_DB_FILE_NAME), "").unwrap_or_else(|e| panic!("{e}"));
+        assert!(!is_node_only(&home), "a hub ran here");
+    }
+
+    /// `[nodes.<name>] ssh` without a node, and a tunnel that is down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tunnels_the_hub_should_keep() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let config = HubConfig::from_toml_str(
+            "[nodes.mac-mini]\nssh = \"me@mac-mini\"\n[nodes.typo]\nssh = \"me@win-laptop\"\n\
+             [nodes.no-tunnel]\npriority = 1\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut options = HubOptions::new(dir.path().join("h"), config.clone());
+        options.api_addr.set_port(0);
+        options.node_addr.set_port(0);
+        // No ssh runs.
+        options.ssh = dir.path().join("no-ssh");
+        let hub = Hub::start(options).await.unwrap_or_else(|e| panic!("{e}"));
+        hub.provision_node(&NodeName::new("mac-mini"))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let token = std::fs::read_to_string(dir.path().join("h").join("api-token"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let base = url::Url::parse(&hub.api_url()).unwrap_or_else(|e| panic!("{e}"));
+        let client =
+            ApiClient::new(base, token.trim().to_owned()).unwrap_or_else(|e| panic!("{e}"));
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = tunnel_checks(&config, &client).await;
+            if found.iter().any(|c| c.detail.contains("no-ssh")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|c| c.status == Status::Warn), "{found:?}");
+        assert!(found[0].detail.starts_with("mac-mini: "), "{found:?}");
+        assert!(found[0].detail.contains("no-ssh"), "{found:?}");
+        assert!(found[1].detail.contains("no node `typo`"), "{found:?}");
+        let _ = hub.shutdown().await;
     }
 }

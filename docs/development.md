@@ -22,12 +22,13 @@ crates use `name.workspace = true`.
 | Crate | What lives there |
 |---|---|
 | `colonyctl` | The binary: CLI commands, the MCP server (`colonyctl mcp`, stdio), and the wiring that starts the hub and the node (`up`, `node run`). Depends on all crates below. |
-| `colonyctl-hub` | Scheduler, leases, the SQLite database and its migrations (`migrations/`, a public contract), the HTTP API, the board's static files and server-sent events, the node protocol endpoint and the blob endpoint, SSH tunnels (M2). Entry point `Hub::start`. |
+| `colonyctl-hub` | Scheduler, leases, the SQLite database and its migrations (`migrations/`, a public contract), the HTTP API, the board's static files and server-sent events, the node protocol endpoint and the blob endpoint, the SSH tunnels to the nodes. Entry point `Hub::start`. |
 | `colonyctl-node` | The node program: hub connection and handshake, the SQLite outbox, attempt execution at most once, crash recovery, resource probes, the secrets file. Entry point `Node::start`. |
 | `colonyctl-runtimes` | The `Runtime` and `AgentSession` traits and their types (launch plans, job directories, raw archive, approvals, redaction), the runtime registry, and the runtimes themselves: `codex` (M1a), Claude Code (M1b), ACP (M3). |
 | `colonyctl-protocol` | Shared types: node protocol frames and events, HTTP API and MCP types, configuration files, domain types. Generates `docs/schemas/` and `web/src/generated/`. Depends on nothing in the workspace. |
 | `colonyctl-platform` | Platform differences: the data directory, user-only files, the data directory lock, interactive session checks, process trees. Depends on nothing in the workspace. |
-| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex` and `fake-claude` test doubles, the `test-node` and `test-hub` binaries (the node and the hub programs in processes of their own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
+| `colonyctl-background` | Windows only: the small program without a window that the scheduled task starts; it runs colonyctl in a job object and starts it again (§4.4). Builds everywhere, does nothing elsewhere. |
+| `colonyctl-testkit` | Test-only (`publish = false`): helpers that start a hub and a node in-process, the `fake-codex`, `fake-claude`, `fake-ssh` and `fake-program` test doubles, the `test-node` and `test-hub` binaries (the node and the hub programs in processes of their own), the end-to-end tests. May depend on every crate; only the `colonyctl` crate's integration tests use it, as a dev-dependency. |
 
 Conventions: `thiserror` in libraries, `anyhow` only in the binary and tests; no `unwrap()` or `expect()` in library
 code outside tests; doc comments on every public item; libraries log with `tracing`, only the binary installs a
@@ -42,6 +43,7 @@ their work in background tasks on the caller's Tokio runtime.
 // colonyctl-hub
 let mut options = HubOptions::new(data_dir, hub_config);   // 127.0.0.1 and the configured ports
 options.api_addr = "127.0.0.1:0".parse()?;                  // tests: any free port
+options.ssh = path;                                         // tests: `fake-ssh` instead of the system's ssh
 let hub: HubHandle = Hub::start(options).await?;
 hub.api_addr(); hub.node_addr();                            // the bound addresses
 hub.api_url(); hub.node_url();                              // http://127.0.0.1:<p>, ws://127.0.0.1:<p>/v1/node
@@ -94,8 +96,10 @@ node.shutdown().await?;
 4. `provision_node(LOCAL_NODE_NAME)` and write the token to `node/node-token`, or to `[node] token_file` when set
    (`write_private_file`), where `node run` reads it. This happens on every start; the previous token is revoked.
 5. `Node::start` with `node/`, `hub.node_url()`, the token, the node configuration and `default_registry`.
-6. Print `board_login_url()`; on Ctrl+C (also Ctrl+Break on Windows and SIGTERM on Unix, so scripts and service
+6. Write `ready` into the status files (§4.4) and print `board_login_url()`; on Ctrl+C (also Ctrl+Break on Windows and SIGTERM on Unix, so scripts and service
    managers can stop it) shut down the node, then the hub.
+
+`up --install` and `node install` start the same programs with `--background` (§4.4).
 
 `colonyctl node run` does steps 1, 2 and 5 only, with the token from `[node] token_file` (default `node/node-token`)
 and `[node] hub_url`.
@@ -112,16 +116,23 @@ subdirectory, on the hub's machine and elsewhere.
 ├─ colonyctl.toml            hub configuration; agent instruction paths are relative to this directory
 ├─ colonyctl.db              the database (WAL: also -wal and -shm), a public contract (data-model.md)
 ├─ hub.lock                  only one hub per directory
+├─ hub-status.json           the running hub's status (§4.4)
 ├─ api-token                 user-only; kept across restarts
 ├─ secrets/
 │  ├─ node-keys              user-only: derived node keys K (protocol §3)
 │  └─ account-hmac-key       user-only (data-model.md §1)
 ├─ blobs/                    content-addressed blobs and partial uploads (inner layout: the hub's)
+├─ bin/                      the installed colonyctl, on Windows also colonyctl-background.exe (§4.4)
+├─ logs/                     log files of programs in the background: <hub|node|launcher>-<date>.log, seven of each
+├─ upgrade.json, upgrade-*/  an upgrade that is not decided yet; databases backed up by the latest one
+├─ install.lock              only one `install` or `uninstall` at a time
 ├─ skills/<name>/            skill directories named by agents' `skills`; packed into bundles (below)
 └─ node/                     the node (colonyctl_node::layout)
    ├─ node.toml              node configuration: policy, resources, limits
    ├─ node.db                identity, outbox, launch records (data-model.md §6)
    ├─ node.lock              only one node program per directory
+   ├─ launcher.lock          Windows: held by colonyctl-background (the hub's is in the data directory)
+   ├─ node-status.json       the running node's status (§4.4)
    ├─ node-token             user-only; written by `up` (local node) or `node install`
    ├─ secrets.toml           user-only: values of ${node:NAME} secrets (§4.1)
    ├─ bundles/<sha256>.tar   skill bundles fetched from the hub, verified (below)
@@ -155,7 +166,7 @@ partly written `skills/<name>/`, so the job directory matches the refusal. A bun
 not removed yet; when the node starts, it removes the cached bundles that no job directory lists in its
 `bundles.txt`, so the cache is kept exactly as long as the job directories that used it.
 
-A machine that only runs a node has the same `node/` directory and nothing else. Because `up` and `node run` use
+A machine that only runs a node has the same `node/` directory, `bin/` and `logs/`, and nothing of the hub. Because `up` and `node run` use
 the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.
 
 ### 4.1 Secrets
@@ -204,8 +215,8 @@ the hub.
 
 ### 4.3 Repositories, tunnels, the user's plugins and how long files are kept
 
-Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)). The keys are read and checked. `user_plugins` and
-`allow_user_plugins` work; until the rest of M2 uses the others they change nothing, and jobs that need them are refused.
+Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)). The keys are read and checked. `user_plugins`,
+`allow_user_plugins` and `ssh` work; until the rest of M2 uses the others they change nothing, and jobs that need them are refused.
 
 | File | Key | Default | Meaning |
 |---|---|---|---|
@@ -221,6 +232,48 @@ Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)). The keys are
 A repository's checkout and the worktree root count as `workspace_roots` without being listed there. The files and
 worktrees of a job that is still using them are never removed.
 
+### 4.4 In the background
+
+`colonyctl node install` and `colonyctl up --install` run the node program or the hub in the background and start it at
+login ([ADR 0025](adr/0025-m2-multiple-machines.md)); `node uninstall` and `down` undo it and keep the data. The code is
+in `colonyctl/src/commands/install.rs` and `install/upgrade.rs`, `colonyctl/src/program.rs` (status, request to stop),
+`colonyctl_platform::service` (what is registered) and `colonyctl-background`.
+
+**What is registered.** Per data directory, under a name with a hash of its path (`colonyctl-node-<hash>`), so that two
+data directories do not replace each other:
+
+- Windows: a scheduled task (`schtasks /Create /XML`) that runs `bin\colonyctl-background.exe "<data dir>" <node|hub>` when
+  the user logs on. That command line is a contract between versions. The launcher puts itself into a job object that
+  ends all its processes when it closes, starts `colonyctl.exe` next to it with `COLONYCTL_HOME` set and no console
+  window, and starts it again after 2 seconds, doubling to 5 minutes, unless it ended with exit code 0.
+- macOS: `~/Library/LaunchAgents/io.github.jmaxzh.colonyctl.<node|hub>-<hash>.plist`, loaded into `gui/<uid>`. launchd
+  starts colonyctl with `COLONYCTL_HOME` and the `PATH` that `install` ran with (plus `~/.local/bin`, `/opt/homebrew/bin`
+  and `/usr/local/bin` when they exist), and starts it again unless it ended with exit code 0. Run `install` again after
+  changing `PATH`.
+- Linux: nothing; the commands say so.
+
+**`--background`** (hidden; what the registration starts) makes `up` and `node run` log to `logs/` instead of stderr and
+watch for a request to stop. The hub does not log the board's login link; use `colonyctl board`.
+
+**Status file.** Every hub and node program, in the foreground too, writes `hub-status.json` or `node/node-status.json`:
+`version`, `pid` and `startTime` (together they identify the process), `sessionId` (Windows), `background`, `state`
+(`starting`, `ready`, `failed`), `startedAt` and `lastError`. A clean stop removes it. One whose process is gone means that
+the program does not run. Versions read each other's files, so fields are only added.
+
+**Stopping.** The stopper writes `hub-stop.json` or `node/node-stop.json` with the process it means (`pid`, `startTime`),
+which works from an SSH session too. The program looks for it twice a second, stops in order and exits with 0. If that
+takes longer than 45 seconds, or it was not ready yet, the task or the LaunchAgent is ended. The locks `hub.lock`,
+`node.lock` and `launcher.lock` tell when everything is gone. A program started by hand is never stopped.
+
+**Upgrading** is `install` with another version. It refuses while attempts run (read from `node.db` without migrating
+it) unless `--force`, copies the new files to `bin/*.new-<id>`, stops the program, and then, holding the locks, writes
+`upgrade.json`, backs up the databases with their write-ahead logs to `upgrade-<id>/`, renames the old files to
+`*.old-<id>` and the new ones into place, registers and starts. The new program **removes `upgrade.json` when it is
+ready**. That decides the upgrade: from then on nothing puts the old database back. If it fails twice, gives no sign of
+life for 30 seconds or is not ready after 3 minutes, databases and programs are put back in this order and the old
+program is started. An `install` that finds `upgrade.json` (the earlier one was interrupted) does the same first. What an
+upgrade left behind is removed when the program is ready after a later start.
+
 ## 5. Tests
 
 | Kind | Where |
@@ -231,9 +284,16 @@ worktrees of a job that is still using them are never removed.
 | Process trees (own harness) | `crates/colonyctl-platform/tests/` |
 | End-to-end: hub, node and runtime together | `crates/colonyctl-testkit/tests/` |
 | End-to-end through the binary: `colonyctl up`, the CLI, `colonyctl mcp` | `crates/colonyctl/tests/e2e_*.rs` |
+| Programs in the background, with the real binary; the launcher with `fake-program` | `crates/colonyctl/tests/background.rs`, `crates/colonyctl-background/tests/` |
 
 Rules: bind to `127.0.0.1:0`, never to fixed ports; no network access, no installed agent CLI, no login; temporary
 directories with short names; wait for conditions (`eventually`), never for fixed times.
+
+Tests change nothing on the machine: no scheduled task, LaunchAgent, sshd setting or environment variable, and no `ssh`
+runs. What would be registered is compared with snapshots (`colonyctl-platform/src/service/snapshots/`); installing and
+upgrading is tested against an implementation of `colonyctl_platform::service::Service` of the tests' own
+(`commands/install/tests.rs`). So never run `node install`, `node uninstall`, `up --install` or `down` through the binary
+in a test (only on Linux, where they refuse), and never `doctor`, which runs the machine's `codex` and `claude`.
 
 ### 5.1 The test kit and `fake-codex`
 
@@ -321,6 +381,10 @@ never change a test's result. It also covers what the runtime does without fake-
 widen a `workspace-write` job (in the test's configuration, managed and workspace directories) refuse it, and on
 Windows a batch file that the standard library refuses to start is explained.
 
+`fake-ssh` stands in for `ssh` (`HubOptions::ssh`), contacts no machine and does what `fake-ssh.json` next to it says: it
+listens on a port that stands for the node's 7601 and forwards it to the hub, with or without saying so, or fails like
+`ssh` with a port that is taken or an unknown host. `fake-program` stands in for colonyctl in the launcher's tests.
+
 ### 5.3 End-to-end tests
 
 The M1a acceptance criteria are tested end to end, with `fake-codex` in place of Codex:
@@ -331,6 +395,8 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 | `colonyctl-testkit/tests/telemetry.rs` | a Codex job's telemetry reaches the hub through the attempt's endpoint: `otel_events` rows without the e-mail address or account id, `usage_requests` rows of source `otel` with derived ids, the `usage_sources` row once the endpoint closed, the `otel` artifact without personal values, and `sessions.account_hmac` set to the account's HMAC; the attempt's environment fingerprint (labels and digests of `CODEX_HOME`'s files, fake-codex's report, the new repository's git state) without the test machine's paths or the configuration's secret, the session's CLI version, model and billing mode, the quota at the end, `concurrent_jobs` once the account is known, and the next job's quota at the start |
 | `colonyctl-testkit/tests/e2e_claude.rs` | a Claude Code job (`TestCluster::start_with_claude`, its runtime running `fake-claude`) completes with steps of every kind (a subagent's with `parent_call_id`), the final message, token totals from `modelUsage`, a structured verdict, its raw archive, and its transcript and the subagent's as `transcript` artifacts (`tools`); its `api_request` telemetry becomes authoritative `otel` rows keyed by request id that reconcile with `modelUsage` (`usage_reconciled = 1`), with `sessions.account_hmac`, `billing_mode` and the CLI version, and the attempt's environment fingerprint with the agent's report, without the test machine's paths or the account's e-mail address (`success`); `otel-mismatch` ends with `usage_reconciled = 0`, `otel-missing` with `totals_only` and unreconciled; a job of an agent with skills runs with `--plugin-dir` and the skill's `SKILL.md` in the plugin directory (`TestCluster::start_with_claude_prepared`); a stopped one sends the interrupt control request and leaves no process behind (agent and grandchild); one whose `system/init` lists an MCP server that is not the job's ends as `infra_error` |
 | `colonyctl-testkit/tests/quota.rs` | a node whose account is used up gets no job, and the job waits for `quota` with the reset time; one at 100 % with credits runs jobs; the quota is read before the node connects and again after the job, without a turn; an agent with `user_plugins` runs only on a node that allows it, with the active servers in its `session_info` |
+| `colonyctl-testkit/tests/tunnel.rs` | a node reaches the hub through the tunnel; when `ssh` is killed, another runs within 10 s and the node is back; the last one ends with the hub; errors are shown without `ssh`'s debug output and tried again; a forgotten node's tunnel ends; a connected node proves a tunnel that says nothing |
+| `colonyctl/tests/background.rs` | the node and the hub with `--background`: status files, log files without the token or the login link, the request to stop, why a program could not start, the decision on an upgrade; on Windows the launcher starts a killed node again and ends with one that was asked to stop |
 | `colonyctl-hub/tests/restore.rs` | (the hub and scripted nodes) a hub whose database was really copied away and put back runs no job again that ran since: one that finished, one assigned in the backup, a job id given out twice, a crash at the end of the wait; new jobs run |
 | `colonyctl-testkit/tests/usage.rs` | a Codex job's rollout records, uploaded and read by the node after the job, are its authoritative usage and reconcile with the protocol totals (`usage_reconciled = 1`); once the telemetry endpoint closed, the telemetry requests that match them are `cross_check` with `matches` and the background request stays `auxiliary`; `rollout-mismatch` ends with `usage_reconciled = 0` and the differences in `usage_mismatch_json`; an attempt whose rollout never reached the hub (as M1a's) gets its rows when the node connects again |
 | `colonyctl-testkit/tests/durability.rs` | during one job the hub, running as `test-hub`, stops cleanly once, is killed hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each time while it applies a backlog of events that piled up while it was down (fake-codex reports about 500 thinking steps a second; the hub applies the backlog in transactions of up to 128 events, back to back, so a kill almost always cuts one off): no event is lost or duplicated (sequence numbers and counts compared between `node.db` and `colonyctl.db`, every stored step applied), the agent starts once and no hub process is left; a job that ends while the hub is down (`HubHandle::crash` in the test process) is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
@@ -355,6 +421,11 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --no-fail-fast
 ```
+
+CI's binaries job builds `colonyctl` for Windows x64 (with `colonyctl-background.exe`, without the Visual C++ runtime as a
+dependency) and macOS arm64 on every pull request and on `main`, board included, and keeps them as artifacts for 7 days
+(`gh run download <run> -n colonyctl-macos-arm64`), so nothing is compiled on the nodes. They are not signed and not a
+release. Artifacts lose the executable bit: `chmod +x colonyctl`.
 
 `--no-fail-fast` runs every test binary even after one fails, so that one CI run shows every failure.
 

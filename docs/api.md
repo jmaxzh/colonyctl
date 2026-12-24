@@ -294,7 +294,8 @@ names the nodes. Otherwise `hubPaused` is `null` and `pausedReason` is an online
 
 **Nodes.** `NodeView.draining` says that the node takes no new work until `resume`. `tunnel` is the SSH tunnel the hub
 keeps to it (`null` without `[nodes.<name>] ssh`): `state` (`connecting`, `up`, `down`), `since` (hub clock) and
-`lastError`; a tunnel that is `up` with the node offline means that the machine is reachable but its node program is not
+`lastError`, the last thing `ssh` failed with, also after the tunnel recovered. A connected node counts as `up`, whatever
+`ssh` said; a tunnel that is `up` with the node offline means that the machine is reachable but its node program is not
 connected. `quota` sums `rateLimits` up for scheduling, one entry `{runtime, state, resetsAt}` per runtime: `ok`,
 `credits_only` (the plan is used up, but the account has credits), `exhausted`, or `unknown`; a runtime without an entry
 is not known either. `resetsAt` says when the used-up windows have all reset, if known (architecture §5).
@@ -303,7 +304,7 @@ is not known either. `resetsAt` says when the used-up windows have all reset, if
 transcripts, telemetry): `disk_low` (`bytes` free, `limit` kept free) or `node_limit` (`bytes` stored for `node`, `limit`
 per node). Jobs go on, and the nodes keep the files.
 
-The hub does not fill in `tunnel` and `storageWarnings` yet; the rest of M2 does.
+The hub does not fill in `storageWarnings` yet; the rest of M2 does.
 
 ## 6. Dispatcher identity and tasks
 
@@ -415,7 +416,12 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
   meanwhile.
 - `up --after-restore` is for the first start after a restore from a backup (protocol §7.1).
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
-- Commands that later milestones add (`down`, `node install|uninstall`, `up --install`, `label`,
-  `exp`, `reprocess`, `purge`, `self-update`) fail with `invalid_request` (exit 2). `up`, `node run`, `init` and
-  `doctor` have no API type; with `--json` they print a small object of their own. `doctor` exits with 1 when a check
+- `node install [--token-file <file>|-] [--force]`, `node uninstall [--force]`, `up --install [--force]` and
+  `down [--force]` work on this machine and not through the API ([development.md §4.4](development.md#44-in-the-background)).
+  They fail with `conflict` (exit 4) while jobs run here (unless `--force`), when the program was started by hand, or
+  when the hub and a node would share a data directory; with `invalid_request` (exit 2) on Linux; and with `internal`
+  (exit 1) when the program did not become ready, saying why and what runs now.
+- Commands that later milestones add (`label`, `exp`, `reprocess`, `purge`, `self-update`) fail with `invalid_request`
+  (exit 2). `up`, `node run`, `node install`, `node uninstall`, `down`, `init` and `doctor` have no API type; with
+  `--json` they print a small object of their own. `doctor` exits with 1 when a check
   failed.

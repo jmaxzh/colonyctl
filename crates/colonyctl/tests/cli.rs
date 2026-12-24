@@ -619,9 +619,6 @@ fn commands_of_later_milestones_say_so() {
         vec!["reprocess"],
         vec!["purge", "--older-than", "30d"],
         vec!["self-update"],
-        vec!["node", "install", "--token-file", "-"],
-        vec!["down"],
-        vec!["up", "--install"],
     ] {
         let output = run(home.path(), &args);
         assert_eq!(code(&output), 2, "{args:?}");
@@ -630,6 +627,27 @@ fn commands_of_later_milestones_say_so() {
     }
     let output = run(home.path(), &["label", "1", "--json"]);
     assert_eq!(stderr_json(&output)["code"], "invalid_request");
+}
+
+/// Only here: on Windows and macOS these commands change what starts at login, which no test
+/// does (`commands/install/tests.rs` runs them against a service of the test's own).
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_installs_nothing() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    for (args, instead) in [
+        (&["node", "install"][..], "colonyctl node run"),
+        (&["node", "uninstall"][..], "colonyctl node run"),
+        (&["up", "--install"][..], "colonyctl up"),
+        (&["down"][..], "colonyctl up"),
+    ] {
+        let output = run(home.path(), args);
+        assert_eq!(code(&output), 2, "{args:?}");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains(instead), "{args:?}: {text}");
+    }
+    let left = std::fs::read_dir(home.path()).map(Iterator::count);
+    assert_eq!(left.ok(), Some(0));
 }
 
 #[test]

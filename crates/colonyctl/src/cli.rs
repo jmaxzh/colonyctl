@@ -41,8 +41,9 @@ pub enum Command {
     /// Run the hub and the built-in local node in the foreground (Ctrl+C or Ctrl+Break
     /// stops them).
     Up(UpArgs),
-    /// Stop a hub started with `up --install` (not available yet).
-    Down(LaterArgs),
+    /// Stop the hub that `up --install` runs in the background and start it no longer at
+    /// login. Its data stays.
+    Down(UninstallArgs),
     /// Node commands.
     Node {
         /// The node command.
@@ -85,9 +86,13 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum NodeCommand {
     /// Run this machine's node program in the foreground, connecting to `[node] hub_url`.
-    Run,
-    /// Register this machine as a node of a hub (not available yet).
-    Install(LaterArgs),
+    Run(RunArgs),
+    /// Run this machine's node program in the background and start it at login (Windows,
+    /// macOS). Copies this colonyctl into the data directory; run again with another version,
+    /// it upgrades the node, and puts the old version back if the new one does not start.
+    Install(InstallArgs),
+    /// Stop the installed node program and start it no longer at login. Its data stays.
+    Uninstall(UninstallArgs),
     /// Register a node on this hub and write its token to a file for that machine.
     Add(AddNodeArgs),
     /// Give a node no new jobs until `node resume`; its running jobs go on.
@@ -105,15 +110,11 @@ impl Cli {
     /// arguments of a command that a later milestone adds (they take any arguments).
     pub fn wants_json(&self) -> bool {
         let later = match &self.command {
-            Command::Down(args)
-            | Command::Label(args)
+            Command::Label(args)
             | Command::Exp(args)
             | Command::Reprocess(args)
             | Command::Purge(args)
             | Command::SelfUpdate(args) => Some(args),
-            Command::Node {
-                command: NodeCommand::Install(args),
-            } => Some(args),
             _ => None,
         };
         self.json || later.is_some_and(|args| args.args.iter().any(|a| a == "--json"))
@@ -163,12 +164,48 @@ pub struct NodeNameArgs {
     pub name: NodeName,
 }
 
+/// `node run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Set by what `node install` registers: log to files, and stop when a file asks for it.
+    #[arg(long, hide = true)]
+    pub background: bool,
+}
+
+/// `node install`, and what `up --install` passes on.
+#[derive(Debug, Default, Args)]
+pub struct InstallArgs {
+    /// The file with the token `colonyctl node add` wrote on the hub (`-`: read it from
+    /// stdin). Needed the first time only.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+    /// Go on although jobs run on this machine; they end as `lost`.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// `node uninstall` and `down`.
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Go on although jobs run on this machine; they end as `lost`.
+    #[arg(long)]
+    pub force: bool,
+}
+
 /// `up`.
 #[derive(Debug, Args)]
 pub struct UpArgs {
-    /// Register the hub to start at login (not available yet).
+    /// Run the hub and its local node in the background and start them at login (Windows,
+    /// macOS). Copies this colonyctl into the data directory; run again with another version,
+    /// it upgrades them. `colonyctl down` undoes it.
     #[arg(long)]
     pub install: bool,
+    /// With `--install`: go on although jobs run on this machine; they end as `lost`.
+    #[arg(long, requires = "install")]
+    pub force: bool,
+    /// Set by what `--install` registers: log to files, and stop when a file asks for it.
+    #[arg(long, hide = true, conflicts_with_all = ["install", "after_restore"])]
+    pub background: bool,
     /// Start once like this after restoring the data directory from a backup. Jobs from
     /// before the backup that may have run since are not run again: new work waits until
     /// every node reported what it runs, then the jobs that are still queued from before end
@@ -504,6 +541,24 @@ mod tests {
         };
         assert!(args.after_restore);
         assert!(parse(&["up", "--install", "--after-restore"]).is_err());
+        assert!(parse(&["up", "--force"]).is_err());
+        assert!(matches!(
+            command(&["node", "install", "--token-file", "-"]),
+            NodeCommand::Install(args) if args.token_file == Some(PathBuf::from("-"))
+        ));
+        // What the scheduled task and the LaunchAgent start.
+        use colonyctl_platform::service::BackgroundProgram;
+        assert!(matches!(
+            command(BackgroundProgram::Node.arguments()),
+            NodeCommand::Run(RunArgs { background: true })
+        ));
+        assert!(matches!(
+            ok(BackgroundProgram::Hub.arguments()).command,
+            Command::Up(UpArgs {
+                background: true,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -511,12 +566,6 @@ mod tests {
         assert!(matches!(
             ok(&["label", "12", "passed", "--note", "x"]).command,
             Command::Label(_)
-        ));
-        assert!(matches!(
-            ok(&["node", "install", "--token-file", "-"]).command,
-            Command::Node {
-                command: NodeCommand::Install(_)
-            }
         ));
         assert!(matches!(
             ok(&["self-update"]).command,

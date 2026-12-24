@@ -23,6 +23,7 @@ mod error;
 mod executor;
 mod fprint;
 mod info;
+pub mod inspect;
 pub mod layout;
 mod node;
 mod otlp;

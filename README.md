@@ -197,6 +197,71 @@ job loads only the MCP servers its agent names, not your own. The node's owner d
 `mcp_secrets`. All three allow nothing until you fill them; `colonyctl doctor` names the entry each server needs
 ([docs/development.md §4](docs/development.md#4-data-directory)).
 
+### Start at login
+
+`colonyctl up` ends with its terminal. On Windows and macOS,
+
+```powershell
+colonyctl up --install
+```
+
+copies colonyctl into the data directory, runs the hub and its local node in the background, without a window, and
+starts them whenever you log in. `colonyctl board` prints a login link for the board, `colonyctl doctor` shows whether
+they run, and `logs/` in the data directory holds their logs. `colonyctl down` stops them and removes the start at login.
+On Windows it needs `colonyctl-background.exe` next to `colonyctl.exe`: `cargo install --path crates/colonyctl-background
+--locked`. Linux: run `colonyctl up` from a systemd user service of your own.
+
+### Add another machine
+
+You need SSH access from the hub's machine with a key (no password prompt), and an account that is logged in to the
+desktop of the other machine: agents run in that session.
+
+1. On the hub, register the node, and tell the hub how to reach it. Restart the hub after changing `colonyctl.toml`.
+
+   ```powershell
+   colonyctl node add mac-mini --token-file mac-mini.token
+   ```
+
+   ```toml
+   # colonyctl.toml
+   [nodes.mac-mini]
+   ssh = "me@mac-mini"       # what you would type after `ssh`
+   ```
+
+   Connect once by hand (`ssh me@mac-mini`), so that the host key is known. The hub then keeps an SSH tunnel to it,
+   through which the node connects; no port is opened on either machine.
+
+2. Copy colonyctl (on Windows also `colonyctl-background.exe`) and the token file to the machine. Both programs can be
+   built there, or taken from a CI run's artifacts (`chmod +x colonyctl` on macOS).
+
+3. On the machine, write the configuration, edit it as in step 3 of the quickstart, and install the node:
+
+   ```sh
+   ./colonyctl init --workspace-root ~/src
+   ./colonyctl node install --token-file mac-mini.token
+   ```
+
+   Then delete both copies of the token file. The node starts whenever you log in. Set `COLONYCTL_HOME` for these commands if the data
+   directory should be elsewhere; the installed node keeps using it.
+
+4. Add two lines to the machine's sshd configuration (`/etc/ssh/sshd_config`, on Windows
+   `C:\ProgramData\ssh\sshd_config`), above the first `Match` line, and restart sshd. Without them a dropped network
+   connection can block the tunnel for hours. colonyctl never changes this file; `colonyctl doctor` on the machine checks it.
+
+   ```text
+   ClientAliveInterval 15
+   ClientAliveCountMax 3
+   ```
+
+`colonyctl status --nodes` and the board show each node and what is wrong with its tunnel.
+
+**Upgrade a node** with the new version's files on the machine: `colonyctl node drain mac-mini --wait` on the hub,
+`./colonyctl node install` there, `colonyctl node resume mac-mini` on the hub. If the new version does not start, the old
+one is put back with its database, and the command says why. macOS may ask again for permissions such as screen recording,
+which it grants to one version of a program. `colonyctl up --install` upgrades the hub in the same way.
+
+**Remove a node**: `colonyctl node uninstall` there (its data stays), `colonyctl node forget mac-mini` on the hub.
+
 ### Back up and restore
 
 Stop the hub and copy the data directory without `node/` (that is this machine's node, which keeps its own records). To
@@ -204,7 +269,8 @@ copy only the database while the hub runs, use SQLite's backup (`sqlite3 colonyc
 copy. The directory holds credentials (`api-token`, `secrets/`): keep copies as private as the original.
 
 To restore, stop the hub, put the files back (delete `colonyctl.db-wal` and `colonyctl.db-shm` next to an older
-`colonyctl.db`), and start it **once** with
+`colonyctl.db`), and start it **once** with the command below. An installed hub is stopped with `colonyctl down`; run
+`colonyctl up --install` again once it has settled.
 
 ```powershell
 colonyctl up --after-restore

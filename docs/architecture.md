@@ -51,7 +51,7 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
    ▼                                                   ▼
 ┌──────────── hub: 127.0.0.1:7600 (API, board, MCP backend) ────────────┐
 │ scheduler · leases · agent definitions · SQLite (state, events,        │
-│ inbound progress in one transaction) · SSH tunnels (M2)                 │
+│ inbound progress in one transaction) · SSH tunnels                      │
 └──────────────────────────────▲────────────────────────────────────────┘
                                │ node protocol on a separate port, 7601 —
                                │ the only port forwarded over SSH or exposed on a LAN
@@ -66,12 +66,13 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
 - **Two ports.** 7600 serves the API, board and MCP backend on loopback only and requires a token. 7601 serves the node
   protocol with mutual authentication; it is the only port forwarded through SSH reverse tunnels. A process on a node
   that reaches 7601 can only speak the node protocol and cannot dispatch jobs ([ADR 0014](adr/0014-security-boundary.md)).
-- **The hub keeps tunnels up** (planned for M2: `ssh -N -R 7601:127.0.0.1:7601 <node>` with keep-alives and
-  reconnects). LAN mode with TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session
+- **The hub keeps tunnels up**: `ssh -N -R 127.0.0.1:7601:127.0.0.1:<node port> <destination>` with keep-alives and
+  without prompts. LAN mode with TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session
   and its listener on 7601 (spike S6) until its own keep-alive ends the session, so a node's sshd needs
   `ClientAliveInterval 15` / `ClientAliveCountMax 3`. The machine's owner sets them; colonyctl changes no sshd
-  configuration and ends no sshd process. The hub runs the system's `ssh` for each node with `[nodes.<name>] ssh`,
-  starts it again after 2 to 60 seconds when it ends, and shows the tunnel's state apart from the node's.
+  configuration and ends no sshd process. The hub runs the system's `ssh` for each registered node with
+  `[nodes.<name>] ssh`, starts it again after 2 to 60 seconds when it ends, and shows the tunnel's state apart from the
+  node's. It logs and shows no more of `ssh`'s output than the last error line.
 - **One SQLite database on the hub** holds job state, events, leases and inbound progress, committed in one transaction
   before anything is acknowledged. The raw archive is written alongside and is not a source of truth for state.
 
@@ -529,10 +530,12 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off; it runs `colonyctl-background.exe`, which starts colonyctl without a console window, in a job object, and starts it again when it exits unexpectedly | LaunchAgent in the user's graphical session | not installed by colonyctl: run `colonyctl node run` yourself, for example from a systemd user service |
+| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off; it runs `colonyctl-background.exe`, which starts colonyctl without a console window, in a job object, and starts it again when it exits unexpectedly | LaunchAgent in the user's graphical session, which launchd starts again when it exits unexpectedly | not installed by colonyctl: run `colonyctl node run` yourself, for example from a systemd user service |
 | Process tree | Job Object with kill-on-close (`process-wrap`) | process group | process group |
 
-`doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
+`doctor` checks which programs run and whether they are ready (from their status files, [development.md §4.4](development.md#44-in-the-background)),
+the session the node runs in (session id ≠ 0), whether the start at login is registered, the hub's tunnels, on a machine
+that only runs a node sshd's keep-alives (§3) and nothing about a hub, Git for Windows, Codex's
 Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
 `ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files that
 matter for jobs: managed settings that set telemetry variables, user, project or local settings (of the local node's
@@ -550,7 +553,8 @@ runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run withou
 this, but only a node whose `max_permissions` allows them gets them; `colonyctl init` writes `workspace-write`, and
 `full-access` agents on the hub's machine are advised against (§10), so such a node with the `node.toml` that `init`
 writes runs no Codex job. `colonyctl up` runs in the foreground with a built-in local node; `up --install` and
-`node install` (M2) register the start at login on Windows and macOS and log to `logs/`. `COLONYCTL_HOME` overrides the
+`node install` copy the program into the data directory's `bin/`, register the start at login on Windows and macOS and log
+to `logs/`. `COLONYCTL_HOME` overrides the
 data directory; colonyctl makes it private (user-only), so it must be new, empty or already colonyctl's: an existing
 directory of other files is refused rather than having their permissions changed.
 
@@ -585,7 +589,7 @@ colonyctl            CLI, MCP server, wiring
 ├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
 └─ colonyctl-platform      autostart, process trees, paths (depends on nothing)
 
-colonyctl-background Windows only (M2): starts colonyctl in the background, without a console window
+colonyctl-background Windows only: starts colonyctl in the background, without a console window
 
 colonyctl-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
                      the fake-codex and fake-claude test doubles, end-to-end tests; may depend on every
