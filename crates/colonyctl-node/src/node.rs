@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use colonyctl_platform::DataDirLock;
 use colonyctl_platform::lock::NODE_LOCK_FILE_NAME;
@@ -52,6 +53,9 @@ pub struct NodeOptions {
     /// [`colonyctl_runtimes::default_registry`]`(&config)`. The policy still applies:
     /// a registered runtime that `[policy] allowed_runtimes` does not list is refused.
     pub runtimes: RuntimeRegistry,
+    /// How often the node removes what is no longer needed; an hour. Something is removed for
+    /// its age when two looks this far apart both find it old. Shorter only in tests.
+    pub cleanup_interval: Duration,
 }
 
 impl NodeOptions {
@@ -69,6 +73,7 @@ impl NodeOptions {
             token,
             config,
             runtimes,
+            cleanup_interval: cleanup::INTERVAL,
         }
     }
 }
@@ -104,6 +109,7 @@ impl Node {
             token,
             config,
             runtimes,
+            cleanup_interval,
         } = options;
         let url = Url::parse(&hub_url)
             .map_err(|e| NodeError::InvalidOptions(format!("hub_url `{hub_url}`: {e}")))?;
@@ -173,7 +179,11 @@ impl Node {
 
         // In the background: deleting a worktree with build output takes a while. A job that
         // needs a directory being cleaned waits for it.
-        executor.spawn(cleanup::run(ctx.clone(), executor.clone()));
+        executor.spawn(cleanup::run(
+            ctx.clone(),
+            executor.clone(),
+            cleanup_interval,
+        ));
 
         let (shutdown, shutdown_rx) = watch::channel(false);
         let connector = Connector::new(ctx.clone(), executor.clone(), url, token);

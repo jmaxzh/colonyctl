@@ -668,6 +668,8 @@ struct Setup {
     runtime: Arc<FakeRuntime>,
     /// `[policy] mcp_commands`.
     mcp_commands: Vec<McpCommandRule>,
+    /// Instead of the node's own hour.
+    cleanup_interval: Option<Duration>,
 }
 
 impl Setup {
@@ -683,6 +685,7 @@ impl Setup {
                 starts: AtomicUsize::new(0),
             }),
             mcp_commands: Vec::new(),
+            cleanup_interval: None,
         })
     }
 
@@ -707,14 +710,17 @@ impl Setup {
         config.node.min_free_disk_bytes = 0;
         let mut runtimes = RuntimeRegistry::new();
         runtimes.register(self.runtime.clone());
-        Node::start(NodeOptions::new(
+        let mut options = NodeOptions::new(
             self.node_dir(),
             hub.url(),
             self.token.clone(),
             config,
             runtimes,
-        ))
-        .await
+        );
+        if let Some(interval) = self.cleanup_interval {
+            options.cleanup_interval = interval;
+        }
+        Node::start(options).await
     }
 
     fn start_job(&self, job: u64, epoch: u64) -> Value {
@@ -1167,11 +1173,11 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
 }
 
 /// The node records which files the hub has. Once it has them all and the job ended a week
-/// ago, the job directory goes when the node starts, and a later `collect` is ignored.
+/// ago, the job directory goes on the second look, and a later `collect` is ignored.
 #[tokio::test]
 async fn a_job_directory_goes_a_week_after_its_files_were_uploaded() -> TestResult {
     let mut hub = FakeHub::start().await?;
-    let setup = Setup::new(Script::Complete, None)?;
+    let mut setup = Setup::new(Script::Complete, None)?;
     let node = setup.start(&hub).await?;
     let mut conn = hub.connection().await;
     hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
@@ -1182,8 +1188,9 @@ async fn a_job_directory_goes_a_week_after_its_files_were_uploaded() -> TestResu
         "items": ["raw_output", "transcript"],
     });
     conn.send_value(&collect);
+    let database = setup.node_dir().join("node.db");
     let states = || -> TestResult<(String, String, String)> {
-        let db = rusqlite::Connection::open(setup.node_dir().join("node.db"))?;
+        let db = rusqlite::Connection::open(&database)?;
         Ok(db.query_row(
             "SELECT raw_output_state, transcript_state, otel_state FROM job_dirs",
             [],
@@ -1215,6 +1222,7 @@ async fn a_job_directory_goes_a_week_after_its_files_were_uploaded() -> TestResu
          UPDATE launches SET ended_at_ms = ended_at_ms - 8 * 24 * 3600 * 1000;",
     )?;
     drop(db);
+    setup.cleanup_interval = Some(Duration::from_millis(100));
     let node = setup.start(&hub).await?;
     let mut conn = hub.connection().await;
     hub.accept(&mut conn, &setup.key(), |_, _| {}).await;

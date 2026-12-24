@@ -25,7 +25,7 @@ struct Fixture {
     repo: TestRepo,
     root: PathBuf,
     now: i64,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn check<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
@@ -41,6 +41,7 @@ fn fixture_with(configure: impl FnOnce(&mut NodeConfig)) -> Fixture {
     for path in [&node_dir, &root] {
         check(std::fs::create_dir_all(path));
     }
+    check(std::fs::write(root.join(worktree::ROOT_MARKER), ""));
     let git = TestGit::new(&base);
     let repo = git.repository();
     let mut config = NodeConfig::default();
@@ -53,7 +54,7 @@ fn fixture_with(configure: impl FnOnce(&mut NodeConfig)) -> Fixture {
     config.node.worktree_root = Some(root.clone());
     configure(&mut config);
     let store = Arc::new(check(Store::open(
-        check(db::open(&node_dir.join(db::DB_FILE_NAME))),
+        check(db::open_in_memory()),
         BootId::new(boot_id()),
         colonyctl_runtimes::Redactor::default(),
         OutboxLimits::default(),
@@ -77,7 +78,7 @@ fn fixture_with(configure: impl FnOnce(&mut NodeConfig)) -> Fixture {
         repo,
         root,
         now: now_ms(),
-        _dir: dir,
+        dir,
     }
 }
 
@@ -131,11 +132,11 @@ impl Fixture {
     }
 
     async fn pass(&self) {
-        pass(&self.ctx, &self.executor, self.now).await;
+        pass(&self.ctx, &self.executor, Some(self.now)).await;
     }
 
     fn reason(&self, path: &Path) -> Option<String> {
-        check(kept_worktrees(&self.ctx.data_dir))
+        check(self.ctx.store.with_conn(kept))
             .into_iter()
             .find(|kept| kept.path == path)
             .map(|kept| kept.reason)
@@ -246,6 +247,15 @@ async fn a_worktree_with_nothing_to_keep_goes_after_its_time() {
     // Work on a branch stays with the branch.
     f.git.run(&old, &["switch", "--quiet", "-c", "fix"]);
     let fix = f.git.commit(&old, "fix.txt", "fixed\n");
+    // Hooks of the configuration do not run for the node either.
+    let hook_ran = f.root.with_file_name("hook-ran");
+    let hook = format!("echo x > '{}'", shell(&hook_ran));
+    f.git
+        .run(&f.repo.app, &["config", "hook.own.command", &hook]);
+    for event in ["reference-transaction", "post-index-change"] {
+        f.git
+            .run(&f.repo.app, &["config", "--add", "hook.own.event", event]);
+    }
     // Directories nobody recorded, and a worktree of the owner's whose disk is away.
     write(f.root.join("theirs").join("notes"), "mine");
     write(f.root.join("app-9-9").join("notes"), "mine");
@@ -263,7 +273,9 @@ async fn a_worktree_with_nothing_to_keep_goes_after_its_time() {
     );
     check(std::fs::remove_dir_all(&away));
 
+    let _ = std::fs::remove_file(&hook_ran);
     f.pass().await;
+    assert!(!hook_ran.exists(), "a hook ran");
     assert!(!old.exists(), "{:?}", f.reason(&old));
     assert!(!removed_form(&old).exists());
     assert!(!f.recorded(&old) && !f.known_to_git(&old));
@@ -315,24 +327,26 @@ async fn zero_days_keep_worktrees_for_good() {
 #[tokio::test]
 async fn changed_and_untracked_files_keep_it() {
     let f = fixture();
-    let expected = "uncommitted or untracked";
+    let expected = "uncommitted";
     f.keeps(expected, |w| write(w.join("a.txt"), "changed\n"))
         .await;
-    f.keeps(expected, |w| write(w.join("dir").join("new.txt"), "n"))
+    f.keeps("untracked", |w| write(w.join("dir").join("new.txt"), "n"))
         .await;
     f.keeps(expected, |w| check(std::fs::remove_file(w.join("a.txt"))))
         .await;
     // What the user's configuration hides is still there to lose.
     f.git
         .configure("[status]\n\tshowUntrackedFiles = no\n\trelativePaths = true\n");
-    f.keeps(expected, |w| write(w.join("new.txt"), "n")).await;
+    f.keeps("untracked", |w| write(w.join("new.txt"), "n"))
+        .await;
     let ignore = f.root.with_file_name("ignore");
     write(ignore.clone(), "*.log\n");
     f.git.configure(&format!(
-        "[core]\n\texcludesFile = '{}'\n",
+        "[core]\n\texcludesFile = \"{}\"\n",
         ignore.to_string_lossy().replace('\\', "/")
     ));
-    f.keeps(expected, |w| write(w.join("run.log"), "n")).await;
+    f.keeps("untracked", |w| write(w.join("run.log"), "n"))
+        .await;
 }
 
 #[tokio::test]
@@ -522,29 +536,235 @@ async fn a_used_worktree_is_never_discarded() {
     assert!(!unused.exists() && !f.recorded(&unused));
 }
 
-/// Processes of an ended attempt that could not be ended, also from an earlier run of the
-/// node, still use its directory.
+/// What only the owner's own list for the repository ignores is not build output the
+/// repository knows of.
 #[tokio::test]
-async fn processes_that_still_run_keep_it() {
+async fn files_only_the_owners_exclude_list_hides_keep_it() {
     let f = fixture();
-    let lingering = f.worktree(1, 8);
-    let gone = f.worktree(2, 8);
-    let open = f.worktree(3, 8);
+    write(
+        f.repo.app.join(".git").join("info").join("exclude"),
+        "notes/\n",
+    );
+    f.keeps("untracked", |w| {
+        write(w.join("notes").join("plan.txt"), "n")
+    })
+    .await;
+}
+
+/// An agent that may write in its worktree only can still rewrite the `.git` file there. The
+/// node runs nothing the configuration of the repository it then names asks for, and does
+/// not believe what that repository says.
+#[tokio::test]
+async fn a_git_file_that_names_another_repository_keeps_it() {
+    let f = fixture();
+    let ran = f.root.with_file_name("ran");
+    let script = f.root.with_file_name("clean.sh");
+    write(
+        script.clone(),
+        &format!("echo x > '{}'\ncat\n", shell(&ran)),
+    );
+    let evil = f.root.with_file_name("evil");
+    f.keeps("another repository", |w| {
+        let clone = [
+            "clone",
+            "--quiet",
+            &f.repo.app.to_string_lossy(),
+            &evil.to_string_lossy(),
+        ]
+        .map(str::to_owned);
+        f.git
+            .run(&f.repo.app, &clone.each_ref().map(String::as_str));
+        f.git.run(
+            &evil,
+            &[
+                "config",
+                "filter.x.clean",
+                &format!("sh '{}'", shell(&script)),
+            ],
+        );
+        write(
+            evil.join(".git").join("info").join("attributes"),
+            "* filter=x\n",
+        );
+        // A worktree of that repository, moved to where the node's is.
+        let made = f.root.with_file_name("made");
+        f.git.run(
+            &evil,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                &made.to_string_lossy(),
+            ],
+        );
+        let record = evil.join(".git").join("worktrees").join("made");
+        write(record.join("gitdir"), &format!("{}/.git\n", shell(w)));
+        check(std::fs::copy(made.join(".git"), w.join(".git")));
+        let _ = std::fs::remove_file(&ran);
+        // Something to look at again, so that git would run the filter.
+        write(w.join("a.txt"), "a\n");
+    })
+    .await;
+    assert!(!ran.exists(), "a filter the agent chose ran");
+}
+
+fn shell(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// `git status` believes size and time. An edit that restores both is found by content.
+#[tokio::test]
+async fn an_edit_that_hides_from_git_status_keeps_it() {
+    let f = fixture();
+    f.keeps("contents differ", |w| {
+        let file = w.join("a.txt");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(1000);
+        let set_time = || {
+            let open = check(std::fs::File::options().write(true).open(&file));
+            check(open.set_modified(long_ago));
+        };
+        // On Unix git also compares the time of the last change of any kind, unless the
+        // owner's configuration says otherwise.
+        f.git.run(w, &["config", "core.trustctime", "false"]);
+        set_time();
+        f.git.run(w, &["update-index", "--refresh"]);
+        write(file.clone(), "b\n");
+        set_time();
+        assert_eq!(f.git.run(w, &["status", "--porcelain"]), "");
+    })
+    .await;
+}
+
+/// Processes of an ended attempt that could not be ended may still use its directory. Which of
+/// them run cannot be told for certain, also when none is found: only a restart of the machine
+/// ends that.
+#[tokio::test]
+async fn processes_that_may_still_run_keep_it() {
+    let f = fixture();
+    let found = f.worktree(1, 8);
+    let not_found = f.worktree(2, 8);
+    let restarted = f.worktree(3, 8);
+    let open = f.worktree(4, 8);
     let me = check(colonyctl_platform::process_identity(std::process::id()))
         .unwrap_or_else(|| panic!("this process does not run"));
     f.sql(&format!(
-        "UPDATE launches SET tree_gone = 0, pid = {}, process_start_time = {} WHERE lease_epoch = 1;
-         UPDATE launches SET tree_gone = 0, pid = {}, process_start_time = {}, boot_id = 'earlier'
-          WHERE lease_epoch = 2;
-         UPDATE launches SET state = 'running', ended_at_ms = NULL WHERE lease_epoch = 3;",
-        me.pid, me.start_time, me.pid, me.start_time
+        "UPDATE launches SET tree_gone = 0, pid = {0}, process_start_time = {1};
+         UPDATE launches SET pid = NULL, process_start_time = NULL WHERE lease_epoch = 2;
+         UPDATE launches SET boot_id = 'earlier' WHERE lease_epoch = 3;
+         UPDATE launches SET tree_gone = 1, state = 'running', ended_at_ms = NULL
+          WHERE lease_epoch = 4;",
+        me.pid, me.start_time
     ));
     f.pass().await;
-    assert!(lingering.join("a.txt").is_file());
-    assert_eq!(f.reason(&lingering), None);
-    assert!(!gone.exists());
+    for path in [&found, &not_found] {
+        assert!(path.join("a.txt").is_file());
+        let reason = f.reason(path).unwrap_or_default();
+        assert!(reason.contains("may still run"), "{reason}");
+    }
+    assert!(!restarted.exists());
     assert!(open.join("a.txt").is_file(), "its end was never recorded");
     assert_eq!(f.reason(&open), None);
+}
+
+/// With real processes: the attempt's root leads a process group and has ended; a descendant
+/// that carries the attempt's marker still runs in the worktree.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_descendant_of_an_ended_attempt_keeps_it() {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
+    use colonyctl_platform::{AttemptMarker, RecordedLaunch};
+
+    let f = fixture();
+    let path = f.worktree(1, 8);
+    let marker = AttemptMarker::new(&format!("cleanup-test-{}", std::process::id()), 1);
+    let mut root = check(
+        std::process::Command::new("sh")
+            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!; read line"])
+            .current_dir(&path)
+            .env(colonyctl_platform::ATTEMPT_MARKER_ENV_VAR, marker.value())
+            .process_group(0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn(),
+    );
+    let identity = check(colonyctl_platform::process_identity(root.id()))
+        .unwrap_or_else(|| panic!("the root does not run"));
+    // Its input closes, and it ends.
+    drop(root.stdin.take());
+    let mut said = String::new();
+    if let Some(mut out) = root.stdout.take() {
+        check(out.read_to_string(&mut said));
+    }
+    check(root.wait());
+    let descendant: u32 = check(said.trim().parse());
+    let descendant = check(colonyctl_platform::process_identity(descendant))
+        .unwrap_or_else(|| panic!("the descendant does not run"));
+    f.sql(&format!(
+        "UPDATE launches SET tree_gone = 0, pid = {}, process_start_time = {}, marker = '{}'",
+        identity.pid,
+        identity.start_time,
+        marker.value()
+    ));
+    let recorded = RecordedLaunch {
+        root: Some(identity),
+        boot_id: boot_id(),
+        marker,
+    };
+    assert_eq!(
+        colonyctl_platform::recorded_tree_alive(&recorded, &boot_id()).ok(),
+        Some(true)
+    );
+    f.pass().await;
+    assert!(path.join("a.txt").is_file());
+    assert!(descendant.is_running());
+    // Not by its marker: macOS does not show the environment of the system's own programs.
+    let ended = std::process::Command::new("kill")
+        .args(["-9", &descendant.pid.to_string()])
+        .status();
+    assert!(ended.is_ok_and(|status| status.success()));
+}
+
+/// Without a time to judge ages by, which is how every run begins, nothing goes, and what was
+/// found before stays noted.
+#[tokio::test]
+async fn nothing_goes_for_its_age_on_one_look() {
+    let f = fixture();
+    let clean = f.worktree(1, 1000);
+    let changed = f.worktree(2, 1000);
+    let job_dir = f.job_dir(3, 1000, SAVED, "exited");
+    f.sql("UPDATE worktrees SET kept_reason = 'as before' WHERE lease_epoch = 2");
+    pass(&f.ctx, &f.executor, None).await;
+    assert!(clean.is_dir() && changed.is_dir() && job_dir.is_dir());
+    assert_eq!(f.reason(&changed).as_deref(), Some("as before"));
+}
+
+/// A disk mounted in it, as the operating system tells them apart by their device.
+#[test]
+fn a_mounted_disk_is_a_foreign_place() {
+    let dir = check(tempfile::tempdir());
+    let mounted = dir.path().join("out").join("disk");
+    check(std::fs::create_dir_all(mounted.join("deep")));
+    let device = |path: &Path| Ok(if path.starts_with(&mounted) { 2 } else { 1 });
+    assert_eq!(
+        check(foreign_place(dir.path(), device)),
+        Some(("another disk", mounted.clone()))
+    );
+    assert_eq!(check(foreign_place(dir.path(), device_of)), None);
+}
+
+/// The tests hold nothing open in their directory, which would leave it behind.
+#[tokio::test]
+async fn the_fixture_leaves_nothing_behind() {
+    let f = fixture();
+    f.worktree(1, 8);
+    f.pass().await;
+    let Fixture { dir, .. } = f;
+    let path = dir.path().to_path_buf();
+    check(dir.close());
+    assert!(!path.exists());
 }
 
 /// A link where the worktree was leads elsewhere; nothing there is touched.
@@ -622,6 +842,11 @@ async fn a_worktree_that_is_gone_is_forgotten_only_while_its_root_is_there() {
     check(std::fs::rename(&f.root, &away));
     f.pass().await;
     assert!(f.recorded(&gone) && f.recorded(&half));
+    // The empty directory a disk is mounted at.
+    check(std::fs::create_dir(&f.root));
+    f.pass().await;
+    assert!(f.recorded(&gone) && f.recorded(&half));
+    check(std::fs::remove_dir(&f.root));
     check(std::fs::rename(&away, &f.root));
     f.pass().await;
     assert!(!f.recorded(&gone));
