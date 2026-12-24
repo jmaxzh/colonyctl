@@ -3,7 +3,8 @@
 > Status: v3, revised after a multi-angle review (reliability, security, architecture, data, product, delivery) on
 > 2026-12-22, and amended after the review of the M1a interfaces ([ADR 0019](adr/0019-m1a-interface-review.md)) and
 > by the M1a integration contract ([ADR 0020](adr/0020-m1a-integration-contract.md)). What is marked M2 is decided in
-> [ADR 0025](adr/0025-m2-multiple-machines.md) and being built.
+> [ADR 0025](adr/0025-m2-multiple-machines.md); it is built and tested with test doubles, and not yet checked on several
+> real machines ([validation.md](validation.md)).
 > Decisions and their reasons live in [adr/](adr/). When this document changes, the change comes with an ADR.
 
 ## 1. Goals and non-goals

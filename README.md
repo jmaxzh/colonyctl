@@ -5,8 +5,9 @@ shared, and every step and token is recorded.**
 
 [简体中文](README.zh-CN.md)
 
-> **Status: pre-release (M1b).** One machine, Codex and Claude Code. The quickstart was checked by hand with a real
-> Codex on Windows and macOS for M1a; Claude Code support is tested without the real CLI
+> **Status: pre-release (M2).** Codex and Claude Code, on one or several machines. The quickstart was checked by hand
+> with a real Codex on Windows and macOS for M1a; what several machines need (installation, tunnels, worktrees) is only
+> tested with test doubles so far; Claude Code support is tested without the real CLI
 > ([how](#claude-code-support-and-how-it-is-tested)). The architecture is written down in
 > [docs/architecture.md](docs/architecture.md) and the [decision records](docs/adr/); see the roadmap below.
 
@@ -70,9 +71,9 @@ tested with hand-written stream-json fixtures and `fake-claude`, a test double t
 flags. Apart from an early spike that confirmed a few flags (S5), the real CLI has not been part of the project's
 checks. If a job misbehaves, its raw output archive shows exactly what Claude Code sent.
 
-## Quickstart (M1b, pre-release)
+## Quickstart (pre-release)
 
-> **M1b is a pre-release.** It runs Codex and Claude Code jobs on one machine. Its end-to-end tests drive the hub, the
+> **colonyctl is a pre-release.** Start with one machine; [more machines](#add-another-machine) come after. Its end-to-end tests drive the hub, the
 > node and the runtimes with test doubles: `fake-codex`, which speaks Codex's `app-server` protocol, and
 > `fake-claude`. With a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS)
 > the quickstart was checked by hand for M1a: read-only and writing jobs, the sandbox, stopping a job and recovery
