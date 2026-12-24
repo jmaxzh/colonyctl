@@ -350,12 +350,43 @@ pub(super) fn recorded_tree_alive(root: ProcessIdentity) -> Result<bool, Platfor
 /// Whether process group `pgid` has a member that runs. [`group_alive`] also says so for
 /// members that ended and only wait for their parent to collect them; those use nothing
 /// any more, and a parent that never collects them must not keep the tree alive for good.
+/// A member whose state cannot be read counts as running.
+#[cfg(not(target_os = "macos"))]
 fn group_runs(pgid: u32) -> bool {
     match signal_group(pgid, 0) {
         Err(e) => e.raw_os_error() == Some(libc::EPERM),
         // Where processes cannot be listed, the group counts as running.
         Ok(()) => !can_read_environments() || group_members(pgid).map_or(true, |m| !m.is_empty()),
     }
+}
+
+/// See above. macOS answers a signal to a group whose members all ended with `EPERM`, as
+/// for another user's group, so the members are asked one by one.
+#[cfg(target_os = "macos")]
+fn group_runs(pgid: u32) -> bool {
+    let Some(group) = to_pid(pgid) else {
+        return false;
+    };
+    if !group_alive(pgid) {
+        return false;
+    }
+    let mut pids: Vec<libc::pid_t> = vec![0; 4096];
+    let bytes =
+        libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `pids` is a writable buffer of `bytes` bytes.
+    let found =
+        unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast::<libc::c_void>(), bytes) };
+    let Ok(found) = usize::try_from(found) else {
+        return true;
+    };
+    pids.iter()
+        .take(found)
+        .filter_map(|&pid| u32::try_from(pid).ok().filter(|&pid| pid != 0))
+        .any(|pid| match query(pid) {
+            Ok(Some(info)) => info.alive,
+            Ok(None) => false,
+            Err(_) => true,
+        })
 }
 
 #[cfg(target_os = "linux")]
