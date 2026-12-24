@@ -936,13 +936,18 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     Ok(())
 }
 
+/// Marks running jobs whose agent has written nothing for `quiet_after_s`. This runs every
+/// second with the database locked, so it reads each attempt's last step only, not the
+/// latest `received_at_ms` of all of them. (`state <> 'finished'` lets SQLite use the
+/// index `jobs_unfinished`; it does not infer it from `state = 'running'`.)
 fn quiet(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
     let quiet_ms = i64_of(core.config.hub.quiet_after_s.saturating_mul(1000));
     let mut stmt = tx.prepare(
         "SELECT j.id, j.quiet_since_ms, a.node, a.accepted_at_ms,
-                (SELECT max(received_at_ms) FROM steps s WHERE s.job = j.id AND s.attempt = a.attempt)
+                (SELECT received_at_ms FROM steps s WHERE s.job = j.id AND s.attempt = a.attempt
+                  ORDER BY s.seq DESC LIMIT 1)
          FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
-         WHERE j.state = 'running'",
+         WHERE j.state = 'running' AND j.state <> 'finished'",
     )?;
     type QuietRow = (i64, Option<i64>, String, Option<i64>, Option<i64>);
     let rows: Vec<QuietRow> = stmt
@@ -979,7 +984,7 @@ fn timeouts(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<
     let mut stmt = tx.prepare(
         "SELECT j.id, j.timeout_s, a.attempt, a.node, a.lease_epoch, a.accepted_at_ms
          FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
-         WHERE j.state = 'running' AND j.timeout_s IS NOT NULL AND a.accepted_at_ms IS NOT NULL
+         WHERE j.state = 'running' AND j.state <> 'finished' AND j.timeout_s IS NOT NULL AND a.accepted_at_ms IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM stop_requests s WHERE s.job = j.id AND s.resolved_at_ms IS NULL)",
     )?;
     let rows: Vec<(i64, i64, u32, String, i64, i64)> = stmt

@@ -533,7 +533,7 @@ fn load(tx: &Connection, node: &str, job: u64, attempt: u32) -> Result<Option<At
         )
         .optional()?;
     let dropped_markers: i64 = tx.query_row(
-        "SELECT count(*) FROM node_events
+        "SELECT count(*) FROM node_events INDEXED BY node_events_dropped
           WHERE job = ?1 AND attempt = ?2 AND node = ?3 AND kind = 'dropped' AND applied = 1
             AND json_extract(body_json, '$.originalKind') = 'usage'",
         params![i64_of(job), attempt, node],

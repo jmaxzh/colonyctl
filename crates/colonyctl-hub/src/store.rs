@@ -77,10 +77,11 @@ pub(crate) fn job(conn: &Connection, id: u64) -> Result<Option<JobCore>, Fail> {
         .optional()?)
 }
 
-/// Loads the queued jobs in dispatch order.
+/// Loads the queued jobs in dispatch order. (`state <> 'finished'` lets SQLite use the
+/// index `jobs_unfinished`; it does not infer it from `state = 'queued'`.)
 pub(crate) fn queued_jobs(conn: &Connection) -> Result<Vec<JobCore>, Fail> {
     let sql = format!(
-        "SELECT {} FROM jobs WHERE state = 'queued' ORDER BY id",
+        "SELECT {} FROM jobs WHERE state = 'queued' AND state <> 'finished' ORDER BY id",
         JobCore::COLUMNS
     );
     let mut stmt = conn.prepare(&sql)?;

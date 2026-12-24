@@ -1696,5 +1696,12 @@ async fn the_hub_decides_when_a_running_job_is_quiet() -> TestResult {
     let view = hub.api.job(job).await?;
     assert!(view["quietSince"].is_null());
     assert_eq!(view["untrusted"]["nowDoing"], "turn_started");
+    // The next one counts from that output.
+    let received = hub.count("SELECT received_at_ms FROM steps WHERE seq = 1")?;
+    hub.api
+        .job_until(job, |j| !j["quietSince"].is_null())
+        .await?;
+    let quiet = hub.count("SELECT quiet_since_ms FROM jobs")?;
+    assert_eq!(quiet, received + 1000);
     hub.shutdown().await
 }
