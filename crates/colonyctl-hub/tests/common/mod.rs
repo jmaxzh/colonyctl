@@ -333,6 +333,7 @@ pub struct NodeSpec {
     pub acked_seq: Option<u64>,
     pub highest_lease_epoch: Option<u64>,
     pub highest_job_id: Option<u64>,
+    pub foreign_lease_epoch: Option<u64>,
 }
 
 impl NodeSpec {
@@ -350,6 +351,7 @@ impl NodeSpec {
             acked_seq: None,
             highest_lease_epoch: None,
             highest_job_id: None,
+            foreign_lease_epoch: None,
         }
     }
 }
@@ -441,6 +443,7 @@ impl FakeNode {
                 acked_seq: spec.acked_seq.map(Seq::new),
                 highest_lease_epoch: spec.highest_lease_epoch.map(LeaseEpoch::new),
                 highest_job_id: spec.highest_job_id.map(JobId::new),
+                foreign_lease_epoch: spec.foreign_lease_epoch.map(LeaseEpoch::new),
                 info: spec.info.clone(),
                 running: spec.running.clone(),
             }),

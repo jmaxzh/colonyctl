@@ -107,11 +107,23 @@ there.
   never meet those given out after the backup. Without it the hub learns of the restore only when a node shows the
   loss, and the window ADR 0024 describes stays open until then; so the documentation tells whoever restores a backup to
   use it.
-- Attempts that nodes still run are adopted under the rules of ADR 0024, now only for jobs up to the cutoff: an old
-  attempt is never taken for a new job with the same number.
-- When the last node is reconciled, every job up to the cutoff that is still queued, or assigned to a node that does not
-  report it, ends as `lost`, in the same transaction. The dispatcher decides whether to dispatch it again. Jobs after
+- A restored hub gives out job ids a second time, also after `--after-restore` when the same backup is restored twice.
+  So every job also gets a random key at dispatch, which `start_job` carries and nodes report with the attempt. Attempts
+  that nodes still run are adopted under the rules of ADR 0024, and only when the key is the job's: an old attempt is
+  never taken for a new job with the same number. For an attempt without a key, from an older node, the job must not be
+  newer than the cutoff.
+- When the last node is reconciled, jobs up to the cutoff that are still queued, or assigned to a node that does not
+  report them, end as `lost`, in the same transaction. The dispatcher decides whether to dispatch them again. Jobs after
   the cutoff wait and then run as usual.
+- With `--after-restore` that is every such job. When only a node says that the hub lost state, it is the jobs that
+  could have run on a node that showed the loss or was given up during the wait: a job that ran since the backup left
+  its trace on such a node, and one node, or an agent that reads its token, must not be able to end every other node's
+  jobs.
+
+**A node registered again.** `node forget` and `node add` under another name, or another hub, with the same data
+directory: the node notices the other token and starts a new stream. Events of the earlier registration are dropped, and
+its epochs are reported as another registration's, so that they are neither used again nor taken for a loss. The hub's
+own node gets a new token at every `up` and is exempt.
 
 **Cleaning up.** Ages count from the end of the last job concerned; `0` keeps things for good.
 
@@ -151,6 +163,10 @@ installing a node from the hub in one command, and `purge`.
 
 ## Alternatives considered
 
+- Telling old and new jobs with the same number apart by the cutoff alone: a second restart of the hub, or a second
+  restore of the same backup, moves the cutoff past the new job.
+- Moving unsent events of an earlier registration to the new one's stream: they name jobs and epochs of another hub, or
+  attempts assigned to another node name.
 - Hiding the console window with `conhost --headless`: undocumented, and security software treats it as suspicious.
 - Letting the node end the stale sshd session: sshd's own keep-alive does it, and ending system processes of others is
   a risk.

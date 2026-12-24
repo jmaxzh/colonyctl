@@ -642,6 +642,9 @@ struct JobDirRow {
     /// Whether the attempt was accepted and its agent may have started.
     started: bool,
     ended_at: Option<i64>,
+    /// Whether it belongs to an earlier registration of the node, whose hub or name no
+    /// longer hears of it.
+    foreign: bool,
 }
 
 fn job_dirs(ctx: &Context) -> Result<Vec<JobDirRow>, DbError> {
@@ -651,7 +654,7 @@ fn job_dirs(ctx: &Context) -> Result<Vec<JobDirRow>, DbError> {
                     d.transcript_state, d.otel_state,
                     l.accepted_at_ms IS NOT NULL
                       AND coalesce(l.process_end, '') <> 'not_started',
-                    l.ended_at_ms
+                    l.ended_at_ms, coalesce(l.foreign_attempt, 0)
                FROM job_dirs d LEFT JOIN launches l ON l.lease_epoch = d.lease_epoch
               WHERE d.removed_at_ms IS NULL ORDER BY d.lease_epoch",
         )?
@@ -671,6 +674,7 @@ fn job_dirs(ctx: &Context) -> Result<Vec<JobDirRow>, DbError> {
                 pending,
                 started: row.get(7)?,
                 ended_at: row.get(8)?,
+                foreign: row.get(9)?,
             })
         })?
         .collect()
@@ -704,7 +708,7 @@ async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now:
     }
     // After the deletion: should the node stop in between, the next pass finds nothing to
     // delete and says it then.
-    let events = if row.pending.is_empty() {
+    let events = if row.pending.is_empty() || row.foreign {
         Vec::new()
     } else {
         vec![executor.job_notice(

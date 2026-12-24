@@ -116,7 +116,7 @@ pub(crate) fn add(core: &Core, name: &NodeName) -> Result<AddNodeResponse, Fail>
              ON CONFLICT (name) DO UPDATE SET
                  enabled = 1, draining = 0, forgotten_at_ms = NULL, instance_id = NULL, boot_id = NULL,
                  protocol_version = NULL, software_version = NULL, info_json = NULL,
-                 clock_skew_ms = NULL, last_seen_at_ms = NULL
+                 clock_skew_ms = NULL, last_seen_at_ms = NULL, created_at_ms = excluded.created_at_ms
              WHERE nodes.forgotten_at_ms IS NOT NULL",
             params![node, now],
         )?;
@@ -204,11 +204,13 @@ pub(crate) fn forget(core: &Core, name: &str) -> Result<ForgetNodeResponse, Fail
             return Ok(None);
         }
         give_up(core, tx, fx, name, now)?;
-        // Only jobs this node could still run: others are not this command's business.
-        let mut runnable = Vec::new();
+        // Jobs that named this node, and those it could still run: others are not this
+        // command's business.
+        let mut concerned = Vec::new();
         for job in store::queued_jobs(tx)? {
-            if sched::any_eligible_node(core, tx, &job)? {
-                runnable.push(job);
+            if job.target_node.as_deref() == Some(name) || sched::any_eligible_node(core, tx, &job)?
+            {
+                concerned.push(job);
             }
         }
         let revoked = revoke_tokens(tx, name, now)?;
@@ -219,7 +221,7 @@ pub(crate) fn forget(core: &Core, name: &str) -> Result<ForgetNodeResponse, Fail
             params![name, now],
         )?;
         store::log_event(tx, "node", name, "forgotten", None, now)?;
-        for job in runnable {
+        for job in concerned {
             if sched::any_eligible_node(core, tx, &job)? {
                 continue;
             }
@@ -269,6 +271,6 @@ fn give_up(
     for attempt in store::live_attempts(tx, node)? {
         store::end_attempt_unreported(tx, fx, &attempt, store::Unreported::NodeForgotten, now)?;
     }
-    store::remove_reconcile_pending(tx, fx, node, now)?;
+    store::give_up_reconcile_pending(core, tx, fx, node, now)?;
     Ok(())
 }

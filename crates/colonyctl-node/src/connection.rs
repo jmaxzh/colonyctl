@@ -274,12 +274,19 @@ impl Connector {
         // The hub negotiates the same way; `node_info` must be readable for its version
         // before `welcome` confirms it (protocol §5.1).
         let expected = ProtocolVersion::negotiate(challenge.protocol, hello.protocol);
+        let mut highest_lease_epoch = position.highest_lease_epoch;
+        if expected.is_some_and(|v| v < ProtocolVersion::new(1, 2)) {
+            // An older hub ignores `foreignLeaseEpoch`. Told this way it also reconciles
+            // needlessly, but it does not use an epoch again that this node knows.
+            highest_lease_epoch = highest_lease_epoch.max(position.foreign_lease_epoch);
+        }
         let authenticate = Authenticate {
             node_proof,
             highest_seq: position.highest_seq,
             acked_seq: position.acked_seq,
-            highest_lease_epoch: position.highest_lease_epoch,
+            highest_lease_epoch,
             highest_job_id: position.highest_job_id,
+            foreign_lease_epoch: position.foreign_lease_epoch,
             info: info::node_info(&self.ctx, expected),
             running: self.executor.running(),
         };

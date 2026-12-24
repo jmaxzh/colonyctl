@@ -2,6 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::commands::JobKey;
 use super::handshake::RuntimeInfo;
 use crate::Timestamp;
 use crate::ids::{AttemptNo, BootId, JobId, LeaseEpoch, ResourceName, SessionId};
@@ -43,6 +44,10 @@ pub struct RunningAttempt {
     pub attempt: AttemptNo,
     /// The lease epoch the attempt was started with.
     pub lease_epoch: LeaseEpoch,
+    /// The key of the attempt's job, as `start_job` gave it (protocol 1.2). Left out for an
+    /// attempt that came without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_key: Option<JobKey>,
     /// Where the attempt is.
     pub phase: AttemptPhase,
     /// The agent's root process, once spawned.

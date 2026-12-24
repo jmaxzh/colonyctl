@@ -318,6 +318,16 @@ mod tests {
         };
         let before = rows(&conn);
         assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
+        // Jobs from before get a key as well.
+        let key: String = conn
+            .query_row("SELECT job_key FROM jobs WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            key.parse::<colonyctl_protocol::node::JobKey>().is_ok(),
+            "{key}"
+        );
         let mut after = rows(&conn);
         for row in &mut after {
             assert_eq!(

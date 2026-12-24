@@ -11,13 +11,14 @@ use colonyctl_protocol::domain::{
 use colonyctl_protocol::ids::{AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::{
-    Collect, CollectItem, HubFrame, RunningAttempt, StartJob, StopJob, StopReason,
+    Collect, CollectItem, HubFrame, JobKey, RunningAttempt, StartJob, StopJob, StopReason,
 };
 use colonyctl_protocol::usage::{CreditsSnapshot, RateLimitSnapshot, RateLimitStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
-use crate::core::{Effects, Fail};
+use crate::core::{Core, Effects, Fail};
+use crate::sched;
 use crate::util::{enum_str, i64_of, parse_enum, ts, u32_of, u64_of};
 
 /// Attempt phases in which an attempt holds its node (`attempts.phase`).
@@ -40,11 +41,13 @@ pub(crate) struct JobCore {
     pub attempts: u32,
     /// The only node that may run the job, if the dispatch named one.
     pub target_node: Option<String>,
+    /// Which job this is, whatever its number ([`JobKey`]).
+    pub key: Option<JobKey>,
 }
 
 impl JobCore {
     const COLUMNS: &'static str = "id, task, agent, agent_def, inline_definition, runtime, prompt, \
-        workspace_json, requires_json, timeout_s, state, attempts, target_node";
+        workspace_json, requires_json, timeout_s, state, attempts, target_node, job_key";
 
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let state: String = row.get(10)?;
@@ -62,6 +65,9 @@ impl JobCore {
             state: parse_enum(&state).unwrap_or(JobState::Queued),
             attempts: u32_of(row.get(11)?),
             target_node: row.get(12)?,
+            key: row
+                .get::<_, Option<String>>(13)?
+                .and_then(|key| key.parse().ok()),
         })
     }
 
@@ -548,6 +554,7 @@ pub(crate) fn start_job_frame(
         task: TaskId::new(job.task.clone()),
         attempt: AttemptNo::new(attempt),
         lease_epoch: LeaseEpoch::new(lease_epoch),
+        job_key: job.key,
         agent: AgentDefSnapshot {
             name: AgentName::new(job.agent.clone()),
             inline: job.inline,
@@ -946,16 +953,90 @@ pub(crate) fn after_restore(conn: &Connection, fx: &mut Effects, now: i64) -> Re
             counter_highest(conn, counter)?.saturating_add(RESTORE_SKIP),
         )?;
     }
+    store_may_have_run(
+        conn,
+        &MayHaveRun {
+            all: true,
+            nodes: Vec::new(),
+        },
+    )?;
     if reconcile_pending(conn)?.is_empty() {
-        end_restore(conn, fx, now)?;
+        end_restore(conn, fx, now, |_| Ok(true))?;
+    }
+    Ok(())
+}
+
+/// The `hub_meta` key of [`MayHaveRun`] (data model §3.5), while the hub waits.
+const MAY_HAVE_RUN_KEY: &str = "restore_may_have_run";
+
+/// Which nodes may have run jobs since the backup. A job that ran since ran on a node that
+/// shows the loss itself, since the hub acknowledged what the node reported about it, or on
+/// one that is not there to show it. Only the jobs these nodes could run are uncertain:
+/// ending every queued job would let one node, or whoever has its token, end all others'.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MayHaveRun {
+    /// Any node: the hub was started with `--after-restore`, so the loss is certain.
+    #[serde(default)]
+    all: bool,
+    /// The nodes that showed the loss, came back with a new data directory, or were given up
+    /// while the hub waited for them.
+    #[serde(default)]
+    nodes: Vec<String>,
+}
+
+impl MayHaveRun {
+    /// Whether `node` is one of them.
+    pub(crate) fn includes(&self, node: &str) -> bool {
+        self.all || self.nodes.iter().any(|n| n == node)
+    }
+}
+
+/// The nodes that may have run jobs since the backup.
+pub(crate) fn may_have_run(conn: &Connection) -> Result<MayHaveRun, Fail> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT value FROM hub_meta WHERE key = ?1",
+            [MAY_HAVE_RUN_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match text {
+        None => Ok(MayHaveRun::default()),
+        Some(text) => serde_json::from_str(&text)
+            .map_err(|e| Fail::Other(format!("hub_meta.{MAY_HAVE_RUN_KEY} is malformed: {e}"))),
+    }
+}
+
+fn store_may_have_run(conn: &Connection, ran: &MayHaveRun) -> Result<(), Fail> {
+    conn.execute(
+        "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![MAY_HAVE_RUN_KEY, serde_json::to_string(ran)?],
+    )?;
+    Ok(())
+}
+
+/// Adds `node` to the nodes that may have run jobs since the backup.
+pub(crate) fn note_may_have_run(conn: &Connection, node: &str) -> Result<(), Fail> {
+    let mut ran = may_have_run(conn)?;
+    if !ran.includes(node) {
+        ran.nodes.push(node.to_owned());
+        store_may_have_run(conn, &ran)?;
     }
     Ok(())
 }
 
 /// The last node the hub waited for after a restore is reconciled or given up: every job up
-/// to the cutoff that is still queued ends as `lost`. No node reported it, which nodes also
-/// do not do for a job they ran and reported before the restore.
-fn end_restore(conn: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
+/// to the cutoff that is still queued and that `may_have_run` ends as `lost`. No node
+/// reported it, which nodes also do not do for a job they ran and reported before the
+/// restore.
+fn end_restore(
+    conn: &Connection,
+    fx: &mut Effects,
+    now: i64,
+    may_have_run: impl Fn(&JobCore) -> Result<bool, Fail>,
+) -> Result<(), Fail> {
+    conn.execute("DELETE FROM hub_meta WHERE key = ?1", [MAY_HAVE_RUN_KEY])?;
     let Some(cutoff) = restore_cutoff(conn)? else {
         return Ok(());
     };
@@ -964,7 +1045,7 @@ fn end_restore(conn: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail
         ..Ending::default()
     };
     for job in queued_jobs(conn)? {
-        if job.id <= cutoff {
+        if job.id <= cutoff && may_have_run(&job)? {
             finish_job(conn, fx, job.id, Outcome::Lost, &ending, now)?;
         }
     }
@@ -975,6 +1056,7 @@ fn end_restore(conn: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail
 /// there. With the last one, the jobs of before the restore that are still queued end in the
 /// same transaction ([`end_restore`]): a hub that dies in between would run them.
 pub(crate) fn remove_reconcile_pending(
+    core: &Core,
     conn: &Connection,
     fx: &mut Effects,
     node: &str,
@@ -988,11 +1070,35 @@ pub(crate) fn remove_reconcile_pending(
     }
     store_reconcile_pending(conn, &pending)?;
     if pending.is_empty() {
-        end_restore(conn, fx, now)?;
+        let ran = may_have_run(conn)?;
+        end_restore(conn, fx, now, |job| {
+            for node in &ran.nodes {
+                if sched::may_have_run(core, conn, node, job)? {
+                    return Ok(true);
+                }
+            }
+            Ok(ran.all)
+        })?;
     }
     fx.hub_paused = true;
     fx.kick = true;
     Ok(true)
+}
+
+/// Like [`remove_reconcile_pending`], for a node the hub no longer waits for although it did
+/// not come back: it may have run jobs since the backup.
+pub(crate) fn give_up_reconcile_pending(
+    core: &Core,
+    conn: &Connection,
+    fx: &mut Effects,
+    node: &str,
+    now: i64,
+) -> Result<bool, Fail> {
+    if !reconcile_pending(conn)?.iter().any(|p| p.node == node) {
+        return Ok(false);
+    }
+    note_may_have_run(conn, node)?;
+    remove_reconcile_pending(core, conn, fx, node, now)
 }
 
 #[cfg(test)]

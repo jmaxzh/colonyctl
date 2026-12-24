@@ -9,8 +9,8 @@ use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::node::auth::NodeToken;
 use colonyctl_protocol::node::{
-    AttemptPhase, HubFrame, JobAccepted, KnownEvent, RateLimitEvent, RejectCode, RunningAttempt,
-    StartJob,
+    AttemptPhase, HubFrame, JobAccepted, JobRejected, KnownEvent, RateLimitEvent, RejectCode,
+    RejectReason, RunningAttempt, StartJob,
 };
 use colonyctl_protocol::usage::{CreditsSnapshot, RateLimitSnapshot};
 use common::{DEFAULT_CONFIG, FakeNode, NodeSpec, TestHub, TestResult, node_info};
@@ -142,6 +142,7 @@ async fn an_attempt_on_another_node_than_the_named_one_is_not_adopted() -> TestR
             job: colonyctl_protocol::ids::JobId::new(job),
             attempt: colonyctl_protocol::ids::AttemptNo::FIRST,
             lease_epoch: colonyctl_protocol::ids::LeaseEpoch::new(50),
+            job_key: None,
             phase: AttemptPhase::Running,
             process: None,
             session_id: None,
@@ -275,6 +276,87 @@ async fn forgetting_a_node() -> TestResult {
     assert_eq!(act(&hub, "node-x", "forget").await?.0, 404);
     hub.provision("local").await?;
     assert_eq!(act(&hub, "local", "forget").await?.0, 400);
+    hub.shutdown().await
+}
+
+/// A job that named the forgotten node ends even when the node could not run it any more
+/// (here it lost its phone): it would wait for good.
+#[tokio::test]
+async fn forgetting_a_node_ends_a_job_it_could_no_longer_run() -> TestResult {
+    let hub = TestHub::start().await?;
+    let a = hub.node("node-a", node_info(&["phone"])).await?;
+    let mut spec = a.spec.clone();
+    a.close().await?;
+    let (status, body) = hub
+        .api
+        .dispatch("phone-tester", "x", json!({ "node": "node-a" }))
+        .await?;
+    assert_eq!(status, 201, "{body}");
+    let job = body["job"].as_u64().ok_or("no job")?;
+    spec.info = node_info(&[]);
+    let _a = connect(&hub, spec).await?;
+    act(&hub, "node-a", "forget").await?;
+    let view = hub.api.job_until(job, |j| j["state"] == "finished").await?;
+    assert_eq!(view["outcome"], "infra_error", "{view}");
+    hub.shutdown().await
+}
+
+/// A job a node rejected with `stale_epoch` waits for that node; not once it is forgotten,
+/// nor for a new machine registered under its name.
+#[tokio::test]
+async fn a_forgotten_nodes_stale_epoch_rejection_does_not_block_the_job() -> TestResult {
+    for added_again in [false, true] {
+        let config = format!("{DEFAULT_CONFIG}\n[nodes.node-a]\npriority = 10\n");
+        let hub = TestHub::start_with(&config).await?;
+        let mut a = hub.node("node-a", node_info(&[])).await?;
+        let mut b = hub.node("node-b", node_info(&[])).await?;
+        let job = hub.api.dispatch_ok("tester", "x").await?;
+        let start = start_job(&mut a).await?;
+        a.events(vec![KnownEvent::JobRejected(JobRejected {
+            job: start.job,
+            attempt: start.attempt,
+            lease_epoch: start.lease_epoch,
+            reason: RejectReason::StaleEpoch,
+            detail: None,
+            truncated: false,
+        })])
+        .await?;
+        waits_for(&hub, job, "rejected").await?;
+        b.no_command(QUIET).await?;
+        act(&hub, "node-a", "forget").await?;
+        if added_again {
+            let (status, _) = hub
+                .api
+                .post("/api/v1/nodes", &json!({ "name": "node-a" }))
+                .await?;
+            assert_eq!(status, 201);
+        }
+        assert_eq!(start_job(&mut b).await?.job.get(), job);
+        hub.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// A node directory registered under another name, or with another hub, knows epochs this
+/// hub did not give it. The hub gives out only higher ones and does not take them for a sign
+/// that it lost state.
+#[tokio::test]
+async fn epochs_of_another_registration_are_no_sign_of_loss() -> TestResult {
+    let hub = TestHub::start().await?;
+    let token = hub.provision("desk").await?;
+    let mut spec = NodeSpec::new(token, node_info(&[]));
+    spec.foreign_lease_epoch = Some(500);
+    let mut node = connect(&hub, spec).await?;
+    assert!(node.welcome.accepts_new_work, "{:?}", node.welcome);
+    let board: Value = hub.api.get("/api/v1/board").await?;
+    assert!(board["hubPaused"].is_null());
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    assert_eq!(job, 1);
+    assert_eq!(start_job(&mut node).await?.lease_epoch.get(), 501);
+    assert_eq!(
+        hub.count("SELECT count(*) FROM hub_meta WHERE key = 'restore_cutoff_job'")?,
+        0
+    );
     hub.shutdown().await
 }
 

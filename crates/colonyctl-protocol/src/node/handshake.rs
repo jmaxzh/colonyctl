@@ -88,6 +88,12 @@ pub struct Authenticate {
     pub highest_lease_epoch: Option<LeaseEpoch>,
     /// The highest job id the node has seen in any `start_job`, if any.
     pub highest_job_id: Option<JobId>,
+    /// The highest lease epoch in the node's records from another registration (another hub,
+    /// or another name on this one), if any (protocol 1.2). The hub gives out only higher
+    /// ones, so that an epoch still names one attempt on the node; it is no sign that the hub
+    /// lost state, as `highest_lease_epoch` can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_lease_epoch: Option<LeaseEpoch>,
     /// What the node offers.
     pub info: NodeInfo,
     /// Attempts the node is executing or has not finished reporting.

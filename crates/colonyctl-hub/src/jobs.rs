@@ -6,7 +6,7 @@ use colonyctl_protocol::api::{
 use colonyctl_protocol::domain::{Dispatcher, JobState, Outcome, WorkspaceSpec};
 use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, NodeName, TaskId};
 use colonyctl_protocol::node::limits::{MAX_FRAME_BYTES, MAX_PROMPT_BYTES};
-use colonyctl_protocol::node::{FrameError, HubFrame, StartJob, StopReason, encode_frame};
+use colonyctl_protocol::node::{FrameError, HubFrame, JobKey, StartJob, StopReason, encode_frame};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::{self, Built};
@@ -204,8 +204,8 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         let title = request.title.clone().unwrap_or_else(|| default_title(&request.prompt));
         tx.execute(
             "INSERT INTO jobs (id, task, title, agent, agent_def, runtime, model, prompt, workspace_json, requires_json,
-                               timeout_s, dispatcher_kind, dispatcher_session, dispatcher_turn, state, queued_at_ms, target_node)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', ?15, ?16)",
+                               timeout_s, dispatcher_kind, dispatcher_session, dispatcher_turn, state, queued_at_ms, target_node, job_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', ?15, ?16, ?17)",
             params![
                 i64_of(job_id),
                 task.as_str(),
@@ -222,7 +222,8 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
                 request.dispatcher.session_id.as_ref().map(|s| s.as_str()),
                 request.dispatcher.turn_id.as_ref().map(|t| t.as_str()),
                 now,
-                needs.node
+                needs.node,
+                JobKey::random().to_hex()
             ],
         )?;
         if let Some(key) = &request.client_request_id {
@@ -271,6 +272,7 @@ fn check_frame_size(
             .unwrap_or_else(|| TaskId::new("x".repeat(256))),
         attempt: AttemptNo::new(u32::MAX),
         lease_epoch: LeaseEpoch::new(u64::MAX),
+        job_key: Some(JobKey::from_bytes([0xff; 16])),
         agent: built.snapshot.clone(),
         workspace: request.workspace.clone(),
         prompt: request.prompt.clone(),

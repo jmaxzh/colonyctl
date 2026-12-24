@@ -52,6 +52,11 @@ pub struct NodeOptions {
     /// [`colonyctl_runtimes::default_registry`]`(&config)`. The policy still applies:
     /// a registered runtime that `[policy] allowed_runtimes` does not list is refused.
     pub runtimes: RuntimeRegistry,
+    /// Whether this is the hub's own node, which `colonyctl up` starts with a fresh token
+    /// every time. Any other node keeps its token for as long as it is registered, so a
+    /// different one means that the data directory was registered anew: what it holds for
+    /// the earlier registration is not sent any more (protocol §3).
+    pub hubs_own: bool,
 }
 
 impl NodeOptions {
@@ -69,6 +74,7 @@ impl NodeOptions {
             token,
             config,
             runtimes,
+            hubs_own: false,
         }
     }
 }
@@ -104,6 +110,7 @@ impl Node {
             token,
             config,
             runtimes,
+            hubs_own,
         } = options;
         let url = Url::parse(&hub_url)
             .map_err(|e| NodeError::InvalidOptions(format!("hub_url `{hub_url}`: {e}")))?;
@@ -164,6 +171,17 @@ impl Node {
         let executor = Executor::new(ctx.clone());
         executor.recover().await;
         worktree::end_recorded_git(&ctx.store).await;
+        ctx.events.flush().await;
+        match ctx.store.claim(token.id().as_str(), hubs_own) {
+            Ok(None) => {}
+            Ok(Some(dropped)) => tracing::warn!(
+                dropped,
+                "this data directory was registered under another name or with another hub before: \
+                 starting afresh; events not sent to the earlier registration are dropped"
+            ),
+            // Sending them under another identity is what must not happen.
+            Err(e) => return Err(e.into()),
+        }
         // Before any attempt is prepared, so no bundle is in use yet.
         match bundle::prune(&ctx.data_dir) {
             Ok(0) => {}

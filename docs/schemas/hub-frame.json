@@ -339,6 +339,11 @@
       "format": "uint64",
       "minimum": 0
     },
+    "JobKey": {
+      "description": "The random identity of a job, given to it at dispatch. Not shown to anyone but the nodes that get the job.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
     "Label": {
       "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
       "type": "string",
@@ -769,6 +774,17 @@
         "job": {
           "description": "The job.",
           "$ref": "#/$defs/JobId"
+        },
+        "jobKey": {
+          "description": "Which job this is, whatever its number (protocol 1.2): a hub restored from a backup\ncan give a job id out twice. The node keeps it and reports it with the attempt.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "leaseEpoch": {
           "description": "The lease epoch of this assignment.",

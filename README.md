@@ -229,7 +229,11 @@ colonyctl up --after-restore
 The restored records do not know what ran since the backup. So the hub first waits until every node has reported (or
 stayed offline for `lost_after_s`, 15 minutes), takes over the jobs that still run, and ends every other unfinished job
 from before the restore as `lost`; dispatch those again if you need them. New jobs wait meanwhile and get ids 100,000
-higher. Nodes added after the backup have to be added again.
+higher.
+
+The restore also brings back how the nodes were managed at the time of the backup. Add nodes again that were added since,
+and repeat every `colonyctl node forget` and `colonyctl node drain` from since then: a forgotten node is registered
+again, and its old token works again.
 
 ## How it works
 

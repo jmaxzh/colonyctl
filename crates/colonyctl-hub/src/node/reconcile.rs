@@ -61,10 +61,12 @@ pub(crate) fn reconcile(
         // because the hub was started with `--after-restore`.
         let pending = store::reconcile_pending(tx)?;
         // The jobs that may have run without the hub's records saying so.
-        let restored = if pending.is_empty() {
-            None
-        } else {
+        let restored = if !pending.is_empty() && store::may_have_run(tx)?.includes(node) {
+            // Only this node can have answered an attempt assigned to it. Had it done so since
+            // the backup, the hub would have acknowledged that, and the node shows the loss.
             store::restore_cutoff(tx)?
+        } else {
+            None
         };
         let facts = match pending.into_iter().find(|p| p.node == node) {
             Some(pending) => ConnFacts {
@@ -229,9 +231,10 @@ pub(crate) struct ConnFacts {
 ///
 /// - its job exists, is unfinished and has no other live attempt, and its number is
 ///   free;
-/// - the job is not newer than the last restore ([`store::restore_cutoff`]): the hub gives
-///   out numbers again that were in use between the backup and the restore, and the node
-///   may run the job that had the number then;
+/// - it is an attempt of this job, by the job's key ([`RunningAttempt::job_key`]): the hub
+///   gives out numbers again that were in use between the backup and the restore, and the
+///   node may run the job that had the number then. An attempt reported without a key passes
+///   when the job is not newer than the last restore ([`store::restore_cutoff`]);
 /// - there is a sign that the hub lost state: this connection's `authenticate` showed
 ///   lost state or a changed node instance, or the node rejected the job with
 ///   `stale_epoch` and has not been reconciled since;
@@ -259,12 +262,17 @@ pub(crate) fn adopt(
     let Some(job) = store::job(tx, r.job.get())? else {
         return Ok(false);
     };
-    if store::restore_cutoff(tx)?.is_some_and(|cutoff| job.id > cutoff) {
+    let same_job = match r.job_key {
+        Some(key) => job.key == Some(key),
+        // A node of 1.1, or an attempt launched before its upgrade: only the number tells.
+        None => store::restore_cutoff(tx)?.is_none_or(|cutoff| job.id <= cutoff),
+    };
+    if !same_job {
         tracing::debug!(
             node,
             job = job.id,
             epoch,
-            "the job is newer than the restore: not adopting"
+            "the attempt is of another job that had this number: not adopting"
         );
         return Ok(false);
     }

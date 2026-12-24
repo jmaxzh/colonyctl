@@ -48,7 +48,7 @@ use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::limits::MAX_PATH_BYTES;
 use colonyctl_protocol::node::{
     ArtifactEvent, ArtifactKind, AttemptPhase, Collect, CollectItem, ExitInfo, JobAccepted,
-    JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
+    JobFinished, JobKey, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
     ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, SessionInfoEvent,
     StartJob, StepEvent, StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus,
     UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
@@ -118,6 +118,8 @@ struct AttemptIds {
 #[derive(Debug)]
 struct Attempt {
     ids: AttemptIds,
+    /// Its job's key, reported with it.
+    job_key: Option<JobKey>,
     phase: AttemptPhase,
     process: Option<ProcessIdentity>,
     session_id: Option<SessionId>,
@@ -595,7 +597,11 @@ impl Executor {
         }
         match self.ctx.store.launch(ids.epoch) {
             Ok(Some(row)) => {
-                if row.job != ids.job.get() || row.attempt != ids.attempt.get() {
+                let other_job = row
+                    .job_key
+                    .zip(command.job_key)
+                    .is_some_and(|(known, sent)| known != sent);
+                if row.job != ids.job.get() || row.attempt != ids.attempt.get() || other_job {
                     let notice = self.notice(
                         NoticeLevel::Warning,
                         "epoch_reused",
@@ -647,6 +653,7 @@ impl Executor {
             ids.epoch.get(),
             Attempt {
                 ids,
+                job_key: command.job_key,
                 phase: AttemptPhase::Preparing,
                 process: None,
                 session_id: None,
@@ -1377,8 +1384,8 @@ impl Executor {
                     "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state, boot_id,
                                            marker, stop_requested, stop_reason, ended_at_ms,
                                            outcome, process_end, tree_gone, finished_seq,
-                                           finished_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'ended', ?6, ?7, 1, ?8, ?9, ?10, ?11, 1, ?12, ?13)",
+                                           finished_json, job_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'ended', ?6, ?7, 1, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14)",
                     params![
                         epoch,
                         i64::try_from(ids.job.get()).unwrap_or(i64::MAX),
@@ -1392,7 +1399,8 @@ impl Executor {
                         outcome,
                         process_end,
                         seq,
-                        finished_json
+                        finished_json,
+                        row.job_key.map(|key| key.to_hex())
                     ],
                 ),
                 None => tx.execute(
@@ -1483,6 +1491,7 @@ impl Executor {
                 job: a.ids.job,
                 attempt: a.ids.attempt,
                 lease_epoch: a.ids.epoch,
+                job_key: a.job_key,
                 phase: a.phase,
                 process: a.process,
                 session_id: a.session_id.clone(),
@@ -1501,6 +1510,7 @@ impl Executor {
                     job: JobId::new(row.job),
                     attempt: AttemptNo::new(row.attempt),
                     lease_epoch: LeaseEpoch::new(row.lease_epoch),
+                    job_key: row.job_key,
                     phase: AttemptPhase::Ended,
                     process: row
                         .pid
@@ -1554,6 +1564,7 @@ struct UnacceptedRow {
     task: String,
     runtime: String,
     marker: String,
+    job_key: Option<JobKey>,
     stop_reason: Option<String>,
 }
 

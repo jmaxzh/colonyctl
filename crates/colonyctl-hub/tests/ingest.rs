@@ -254,6 +254,39 @@ async fn session_info_fills_the_session_and_the_attempt() -> TestResult {
     hub.shutdown().await
 }
 
+/// Text from a node is bounded, and `commit` is a git object id or nothing: people paste it
+/// into commands.
+#[tokio::test]
+async fn the_working_directory_is_cut_and_the_commit_checked() -> TestResult {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    for (commit, stored) in [
+        (sha1.clone(), Some(sha1.clone())),
+        ("a".repeat(64), Some("a".repeat(64))),
+        ("0123456".into(), None),
+        (format!("{}$(x)", &sha1[..36]), None),
+        (format!("{sha1}\n"), None),
+    ] {
+        let hub = TestHub::start_with(&config()).await?;
+        let mut node = node(&hub).await?;
+        let start = accepted(&hub, &mut node, "claude").await?;
+        let mut event = started(&start, Some("sess"));
+        if let KnownEvent::JobStarted(e) = &mut event {
+            e.working_directory = "é".repeat(5000);
+            e.commit = Some(commit.clone());
+        }
+        node.events(vec![event]).await?;
+        let (directory, found): (String, Option<String>) = hub.db()?.query_row(
+            "SELECT working_directory, git_commit FROM attempts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(directory, "é".repeat(2048));
+        assert_eq!(found, stored, "{commit:?}");
+        hub.shutdown().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn session_info_creates_the_session_when_job_started_had_no_id() -> TestResult {
     let hub = TestHub::start_with(&config()).await?;

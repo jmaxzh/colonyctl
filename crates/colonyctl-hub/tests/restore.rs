@@ -263,6 +263,7 @@ async fn an_attempt_is_not_taken_for_a_new_job_with_the_same_id() -> TestResult 
         job: start.job,
         attempt: start.attempt,
         lease_epoch: start.lease_epoch,
+        job_key: start.job_key,
         phase: AttemptPhase::Running,
         process: None,
         session_id: None,
@@ -287,6 +288,195 @@ async fn an_attempt_is_not_taken_for_a_new_job_with_the_same_id() -> TestResult 
     hub.shutdown().await
 }
 
+/// What `start` looks like to a node that still runs it.
+fn still_runs(start: &StartJob) -> RunningAttempt {
+    RunningAttempt {
+        job: start.job,
+        attempt: start.attempt,
+        lease_epoch: start.lease_epoch,
+        job_key: start.job_key,
+        phase: AttemptPhase::Running,
+        process: None,
+        session_id: None,
+        stop_requested: false,
+    }
+}
+
+/// The next `stop_job` must revoke `start`.
+async fn revoked(node: &mut FakeNode, start: &StartJob) -> TestResult {
+    match node.command().await? {
+        HubFrame::StopJob(stop) => {
+            assert_eq!(stop.reason, StopReason::LeaseRevoked);
+            assert_eq!(stop.lease_epoch, start.lease_epoch);
+            Ok(())
+        }
+        other => Err(format!("expected stop_job, got {other:?}").into()),
+    }
+}
+
+/// The new job with an old number was dispatched before the hub's latest start, so its
+/// number says nothing: the key tells it from the old job, whose attempt is still running.
+#[tokio::test]
+async fn an_old_attempt_is_not_taken_for_a_new_job_after_another_restart() -> TestResult {
+    let config = DEFAULT_CONFIG;
+    let hub = TestHub::start_with(config).await?;
+    let node = hub.node("node-b", node_info(&[])).await?;
+    let spec = node.spec.clone();
+    node.close().await?;
+    let hub = hub.back_up(config).await?;
+    let mut node = connect(&hub, spec).await?;
+    let old = hub.api.dispatch_ok("tester", "old").await?;
+    let start = start_job(&mut node).await?;
+    remember(&mut node.spec, &start);
+    acknowledged(&mut node, vec![accepted(&start), started(&start)]).await?;
+    let mut spec = node.spec.clone();
+    spec.running = vec![still_runs(&start)];
+
+    let hub = hub.restore(config, false).await?;
+    let new = hub.api.dispatch_ok("tester", "new").await?;
+    assert_eq!(new, old);
+    let hub = hub.restart(config).await?;
+    let mut node = connect(&hub, spec).await?;
+    revoked(&mut node, &start).await?;
+    // The old agent's end does not end the new job either.
+    node.events(vec![finished(&start)]).await?;
+    let view = hub.api.job_until(new, |j| j["state"] == "finished").await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    assert_eq!(view["attempts"], 0, "{view}");
+    assert!(view["nodeOutcome"].is_null(), "{view}");
+    hub.shutdown().await
+}
+
+/// The same backup restored twice skips to the same numbers twice. The node was away for the
+/// second time, so that the hub gave it up and counted the new job as an older one at its
+/// next start.
+#[tokio::test]
+async fn the_same_backup_restored_twice_does_not_mix_up_jobs() -> TestResult {
+    let config = format!("{DEFAULT_CONFIG}\n[hub]\nlost_after_s = 1\n");
+    let hub = TestHub::start_with(&config).await?;
+    let node = hub.node("node-b", node_info(&[])).await?;
+    let spec = node.spec.clone();
+    node.close().await?;
+    let hub = hub.back_up(&config).await?;
+    let hub = hub.restore(&config, true).await?;
+    let mut node = connect(&hub, spec).await?;
+    let first = hub.api.dispatch_ok("tester", "first").await?;
+    let start = start_job(&mut node).await?;
+    remember(&mut node.spec, &start);
+    acknowledged(&mut node, vec![accepted(&start), started(&start)]).await?;
+    let mut spec = node.spec.clone();
+    spec.running = vec![still_runs(&start)];
+
+    let hub = hub.restore(&config, true).await?;
+    eventually(|| async { Ok(paused(&hub).await?.is_null().then_some(())) }).await?;
+    let second = hub.api.dispatch_ok("tester", "second").await?;
+    assert_eq!(second, first);
+    let hub = hub.restart(&config).await?;
+    let mut node = connect(&hub, spec).await?;
+    revoked(&mut node, &start).await?;
+    node.events(vec![finished(&start)]).await?;
+    let view = hub
+        .api
+        .job_until(second, |j| j["state"] == "finished")
+        .await?;
+    // Uncertain by its number, so not run; but not the old job's result.
+    assert_eq!(view["outcome"], "lost", "{view}");
+    assert_eq!(view["attempts"], 0, "{view}");
+    // The next one has a number and an epoch of its own.
+    let third = hub.api.dispatch_ok("tester", "third").await?;
+    assert!(third > second);
+    let fresh = start_job(&mut node).await?;
+    assert_eq!(fresh.job.get(), third);
+    assert!(fresh.lease_epoch > start.lease_epoch);
+    assert!(fresh.job_key.is_some() && fresh.job_key != start.job_key);
+    hub.shutdown().await
+}
+
+/// A node claims that the hub lost state. Whatever it ran it could run, so only the queued
+/// jobs it could run end; the others wait on and run.
+#[tokio::test]
+async fn a_sign_of_loss_ends_only_jobs_that_node_could_have_run() -> TestResult {
+    let config = DEFAULT_CONFIG;
+    let hub = TestHub::start_with(config).await?;
+    let a = hub.node("node-a", node_info(&[])).await?;
+    let mut a_spec = a.spec.clone();
+    a.close().await?;
+    let b = hub.node("node-b", node_info(&["phone"])).await?;
+    let b_spec = b.spec.clone();
+    b.close().await?;
+    offline(&hub).await?;
+    let plain = hub.api.dispatch_ok("tester", "plain").await?;
+    let phone = hub.api.dispatch_ok("phone-tester", "phone").await?;
+    let named = hub
+        .api
+        .dispatch("tester", "named", json!({ "node": "node-b" }))
+        .await?
+        .1["job"]
+        .as_u64()
+        .ok_or("no job")?;
+    let hub = hub.restart(config).await?;
+    a_spec.highest_lease_epoch = Some(1_000);
+    let _a = connect(&hub, a_spec).await?;
+    let mut b = connect(&hub, b_spec).await?;
+    assert_eq!(outcome(&hub, plain).await?, "lost");
+    let start = start_job(&mut b).await?;
+    assert_eq!(start.job.get(), phone);
+    run_to_end(&mut b, &start).await?;
+    let next = loop {
+        if let HubFrame::StartJob(next) = b.command().await? {
+            break next;
+        }
+    };
+    assert_eq!(next.job.get(), named);
+    hub.shutdown().await
+}
+
+/// Another node's claim does not end an attempt whose `start_job` was lost with the
+/// connection of a node that itself shows no loss: had it answered since the backup, the
+/// hub would miss that answer.
+#[tokio::test]
+async fn a_sign_of_loss_keeps_another_nodes_assigned_attempt() -> TestResult {
+    let config = two_nodes("");
+    let hub = TestHub::start_with(&config).await?;
+    let a = hub.node("node-a", node_info(&[])).await?;
+    let mut a_spec = a.spec.clone();
+    a.close().await?;
+    let mut b = hub.node("node-b", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let first = start_job(&mut b).await?;
+    remember(&mut b.spec, &first);
+    let hub = hub.restart(&config).await?;
+    a_spec.highest_lease_epoch = Some(1_000);
+    let _a = connect(&hub, a_spec).await?;
+    let mut b = connect(&hub, b.spec.clone()).await?;
+    let again = start_job(&mut b).await?;
+    assert_eq!(
+        (again.job.get(), again.lease_epoch),
+        (job, first.lease_epoch)
+    );
+    hub.shutdown().await
+}
+
+/// A node that is given up may have run the jobs it could run, one that never reported what
+/// it offers any job.
+#[tokio::test]
+async fn a_node_given_up_during_the_wait_may_have_run_its_jobs() -> TestResult {
+    let config = two_nodes("lost_after_s = 2");
+    let hub = TestHub::start_with(&config).await?;
+    let a = hub.node("node-a", node_info(&[])).await?;
+    let mut a_spec = a.spec.clone();
+    a.close().await?;
+    let b = hub.node("node-b", node_info(&["phone"])).await?;
+    b.close().await?;
+    offline(&hub).await?;
+    let phone = hub.api.dispatch_ok("phone-tester", "phone").await?;
+    let hub = hub.restart(&config).await?;
+    a_spec.highest_lease_epoch = Some(1_000);
+    let _a = connect(&hub, a_spec).await?;
+    assert_eq!(outcome(&hub, phone).await?, "lost");
+    hub.shutdown().await
+}
+
 /// An attempt that still runs is taken over, as before: its job is from before the
 /// restore.
 #[tokio::test]
@@ -302,6 +492,7 @@ async fn a_running_attempt_from_before_the_restore_is_adopted() -> TestResult {
         job: start.job,
         attempt: start.attempt,
         lease_epoch: start.lease_epoch,
+        job_key: start.job_key,
         phase: AttemptPhase::Running,
         process: None,
         session_id: None,
