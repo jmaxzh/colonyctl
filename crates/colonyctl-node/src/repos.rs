@@ -49,10 +49,30 @@ const REPOSITORY_VARS: [&str; 9] = [
     "GIT_SHALLOW_FILE",
 ];
 
+/// The oldest git the node works with: the first that reads settings from
+/// `GIT_CONFIG_COUNT`, which switch off hooks.
+const OLDEST_GIT: (u32, u32) = (2, 31);
+
+/// Commands that run no hooks. Before every other one the hooks defined in the
+/// configuration are looked up and switched off.
+const WITHOUT_HOOKS: [&str; 10] = [
+    "--version",
+    "check-ref-format",
+    "config",
+    "for-each-ref",
+    "ls-files",
+    "ls-remote",
+    "rev-list",
+    "rev-parse",
+    "show-ref",
+    "symbolic-ref",
+];
+
 /// Settings every git command runs with, whatever the user's and the repository's
 /// configuration say.
 const SETTINGS: [&str; 7] = [
-    // No hooks: a checkout would run the repository's `post-checkout`.
+    // No hooks: a checkout would run the repository's `post-checkout`. Those defined in the
+    // configuration are switched off one by one (`Git::hook_names`).
     "core.hooksPath=/dev/null",
     // A program the configuration names, and a daemon.
     "core.fsmonitor=false",
@@ -200,6 +220,51 @@ impl Git {
     /// Runs a command to its end, whatever its exit code. Dropping the future ends git and
     /// everything it started.
     pub async fn output(&self, command: GitCommand<'_>) -> Result<GitOutput, GitError> {
+        let quiet = command
+            .args
+            .first()
+            .is_some_and(|name| WITHOUT_HOOKS.iter().any(|known| name == known));
+        let hooks = if quiet {
+            Vec::new()
+        } else {
+            self.hook_names(command.dir).await?
+        };
+        self.start(command, &hooks).await
+    }
+
+    /// The names of the hooks the configuration defines for `dir`
+    /// (`hook.<name>.command`), which `core.hooksPath` does not stop.
+    async fn hook_names(&self, dir: &Path) -> Result<Vec<String>, GitError> {
+        let list = GitCommand::new(
+            dir,
+            ["config", "-z", "--name-only", "--get-regexp", r"^hook\."],
+        );
+        let output = self.start(list, &[]).await?;
+        if !output.success && !output.stderr.is_empty() {
+            return Err(GitError::Failed(output.stderr));
+        }
+        hook_names(&output.stdout)
+    }
+
+    /// The version of git, if it is one the node works with.
+    pub async fn version(&self, dir: &Path) -> Result<String, GitError> {
+        let text = self.run(GitCommand::new(dir, ["--version"])).await?;
+        let text = text.trim();
+        let version = text.strip_prefix("git version ").unwrap_or(text);
+        if parse_version(version).is_some_and(|found| found >= OLDEST_GIT) {
+            return Ok(version.to_owned());
+        }
+        Err(GitError::Failed(format!(
+            "git {version} is too old: {}.{} or later is needed",
+            OLDEST_GIT.0, OLDEST_GIT.1
+        )))
+    }
+
+    async fn start(
+        &self,
+        command: GitCommand<'_>,
+        hooks: &[String],
+    ) -> Result<GitOutput, GitError> {
         let mut cmd = Command::new("git");
         for setting in SETTINGS
             .iter()
@@ -223,6 +288,7 @@ impl Git {
             .env("LC_ALL", "C")
             .env("LANGUAGE", "")
             .envs(command.env.iter().map(|(k, v)| (k, v)))
+            .envs(self.without_hooks(hooks))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -277,6 +343,30 @@ impl Git {
         })
     }
 
+    /// The environment that switches `hooks` off. Through variables, not `-c`, because a
+    /// name may contain `=`; after settings the node itself got this way.
+    fn without_hooks(&self, hooks: &[String]) -> Vec<(String, String)> {
+        if hooks.is_empty() {
+            return Vec::new();
+        }
+        let given: usize = self
+            .var("GIT_CONFIG_COUNT")
+            .and_then(|count| count.to_string_lossy().trim().parse().ok())
+            .unwrap_or(0);
+        let mut env = vec![(
+            "GIT_CONFIG_COUNT".to_owned(),
+            (given + hooks.len()).to_string(),
+        )];
+        for (index, name) in (given..).zip(hooks) {
+            env.push((
+                format!("GIT_CONFIG_KEY_{index}"),
+                format!("hook.{name}.enabled"),
+            ));
+            env.push((format!("GIT_CONFIG_VALUE_{index}"), "false".to_owned()));
+        }
+        env
+    }
+
     /// Runs a command that must succeed; returns its standard output.
     pub async fn run(&self, command: GitCommand<'_>) -> Result<String, GitError> {
         let output = self.output(command).await?;
@@ -312,6 +402,39 @@ impl Git {
         });
         quiet_ssh(command.as_deref().unwrap_or("ssh"))
     }
+}
+
+/// The names in `git config -z --name-only --get-regexp ^hook\.`: what lies between `hook.`
+/// and the last dot. A name that is not UTF-8 could not be switched off, so it is an error.
+fn hook_names(list: &str) -> Result<Vec<String>, GitError> {
+    if list.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(GitError::Failed(
+            "the configuration defines a hook whose name is not UTF-8, which cannot be switched off"
+                .to_owned(),
+        ));
+    }
+    let names: std::collections::BTreeSet<&str> = list
+        .split('\0')
+        .filter_map(|key| key.strip_prefix("hook."))
+        .filter_map(|key| key.rsplit_once('.').map(|(name, _)| name))
+        .collect();
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
+
+/// The first two numbers of a version such as `2.56.0.windows.3`.
+fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split(['.', ' ']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Whether jobs can use registered repositories with the git on this machine: its version,
+/// or what is wrong.
+pub async fn check_git() -> Result<String, String> {
+    let dir = std::env::temp_dir();
+    Git::default()
+        .version(&dir)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// `command` with the option that keeps it from asking for a password or a host key.
@@ -466,6 +589,9 @@ pub(crate) async fn fetch(
     git_ref: Option<&str>,
     owner: &GitOwner<'_>,
 ) -> Result<String, Rejection> {
+    git.version(repo)
+        .await
+        .map_err(|e| lasting(format!("repository `{name}`: {e}")))?;
     match git
         .output(GitCommand::new(
             repo,
@@ -543,6 +669,9 @@ pub(crate) async fn fetch(
             "--no-tags",
             "--no-prune",
             "--no-recurse-submodules",
+            // Only the refspec given here: the owner's (`remote.origin.fetch`) may write into
+            // their own branches.
+            "--refmap=",
             "--end-of-options",
             REMOTE,
         ]
@@ -620,22 +749,10 @@ pub(crate) async fn fetch(
         if let Some(commit) = commit_of(git, repo, wanted).await {
             return Ok(commit);
         }
-        // Every branch, as `git fetch` does it.
-        git.run(remote(
-            [
-                "fetch",
-                "--quiet",
-                "--no-prune",
-                "--no-recurse-submodules",
-                "--end-of-options",
-                REMOTE,
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        ))
-        .await
-        .map_err(|e| unavailable(name, "cannot fetch", &e))?;
+        // Every branch.
+        git.run(fetch_ref(format!("+refs/heads/*:refs/remotes/{REMOTE}/*")))
+            .await
+            .map_err(|e| unavailable(name, "cannot fetch", &e))?;
         if let Some(commit) = commit_of(git, repo, wanted).await {
             return Ok(commit);
         }
@@ -718,6 +835,34 @@ mod tests {
         ] {
             assert_eq!(mask_url_credentials(text), masked);
         }
+    }
+
+    #[test]
+    fn hooks_are_named_as_the_configuration_names_them() {
+        let list = "hook.own.command\0hook.own.event\0hook.a.b=c d.event\0hook.jobs\0";
+        assert_eq!(
+            hook_names(list).ok(),
+            Some(vec!["a.b=c d".into(), "own".into()])
+        );
+        assert_eq!(hook_names("").ok(), Some(vec![]));
+        assert!(hook_names("hook.\u{fffd}.event\0").is_err());
+        let git = Git::with_env(vec![("GIT_CONFIG_COUNT".into(), "2".into())]);
+        assert_eq!(
+            git.without_hooks(&["own".to_owned()]),
+            [
+                ("GIT_CONFIG_COUNT".to_owned(), "3".to_owned()),
+                ("GIT_CONFIG_KEY_2".to_owned(), "hook.own.enabled".to_owned()),
+                ("GIT_CONFIG_VALUE_2".to_owned(), "false".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("2.56.0.windows.3"), Some((2, 56)));
+        assert_eq!(parse_version("2.39.5 (Apple Git-154)"), Some((2, 39)));
+        assert_eq!(parse_version("nonsense"), None);
+        assert!((2, 9) < OLDEST_GIT);
     }
 
     #[test]

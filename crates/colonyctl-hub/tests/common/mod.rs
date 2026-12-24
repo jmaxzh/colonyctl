@@ -68,7 +68,7 @@ impl TestHub {
     }
 
     pub async fn start_in(dir: TempDir, config: &str) -> TestResult<Self> {
-        Self::start_in_with(dir, config, false).await
+        Self::start_changed(dir, config, |_| {}).await
     }
 
     /// Starts a hub in an existing directory, `after_restore` like `up --after-restore`.
@@ -77,12 +77,21 @@ impl TestHub {
         config: &str,
         after_restore: bool,
     ) -> TestResult<Self> {
+        Self::start_changed(dir, config, |options| options.after_restore = after_restore).await
+    }
+
+    /// Starts a hub in an existing directory; `change` gets its options before.
+    pub async fn start_changed(
+        dir: TempDir,
+        config: &str,
+        change: impl FnOnce(&mut HubOptions),
+    ) -> TestResult<Self> {
         let config = HubConfig::from_toml_str(config)?;
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let mut options = HubOptions::new(dir.path().join("home"), config);
         options.api_addr = any;
         options.node_addr = any;
-        options.after_restore = after_restore;
+        change(&mut options);
         let hub = Hub::start(options).await?;
         let token = std::fs::read_to_string(dir.path().join("home").join("api-token"))?;
         let api = Api::new(hub.api_url(), token.trim().to_owned());

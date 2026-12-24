@@ -15,11 +15,13 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use colonyctl_platform::AgeClock;
 use colonyctl_protocol::Sha256Digest;
 use colonyctl_protocol::api::{StorageWarning, StorageWarningKind};
 use colonyctl_protocol::ids::NodeName;
@@ -48,12 +50,11 @@ pub(crate) const MAX_BLOB_BYTES_PER_NODE: u64 = 64 * 1024 * 1024 * 1024;
 /// milliseconds: the `artifact` event that names it may still be on the way.
 const HOLD_MS: i64 = 24 * 3600 * 1000;
 
-/// How often expired files are removed and missing ones asked for again, in milliseconds.
-const HOUSEKEEPING_MS: i64 = 3600 * 1000;
+/// How often expired files are removed and missing ones asked for again.
+pub(crate) const HOUSEKEEPING: Duration = Duration::from_secs(3600);
 
-/// How often the storage warnings are compared with those the board shows, in
-/// milliseconds.
-const WARNINGS_MS: i64 = 60 * 1000;
+/// How often the storage warnings are compared with those the board shows.
+const WARNINGS: Duration = Duration::from_secs(60);
 
 /// The most files removed in one transaction, which holds the database while it deletes
 /// them.
@@ -231,42 +232,60 @@ pub(crate) fn collect_missing(
 
 /// The periodic work on stored files, one step at a time so that it never holds the
 /// database for long.
-#[derive(Debug, Default)]
+///
+/// Whether a file has expired is judged with an [`AgeClock`]: two rounds an interval apart must
+/// agree, so a clock that jumps ahead for a moment removes nothing. The first round after a
+/// start therefore removes nothing.
+#[derive(Debug)]
 pub(crate) struct Housekeeping {
-    /// Where the current round of removing expired files is; `None` between rounds.
-    removing_after: Option<String>,
-    next_round_ms: i64,
-    /// When missing files are asked for next; every node was asked when it connected.
-    next_collect_ms: Option<i64>,
-    next_warnings_ms: i64,
+    interval: Duration,
+    clock: AgeClock,
+    next_round: Option<Instant>,
+    /// Where the current round of removing expired files is, and the time it judges by;
+    /// `None` between rounds.
+    removing: Option<(String, i64)>,
+    next_warnings: Option<Instant>,
     /// The warnings the board was told about.
     shown: Vec<(StorageWarningKind, Option<NodeName>)>,
 }
 
 impl Housekeeping {
-    /// Called every second with the hub's clock.
-    pub(crate) fn tick(&mut self, core: &Core, now: i64) {
+    /// A round every `interval` ([`HOUSEKEEPING`] outside tests).
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            clock: AgeClock::new(interval),
+            next_round: None,
+            removing: None,
+            next_warnings: None,
+            shown: Vec::new(),
+        }
+    }
+
+    /// Called every second, with a monotonic time and the hub's clock.
+    pub(crate) fn tick(&mut self, core: &Core, at: Instant, now: i64) {
         if let Err(e) = cleanup(core) {
             tracing::warn!(error = %e, "removing abandoned uploads failed");
         }
-        if self.removing_after.is_none() && now >= self.next_round_ms {
-            self.removing_after = Some(String::new());
-            self.next_round_ms = now + HOUSEKEEPING_MS;
-        }
-        if let Some(after) = self.removing_after.take() {
-            match remove_expired(core, &after, now) {
-                Ok(next) => self.removing_after = next,
-                Err(e) => tracing::warn!(error = %e, "removing expired files failed"),
+        if self.next_round.is_none_or(|next| at >= next) {
+            // Every node was asked for its files when it connected: not in the first round.
+            let first = self.next_round.is_none();
+            self.next_round = Some(at + self.interval);
+            if let Some(judged_at) = self.clock.reading(at, now) {
+                self.removing = Some((String::new(), judged_at));
             }
-        }
-        if now >= *self.next_collect_ms.get_or_insert(now + HOUSEKEEPING_MS) {
-            self.next_collect_ms = Some(now + HOUSEKEEPING_MS);
-            if let Err(e) = ask_again(core, now) {
+            if !first && let Err(e) = ask_again(core, now) {
                 tracing::warn!(error = %e, "asking for missing files failed");
             }
         }
-        if now >= self.next_warnings_ms {
-            self.next_warnings_ms = now + WARNINGS_MS;
+        if let Some((after, judged_at)) = self.removing.take() {
+            match remove_expired(core, &after, judged_at) {
+                Ok(next) => self.removing = next.map(|after| (after, judged_at)),
+                Err(e) => tracing::warn!(error = %e, "removing expired files failed"),
+            }
+        }
+        if self.next_warnings.is_none_or(|next| at >= next) {
+            self.next_warnings = Some(at + WARNINGS);
             match core.read(|conn| storage_warnings(core, conn)) {
                 Ok(warnings) => {
                     let warnings: Vec<_> = warnings.into_iter().map(|w| (w.kind, w.node)).collect();
@@ -1115,6 +1134,31 @@ mod tests {
         );
         round(&core, NOW)?;
         assert!(!blobs.iter().any(|sha| there(&core, sha)));
+        Ok(())
+    }
+
+    /// One round finds the time; the next removes what both rounds find expired. A clock that
+    /// jumps ahead in between makes nothing old.
+    #[test]
+    fn a_jump_of_the_clock_removes_no_file() -> Result<(), Box<dyn std::error::Error>> {
+        let (core, _dir) = core()?;
+        let old = stored(&core, "old", 4, &[4])?;
+        let young = stored(&core, "young", 2, &[2])?;
+        let hour = HOUSEKEEPING;
+        let start = Instant::now();
+        let mut files = Housekeeping::new(hour);
+        files.tick(&core, start, NOW);
+        files.tick(&core, start + hour / 2, NOW + 100 * DAY);
+        assert!(there(&core, &old), "one round is not enough");
+        files.tick(&core, start + hour, NOW + 100 * DAY);
+        assert!(!there(&core, &old));
+        assert!(there(&core, &young), "only a jump makes it old");
+        files.tick(&core, start + hour * 2, NOW + 1);
+        assert!(there(&core, &young));
+        files.tick(&core, start + hour * 3, NOW + 11 * DAY);
+        assert!(there(&core, &young));
+        files.tick(&core, start + hour * 4, NOW + 11 * DAY);
+        assert!(!there(&core, &young));
         Ok(())
     }
 

@@ -20,10 +20,12 @@
 //!   markers, and ending a recorded tree after a restart.
 //! - [`service`]: starting the hub or the node program at login (Task Scheduler, launchd).
 //! - [`system`]: the machine's boot id and free disk space.
+//! - [`clock`]: judging ages without trusting one reading of the clock.
 
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod clock;
 mod error;
 pub mod lock;
 pub mod logfile;
@@ -34,6 +36,7 @@ pub mod service;
 pub mod session;
 pub mod system;
 
+pub use clock::AgeClock;
 pub use error::PlatformError;
 pub use lock::DataDirLock;
 pub use logfile::DailyLog;

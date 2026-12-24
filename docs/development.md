@@ -233,8 +233,11 @@ worktrees of a job that is still using them are never removed. The rules for rem
 [architecture §9.7](architecture.md#97-scope-and-privacy); in the code they are `cleanup::examine` (worktrees) and
 `cleanup::clean_job_dir` in `colonyctl-node`, and `blobs::remove_expired` in the hub.
 
-A worktree is created in `<worktree_root>/<repo>-<job>-<lease epoch>`. git needs a remote named `origin` and a login that
-works without a prompt (an ssh agent, a credential helper that has the login). What a preparation that failed or was
+A worktree is created in `<worktree_root>/<repo>-<job>-<lease epoch>`. git must be 2.31 or later (`doctor` checks it; tested
+with 2.56) and needs a remote named `origin` and a login that works without a prompt (an ssh agent, a credential helper
+that has the login). The file `.colonyctl-worktrees` in the worktree root is created on first use. If it is missing while
+worktrees are recorded there, jobs wait with `repo_unavailable`: mount the disk, or, if the worktrees were deleted by
+hand, create an empty file of that name. What a preparation that failed or was
 stopped left is removed right after its end is reported; what a crash left, when the node starts or when the hub sends the
 attempt again.
 
@@ -417,7 +420,8 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 `TestCluster` puts a TCP proxy between the node and the hub's node port, standing in for the SSH tunnel: tests
 restart the hub on the same data directory (`restart_hub`) and drop the connection (`drop_node_connection`) while the
 node keeps running. `TestCluster::start_hub_only` with `spawn_node` runs the node as `test-node` in a process of its
-own, which a test can kill hard; it reads `node.toml` from the node's data directory if the test wrote one, and
+own, which a test can kill hard; it reads `node.toml` from the node's data directory if the test wrote one,
+`TEST_NODE_CLEANUP_MS` shortens the hour between two looks for what can be removed, and
 `spawn_node_with` adds environment variables. `TestCluster::start_with_hub_process` runs the hub as `test-hub` in a process of its
 own, so that `stop_hub(false)` and `restart_hub(false)` kill it hard: unlike `HubHandle::crash` (what they do to a hub
 in the test process), a kill can cut a database transaction off halfway. `colonyctl up` runs the hub and its node in

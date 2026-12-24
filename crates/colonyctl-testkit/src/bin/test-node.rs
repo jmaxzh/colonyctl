@@ -6,6 +6,8 @@
 //! `node.toml` from there, or `colonyctl_testkit::node_config` without one, and the Codex runtime running `fake-codex`, prints
 //! `ready` on stdout, and shuts the node down cleanly when its stdin closes.
 //!
+//! `TEST_NODE_CLEANUP_MS` sets how often it removes what is no longer needed.
+//!
 //! `test-node hold <held> <go>` is a command for a resource's `pre_use` instead: it creates
 //! the file `held` and ends once the file `go` exists.
 
@@ -89,6 +91,9 @@ async fn run(
         fake_codex_registry(&fake_codex, &codex_home),
     );
     options.hubs_own = true;
+    if let Ok(ms) = std::env::var("TEST_NODE_CLEANUP_MS") {
+        options.cleanup_interval = std::time::Duration::from_millis(ms.parse()?);
+    }
     let node = Node::start(options).await?;
     println!("ready");
     // Shut down cleanly when the test closes stdin.

@@ -73,6 +73,7 @@ impl Fixture {
                 entries
                     .flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name != worktree::ROOT_MARKER)
                     .collect()
             })
             .unwrap_or_default();
@@ -131,6 +132,23 @@ fn hold_the_remote(f: &Fixture) -> PathBuf {
         ],
     );
     held
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A junction, which needs no privilege.
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) {
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .stdout(std::process::Stdio::null())
+        .status();
+    assert!(status.is_ok_and(|s| s.success()));
 }
 
 async fn until(what: &str, check: impl Fn() -> bool) {
@@ -243,6 +261,110 @@ async fn a_ref_is_a_branch_a_tag_or_a_commit_and_the_default_branch_without_one(
         assert_eq!(last["commit"], commit.as_str(), "{git_ref:?}");
     }
     assert_eq!(f.git.run(&f.repo.app, &["rev-parse", "v1"]), f.repo.main);
+}
+
+/// The owner may have configured the checkout as a mirror, or fetch some branches straight
+/// into their own. The node's fetches change neither the owner's branches nor their tags.
+#[tokio::test]
+async fn fetching_leaves_the_owners_branches_alone() {
+    let f = fixture(Script::Complete);
+    f.git.run(
+        &f.repo.app,
+        &["config", "remote.origin.fetch", "+refs/*:refs/*"],
+    );
+    f.git
+        .run(&f.repo.app, &["switch", "--quiet", "-c", "mine", "main"]);
+    let mine = f.git.commit(&f.repo.app, "mine.txt", "m\n");
+    for name in ["main", "feature/x"] {
+        f.git.run(&f.repo.app, &["branch", "--force", name, "mine"]);
+    }
+    f.git.run(&f.repo.app, &["tag", "v1", "mine"]);
+    let abbreviated = &f.repo.feature[..10];
+    // The commits come last: the first of them fetches every branch.
+    let refs = [
+        None,
+        Some("v1"),
+        Some(abbreviated),
+        Some(f.repo.tagged.as_str()),
+    ];
+    for (job, git_ref) in (1..).zip(refs) {
+        f.run(&f.job(job, git_ref)).await;
+        assert_eq!(
+            f.h.of_kind("job_finished").len(),
+            usize::try_from(job).unwrap_or_default(),
+            "{git_ref:?}: {:?}",
+            f.h.of_kind("job_rejected")
+        );
+        for name in ["main", "feature/x", "mine", "v1"] {
+            assert_eq!(
+                f.git.run(&f.repo.app, &["rev-parse", name]),
+                mine,
+                "{name} after {git_ref:?}"
+            );
+        }
+    }
+}
+
+/// Hooks can also be defined in the configuration, the repository's or the user's.
+#[tokio::test]
+async fn hooks_of_the_configuration_do_not_run() {
+    let f = fixture(Script::Complete);
+    let ran = f.repo.app.with_file_name("hook-ran");
+    let command = format!("echo x > '{}'", ran.to_string_lossy().replace('\\', "/"));
+    let events = [
+        "reference-transaction",
+        "post-checkout",
+        "post-index-change",
+    ];
+    for name in ["plain", "with a space", "with=sign"] {
+        f.git.run(
+            &f.repo.app,
+            &["config", &format!("hook.{name}.command"), &command],
+        );
+        for event in events {
+            f.git.run(
+                &f.repo.app,
+                &["config", "--add", &format!("hook.{name}.event"), event],
+            );
+        }
+    }
+    f.git.configure(&format!(
+        "[hook \"global\"]\n\tcommand = \"{command}\"\n\tevent = reference-transaction\n"
+    ));
+    f.git.run(&f.repo.app, &["branch", "probe"]);
+    let supported = ran.exists();
+    let _ = std::fs::remove_file(&ran);
+    f.run(&f.job(1, Some("feature/x"))).await;
+    f.run(&f.job(2, Some("nothing"))).await;
+    assert_eq!(f.h.of_kind("job_finished").len(), 1);
+    assert!(!ran.exists(), "a hook ran");
+    if !supported {
+        eprintln!("this git knows no hooks in its configuration");
+    }
+}
+
+/// A root that lost its marker while worktrees are recorded there is most likely the empty
+/// directory its disk is mounted at.
+#[tokio::test]
+async fn nothing_is_created_while_the_roots_disk_is_away() {
+    let f = fixture(Script::Complete);
+    f.run(&f.job(1, None)).await;
+    let away = f.root.with_file_name("root-away");
+    // Windows waits for the last process that looked at the worktree (the fingerprint's git).
+    until("moving the root", || {
+        std::fs::rename(&f.root, &away).is_ok()
+    })
+    .await;
+    std::fs::create_dir(&f.root).unwrap_or_else(|e| panic!("{e}"));
+    f.run(&f.job(2, None)).await;
+    let (reason, detail) = f.rejection();
+    assert_eq!(reason, "repo_unavailable", "{detail}");
+    assert!(detail.contains("mounted"), "{detail}");
+    assert_eq!(f.directories(), Vec::<String>::new());
+    std::fs::remove_dir(&f.root).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::rename(&away, &f.root).unwrap_or_else(|e| panic!("{e}"));
+    f.run(&f.job(3, None)).await;
+    assert_eq!(f.h.of_kind("job_finished").len(), 2);
 }
 
 #[tokio::test]
@@ -373,6 +495,7 @@ async fn an_unfinished_worktree_is_replaced_when_the_attempt_is_sent_again() {
     for (job, noted) in [(1, true), (2, false)] {
         let name = format!("app-{job}-{job}");
         std::fs::create_dir_all(&f.root).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(f.root.join(worktree::ROOT_MARKER), "").unwrap_or_else(|e| panic!("{e}"));
         let path = colonyctl_platform::paths::resolve(&f.root)
             .map(|root| colonyctl_platform::paths::plain(&root).join(&name))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -498,7 +621,15 @@ async fn a_job_can_run_in_the_checkout_itself_or_in_an_earlier_jobs_worktree() {
 #[tokio::test]
 async fn a_worktree_in_use_is_not_removed() {
     const DAY: i64 = 24 * 3600 * 1000;
-    let f = fixture(Script::Hang);
+    // The owner may spell the worktree root in another way than the system resolves it: through
+    // a link here, or with a short name on Windows.
+    let f = fixture_with(FakeRuntime::new(Script::Hang), |config| {
+        let root = config.node.worktree_root.take().unwrap_or_default();
+        let link = root.with_file_name("wt-link");
+        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("{e}"));
+        link_dir(&root, &link);
+        config.node.worktree_root = Some(link);
+    });
     f.h.send(&f.job(1, None)).await;
     // Fetching takes longer than other preparations.
     until("the first job", || {
@@ -510,7 +641,7 @@ async fn a_worktree_in_use_is_not_removed() {
     .await;
     let pass = |days: i64| {
         let (ctx, executor) = (f.h.ctx.clone(), f.h.executor.clone());
-        async move { cleanup::pass(&ctx, &executor, now_ms() + days * DAY).await }
+        async move { cleanup::pass(&ctx, &executor, Some(now_ms() + days * DAY)).await }
     };
     pass(100).await;
     assert_eq!(f.directories(), ["app-1-1"], "its own job runs");
@@ -528,6 +659,11 @@ async fn a_worktree_in_use_is_not_removed() {
             .unwrap_or_else(|e| panic!("{e}"))
     };
     ended(1, now_ms() - 50 * DAY);
+    // As the node recorded it, which is how it compares paths.
+    let worktree = worktree::all(&f.h.ctx.store).unwrap_or_else(|e| panic!("{e}"))[0]
+        .path
+        .clone();
+    assert_ne!(worktree, f.root.join("app-1-1"));
 
     // Only prepared so far: known by its working directory, not by a launch record.
     let later = StartJob {
@@ -557,8 +693,8 @@ async fn a_worktree_in_use_is_not_removed() {
     let executor = Executor::new(ctx.clone());
     let raw = serde_json::to_value(&later).unwrap_or_else(|e| panic!("{e}"));
     executor.start_job(&raw).await;
-    until("preparing", || executor.uses(&f.root.join("app-1-1"))).await;
-    cleanup::pass(&ctx, &executor, now_ms()).await;
+    until("preparing", || executor.uses(&worktree)).await;
+    cleanup::pass(&ctx, &executor, Some(now_ms())).await;
     assert_eq!(f.directories(), ["app-1-1"], "a job is about to use it");
     gate.notify_one();
     until("running", || {
@@ -573,10 +709,10 @@ async fn a_worktree_in_use_is_not_removed() {
 
     // It counts from the later job's end.
     ended(2, now_ms() - 6 * DAY);
-    cleanup::pass(&ctx, &executor, now_ms()).await;
+    cleanup::pass(&ctx, &executor, Some(now_ms())).await;
     assert_eq!(f.directories(), ["app-1-1"]);
     ended(2, now_ms() - 8 * DAY);
-    cleanup::pass(&ctx, &executor, now_ms()).await;
+    cleanup::pass(&ctx, &executor, Some(now_ms())).await;
     f.assert_no_worktree();
     // Launch records stay: the attempts never run again.
     assert!(matches!(

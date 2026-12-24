@@ -56,6 +56,10 @@ pub struct HubOptions {
     /// The `ssh` the hub runs for the tunnels to nodes with `[nodes.<name>] ssh`: the
     /// system's, found on `PATH`. Tests name a stand-in.
     pub ssh: PathBuf,
+    /// How often the hub removes expired files and asks nodes for missing ones; an hour. A
+    /// file is removed when two looks this far apart both find it expired. Shorter only in
+    /// tests.
+    pub files_interval: std::time::Duration,
 }
 
 impl HubOptions {
@@ -70,6 +74,7 @@ impl HubOptions {
             config,
             after_restore: false,
             ssh: PathBuf::from("ssh"),
+            files_interval: crate::blobs::HOUSEKEEPING,
         }
     }
 }

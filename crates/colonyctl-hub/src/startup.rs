@@ -32,6 +32,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         node_addr,
         after_restore,
         ssh,
+        files_interval,
     } = options;
     if api_addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         return Err(invalid(format!(
@@ -170,7 +171,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
     }));
     let scheduler_core = Arc::clone(&core);
     tasks.push(tokio::spawn(async move {
-        sched::run(scheduler_core).await;
+        sched::run(scheduler_core, files_interval).await;
     }));
     tasks.extend(tunnel::start(&core, &ssh, node_addr.port()));
     Ok(HubHandle {

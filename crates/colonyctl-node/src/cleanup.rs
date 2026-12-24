@@ -8,14 +8,18 @@
 //! ([`kept_worktrees`]). A job directory is removed after `[node] keep_job_dirs_days` once
 //! the hub has its files, or after [`KEEP_UNSAVED_DAYS`] without, with a notice on the job.
 //! What attempts that never started left is removed at once.
+//!
+//! Ages are judged with an [`AgeClock`]: something is old when two passes an hour apart both
+//! find it old, so a clock that jumps ahead for a moment removes nothing. The first pass after
+//! a start therefore removes nothing by age.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use colonyctl_platform::{AttemptMarker, ProcessIdentity, RecordedLaunch, paths};
+use colonyctl_platform::{AgeClock, paths};
 use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
 use colonyctl_protocol::node::NoticeLevel;
 use rusqlite::{OpenFlags, params};
@@ -28,7 +32,7 @@ use crate::repos::{GitCommand, GitError, object_id};
 use crate::worktree::{self, State, Worktree, detached, epoch_i64, full_form, now_ms, remove_tree};
 
 /// How often the node looks for directories to remove.
-const INTERVAL: Duration = Duration::from_secs(3600);
+pub(crate) const INTERVAL: Duration = Duration::from_secs(3600);
 
 /// How long a job directory with files the hub never took is kept at least.
 pub(crate) const KEEP_UNSAVED_DAYS: u32 = 14;
@@ -41,6 +45,10 @@ const EXAMINE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The most output read of a command that lists every file of a worktree; more keeps it.
 const LIST_LIMIT: usize = 256 * 1024 * 1024;
 
+/// Why nothing in a worktree root counts as gone.
+const ROOT_AWAY: &str =
+    "the worktree root or its file `.colonyctl-worktrees` is missing: its disk may not be mounted";
+
 /// What the name of a worktree being deleted ends in.
 const REMOVED_SUFFIX: &str = ".rm";
 
@@ -48,16 +56,19 @@ const REMOVED_SUFFIX: &str = ".rm";
 /// characters).
 const COMMITS_PER_COMMAND: usize = 200;
 
-/// Cleans up now and every hour, until it is dropped.
-pub(crate) async fn run(ctx: Arc<Context>, executor: Arc<Executor>) {
+/// Cleans up now and every `interval` ([`INTERVAL`] outside tests), until it is dropped.
+pub(crate) async fn run(ctx: Arc<Context>, executor: Arc<Executor>, interval: Duration) {
+    let mut clock = AgeClock::new(interval);
     loop {
-        pass(&ctx, &executor, now_ms()).await;
-        tokio::time::sleep(INTERVAL).await;
+        let judged_at = clock.reading(Instant::now(), now_ms());
+        pass(&ctx, &executor, judged_at).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
-/// One pass over everything recorded, as of `now` (milliseconds since the Unix epoch).
-pub(crate) async fn pass(ctx: &Context, executor: &Executor, now: i64) {
+/// One pass over everything recorded. Ages are judged as of `now` (milliseconds since the
+/// Unix epoch); with `None` nothing is old.
+pub(crate) async fn pass(ctx: &Context, executor: &Executor, now: Option<i64>) {
     match worktree::all(&ctx.store) {
         Ok(rows) => {
             for row in rows {
@@ -100,7 +111,7 @@ fn keep(reason: impl Into<String>) -> Finding {
     Finding::Keep(reason.into())
 }
 
-async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, now: i64) {
+async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, now: Option<i64>) {
     let _using = ctx.worktrees.dirs.lock(&listed.path).await;
     // As it is now that no job can be about to use it.
     let row = match worktree::of_epoch(&ctx.store, listed.epoch) {
@@ -113,7 +124,7 @@ async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, n
     };
     if row.state == State::Removing {
         let reason = continue_removal(ctx, &row).await;
-        note(ctx, &row, now, reason.as_deref());
+        note(ctx, &row, reason.as_deref());
         return;
     }
     if !row.used {
@@ -121,13 +132,13 @@ async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, n
             note(
                 ctx,
                 &row,
-                now,
                 Some("no agent ever used it, but it cannot be deleted yet"),
             );
         }
         return;
     }
-    let Some(age) = days(ctx.config.node.keep_worktrees_days) else {
+    // Without a time to judge by, what the pass before found stays noted.
+    let (Some(age), Some(now)) = (days(ctx.config.node.keep_worktrees_days), now) else {
         return;
     };
     let finding = match examine(ctx, executor, &row, now, age).await {
@@ -145,20 +156,20 @@ async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, n
             }
             return;
         }
-        Finding::Remove(git_dir) => remove(ctx, &row, &git_dir, now).await,
+        Finding::Remove(git_dir) => remove(ctx, &row, &git_dir).await,
     };
-    note(ctx, &row, now, reason.as_deref());
+    note(ctx, &row, reason.as_deref());
 }
 
 /// Records why a worktree stays (`None`: its age), for `doctor`.
-fn note(ctx: &Context, row: &Worktree, now: i64, reason: Option<&str>) {
+fn note(ctx: &Context, row: &Worktree, reason: Option<&str>) {
     if let Some(reason) = reason {
         tracing::info!(path = %row.path.display(), reason, "worktree kept");
     }
     let noted = ctx.store.with_conn(|conn| {
         conn.execute(
             "UPDATE worktrees SET checked_at_ms = ?1, kept_reason = ?2 WHERE lease_epoch = ?3",
-            params![now, reason, epoch_i64(row.epoch)],
+            params![now_ms(), reason, epoch_i64(row.epoch)],
         )
     });
     if let Err(e) = noted {
@@ -181,13 +192,16 @@ enum CheckError {
 ///
 /// - `age` has passed since the last attempt in it ended, and none is active, being
 ///   prepared or still has processes there;
-/// - it is still the worktree git knows at this place, not locked by its owner, with no
-///   operation (a rebase, a merge) half done;
-/// - it has no submodules, and no repository or worktree lies in it;
-/// - `git status` shows no changed and no untracked file, whatever the user's
-///   configuration hides (files ignored by the repository's own rules do not count);
+/// - it is still the worktree git knows at this place, of the repository registered under the
+///   name it was made for, not locked by its owner, with no operation (a rebase, a merge) half
+///   done;
+/// - it has no submodules, no repository or worktree lies in it, and no other disk is mounted
+///   in it;
+/// - no file is untracked, apart from those the `.gitignore` files ignore, and `git status`
+///   shows no change;
 /// - every commit that was ever checked out in it can be reached from a branch, a tag or a
-///   remote-tracking branch.
+///   remote-tracking branch;
+/// - at last, the content of every file is that of the commit, whatever its size and time say.
 async fn examine(
     ctx: &Context,
     executor: &Executor,
@@ -200,6 +214,12 @@ async fn examine(
         LastUse::InUse => return Ok(Finding::InTime),
         LastUse::Ended(at) => at,
         LastUse::Unknown => return Ok(keep("no job is recorded that used it")),
+        LastUse::Uncertain => {
+            return Ok(keep(
+                "processes of a job in it could not be ended and may still run; it stays until the \
+                 machine restarts",
+            ));
+        }
     };
     if now.saturating_sub(last_used) < age || executor.uses(path) {
         return Ok(Finding::InTime);
@@ -207,11 +227,10 @@ async fn examine(
 
     // The directory itself: there, not a link, and where it was made.
     let Some(full) = full_form(path)? else {
-        let root_is_there = path.parent().is_some_and(Path::is_dir);
-        return Ok(if root_is_there {
+        return Ok(if worktree::root_is_there(path) {
             Finding::Gone
         } else {
-            keep("the worktree root is not there")
+            keep(ROOT_AWAY)
         });
     };
     let resolved = paths::resolve(path)?;
@@ -233,9 +252,8 @@ async fn examine(
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_NO_REPLACE_OBJECTS", "1");
         for setting in [
-            // Files the user's own ignore file hides are untracked files like any other.
-            "core.excludesFile=",
             "core.untrackedCache=false",
+            "core.splitIndex=false",
             "core.checkStat=default",
             // Otherwise git skips what lies below long paths, with a warning only.
             "core.longpaths=true",
@@ -268,6 +286,35 @@ async fn examine(
         || !names_worktree(&git_dir, &resolved)
     {
         return Ok(keep("it is not a worktree of a repository any more"));
+    }
+    // An agent can rewrite the `.git` file. No command that reads files, and could run a filter
+    // the repository's configuration names, runs before the repository is known to be the
+    // owner's.
+    let Some(registered) = ctx.config.repos.get(&row.repo) else {
+        return Ok(keep(format!(
+            "its repository `{}` is not registered any more",
+            row.repo
+        )));
+    };
+    let expected = ctx
+        .worktrees
+        .git
+        .run(
+            GitCommand::new(&registered.path, ["rev-parse", "--git-common-dir"])
+                .timeout(EXAMINE_TIMEOUT),
+        )
+        .await?;
+    let expected = paths::resolve(&std::fs::canonicalize(
+        registered.path.join(expected.trim_end()),
+    )?)?;
+    if !same_path(&common, &expected) {
+        return Ok(keep(format!(
+            "its `.git` file names another repository than `{}`",
+            row.repo
+        )));
+    }
+    if git_dir.join("locked").symlink_metadata().is_ok() {
+        return Ok(keep("it is locked (`git worktree lock`)"));
     }
     if let Some(reason) =
         registration_problem(&run(&["worktree", "list", "--porcelain"]).await?, &resolved)
@@ -302,31 +349,48 @@ async fn examine(
     }
 
     let scanned = full.clone();
-    if let Some(nested) = detached(move || nested_repository(&scanned)).await? {
-        let nested = nested.strip_prefix(&full).unwrap_or(&nested);
-        return Ok(keep(format!(
-            "another repository or worktree lies in it: `{}`",
-            nested.display()
-        )));
+    if let Some((what, place)) = detached(move || foreign_place(&scanned, device_of)).await? {
+        let place = place.strip_prefix(&full).unwrap_or(&place);
+        return Ok(keep(format!("{what} lies in it: `{}`", place.display())));
     }
 
+    // By the `.gitignore` files alone: what the user's or the repository's private lists hide
+    // (`core.excludesFile`, `.git/info/exclude`) is there to lose.
+    let untracked = ctx
+        .worktrees
+        .git
+        .output(git(&[
+            "ls-files",
+            "--others",
+            "--exclude-per-directory=.gitignore",
+            "-z",
+        ]))
+        .await;
+    match untracked {
+        Ok(list) if list.success && list.stderr.is_empty() && list.stdout.is_empty() => {}
+        Ok(list) if !list.stderr.is_empty() => {
+            // A warning can mean that git left a directory out.
+            return Ok(keep(format!("`git ls-files` says: {}", list.stderr)));
+        }
+        Ok(_) | Err(GitError::TooLong(_)) => return Ok(keep("it has untracked files")),
+        Err(e) => return Err(e.into()),
+    }
     let status = ctx
         .worktrees
         .git
         .output(git(&[
             "status",
             "--porcelain",
-            "--untracked-files=all",
+            "--untracked-files=no",
             "--ignore-submodules=none",
             "--no-renames",
         ]))
         .await?;
     if !status.success || !status.stderr.is_empty() {
-        // A warning can mean that git left a directory out.
         return Ok(keep(format!("`git status` says: {}", status.stderr)));
     }
     if !status.stdout.is_empty() {
-        return Ok(keep("it has uncommitted or untracked files"));
+        return Ok(keep("it has uncommitted changes"));
     }
 
     let mut commits = BTreeSet::new();
@@ -360,6 +424,45 @@ async fn examine(
             )));
         }
     }
+    // Last, because it reads every file: with an index of its own, which knows no sizes and
+    // times, git compares contents.
+    let index = ctx.data_dir.join(format!("index-{}", row.epoch.get()));
+    let clear = || {
+        for path in [index.clone(), index.with_extension("lock")] {
+            let _ = std::fs::remove_file(path);
+        }
+    };
+    clear();
+    let compared = async {
+        ctx.worktrees
+            .git
+            .run(git(&["read-tree", "HEAD"]).env("GIT_INDEX_FILE", &index))
+            .await?;
+        ctx.worktrees
+            .git
+            .output(
+                git(&[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                    "--ignore-submodules=none",
+                    "--no-renames",
+                ])
+                .env("GIT_INDEX_FILE", &index),
+            )
+            .await
+    }
+    .await;
+    clear();
+    let compared = compared?;
+    if !compared.success || !compared.stderr.is_empty() {
+        return Ok(keep(format!("`git status` says: {}", compared.stderr)));
+    }
+    if !compared.stdout.is_empty() {
+        return Ok(keep(
+            "contents differ from the commit, although sizes and times do not show it",
+        ));
+    }
     // Checking may have taken minutes.
     if executor.uses(path) {
         return Ok(Finding::InTime);
@@ -387,8 +490,12 @@ fn names_worktree(git_dir: &Path, path: &Path) -> bool {
 
 /// When jobs last used a directory.
 enum LastUse {
-    /// An attempt in it has not ended, or its processes may still run.
+    /// An attempt in it has not ended.
     InUse,
+    /// One has ended, but the node could not end its processes. Which of them still run cannot
+    /// be told for certain: one can have left its process group and dropped its environment.
+    /// Only a restart of the machine settles it.
+    Uncertain,
     /// The latest end of an attempt in it.
     Ended(i64),
     Unknown,
@@ -397,69 +504,52 @@ enum LastUse {
 /// The attempts whose working directory was `dir` or lies in it. For attempts that have not
 /// ended and processes that may still run, also those above it.
 fn last_use(ctx: &Context, dir: &Path) -> Result<LastUse, CheckError> {
-    type Launch = (PathBuf, Option<i64>, bool, RecordedLaunch);
-    let launches: Vec<Launch> = ctx.store.with_conn(|conn| {
+    let boot = ctx.store.boot_id().as_str();
+    // Nothing started before the machine did still runs.
+    let launches: Vec<(PathBuf, Option<i64>, bool)> = ctx.store.with_conn(|conn| {
         conn.prepare(
-            "SELECT working_dir, ended_at_ms, coalesce(tree_gone, 0), boot_id, marker, pid,
-                    process_start_time
+            "SELECT working_dir, ended_at_ms, coalesce(tree_gone, 0) = 1 OR boot_id <> ?1
                FROM launches WHERE accepted_at_ms IS NOT NULL AND working_dir IS NOT NULL",
         )?
-        .query_map([], |row| {
-            let pid: Option<u32> = row.get(5)?;
-            let start_time: Option<i64> = row.get(6)?;
+        .query_map([boot], |row| {
             Ok((
                 PathBuf::from(row.get::<_, String>(0)?),
                 row.get(1)?,
                 row.get(2)?,
-                RecordedLaunch {
-                    root: pid
-                        .zip(start_time)
-                        .filter(|(pid, _)| *pid != 0)
-                        .map(|(pid, start)| ProcessIdentity {
-                            pid,
-                            start_time: u64::try_from(start).unwrap_or_default(),
-                        }),
-                    boot_id: row.get(3)?,
-                    marker: AttemptMarker::from_value(row.get::<_, String>(4)?),
-                },
             ))
         })?
         .collect()
     })?;
-    let boot = ctx.store.boot_id().as_str();
     let mut last = None;
-    for (working_dir, ended_at, tree_gone, recorded) in launches {
+    let mut uncertain = false;
+    for (working_dir, ended_at, tree_gone) in launches {
         if !paths::overlaps(&working_dir, dir) {
             continue;
         }
-        let running = ended_at.is_none()
-            || (!tree_gone
-                && !matches!(
-                    colonyctl_platform::recorded_tree_alive(&recorded, boot),
-                    Ok(false)
-                ));
-        if running {
+        if ended_at.is_none() {
             return Ok(LastUse::InUse);
         }
+        uncertain |= !tree_gone;
         if paths::is_within(&working_dir, dir) {
             last = last.max(ended_at);
         }
+    }
+    if uncertain {
+        return Ok(LastUse::Uncertain);
     }
     Ok(last.map_or(LastUse::Unknown, LastUse::Ended))
 }
 
 /// Why the output of `git worktree list --porcelain` speaks against removing the worktree
-/// at `path`: git does not know it, its owner locked it, or another one lies in it.
+/// at `path`: git does not know it, or another one lies in it.
 fn registration_problem(list: &str, path: &Path) -> Option<String> {
     let mut known = false;
-    let mut locked = false;
-    let mut current_is_this = false;
     for line in list.lines() {
         if let Some(other) = line.strip_prefix("worktree ") {
             let Ok(other) = paths::resolve(Path::new(other)) else {
                 continue;
             };
-            current_is_this = same_path(&other, path);
+            let current_is_this = same_path(&other, path);
             known |= current_is_this;
             if !current_is_this && paths::is_within(&other, path) {
                 return Some(format!(
@@ -467,14 +557,9 @@ fn registration_problem(list: &str, path: &Path) -> Option<String> {
                     paths::plain(&other).display()
                 ));
             }
-        } else if current_is_this && (line == "locked" || line.starts_with("locked ")) {
-            locked = true;
         }
     }
-    if !known {
-        return Some("git does not list it as a worktree".to_owned());
-    }
-    locked.then(|| "it is locked (`git worktree lock`)".to_owned())
+    (!known).then(|| "git does not list it as a worktree".to_owned())
 }
 
 /// The file in a worktree's git directory that says an operation is half done; such an
@@ -516,12 +601,36 @@ fn hidden_file(list: &str, worktree: &Path) -> Option<String> {
     None
 }
 
-/// The first repository (also a bare one) or worktree below `root`, whose own `.git` does
-/// not count. Links are not followed: what they lead to stays. Any directory that cannot
-/// be read is an error.
-fn nested_repository(root: &Path) -> io::Result<Option<PathBuf>> {
+/// The device a directory lies on; the same for all where that cannot matter: on Windows a
+/// disk mounted in a directory is a link, which is not followed.
+fn device_of(dir: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(dir.symlink_metadata()?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(0)
+    }
+}
+
+/// The first place below `root` that is not the worktree's own: a repository (also a bare
+/// one) or another worktree, or a directory on another device than `root`, such as a mounted
+/// disk. The worktree's own `.git` does not count. Links are not followed: what they lead to
+/// stays. Any directory that cannot be read is an error.
+fn foreign_place(
+    root: &Path,
+    device: impl Fn(&Path) -> io::Result<u64>,
+) -> io::Result<Option<(&'static str, PathBuf)>> {
+    const REPOSITORY: &str = "another repository or worktree";
+    let home = device(root)?;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        if device(&dir)? != home {
+            return Ok(Some(("another disk", dir)));
+        }
         let (mut head, mut objects, mut refs) = (false, false, false);
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
@@ -529,7 +638,7 @@ fn nested_repository(root: &Path) -> io::Result<Option<PathBuf>> {
             let is_dir = entry.file_type()?.is_dir();
             if name.eq_ignore_ascii_case(".git") {
                 if dir != root {
-                    return Ok(Some(dir));
+                    return Ok(Some((REPOSITORY, dir)));
                 }
                 continue;
             }
@@ -541,7 +650,7 @@ fn nested_repository(root: &Path) -> io::Result<Option<PathBuf>> {
             }
         }
         if head && objects && refs {
-            return Ok(Some(dir));
+            return Ok(Some((REPOSITORY, dir)));
         }
     }
     Ok(None)
@@ -557,7 +666,7 @@ fn removed_form(path: &Path) -> PathBuf {
 /// Renaming fails on Windows while a program uses something in it, and then nothing has
 /// happened. The mark comes first so that after a crash a renamed directory is known to be
 /// the node's. Returns why it stays, if it does.
-async fn remove(ctx: &Context, row: &Worktree, git_dir: &Path, now: i64) -> Option<String> {
+async fn remove(ctx: &Context, row: &Worktree, git_dir: &Path) -> Option<String> {
     let renamed = removed_form(&row.path);
     if renamed.symlink_metadata().is_ok() {
         return Some(format!("`{}` is in the way", renamed.display()));
@@ -570,7 +679,7 @@ async fn remove(ctx: &Context, row: &Worktree, git_dir: &Path, now: i64) -> Opti
             )
         })
     };
-    if let Err(e) = set_state("removing", Some(now)) {
+    if let Err(e) = set_state("removing", Some(now_ms())) {
         return Some(format!("its removal cannot be recorded: {e}"));
     }
     if let Err(e) = std::fs::rename(&row.path, &renamed) {
@@ -585,8 +694,8 @@ async fn remove(ctx: &Context, row: &Worktree, git_dir: &Path, now: i64) -> Opti
 
 /// Goes on with a removal a crash or an error interrupted.
 async fn continue_removal(ctx: &Context, row: &Worktree) -> Option<String> {
-    if !row.path.parent().is_some_and(Path::is_dir) {
-        return Some("its removal is not finished, and the worktree root is not there".to_owned());
+    if !worktree::root_is_there(&row.path) {
+        return Some(format!("its removal is not finished, and {ROOT_AWAY}"));
     }
     let renamed = removed_form(&row.path);
     if renamed.symlink_metadata().is_err() && row.path.symlink_metadata().is_ok() {
@@ -681,12 +790,13 @@ fn job_dirs(ctx: &Context) -> Result<Vec<JobDirRow>, DbError> {
     })
 }
 
-async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now: i64) {
+async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now: Option<i64>) {
     if !row.started {
         discard_job_dir(ctx, executor, row.epoch).await;
         return;
     }
-    let (Some(age), Some(ended_at)) = (days(ctx.config.node.keep_job_dirs_days), row.ended_at)
+    let (Some(age), Some(ended_at), Some(now)) =
+        (days(ctx.config.node.keep_job_dirs_days), row.ended_at, now)
     else {
         return;
     };
@@ -726,7 +836,7 @@ async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now:
     let marked = ctx.store.commit(events, |tx, _| {
         tx.execute(
             "UPDATE job_dirs SET removed_at_ms = ?1 WHERE lease_epoch = ?2",
-            params![now, epoch_i64(row.epoch)],
+            params![now_ms(), epoch_i64(row.epoch)],
         )
     });
     if let Err(e) = marked {
@@ -812,21 +922,22 @@ pub fn kept_worktrees(node_dir: &Path) -> Result<Vec<KeptWorktree>, NodeError> {
         if db::schema_version(&conn)? < 3 {
             return Ok(Vec::new());
         }
-        let kept = conn
-            .prepare(
-                "SELECT path, kept_reason FROM worktrees
-                  WHERE kept_reason IS NOT NULL ORDER BY path",
-            )?
-            .query_map([], |row| {
-                Ok(KeptWorktree {
-                    path: PathBuf::from(row.get::<_, String>(0)?),
-                    reason: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(kept)
+        Ok(kept(&conn)?)
     };
     Ok(read()?)
+}
+
+fn kept(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<KeptWorktree>> {
+    conn.prepare(
+        "SELECT path, kept_reason FROM worktrees WHERE kept_reason IS NOT NULL ORDER BY path",
+    )?
+    .query_map([], |row| {
+        Ok(KeptWorktree {
+            path: PathBuf::from(row.get::<_, String>(0)?),
+            reason: row.get(1)?,
+        })
+    })?
+    .collect()
 }
 
 #[cfg(test)]
