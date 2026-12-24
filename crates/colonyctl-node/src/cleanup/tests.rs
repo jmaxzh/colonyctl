@@ -969,6 +969,19 @@ async fn longer_and_endless_times_for_job_directories_hold() {
     assert!(kept.is_dir());
 }
 
+/// Removing one at once is only for attempts whose agent never started, whoever asks for it.
+#[tokio::test]
+async fn a_job_directory_of_a_started_attempt_is_never_discarded() {
+    let f = fixture();
+    let started = f.job_dir(1, 1000, SAVED, "exited");
+    let not_started = f.job_dir(2, 0, ["pending"; 3], "not_started");
+    for epoch in [1, 2] {
+        discard_job_dir(&f.ctx, &f.executor, LeaseEpoch::new(epoch)).await;
+    }
+    assert!(started.is_dir());
+    assert!(!not_started.exists());
+}
+
 /// Not while its files are being uploaded.
 #[tokio::test]
 async fn a_job_directory_being_collected_stays() {
