@@ -27,6 +27,7 @@ export type { StepList } from '../generated/StepList';
 export type { StepPayload } from '../generated/StepPayload';
 export type { StepView } from '../generated/StepView';
 export type { StepsQuery } from '../generated/StepsQuery';
+export type { StorageWarning } from '../generated/StorageWarning';
 export type { StopRequest } from '../generated/StopRequest';
 export type { TaskCounts } from '../generated/TaskCounts';
 export type { TaskId } from '../generated/TaskId';

@@ -143,6 +143,17 @@ impl WorkspaceSpec {
         }
     }
 
+    /// The workspace for a job in the repository `repo`: a worktree of its own at `git_ref`,
+    /// or the node's checkout itself with `no_worktree`. `None` when both are asked for: the
+    /// checkout is used as it is.
+    pub fn of_repo(repo: RepoName, git_ref: Option<String>, no_worktree: bool) -> Option<Self> {
+        match (no_worktree, git_ref) {
+            (false, git_ref) => Some(Self::GitWorktree { repo, git_ref }),
+            (true, None) => Some(Self::Repository { repo }),
+            (true, Some(_)) => None,
+        }
+    }
+
     /// Reads a workspace in a request, where an unknown field is an error: a misspelt `ref`
     /// must not run the job on the default branch. Frames read [`WorkspaceSpec`] itself,
     /// which ignores unknown fields (`docs/protocol.md` §1).

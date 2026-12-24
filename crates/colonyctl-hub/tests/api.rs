@@ -364,21 +364,16 @@ async fn dispatch_errors() -> TestResult {
     assert_eq!(status, 422);
     assert_eq!(body["missing"][0]["requirement"], "workspace");
 
-    // A field the hub cannot honour yet is refused, never ignored.
-    for (overrides, field) in [
-        (
-            json!({"workspace": {"kind": "git_worktree", "repo": "app"}}),
-            "workspace",
-        ),
-        (
-            json!({"workspace": {"kind": "repository", "repo": "app"}}),
-            "workspace",
-        ),
-    ] {
-        let (status, body) = hub.api.dispatch("tester", "x", overrides).await?;
-        assert_eq!(status, 400, "{body}");
-        assert_eq!(body["code"], "invalid_request");
-        assert_eq!(body["field"], field);
+    // The same for a repository no node registers.
+    for kind in ["git_worktree", "repository"] {
+        let workspace = json!({"kind": kind, "repo": "app"});
+        let (status, body) = hub
+            .api
+            .dispatch("tester", "x", json!({"workspace": workspace}))
+            .await?;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["missing"][0]["requirement"], "repo");
+        assert_eq!(body["missing"][0]["value"], "app");
     }
 
     let (status, body) = hub.api.dispatch("nobody", "x", json!({})).await?;

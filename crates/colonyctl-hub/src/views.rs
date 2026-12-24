@@ -808,7 +808,7 @@ pub(crate) fn board(core: &Core, conn: &Connection) -> Result<BoardSnapshot, Fai
         jobs,
         nodes: nodes(core, conn)?,
         hub_paused: hub_pause(conn)?,
-        storage_warnings: Vec::new(),
+        storage_warnings: crate::blobs::storage_warnings(core, conn)?,
     })
 }
 

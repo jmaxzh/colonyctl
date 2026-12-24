@@ -16,6 +16,7 @@
 
 mod blob;
 mod bundle;
+mod cleanup;
 mod connection;
 mod context;
 pub mod db;
@@ -29,9 +30,14 @@ mod node;
 mod otlp;
 mod policy;
 mod quota;
+mod repos;
 pub mod secrets;
 mod store;
+#[cfg(test)]
+mod testgit;
+mod worktree;
 mod writer;
 
+pub use cleanup::{KeptWorktree, kept_worktrees};
 pub use error::NodeError;
 pub use node::{Node, NodeHandle, NodeOptions};

@@ -5,6 +5,12 @@
 //! affects another's. Requests carry the connection's `blobToken`; uploads name the
 //! attempt they belong to, which must be assigned to the uploading node, and count
 //! against the job's and the node's byte budgets.
+//!
+//! Files nodes uploaded are removed `[hub] keep_files_days` after the last attempt they
+//! belong to ended ([`Housekeeping`]); their rows stay with `removed_at_ms`, because
+//! `artifacts` refers to them. A removed blob counts against no budget and reads as
+//! missing, so it can be uploaded again. Files the hub had no room for are asked for again
+//! once it has ([`collect_missing`]).
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +21,9 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use colonyctl_protocol::Sha256Digest;
+use colonyctl_protocol::api::{StorageWarning, StorageWarningKind};
+use colonyctl_protocol::ids::NodeName;
+use colonyctl_protocol::node::CollectItem;
 use colonyctl_protocol::node::auth::BlobToken;
 use colonyctl_protocol::node::blob::{
     BlobError, BlobErrorCode, BlobState, BlobStatus, BlobUploadQuery,
@@ -24,8 +33,9 @@ use futures_util::StreamExt;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-use crate::core::{Core, Fail};
+use crate::core::{Core, Effects, Fail};
 use crate::layout::BLOBS_DIR_NAME;
+use crate::store;
 use crate::util::{i64_of, now_ms, u64_of};
 
 /// The most blob bytes one job may upload (all its attempts).
@@ -33,6 +43,39 @@ pub(crate) const MAX_BLOB_BYTES_PER_JOB: u64 = 16 * 1024 * 1024 * 1024;
 
 /// The most blob bytes one node may have uploaded or in progress.
 pub(crate) const MAX_BLOB_BYTES_PER_NODE: u64 = 64 * 1024 * 1024 * 1024;
+
+/// How long after a node was told that the hub has a blob its file is not removed, in
+/// milliseconds: the `artifact` event that names it may still be on the way.
+const HOLD_MS: i64 = 24 * 3600 * 1000;
+
+/// How often expired files are removed and missing ones asked for again, in milliseconds.
+const HOUSEKEEPING_MS: i64 = 3600 * 1000;
+
+/// How often the storage warnings are compared with those the board shows, in
+/// milliseconds.
+const WARNINGS_MS: i64 = 60 * 1000;
+
+/// The most files removed in one transaction, which holds the database while it deletes
+/// them.
+const REMOVED_PER_BATCH: usize = 100;
+
+/// How long a refused upload is remembered, in milliseconds. After that the node is asked
+/// again even when nothing was freed: the file may be gone.
+const REFUSED_MS: i64 = 24 * 3600 * 1000;
+
+/// A limit an upload was refused for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Limit {
+    /// The free space the hub keeps ([`MIN_FREE_DISK_BYTES`]).
+    Disk,
+    /// The bytes of one node ([`MAX_BLOB_BYTES_PER_NODE`]).
+    Node(String),
+    /// The bytes of one job ([`MAX_BLOB_BYTES_PER_JOB`]).
+    Job(u64),
+}
+
+/// Per limit the size of the smallest upload refused for it, and when that was.
+pub(crate) type RefusedUploads = std::collections::HashMap<Limit, (u64, i64)>;
 
 /// How long an abandoned partial upload is kept, in milliseconds.
 const PARTIAL_UPLOAD_TTL_MS: i64 = 24 * 3600 * 1000;
@@ -42,12 +85,292 @@ const PARTIAL_UPLOAD_TTL_MS: i64 = 24 * 3600 * 1000;
 /// database can always be written.
 pub(crate) const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Whether `incoming` more bytes, plus what unfinished uploads still have to send
-/// (`pending`), would leave the disk under [`MIN_FREE_DISK_BYTES`]. A disk whose free
-/// space cannot be read is not held against the upload.
-fn disk_too_full(core: &Core, pending: u64, incoming: u64) -> bool {
-    colonyctl_platform::free_disk_bytes(&core.data_dir)
-        .is_ok_and(|free| leaves_too_little(free, pending, incoming))
+/// Whether an upload of `size` bytes would break `limit`. Files that were removed do not
+/// count. A disk whose free space cannot be read is not held against the upload.
+fn exceeds(core: &Core, conn: &Connection, limit: &Limit, size: u64) -> Result<bool, Fail> {
+    let stored = |column: &str, value: &dyn rusqlite::ToSql| -> Result<u64, Fail> {
+        let bytes: i64 = conn.query_row(
+            &format!(
+                "SELECT (SELECT coalesce(sum(size), 0) FROM blobs
+                          WHERE {column} = ?1 AND removed_at_ms IS NULL)
+                      + (SELECT coalesce(sum(size), 0) FROM blob_uploads WHERE {column} = ?1)"
+            ),
+            [value],
+            |r| r.get(0),
+        )?;
+        Ok(u64_of(bytes))
+    };
+    Ok(match limit {
+        Limit::Job(job) => {
+            stored("job", &i64_of(*job))?.saturating_add(size) > MAX_BLOB_BYTES_PER_JOB
+        }
+        Limit::Node(node) => stored("node", node)?.saturating_add(size) > MAX_BLOB_BYTES_PER_NODE,
+        Limit::Disk => {
+            let pending = pending_bytes(conn)?;
+            colonyctl_platform::free_disk_bytes(&core.data_dir)
+                .is_ok_and(|free| leaves_too_little(free, pending, size))
+        }
+    })
+}
+
+/// What unfinished uploads still have to send.
+fn pending_bytes(conn: &Connection) -> Result<u64, Fail> {
+    let pending: i64 = conn.query_row(
+        "SELECT coalesce(sum(size - received), 0) FROM blob_uploads",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(u64_of(pending))
+}
+
+/// Remembers a refused upload, so that the board says so and the node is not asked for the
+/// file again until there is room for it.
+fn refuse(core: &Core, limit: Limit, size: u64, now: i64) {
+    let new = {
+        let mut refused = core
+            .refused_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = refused.get(&limit).copied();
+        let smallest = entry.map_or(size, |(known, _)| known.min(size));
+        refused.insert(limit, (smallest, now));
+        entry.is_none()
+    };
+    if new {
+        core.publish(crate::core::Change::Storage);
+    }
+}
+
+/// Whether the hub has room under `limit`: for one more byte, and for the smallest upload
+/// it refused lately.
+fn has_room(core: &Core, conn: &Connection, limit: &Limit) -> Result<bool, Fail> {
+    let refused = |core: &Core| {
+        core.refused_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(limit)
+            .copied()
+    };
+    let known = refused(core).filter(|(_, at)| now_ms().saturating_sub(*at) < REFUSED_MS);
+    let room = !exceeds(core, conn, limit, known.map_or(1, |(size, _)| size.max(1)))?;
+    if room || known.is_none() {
+        core.refused_uploads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(limit);
+    }
+    Ok(room)
+}
+
+/// Why the hub refuses files nodes upload, if it does (`BoardSnapshot.storageWarnings`).
+pub(crate) fn storage_warnings(
+    core: &Core,
+    conn: &Connection,
+) -> Result<Vec<StorageWarning>, Fail> {
+    let mut warnings = Vec::new();
+    if !has_room(core, conn, &Limit::Disk)? {
+        warnings.push(StorageWarning {
+            kind: StorageWarningKind::DiskLow,
+            node: None,
+            bytes: colonyctl_platform::free_disk_bytes(&core.data_dir).unwrap_or_default(),
+            limit: MIN_FREE_DISK_BYTES,
+        });
+    }
+    let mut stmt = conn.prepare(
+        "SELECT node, sum(size) FROM (
+             SELECT node, size FROM blobs WHERE node IS NOT NULL AND removed_at_ms IS NULL
+             UNION ALL SELECT node, size FROM blob_uploads)
+          GROUP BY node ORDER BY node",
+    )?;
+    let stored: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (node, bytes) in stored {
+        if !has_room(core, conn, &Limit::Node(node.clone()))? {
+            warnings.push(StorageWarning {
+                kind: StorageWarningKind::NodeLimit,
+                node: Some(NodeName::new(node)),
+                bytes: u64_of(bytes),
+                limit: MAX_BLOB_BYTES_PER_NODE,
+            });
+        }
+    }
+    Ok(warnings)
+}
+
+/// Asks `node` for the files of its attempts that have not arrived
+/// ([`store::uncollected_attempts`]), while the hub has room for them: a refusal costs the
+/// node an upload and both sides a record.
+pub(crate) fn collect_missing(
+    core: &Core,
+    conn: &Connection,
+    fx: &mut Effects,
+    node: &str,
+    items: &[CollectItem],
+    now: i64,
+) -> Result<(), Fail> {
+    if !has_room(core, conn, &Limit::Disk)? || !has_room(core, conn, &Limit::Node(node.to_owned()))?
+    {
+        return Ok(());
+    }
+    for missing in store::uncollected_attempts(conn, node, now, items)? {
+        if has_room(core, conn, &Limit::Job(missing.job))? {
+            fx.send(
+                node,
+                store::collect_frame(
+                    missing.job,
+                    missing.attempt,
+                    missing.lease_epoch,
+                    missing.items,
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The periodic work on stored files, one step at a time so that it never holds the
+/// database for long.
+#[derive(Debug, Default)]
+pub(crate) struct Housekeeping {
+    /// Where the current round of removing expired files is; `None` between rounds.
+    removing_after: Option<String>,
+    next_round_ms: i64,
+    /// When missing files are asked for next; every node was asked when it connected.
+    next_collect_ms: Option<i64>,
+    next_warnings_ms: i64,
+    /// The warnings the board was told about.
+    shown: Vec<(StorageWarningKind, Option<NodeName>)>,
+}
+
+impl Housekeeping {
+    /// Called every second with the hub's clock.
+    pub(crate) fn tick(&mut self, core: &Core, now: i64) {
+        if let Err(e) = cleanup(core) {
+            tracing::warn!(error = %e, "removing abandoned uploads failed");
+        }
+        if self.removing_after.is_none() && now >= self.next_round_ms {
+            self.removing_after = Some(String::new());
+            self.next_round_ms = now + HOUSEKEEPING_MS;
+        }
+        if let Some(after) = self.removing_after.take() {
+            match remove_expired(core, &after, now) {
+                Ok(next) => self.removing_after = next,
+                Err(e) => tracing::warn!(error = %e, "removing expired files failed"),
+            }
+        }
+        if now >= *self.next_collect_ms.get_or_insert(now + HOUSEKEEPING_MS) {
+            self.next_collect_ms = Some(now + HOUSEKEEPING_MS);
+            if let Err(e) = ask_again(core, now) {
+                tracing::warn!(error = %e, "asking for missing files failed");
+            }
+        }
+        if now >= self.next_warnings_ms {
+            self.next_warnings_ms = now + WARNINGS_MS;
+            match core.read(|conn| storage_warnings(core, conn)) {
+                Ok(warnings) => {
+                    let warnings: Vec<_> = warnings.into_iter().map(|w| (w.kind, w.node)).collect();
+                    if warnings != self.shown {
+                        self.shown = warnings;
+                        core.publish(crate::core::Change::Storage);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "checking the storage limits failed"),
+            }
+        }
+    }
+}
+
+/// Asks every connected node for the files that have not arrived.
+fn ask_again(core: &Core, now: i64) -> Result<(), Fail> {
+    let nodes: Vec<(String, Vec<CollectItem>)> = core
+        .live()
+        .iter()
+        .filter_map(|(name, live)| {
+            let conn = live.conn.as_ref().filter(|conn| conn.ready)?;
+            let protocol = conn.protocol?;
+            let items = CollectItem::ALL
+                .into_iter()
+                .filter(|item| item.introduced_in() <= protocol)
+                .collect();
+            Some((name.clone(), items))
+        })
+        .collect();
+    for (node, items) in nodes {
+        core.write(|tx, fx| collect_missing(core, tx, fx, &node, &items, now))?;
+    }
+    Ok(())
+}
+
+/// Removes the next expired files after the digest `after`: those nodes uploaded whose
+/// every attempt ended more than `[hub] keep_files_days` ago, unless a node was told within
+/// [`HOLD_MS`] that the hub has them. The hub's own blobs (skill bundles) have no node and
+/// never expire. Returns where to go on, `None` when there are no more.
+///
+/// The files are deleted in the transaction that marks them, so no upload or status in
+/// between relies on them. Should the hub stop before it commits, the next round finds them
+/// gone and marks them.
+fn remove_expired(core: &Core, after: &str, now: i64) -> Result<Option<String>, Fail> {
+    let days = i64::from(core.config.hub.keep_files_days);
+    if days == 0 {
+        return Ok(None);
+    }
+    let cutoff = now - days * 24 * 3600 * 1000;
+    core.write(|tx, _| {
+        let mut stmt = tx.prepare(
+            "SELECT b.sha256 FROM blobs b
+              WHERE b.removed_at_ms IS NULL AND b.node IS NOT NULL AND b.sha256 > ?1
+                AND coalesce(b.held_at_ms, b.created_at_ms) < ?2
+                AND NOT EXISTS (
+                    SELECT 1 FROM attempts a
+                     WHERE a.job = b.job AND a.attempt = b.attempt
+                       AND (a.ended_at_ms IS NULL OR a.ended_at_ms >= ?3))
+                AND NOT EXISTS (
+                    SELECT 1 FROM artifacts f
+                      JOIN attempts a ON a.job = f.job AND a.attempt = f.attempt
+                     WHERE f.sha256 = b.sha256
+                       AND (a.ended_at_ms IS NULL OR a.ended_at_ms >= ?3))
+              ORDER BY b.sha256 LIMIT ?4",
+        )?;
+        let expired: Vec<String> = stmt
+            .query_map(
+                params![
+                    after,
+                    now - HOLD_MS,
+                    cutoff,
+                    i64::try_from(REMOVED_PER_BATCH).unwrap_or(i64::MAX)
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        let mut removed = 0usize;
+        for name in &expired {
+            let Ok(sha) = name.parse::<Sha256Digest>() else {
+                continue;
+            };
+            match std::fs::remove_file(blob_path(&core.data_dir, &sha)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, blob = %name, "an expired file cannot be removed yet");
+                    continue;
+                }
+            }
+            tx.execute(
+                "UPDATE blobs SET removed_at_ms = ?2 WHERE sha256 = ?1",
+                params![name, now],
+            )?;
+            removed += 1;
+        }
+        if removed > 0 {
+            tracing::info!(removed, "removed expired files");
+        }
+        Ok(expired
+            .last()
+            .filter(|_| expired.len() == REMOVED_PER_BATCH)
+            .cloned())
+    })
 }
 
 fn leaves_too_little(free: u64, pending: u64, incoming: u64) -> bool {
@@ -116,7 +439,10 @@ pub(crate) fn store_own(
             .map_err(|e| Fail::Other(format!("{}: {e}", path.display())))?;
     }
     conn.execute(
-        "INSERT INTO blobs (sha256, size, created_at_ms) VALUES (?1, ?2, ?3) ON CONFLICT (sha256) DO NOTHING",
+        // Also when a node uploaded the same bytes: from now on they are the hub's own, which
+        // are never removed.
+        "INSERT INTO blobs (sha256, size, created_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT (sha256) DO UPDATE SET node = NULL, job = NULL, attempt = NULL, removed_at_ms = NULL",
         params![sha.to_hex(), i64_of(bytes.len() as u64), now_ms()],
     )?;
     Ok(())
@@ -172,7 +498,7 @@ fn authorised_node(core: &Core, headers: &HeaderMap) -> Option<String> {
 fn current_status(conn: &Connection, node: &str, sha: &Sha256Digest) -> Result<BlobStatus, Fail> {
     let complete: Option<i64> = conn
         .query_row(
-            "SELECT size FROM blobs WHERE sha256 = ?1",
+            "SELECT size FROM blobs WHERE sha256 = ?1 AND removed_at_ms IS NULL",
             [sha.to_hex()],
             |r| r.get(0),
         )
@@ -208,6 +534,19 @@ fn current_status(conn: &Connection, node: &str, sha: &Sha256Digest) -> Result<B
     })
 }
 
+/// [`current_status`] as an answer to a node: one that says "complete" keeps the file for
+/// a while ([`HOLD_MS`]).
+fn answered_status(conn: &Connection, node: &str, sha: &Sha256Digest) -> Result<BlobStatus, Fail> {
+    let status = current_status(conn, node, sha)?;
+    if status.state == BlobState::Complete {
+        conn.execute(
+            "UPDATE blobs SET held_at_ms = ?2 WHERE sha256 = ?1",
+            params![sha.to_hex(), now_ms()],
+        )?;
+    }
+    Ok(status)
+}
+
 /// `GET /v1/blobs/{sha256}/status`.
 pub(crate) async fn status(
     State(core): State<Arc<Core>>,
@@ -225,7 +564,7 @@ pub(crate) async fn status(
             None,
         );
     };
-    match core.read(|conn| current_status(conn, &node, &sha)) {
+    match core.write(|tx, _| answered_status(tx, &node, &sha)) {
         Ok(status) => axum::Json(status).into_response(),
         Err(e) => internal(e),
     }
@@ -277,7 +616,7 @@ pub(crate) async fn upload(
         if owner.as_ref().is_none_or(|(n, e)| *n != node || u64_of(*e) != query.lease_epoch.get()) {
             return Ok(Err(unauthorized("the attempt is not assigned to this node")));
         }
-        let current = current_status(tx, &node, &sha)?;
+        let current = answered_status(tx, &node, &sha)?;
         match current.state {
             BlobState::Complete => return Ok(Err(axum::Json(current).into_response())),
             BlobState::Partial => {
@@ -292,26 +631,15 @@ pub(crate) async fn upload(
                 if query.offset != 0 {
                     return Ok(Err(error(StatusCode::CONFLICT, BlobErrorCode::OffsetMismatch, "offset is not the received byte count", Some(current))));
                 }
-                let (job_bytes, node_bytes): (i64, i64) = tx.query_row(
-                    "SELECT (SELECT coalesce(sum(size), 0) FROM blobs WHERE job = ?1)
-                          + (SELECT coalesce(sum(size), 0) FROM blob_uploads WHERE job = ?1),
-                            (SELECT coalesce(sum(size), 0) FROM blobs WHERE node = ?2)
-                          + (SELECT coalesce(sum(size), 0) FROM blob_uploads WHERE node = ?2)",
-                    params![i64_of(query.job.get()), node],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                if u64_of(job_bytes) + query.size > MAX_BLOB_BYTES_PER_JOB
-                    || u64_of(node_bytes) + query.size > MAX_BLOB_BYTES_PER_NODE
-                {
-                    return Ok(Err(error(StatusCode::PAYLOAD_TOO_LARGE, BlobErrorCode::TooLarge, "the job's or the node's blob budget is used up", Some(current))));
-                }
-                let pending: i64 = tx.query_row(
-                    "SELECT coalesce(sum(size - received), 0) FROM blob_uploads",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if disk_too_full(&core, u64_of(pending), query.size) {
-                    return Ok(Err(error(StatusCode::PAYLOAD_TOO_LARGE, BlobErrorCode::TooLarge, "the hub's disk is almost full", Some(current))));
+                for (limit, why) in [
+                    (Limit::Job(query.job.get()), "the job's blob budget is used up"),
+                    (Limit::Node(node.clone()), "the node's blob budget is used up"),
+                    (Limit::Disk, "the hub's disk is almost full"),
+                ] {
+                    if exceeds(&core, tx, &limit, query.size)? {
+                        refuse(&core, limit, query.size, now_ms());
+                        return Ok(Err(error(StatusCode::PAYLOAD_TOO_LARGE, BlobErrorCode::TooLarge, why, Some(current))));
+                    }
                 }
                 let now = now_ms();
                 tx.execute(
@@ -427,15 +755,20 @@ pub(crate) async fn upload(
                         .map_err(|e| Fail::Other(format!("{}: {e}", target.display())))?;
                 }
                 tx.execute(
+                    // Uploaded again after its file was removed: stored, and counted for this
+                    // upload. A stored one stays as it is.
                     "INSERT INTO blobs (sha256, size, node, job, attempt, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (sha256) DO NOTHING",
+                     ON CONFLICT (sha256) DO UPDATE
+                        SET node = excluded.node, job = excluded.job, attempt = excluded.attempt,
+                            created_at_ms = excluded.created_at_ms, removed_at_ms = NULL
+                      WHERE removed_at_ms IS NOT NULL",
                     params![sha.to_hex(), i64_of(query.size), node, i64_of(query.job.get()), query.attempt.get(), now],
                 )?;
                 tx.execute(
                     "DELETE FROM blob_uploads WHERE node = ?1 AND sha256 = ?2",
                     params![node, sha.to_hex()],
                 )?;
-                Ok(Ok(current_status(tx, &node, &sha)?))
+                Ok(Ok(answered_status(tx, &node, &sha)?))
             }
         }
     });
@@ -468,25 +801,37 @@ pub(crate) async fn download(
             None,
         );
     };
-    let size: Option<i64> = match core.read(|conn| {
+    let found: Option<(i64, bool)> = match core.read(|conn| {
         Ok(conn
             .query_row(
-                "SELECT size FROM blobs WHERE sha256 = ?1",
+                "SELECT size, removed_at_ms IS NOT NULL FROM blobs WHERE sha256 = ?1",
                 [sha.to_hex()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }) {
-        Ok(size) => size,
+        Ok(found) => found,
         Err(e) => return internal(e),
     };
-    let Some(size) = size.map(u64_of) else {
-        return error(
-            StatusCode::NOT_FOUND,
-            BlobErrorCode::NotFound,
-            "no such blob",
+    let expired = || {
+        error(
+            StatusCode::GONE,
+            BlobErrorCode::Expired,
+            "the file has expired: the hub removed it (`[hub] keep_files_days`)",
             None,
-        );
+        )
+    };
+    let size = match found {
+        Some((_, true)) => return expired(),
+        Some((size, false)) => u64_of(size),
+        None => {
+            return error(
+                StatusCode::NOT_FOUND,
+                BlobErrorCode::NotFound,
+                "no such blob",
+                None,
+            );
+        }
     };
     let range = headers
         .get(header::RANGE)
@@ -496,6 +841,8 @@ pub(crate) async fn download(
     let path = blob_path(&core.data_dir, &sha);
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
+        // Removed since the row was read.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return expired(),
         Err(e) => return internal(e),
     };
     if start > 0 {
@@ -565,7 +912,7 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Removes partial uploads abandoned for longer than a day.
-pub(crate) fn cleanup(core: &Core) -> Result<(), Fail> {
+fn cleanup(core: &Core) -> Result<(), Fail> {
     let cutoff = now_ms() - PARTIAL_UPLOAD_TTL_MS;
     let stale: Vec<(String, String)> = core.write(|tx, _| {
         let mut stmt =
@@ -599,6 +946,263 @@ mod tests {
         assert!(leaves_too_little(2 * GIB, 0, GIB + 1));
         assert!(leaves_too_little(10 * GIB, 8 * GIB, GIB + 1));
         assert!(leaves_too_little(GIB, u64::MAX, u64::MAX));
+    }
+
+    const DAY: i64 = 24 * 3600 * 1000;
+
+    /// A hub with the node `n` and the ended jobs 1 to 9; job `j` ended `j * 10` days
+    /// before [`NOW`].
+    fn core() -> Result<(Core, tempfile::TempDir), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(blobs_dir(dir.path()))?;
+        let core = Core::new(crate::core::CoreParts {
+            data_dir: dir.path().to_path_buf(),
+            config: colonyctl_protocol::config::HubConfig::default(),
+            api_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            db: crate::db::open_in_memory()?,
+            api_token: String::new(),
+            account_hmac_key: colonyctl_protocol::node::auth::AccountHmacKey::random(),
+            node_keys: crate::keys::NodeKeys::load(&dir.path().join("node-keys"))?,
+            first_change_id: 0,
+            job_at_start: 0,
+            agent_hashes: std::collections::HashMap::new(),
+        });
+        core.write(|tx, _| {
+            tx.execute_batch(&format!(
+                "INSERT INTO nodes (name, created_at_ms) VALUES ('n', 1);
+                 INSERT INTO tasks (id, created_at_ms) VALUES ('t', 1);
+                 INSERT INTO agent_defs (hash, runtime, permissions, verdict_mode, definition_json,
+                                         first_used_at_ms)
+                     VALUES (printf('%064d', 1), 'codex', 'read-only', 'none', '{{}}', 1);
+                 WITH RECURSIVE j (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM j WHERE id < 9)
+                 INSERT INTO jobs (id, task, title, agent, agent_def, runtime, prompt,
+                                   workspace_json, requires_json, state, outcome, attempts,
+                                   queued_at_ms, finished_at_ms)
+                 SELECT id, 't', 't', 'a', printf('%064d', 1), 'codex', 'p', '{{}}', '{{}}',
+                        'finished', 'completed', 1, 1, 2 FROM j;
+                 INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms,
+                                       ended_at_ms, outcome, node_outcome, process_end)
+                 SELECT id, 1, 'n', id, 'ended', 1, {NOW} - id * 10 * {DAY}, 'completed',
+                        'completed', 'exited' FROM jobs;"
+            ))?;
+            Ok(())
+        })?;
+        Ok((core, dir))
+    }
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    /// Stores a blob node `n` uploaded for `job` 100 days ago, reported by the attempts of
+    /// `artifacts`.
+    fn stored(
+        core: &Core,
+        content: &str,
+        job: i64,
+        artifacts: &[i64],
+    ) -> Result<Sha256Digest, Fail> {
+        let sha = Sha256Digest::of(content.as_bytes());
+        std::fs::write(blob_path(&core.data_dir, &sha), content)
+            .map_err(|e| Fail::Other(e.to_string()))?;
+        core.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO blobs (sha256, size, node, job, attempt, created_at_ms)
+                 VALUES (?1, ?2, 'n', ?3, 1, ?4)",
+                params![sha.to_hex(), i64_of(content.len() as u64), job, NOW - 100 * DAY],
+            )?;
+            for job in artifacts {
+                tx.execute(
+                    "INSERT INTO artifacts (job, attempt, node, kind, name, sha256, size, created_at_ms)
+                     VALUES (?1, 1, 'n', 'raw_output', 'raw', ?2, 1, 1)",
+                    params![job, sha.to_hex()],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(sha)
+    }
+
+    fn round(core: &Core, now: i64) -> Result<(), Fail> {
+        let mut after = Some(String::new());
+        while let Some(from) = after {
+            after = remove_expired(core, &from, now)?;
+        }
+        Ok(())
+    }
+
+    fn there(core: &Core, sha: &Sha256Digest) -> bool {
+        let marked = core
+            .read(|conn| current_status(conn, "n", sha))
+            .map(|s| s.state);
+        let file = blob_path(&core.data_dir, sha).is_file();
+        assert_eq!(file, matches!(marked, Ok(BlobState::Complete)));
+        file
+    }
+
+    /// Files go 30 days after every attempt they belong to ended; the rest of the rules
+    /// keeps each of the others alone.
+    #[test]
+    fn files_expire_when_every_attempt_ended_long_ago() -> Result<(), Box<dyn std::error::Error>> {
+        let (core, _dir) = core()?;
+        let old = stored(&core, "old", 4, &[4])?;
+        let shared_old = stored(&core, "shared by old jobs", 4, &[4, 5])?;
+        let never_reported = stored(&core, "no artifact", 5, &[])?;
+        let young = stored(&core, "young", 2, &[2])?;
+        let shared = stored(&core, "a young job has it too", 5, &[5, 1])?;
+        let uploader_young = stored(&core, "its uploader is young", 1, &[5])?;
+        let running = stored(&core, "running, not reported", 6, &[])?;
+        let running_too = stored(&core, "a running job has it too", 4, &[6])?;
+        let just_answered = stored(&core, "just answered", 4, &[4])?;
+        let bundle = stored(&core, "also a skill bundle", 4, &[4])?;
+        core.write(|tx, _| {
+            tx.execute(
+                "UPDATE attempts SET phase = 'running', ended_at_ms = NULL WHERE job = 6",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE blobs SET held_at_ms = ?2 WHERE sha256 = ?1",
+                params![just_answered.to_hex(), NOW - DAY / 2],
+            )?;
+            store_own(&core.data_dir, tx, &bundle, b"also a skill bundle")
+        })?;
+        round(&core, NOW)?;
+        for gone in [&old, &shared_old, &never_reported] {
+            assert!(!there(&core, gone));
+        }
+        for kept in [
+            &young,
+            &shared,
+            &uploader_young,
+            &running,
+            &running_too,
+            &just_answered,
+            &bundle,
+        ] {
+            assert!(there(&core, kept));
+        }
+        // The rows stay, and what is removed counts against no budget.
+        let (rows, stored): (i64, i64) = core.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*), sum(CASE WHEN removed_at_ms IS NULL THEN 1 ELSE 0 END) FROM blobs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })?;
+        assert_eq!((rows, stored), (10, 7));
+        // A day after the answer nothing holds that one.
+        round(&core, NOW + DAY)?;
+        assert!(!there(&core, &just_answered));
+        // The hub's own bundle is written again when its file had expired.
+        core.write(|tx, _| store_own(&core.data_dir, tx, &old, b"old"))?;
+        round(&core, NOW + 1000 * DAY)?;
+        assert!(there(&core, &old));
+        Ok(())
+    }
+
+    #[test]
+    fn a_round_removes_every_expired_file_and_zero_days_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut core, _dir) = core()?;
+        let blobs = (0..REMOVED_PER_BATCH * 2 + 5)
+            .map(|n| stored(&core, &format!("blob {n}"), 4, &[4]))
+            .collect::<Result<Vec<_>, _>>()?;
+        core.config.hub.keep_files_days = 0;
+        round(&core, NOW)?;
+        assert!(blobs.iter().all(|sha| there(&core, sha)));
+        core.config.hub.keep_files_days = 30;
+        assert!(
+            remove_expired(&core, "", NOW)?.is_some(),
+            "one batch at a time"
+        );
+        round(&core, NOW)?;
+        assert!(!blobs.iter().any(|sha| there(&core, sha)));
+        Ok(())
+    }
+
+    /// A file that is gone although its row says otherwise (the hub stopped between the
+    /// deletion and the commit) is marked in the next round.
+    #[test]
+    fn a_deletion_that_was_not_recorded_is_recorded_later() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (core, _dir) = core()?;
+        let sha = stored(&core, "old", 4, &[4])?;
+        std::fs::remove_file(blob_path(&core.data_dir, &sha))?;
+        round(&core, NOW)?;
+        assert!(!there(&core, &sha));
+        Ok(())
+    }
+
+    /// While a limit keeps files out, the board says so and nodes are not asked for files;
+    /// once there is room they are, for two weeks.
+    #[test]
+    fn missing_files_are_asked_for_while_there_is_room() -> Result<(), Box<dyn std::error::Error>> {
+        let (core, _dir) = core()?;
+        let (tx, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        core.live().entry("n".to_owned()).or_default().conn = Some(crate::core::ConnInfo {
+            id: 1,
+            tx,
+            blob_token: BlobToken::random(),
+            compatible: true,
+            protocol: Some(colonyctl_protocol::node::PROTOCOL_VERSION),
+            ready: true,
+            online_since_ms: 0,
+            revoked_sent: std::collections::HashSet::new(),
+            lost_state_sign: false,
+            highest_lease_epoch: 0,
+        });
+        let mut asked = |core: &Core, now: i64| -> Result<Vec<u64>, Fail> {
+            ask_again(core, now)?;
+            let mut jobs = Vec::new();
+            while let Ok(crate::core::Outgoing::Frame(frame)) = queue.try_recv() {
+                if let colonyctl_protocol::node::HubFrame::Collect(collect) = *frame {
+                    jobs.push(collect.job.get());
+                }
+            }
+            Ok(jobs)
+        };
+        // Job 1 ended 10 days ago, job 2 already 20.
+        assert_eq!(asked(&core, NOW)?, [1]);
+        assert_eq!(asked(&core, NOW + 5 * DAY)?, Vec::<u64>::new());
+
+        let kinds = |core: &Core| -> Result<Vec<StorageWarningKind>, Fail> {
+            let warnings = core.read(|conn| storage_warnings(core, conn))?;
+            Ok(warnings.into_iter().map(|w| w.kind).collect())
+        };
+        assert_eq!(kinds(&core)?, []);
+        // The node's budget is nearly used up; a file did not fit.
+        core.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO blobs (sha256, size, node, job, attempt, created_at_ms)
+                 VALUES (?1, ?2, 'n', 9, 1, 1)",
+                params!["f".repeat(64), i64_of(MAX_BLOB_BYTES_PER_NODE - 10)],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(kinds(&core)?, [], "small files still fit");
+        refuse(&core, Limit::Node("n".into()), 11, now_ms());
+        assert_eq!(kinds(&core)?, [StorageWarningKind::NodeLimit]);
+        assert_eq!(asked(&core, NOW)?, Vec::<u64>::new());
+        // The old file expires: room again.
+        round(&core, NOW)?;
+        assert_eq!(kinds(&core)?, []);
+        assert_eq!(asked(&core, NOW)?, [1]);
+
+        // A job whose own budget is used up is left out alone.
+        refuse(&core, Limit::Job(1), MAX_BLOB_BYTES_PER_JOB + 1, now_ms());
+        assert_eq!(asked(&core, NOW)?, Vec::<u64>::new());
+        assert_eq!(kinds(&core)?, []);
+        // A refusal of long ago is no reason any more.
+        refuse(
+            &core,
+            Limit::Job(1),
+            MAX_BLOB_BYTES_PER_JOB + 1,
+            now_ms() - 2 * DAY,
+        );
+        assert_eq!(asked(&core, NOW)?, [1]);
+        // No disk is that large.
+        refuse(&core, Limit::Disk, u64::MAX, now_ms());
+        assert_eq!(kinds(&core)?, [StorageWarningKind::DiskLow]);
+        assert_eq!(asked(&core, NOW)?, Vec::<u64>::new());
+        Ok(())
     }
 
     #[test]

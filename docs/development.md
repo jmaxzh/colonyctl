@@ -139,7 +139,7 @@ subdirectory, on the hub's machine and elsewhere.
    ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (colonyctl_runtimes::JobDir)
    │  ├─ skills/<name>/      the attempt's skills, unpacked from their bundles
    │  └─ bundles.txt         digests of the bundles the attempt used, one per line
-   └─ worktrees/             git worktrees for jobs (M2), unless `[node] worktree_root` names another place
+   └─ worktrees/             git worktrees for jobs, unless `[node] worktree_root` names another place
 ```
 
 An attempt directory holds, among others, the raw archive `protocol.ndjson` and `otel/otlp.bin`, the telemetry its
@@ -162,9 +162,9 @@ device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in an
 refuses the same in `skills` names and in the files of `skills/<name>/` when it builds the agent, at start and at
 dispatch. When writing a skill fails halfway (a full disk, a name the file system refuses), the node removes the
 partly written `skills/<name>/`, so the job directory matches the refusal. A bundle the hub cannot deliver now (no connection, an error of the hub) is a temporary rejection
-(`capacity`); one it does not hold or whose bytes do not match is lasting (`invalid_request`). Job directories are
-not removed yet; when the node starts, it removes the cached bundles that no job directory lists in its
-`bundles.txt`, so the cache is kept exactly as long as the job directories that used it.
+(`capacity`); one it does not hold or whose bytes do not match is lasting (`invalid_request`). When the node starts, it
+removes the cached bundles that no job directory lists in its `bundles.txt`, so the cache is kept as long as the job
+directories that used it, and at most until the next start after they were removed (§4.3).
 
 A machine that only runs a node has the same `node/` directory, `bin/` and `logs/`, and nothing of the hub. Because `up` and `node run` use
 the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.
@@ -215,8 +215,7 @@ the hub.
 
 ### 4.3 Repositories, tunnels, the user's plugins and how long files are kept
 
-Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)). The keys are read and checked. `user_plugins`,
-`allow_user_plugins` and `ssh` work; until the rest of M2 uses the others they change nothing, and jobs that need them are refused.
+Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)).
 
 | File | Key | Default | Meaning |
 |---|---|---|---|
@@ -230,7 +229,14 @@ Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)). The keys are
 | `colonyctl.toml` | `[hub] keep_files_days` | `30` | days the hub keeps the files nodes uploaded for a job after it finished. `0`: for good |
 
 A repository's checkout and the worktree root count as `workspace_roots` without being listed there. The files and
-worktrees of a job that is still using them are never removed.
+worktrees of a job that is still using them are never removed. The rules for removing are in
+[architecture §9.7](architecture.md#97-scope-and-privacy); in the code they are `cleanup::examine` (worktrees) and
+`cleanup::clean_job_dir` in `colonyctl-node`, and `blobs::remove_expired` in the hub.
+
+A worktree is created in `<worktree_root>/<repo>-<job>-<lease epoch>`. git needs a remote named `origin` and a login that
+works without a prompt (an ssh agent, a credential helper that has the login). What a preparation that failed or was
+stopped left is removed right after its end is reported; what a crash left, when the node starts or when the hub sends the
+attempt again.
 
 ### 4.4 In the background
 
@@ -285,6 +291,9 @@ upgrade left behind is removed when the program is ready after a later start.
 | End-to-end: hub, node and runtime together | `crates/colonyctl-testkit/tests/` |
 | End-to-end through the binary: `colonyctl up`, the CLI, `colonyctl mcp` | `crates/colonyctl/tests/e2e_*.rs` |
 | Programs in the background, with the real binary; the launcher with `fake-program` | `crates/colonyctl/tests/background.rs`, `crates/colonyctl-background/tests/` |
+
+Tests that need a repository run the real git in temporary directories, with a configuration of its own
+(`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`; in `colonyctl-node` through `testgit`), so git must be installed.
 
 Rules: bind to `127.0.0.1:0`, never to fixed ports; no network access, no installed agent CLI, no login; temporary
 directories with short names; wait for conditions (`eventually`), never for fixed times.
@@ -400,6 +409,7 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 | `colonyctl-hub/tests/restore.rs` | (the hub and scripted nodes) a hub whose database was really copied away and put back runs no job again that ran since: one that finished, one assigned in the backup, a job id given out twice, a crash at the end of the wait; new jobs run |
 | `colonyctl-testkit/tests/usage.rs` | a Codex job's rollout records, uploaded and read by the node after the job, are its authoritative usage and reconcile with the protocol totals (`usage_reconciled = 1`); once the telemetry endpoint closed, the telemetry requests that match them are `cross_check` with `matches` and the background request stays `auxiliary`; `rollout-mismatch` ends with `usage_reconciled = 0` and the differences in `usage_mismatch_json`; an attempt whose rollout never reached the hub (as M1a's) gets its rows when the node connects again |
 | `colonyctl-testkit/tests/durability.rs` | during one job the hub, running as `test-hub`, stops cleanly once, is killed hard twice (`TerminateProcess`, `SIGKILL`) and loses the node's connection once, each time while it applies a backlog of events that piled up while it was down (fake-codex reports about 500 thinking steps a second; the hub applies the backlog in transactions of up to 128 events, back to back, so a kill almost always cuts one off): no event is lost or duplicated (sequence numbers and counts compared between `node.db` and `colonyctl.db`, every stored step applied), the agent starts once and no hub process is left; a job that ends while the hub is down (`HubHandle::crash` in the test process) is finished only after its final message and tokens arrived; a hard-killed node (`test-node`) takes the agent's process tree with it, and after it restarts the attempt is `lost` and never run again |
+| `colonyctl-testkit/tests/worktrees.rs` | a job that names a repository runs in a new worktree at the remote's newest commit; a node (`test-node`) killed hard while it fetches, while it checks out, or before it accepts the job prepares the same attempt again after its restart, the job completes, git has ended and no other directory or record is left; with two nodes, a job that names one runs there, waits while it drains and ends when it is forgotten; the worktree of a job a restored hub ends as `lost` stays until it is old enough and holds nothing to lose |
 | `colonyctl-testkit/tests/board.rs` | the hub serves the built board under its Content-Security-Policy with every referenced file loadable and no inline script; the login link sets the cookie, which reads the board snapshot, the event stream and other `GET` routes but never dispatches, waits or changes state without the hub's `Origin`. Without `web/dist` it checks the placeholder page only, so build the board first (§6) |
 | `colonyctl/tests/e2e_mcp.rs` | `colonyctl mcp` against a real hub: `dispatch_job` with Codex turn metadata groups the job under the thread, and from a server started with `CLAUDE_CODE_SESSION_ID` under that Claude Code session (`claude-code:<id>`); `wait_jobs` returns it, `get_job_steps` cuts text to 4 KiB, dispatch inside a job is refused |
 | `colonyctl/tests/e2e_cli.rs` | the quickstart through the binary: `init`, the `node.toml` edits, `up` as a child process, `dispatch`, `wait`, `status --json`, `stop`, and a graceful shutdown (Ctrl+Break on Windows, SIGINT elsewhere); run in Windows session 0 (over SSH), where the binary's node refuses the quickstart's `workspace-write` agent, it checks that refusal instead of running and stopping jobs |
@@ -407,7 +417,8 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 `TestCluster` puts a TCP proxy between the node and the hub's node port, standing in for the SSH tunnel: tests
 restart the hub on the same data directory (`restart_hub`) and drop the connection (`drop_node_connection`) while the
 node keeps running. `TestCluster::start_hub_only` with `spawn_node` runs the node as `test-node` in a process of its
-own, which a test can kill hard. `TestCluster::start_with_hub_process` runs the hub as `test-hub` in a process of its
+own, which a test can kill hard; it reads `node.toml` from the node's data directory if the test wrote one, and
+`spawn_node_with` adds environment variables. `TestCluster::start_with_hub_process` runs the hub as `test-hub` in a process of its
 own, so that `stop_hub(false)` and `restart_hub(false)` kill it hard: unlike `HubHandle::crash` (what they do to a hub
 in the test process), a kill can cut a database transaction off halfway. `colonyctl up` runs the hub and its node in
 one process; the tests kill the hub and the node separately.

@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// What is known of an attempt's files of one kind (`job_dirs.*_state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileState {
+    /// The hub does not have them, or not all of them.
+    Pending,
+    /// The hub has them.
+    Uploaded,
+    /// The attempt left none.
+    Nothing,
+}
+
 /// How an upload through the blob endpoint ended.
 enum Upload {
     /// The hub has the file: its digest and size.
@@ -15,7 +26,8 @@ enum Upload {
 
 impl Executor {
     /// Handles `collect`: uploads the attempt's files once it has ended. Ignored for
-    /// attempts the node does not know and for another epoch.
+    /// attempts the node does not know, for another epoch, and once the job directory was
+    /// removed.
     pub async fn collect(self: &Arc<Self>, command: Collect) {
         {
             let mut attempts = self.attempts();
@@ -39,20 +51,66 @@ impl Executor {
     }
 
     pub(super) async fn collect_now(&self, command: Collect) {
-        let epoch = command.lease_epoch.get();
-        if !self
-            .collecting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(epoch)
-        {
+        let Some(_collecting) = self.begin_collect(command.lease_epoch) else {
+            return;
+        };
+        // Looked up now that cleaning up cannot remove it any more. An error reading it is
+        // no reason not to try.
+        let removed: Result<bool, _> = self.ctx.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT count(*) > 0 FROM job_dirs
+                  WHERE lease_epoch = ?1 AND removed_at_ms IS NOT NULL",
+                [epoch_i64(command.lease_epoch)],
+                |row| row.get(0),
+            )
+        });
+        if matches!(removed, Ok(true)) {
+            tracing::debug!(job = %command.job, "files asked for of a job directory that was removed");
             return;
         }
         self.collect_items(command).await;
-        self.collecting
+    }
+
+    /// Records what became of an attempt's files of one kind. What the hub once had stays
+    /// uploaded.
+    fn note_files(&self, ids: AttemptIds, item: CollectItem, state: FileState) {
+        let column = match item {
+            CollectItem::RawOutput => "raw_output_state",
+            CollectItem::Transcript => "transcript_state",
+            CollectItem::Otel => "otel_state",
+            _ => return,
+        };
+        let state = match state {
+            FileState::Pending => return,
+            FileState::Uploaded => "uploaded",
+            FileState::Nothing => "nothing",
+        };
+        let noted = self.ctx.store.with_conn(|conn| {
+            conn.execute(
+                &format!(
+                    "UPDATE job_dirs SET {column} = ?1
+                      WHERE lease_epoch = ?2 AND {column} <> 'uploaded'"
+                ),
+                params![state, epoch_i64(ids.epoch)],
+            )
+        });
+        if let Err(e) = noted {
+            tracing::error!(error = %e, "cannot record that files were uploaded");
+        }
+    }
+
+    /// Sends a notice about collecting an attempt's files, once per run of the node: the
+    /// hub asks every hour for files that have not arrived.
+    async fn collect_notice(&self, level: NoticeLevel, code: &str, message: &str, ids: AttemptIds) {
+        let new = self
+            .noticed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&epoch);
+            .insert((ids.epoch.get(), format!("{code}: {message}")));
+        if new {
+            let notice = self.notice(level, code, message, Some(ids));
+            self.ctx.events.push(notice).await;
+        }
     }
 
     async fn collect_items(&self, command: Collect) {
@@ -67,7 +125,7 @@ impl Executor {
         let mut items = command.items;
         items.sort_by_key(|item| *item == CollectItem::Otel);
         for item in items {
-            match item {
+            let state = match item {
                 CollectItem::RawOutput => {
                     let name = ArtifactName::new(JobDir::RAW_ARCHIVE_FILE_NAME);
                     self.upload_artifact(
@@ -77,13 +135,17 @@ impl Executor {
                         name,
                         Some("application/x-ndjson".to_owned()),
                     )
-                    .await;
+                    .await
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
                 CollectItem::Otel => self.collect_telemetry(ids, &dir).await,
                 // An item of a later version: the others are still uploaded.
-                _ => tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped"),
-            }
+                _ => {
+                    tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped");
+                    continue;
+                }
+            };
+            self.note_files(ids, item, state);
         }
     }
 
@@ -93,19 +155,19 @@ impl Executor {
     /// events. The summaries go before the artifacts because the hub asks for a
     /// transcript again, on every new connection, until its artifact arrived: should the
     /// node stop in between, the usage is read and sent again (the hub deduplicates it).
-    async fn collect_transcripts(&self, ids: AttemptIds, dir: &JobDir) {
+    async fn collect_transcripts(&self, ids: AttemptIds, dir: &JobDir) -> FileState {
         let session: Option<SessionRef> = std::fs::read(dir.session_file())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let Some(session) = session else {
-            let notice = self.notice(
+            self.collect_notice(
                 NoticeLevel::Info,
                 "no_transcript",
                 "the attempt has no recorded session",
-                Some(ids),
-            );
-            self.ctx.events.push(notice).await;
-            return;
+                ids,
+            )
+            .await;
+            return FileState::Nothing;
         };
         let runtime = self.ctx.runtimes.get(&session.runtime);
         let artifacts = match &runtime {
@@ -115,15 +177,20 @@ impl Executor {
         let artifacts = match artifacts {
             Ok(artifacts) => artifacts,
             Err(e) => {
-                let notice = self.notice(
+                self.collect_notice(
                     NoticeLevel::Info,
                     "collect_unsupported",
                     &format!("transcripts cannot be collected: {e}"),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
-                return;
+                    ids,
+                )
+                .await;
+                return FileState::Pending;
             }
+        };
+        let mut state = if artifacts.is_empty() {
+            FileState::Nothing
+        } else {
+            FileState::Uploaded
         };
         let mut uploaded = Vec::new();
         let mut usage: Vec<TranscriptUsage> = Vec::new();
@@ -136,13 +203,14 @@ impl Executor {
             let masked = match masked {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    let notice = self.notice(
+                    self.collect_notice(
                         NoticeLevel::Warning,
                         "collect_failed",
                         &format!("cannot read `{}`: {e}", artifact.name.as_str()),
-                        Some(ids),
-                    );
-                    self.ctx.events.push(notice).await;
+                        ids,
+                    )
+                    .await;
+                    state = FileState::Pending;
                     continue;
                 }
             };
@@ -151,8 +219,11 @@ impl Executor {
                 .await
             {
                 // The node is shutting down: the hub asks again on the next connection.
-                Upload::Abandoned => return,
-                Upload::Failed => None,
+                Upload::Abandoned => return FileState::Pending,
+                Upload::Failed => {
+                    state = FileState::Pending;
+                    None
+                }
                 Upload::Done(sha256, size) => Some((sha256, size)),
             };
             // Read also when the hub refused the file: the usage stands on its own.
@@ -161,7 +232,7 @@ impl Executor {
                 .and_then(|runtime| runtime.transcript_usage(&session, &artifact, &masked))
             {
                 if read.unreadable > 0 {
-                    let notice = self.notice(
+                    self.collect_notice(
                         NoticeLevel::Warning,
                         "transcript_unreadable",
                         &format!(
@@ -170,9 +241,9 @@ impl Executor {
                             artifact.name.as_str(),
                             read.problem.as_deref().unwrap_or("unknown")
                         ),
-                        Some(ids),
-                    );
-                    self.ctx.events.push(notice).await;
+                        ids,
+                    )
+                    .await;
                 }
                 match usage.iter_mut().find(|u| u.source == read.source) {
                     Some(same) => same.records.extend(read.records),
@@ -197,6 +268,7 @@ impl Executor {
             )
             .await;
         }
+        state
     }
 
     /// Sends the usage read from an attempt's transcripts: one `usage` event per record
@@ -234,8 +306,8 @@ impl Executor {
     /// Uploads the attempt's telemetry archive once its endpoint is closed, as a masked
     /// copy (secrets registered since the requests arrived are masked too). Nothing when
     /// the agent sent nothing; not a notice, since the hub asks again on every connection
-    /// for a week until an artifact arrives.
-    async fn collect_telemetry(&self, ids: AttemptIds, dir: &JobDir) {
+    /// and every hour for two weeks until an artifact arrives.
+    async fn collect_telemetry(&self, ids: AttemptIds, dir: &JobDir) -> FileState {
         if let Some(receiver) = &self.ctx.telemetry {
             receiver.wait_closed(ids.epoch).await;
         }
@@ -244,33 +316,33 @@ impl Executor {
             Ok(bytes) if !bytes.is_empty() => bytes,
             Ok(_) => {
                 tracing::debug!(job = %ids.job, "no telemetry to collect");
-                return;
+                return FileState::Nothing;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!(job = %ids.job, "no telemetry to collect");
-                return;
+                return FileState::Nothing;
             }
             Err(e) => {
-                let notice = self.notice(
+                self.collect_notice(
                     NoticeLevel::Warning,
                     "collect_failed",
                     &format!("cannot read `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
-                return;
+                    ids,
+                )
+                .await;
+                return FileState::Pending;
             }
         };
         let copy = dir.artifacts_dir().join(otlp::ARCHIVE_FILE_NAME);
         if let Err(e) = std::fs::write(&copy, self.ctx.redactor().redact(&bytes)) {
-            let notice = self.notice(
+            self.collect_notice(
                 NoticeLevel::Warning,
                 "collect_failed",
                 &format!("cannot copy `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
-                Some(ids),
-            );
-            self.ctx.events.push(notice).await;
-            return;
+                ids,
+            )
+            .await;
+            return FileState::Pending;
         }
         self.upload_artifact(
             ids,
@@ -279,7 +351,7 @@ impl Executor {
             ArtifactName::new(otlp::ARCHIVE_FILE_NAME),
             Some(otlp::ARCHIVE_MEDIA_TYPE.to_owned()),
         )
-        .await;
+        .await
     }
 
     /// Uploads a file through the blob endpoint and reports it with an `artifact` event
@@ -291,10 +363,16 @@ impl Executor {
         kind: ArtifactKind,
         name: ArtifactName,
         media_type: Option<String>,
-    ) {
-        if let Upload::Done(sha256, size) = self.upload_blob(ids, path, kind, &name).await {
-            self.report_artifact(ids, kind, name, media_type, sha256, size)
-                .await;
+    ) -> FileState {
+        match self.upload_blob(ids, path, kind, &name).await {
+            Upload::Done(sha256, size) => {
+                self.report_artifact(ids, kind, name, media_type, sha256, size)
+                    .await;
+                FileState::Uploaded
+            }
+            // The hub asks again.
+            Upload::Failed | Upload::Abandoned if path.exists() => FileState::Pending,
+            Upload::Failed | Upload::Abandoned => FileState::Nothing,
         }
     }
 
@@ -310,13 +388,13 @@ impl Executor {
         let (sha256, size) = match digest_file(path).await {
             Ok(digest) => digest,
             Err(e) => {
-                let notice = self.notice(
+                self.collect_notice(
                     NoticeLevel::Warning,
                     "collect_failed",
                     &format!("cannot read `{}`: {e}", name.as_str()),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
+                    ids,
+                )
+                .await;
                 return Upload::Failed;
             }
         };
@@ -338,13 +416,13 @@ impl Executor {
                     }
                 }
                 Err(e) => {
-                    let notice = self.notice(
+                    self.collect_notice(
                         NoticeLevel::Warning,
                         "upload_failed",
                         &format!("uploading `{}` failed: {e}", name.as_str()),
-                        Some(ids),
-                    );
-                    self.ctx.events.push(notice).await;
+                        ids,
+                    )
+                    .await;
                     return Upload::Failed;
                 }
             }

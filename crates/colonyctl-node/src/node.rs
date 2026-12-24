@@ -19,6 +19,7 @@ use url::Url;
 use crate::NodeError;
 use crate::blob::BlobClient;
 use crate::bundle;
+use crate::cleanup;
 use crate::connection::Connector;
 use crate::context::Context;
 use crate::db;
@@ -26,6 +27,7 @@ use crate::executor::Executor;
 use crate::otlp;
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{OutboxLimits, Store};
+use crate::worktree;
 use crate::writer::EventQueue;
 
 /// What [`Node::start`] needs.
@@ -84,12 +86,14 @@ impl Node {
     ///    holds it;
     /// 2. opens `node.db`, increments the stream generation and recovers attempts left
     ///    over from a crash (protocol §7.3: their process trees are ended and they are
-    ///    reported `lost`), and removes cached skill bundles no job directory uses;
+    ///    reported `lost`; git processes of unfinished worktrees are ended), and removes
+    ///    cached skill bundles no job directory uses;
     /// 3. starts the telemetry receiver on `127.0.0.1` unless `[node] telemetry = false`
     ///    (if it cannot bind, jobs run without telemetry);
     /// 4. detects the runtimes and starts, in background tasks on the current Tokio
     ///    runtime, the hub connection (handshake, outbox, heartbeats, reconnects with
-    ///    backoff) and job execution.
+    ///    backoff), job execution and, at once and every hour, the removal of worktrees and
+    ///    job directories that are no longer needed.
     ///
     /// It does not wait for the hub: an unreachable hub is not an error, the node keeps
     /// reconnecting. Tests that need the node online poll the hub (`GET /api/v1/nodes`).
@@ -159,12 +163,17 @@ impl Node {
         let ctx = Arc::new(ctx);
         let executor = Executor::new(ctx.clone());
         executor.recover().await;
+        worktree::end_recorded_git(&ctx.store).await;
         // Before any attempt is prepared, so no bundle is in use yet.
         match bundle::prune(&ctx.data_dir) {
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "removed skill bundles no job directory uses"),
             Err(e) => tracing::warn!(error = %e, "cannot clean the skill bundle cache"),
         }
+
+        // In the background: deleting a worktree with build output takes a while. A job that
+        // needs a directory being cleaned waits for it.
+        executor.spawn(cleanup::run(ctx.clone(), executor.clone()));
 
         let (shutdown, shutdown_rx) = watch::channel(false);
         let connector = Connector::new(ctx.clone(), executor.clone(), url, token);

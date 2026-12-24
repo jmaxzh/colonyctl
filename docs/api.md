@@ -138,7 +138,7 @@ in the data directory and start the hub again; `colonyctl up` creates a new toke
 | `task` | the task to join; see §6 for the default |
 | `dispatcher` | `{kind, sessionId, turnId}`, see §6 |
 | `clientRequestId` | idempotency key, best a UUID (keys are global): a repeated dispatch with the same key and the same request returns the first job (`200`, `deduplicated: true`); the same key with a different request is `409 conflict` |
-| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "<name>", "ref": "..."}` (a new worktree of the repository the nodes register under that name in `node.toml`, `[repos.<name>]`, at `ref`, a branch of the remote, a tag or a commit; without `ref` at the remote's default branch) or `{"kind": "repository", "repo": "<name>"}` (that checkout itself, as it is; for jobs that change nothing). The last two are refused with `invalid_request` until the rest of M2 implements them. The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root; a repository's name needs no path |
+| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "<name>", "ref": "..."}` (a new worktree of the repository the nodes register under that name in `node.toml`, `[repos.<name>]`, at `ref`, a branch of the remote, a tag or a commit; without `ref` at the remote's default branch) or `{"kind": "repository", "repo": "<name>"}` (that checkout itself, as it is; for jobs that change nothing). The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root; a repository's name needs no path |
 | `node` | the only node that may run the job, by the name it was registered under; the job waits while that node is offline, busy, draining or out of quota. A name that is not registered fails with `unsatisfiable_requirements` |
 | `requires` | additive overrides: resources and labels are united with the definition's; platforms must agree |
 | `timeoutS` | seconds; `null` uses `[hub] default_timeout_s` |
@@ -208,7 +208,7 @@ agent started, and `commit` the commit the node checked out there for a `git_wor
 `tokens` is the job's token use: per attempt, the sum of its `authoritative` usage records if it has any, otherwise
 its latest cumulative totals; summed over the attempts. Codex jobs get per-request records from the rollout file once
 the node uploaded it, shortly after the job finished; jobs of M1a only have cumulative totals unless their node still
-has the rollout and reconnects within 7 days of their end.
+has the rollout and reconnects within 14 days of their end.
 
 `usage` says what the latest attempt's counts are made of: `source` is `per_request` when it has authoritative
 per-request records, `totals_only` when it has only cumulative totals, `none` when no usage arrived (yet);
@@ -304,7 +304,8 @@ is not known either. `resetsAt` says when the used-up windows have all reset, if
 transcripts, telemetry): `disk_low` (`bytes` free, `limit` kept free) or `node_limit` (`bytes` stored for `node`, `limit`
 per node). Jobs go on, and the nodes keep the files.
 
-The hub does not fill in `storageWarnings` yet; the rest of M2 does.
+A file that did not fit keeps the warning until there is room for it, for at most a day.
+Subscribers of the event stream get a new snapshot when the warnings change.
 
 ## 6. Dispatcher identity and tasks
 
@@ -348,7 +349,7 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `list_jobs` | `task?`, `state?`, `limit?` (default 20), `before?` | `JobList`; each `untrusted` text cut to 1 KiB (`untrusted.truncated`, `finalMessageTruncated`); `get_job` has it whole |
 | `get_job` | `job` | `JobView` |
 | `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
-| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace`, `node?`, `requires?`, `timeout_s?` | `DispatchResponse` |
+| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?` | `DispatchResponse` |
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `timeout_s` (≤ 280) | `WaitResponse` |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
@@ -408,7 +409,9 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
   and `hub_unreachable` (a restarting hub) until the timeout, but not through `hub_unverified`; a hub that cannot be
   reached at all on the first call fails at once (`colonyctl up` is not running).
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
-  current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1).
+  current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1). `--repo <name>`
+  names a registered repository instead (`git_worktree`, at `--ref` if given); with `--no-worktree` the job runs in the
+  node's checkout itself (`repository`). `dispatch_job` has the same as `repo`, `ref` and `no_worktree`.
 - `dispatch --node <name>` sends `node`.
 - `node add` writes the token to `--token-file`, a new file only the user can read, and never prints it; with `--json` it
   prints `{"node", "tokenFile"}`. If the file exists, nothing is registered. `node drain --wait` returns when `running` is

@@ -582,7 +582,8 @@ pub(crate) fn stop_job_frame(
 /// `collect` of an attempt's files (protocol §8.2): the raw output archive, the agent's
 /// transcript and the archived telemetry. The hub asks for every item when it applies
 /// the `job_finished` of an attempt whose process started, and again on every new
-/// connection of the node for the items that have not arrived ([`uncollected_attempts`]).
+/// connection of the node and every hour for the items that have not arrived
+/// ([`uncollected_attempts`]), while it has room for them.
 /// [`crate::core::Core::send_frame`] leaves out items the node's protocol version does not
 /// define.
 pub(crate) fn collect_frame(
@@ -600,7 +601,8 @@ pub(crate) fn collect_frame(
 }
 
 /// How long after its end the hub keeps asking a node for an attempt's files.
-pub(crate) const COLLECT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Nodes keep them as long (`[node] keep_job_dirs_days`, at least 14 days without the hub).
+pub(crate) const COLLECT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
 /// The most attempts [`uncollected_attempts`] returns per item.
 const UNCOLLECTED_PER_ITEM: i64 = 100;

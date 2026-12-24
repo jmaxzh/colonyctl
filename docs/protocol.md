@@ -492,7 +492,7 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 | `ack` | §6.2 | |
 | `start_job` | `job`, `task`, `attempt`, `leaseEpoch`, `agent` (the immutable definition snapshot with its hash, §1.1; secrets stay `${node:NAME}`), `workspace` (`directory`, or from 1.2 `git_worktree` or `repository`, below), `prompt` (≤ 512 KiB, passed on stdin), `bundles` (blob refs to fetch first), `resources`, `timeoutS`. The encoded frame is at most 1 MiB; the hub refuses a dispatch that would exceed it. | `job_accepted` or `job_rejected`, then `job_started`, steps, `job_finished` |
 | `stop_job` | `job`, `attempt`, `leaseEpoch`, `reason` (`requested`, `timeout`, `lease_revoked`), `graceS` | `job_finished` |
-| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`, and from 1.1 `otel`: the raw requests the node's telemetry receiver archived, uploaded once the attempt's endpoint is closed, as `otlp.bin` in the format of [data model §3.2](data-model.md#32-what-happened-inside-an-attempt)). The hub sends `collect {raw_output, transcript, otel}` (the items the negotiated version defines) when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days, with the items whose artifact has not arrived (per item the newest 100 such attempts, so attempts that never get one, such as those without telemetry, do not keep a recent one from being asked again; `transcript` only for attempts with a session). The node ignores a `collect` for an attempt whose collection is in progress, uploads nothing for an item it has nothing for, and skips an item it does not know (one of a later version, read as `unknown`) while it still uploads the others. For `transcript` it also sends the per-request usage the runtime reads from the uploaded files (Codex: the rollout's `token_usage_record` lines, source `codex_rollout`), as `usage` events and one `usage_summary` per source, before the `artifact` events; this includes attempts that ended before the node read transcripts. | uploads, `usage` and `usage_summary` for transcripts, then `artifact` events |
+| `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`, and from 1.1 `otel`: the raw requests the node's telemetry receiver archived, uploaded once the attempt's endpoint is closed, as `otlp.bin` in the format of [data model §3.2](data-model.md#32-what-happened-inside-an-attempt)). The hub sends `collect {raw_output, transcript, otel}` (the items the negotiated version defines) when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection and every hour, while it has room for files, for the node's attempts that ended in the last 14 days, with the items whose artifact has not arrived (per item the newest 100 such attempts, so attempts that never get one, such as those without telemetry, do not keep a recent one from being asked again; `transcript` only for attempts with a session). The node ignores a `collect` for an attempt whose collection is in progress or whose job directory it has removed, uploads nothing for an item it has nothing for, and skips an item it does not know (one of a later version, read as `unknown`) while it still uploads the others. For `transcript` it also sends the per-request usage the runtime reads from the uploaded files (Codex: the rollout's `token_usage_record` lines, source `codex_rollout`), as `usage` events and one `usage_summary` per source, before the `artifact` events; this includes attempts that ended before the node read transcripts. | uploads, `usage` and `usage_summary` for transcripts, then `artifact` events |
 | `probe` | `probeId`, `resources` (empty = all), `runtimes` | `probe_result` |
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 
@@ -501,7 +501,7 @@ Workspaces:
 | `kind` | Fields | The agent runs in |
 |---|---|---|
 | `directory` | `path` | an existing directory on the node, under one of its `workspaceRoots` (§10) |
-| `git_worktree` | `repo`, `ref` (optional) | a new worktree of the registered repository `repo`: the node fetches the repository, then checks `ref` (a branch of the remote, a tag or a commit; `null`: the remote's default branch) out detached. A fetch that fails for now (network, credentials, a lock, a timeout) rejects the attempt with `repo_unavailable`; a `ref` that does not exist with `workspace_unavailable` |
+| `git_worktree` | `repo`, `ref` (optional) | a new worktree of the registered repository `repo`: the node fetches the repository, then checks `ref` (a branch of the remote, else a tag of it, else a commit id; `null`: the remote's default branch) out detached. A fetch that fails for now (network, credentials, a lock, a timeout) rejects the attempt with `repo_unavailable`; a `ref` that does not exist with `workspace_unavailable` |
 | `repository` | `repo` | the registered checkout itself, as it is; nothing is fetched |
 
 `repo` is a registered name (`[a-z0-9][a-z0-9._-]{0,63}`), never a path or a URL.
@@ -592,7 +592,10 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 
 - Uploads name the attempt they belong to (`kind` is optional). The hub accepts them only if that attempt is assigned
   to the node the token belongs to, and counts the bytes against the job's and the node's budgets (`413 too_large`
-  when exceeded).
+  when exceeded, or when the hub's disk is almost full).
+- The hub removes uploaded files some time after the last attempt they belong to ended (`[hub] keep_files_days`), never
+  within a day of answering `complete` for them. A removed blob counts against no budget, its status is `missing`, a
+  download answers `410 expired`, and it can be uploaded again. Skill bundles are not removed.
 - Uploads are resumable and kept per node until verified: ask for the status, then send chunks starting at
   `received`. `offset` must equal `received` (otherwise `409 offset_mismatch` with the current status) and `size` must
   be the same in every chunk (`409 size_mismatch`). One node's partial upload never affects another's.
@@ -600,7 +603,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
   a match makes the blob `complete`. Uploading a complete blob again is a no-op. Abandoned partial uploads are removed
   after a timeout and count against the hub's disk watermark until then.
 - Errors have the body `BlobError {code, message, status}`; codes `unauthorized` (401), `offset_mismatch` and
-  `size_mismatch` (409), `too_large` (413), `digest_mismatch` (422), `not_found` (404), `timeout` (503: a chunk did not
+  `size_mismatch` (409), `too_large` (413), `digest_mismatch` (422), `not_found` (404), `expired` (410), `timeout` (503: a chunk did not
   arrive within 128 s, at least 64 KiB/s; retry from the status). Clients treat codes they do not know as `unknown` and
   rely on the HTTP status.
 - Uploads of different blobs never wait for each other; only chunks of the same blob of the same node are taken one at

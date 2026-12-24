@@ -16,6 +16,7 @@ import {
   nodeBadges,
   pauseNotice,
   runtimeSummary,
+  storageNotice,
   visibleJobs,
 } from './board';
 import { finishedJob, makeJob, makeTask } from './testing';
@@ -197,6 +198,14 @@ describe('board state', () => {
     expect(data.hubPaused).toBeNull();
   });
 
+  it('takes the storage warnings from every snapshot', () => {
+    const warning = { kind: 'node_limit' as const, node: 'node-a', bytes: 5, limit: 5 };
+    let data = applySnapshot(emptyBoard(), { ...snapshot(), storageWarnings: [warning] }, 1);
+    expect(data.storageWarnings).toEqual([warning]);
+    data = applyEvent(data, { type: 'snapshot', snapshot: snapshot() }, 2);
+    expect(data.storageWarnings).toEqual([]);
+  });
+
   it('ignores step events', () => {
     const data = applySnapshot(emptyBoard(), snapshot(), 1);
     const step = {
@@ -246,6 +255,21 @@ describe('pauseNotice', () => {
     expect(pauseNotice({ nodes: ['a', 'b', 'c', 'd', 'e'], since: hoursAgo(0) })).toBe(
       'New work paused: reconciling with a, b, c and 2 more',
     );
+  });
+});
+
+describe('storageNotice', () => {
+  it('says nothing while the hub takes files', () => {
+    expect(storageNotice([])).toBeNull();
+  });
+
+  it('names the disk and the nodes', () => {
+    const gib = 1024 ** 3;
+    const node = (name: string) => ({ kind: 'node_limit' as const, node: name, bytes: 64 * gib, limit: 64 * gib });
+    expect(storageNotice([{ kind: 'disk_low', node: null, bytes: gib / 2, limit: gib }, node('a'), node('b')])).toBe(
+      'Files not saved: 0.5 GiB free on the hub; limit reached for a, b',
+    );
+    expect(storageNotice([node('a')])).toBe('Files not saved: limit reached for a');
   });
 });
 

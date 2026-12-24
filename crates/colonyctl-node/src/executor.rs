@@ -24,6 +24,10 @@
 //! `job_started` is queued. `job_started.quotaStart` and `job_finished.quotaEnd` carry the
 //! latest quota snapshots the node holds for the runtime.
 //!
+//! For a `git_worktree` workspace preparing also creates the worktree ([`crate::worktree`]).
+//! What an attempt that never started left, its worktree included, is removed once its end
+//! is reported, outside the preparation, which a stop drops wherever it is.
+//!
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
 
@@ -33,7 +37,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use colonyctl_platform::{AttemptMarker, PlatformError, RecordedLaunch, RecordedTree};
-use colonyctl_protocol::domain::{AgentDefSnapshot, Outcome, RuntimeId, VerdictReport};
+use colonyctl_protocol::domain::{
+    AgentDefSnapshot, Outcome, RuntimeId, VerdictReport, WorkspaceSpec,
+};
 use colonyctl_protocol::ids::{
     ArtifactName, AttemptNo, JobId, LeaseEpoch, ResourceName, SessionId,
 };
@@ -64,12 +70,14 @@ use tokio::time::Instant;
 
 use crate::blob::{UploadOwner, digest_file};
 use crate::bundle;
+use crate::cleanup;
 use crate::context::Context;
 use crate::fprint;
 use crate::otlp::{self, Registration, SessionLink};
 use crate::policy::{self, Rejection};
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{LaunchRow, NewEvent};
+use crate::worktree;
 
 mod collect;
 mod prepare;
@@ -115,6 +123,8 @@ struct Attempt {
     session_id: Option<SessionId>,
     stop: watch::Sender<Option<StopRequest>>,
     resources: Vec<ResourceName>,
+    /// Where the agent works or will work, once that is decided.
+    working_dir: Option<PathBuf>,
     finished_seq: Option<u64>,
     pending_collect: Vec<Collect>,
 }
@@ -139,6 +149,8 @@ pub(crate) struct Executor {
     /// them (the hub asks again on every new connection until the artifact arrives) is
     /// ignored rather than uploading the same file twice at once.
     collecting: Mutex<HashSet<u64>>,
+    /// Notices about collecting files sent during this run, by lease epoch.
+    noticed: Mutex<HashSet<(u64, String)>>,
     /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
     /// epoch: their resources stay busy until the remaining processes are gone.
     lingering: Mutex<BTreeMap<u64, Lingering>>,
@@ -150,6 +162,24 @@ struct Lingering {
     job: JobId,
     resources: Vec<ResourceName>,
     recorded: RecordedLaunch,
+}
+
+/// While it exists, the files of an attempt are not collected again and its job directory
+/// is not removed.
+#[derive(Debug)]
+pub(crate) struct Collecting<'a> {
+    executor: &'a Executor,
+    epoch: u64,
+}
+
+impl Drop for Collecting<'_> {
+    fn drop(&mut self) {
+        self.executor
+            .collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.epoch);
+    }
 }
 
 /// What the driver learns from the session's events.
@@ -205,6 +235,8 @@ struct PumpSetup {
     runtime: RuntimeId,
     working_dir: PathBuf,
     model: Option<String>,
+    /// The commit checked out for a `git_worktree` workspace.
+    commit: Option<String>,
     /// The fingerprint's parts that do not depend on the agent, being gathered.
     fingerprint: JoinHandle<Map<String, Value>>,
     /// Tells the attempt's telemetry endpoint the session id.
@@ -300,6 +332,7 @@ impl Executor {
             attempts: Mutex::new(BTreeMap::new()),
             tasks: Mutex::new(Vec::new()),
             collecting: Mutex::new(HashSet::new()),
+            noticed: Mutex::new(HashSet::new()),
             lingering: Mutex::new(BTreeMap::new()),
         })
     }
@@ -345,7 +378,61 @@ impl Executor {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    /// Whether the attempt with this lease epoch is being prepared or runs.
+    pub fn is_active(&self, epoch: LeaseEpoch) -> bool {
+        self.attempts()
+            .get(&epoch.get())
+            .is_some_and(Attempt::is_active)
+    }
+
+    /// Whether an attempt that is being prepared or runs works in `dir`, below it or above
+    /// it.
+    pub fn uses(&self, dir: &std::path::Path) -> bool {
+        self.attempts().values().any(|attempt| {
+            attempt.is_active()
+                && attempt
+                    .working_dir
+                    .as_ref()
+                    .is_some_and(|used| colonyctl_platform::paths::overlaps(used, dir))
+        })
+    }
+
+    /// Keeps others from collecting the attempt's files; `None` while someone does.
+    pub fn begin_collect(&self, epoch: LeaseEpoch) -> Option<Collecting<'_>> {
+        self.collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(epoch.get())
+            .then(|| Collecting {
+                executor: self,
+                epoch: epoch.get(),
+            })
+    }
+
+    /// A notice about an attempt.
+    pub fn job_notice(
+        &self,
+        level: NoticeLevel,
+        code: &str,
+        message: &str,
+        (job, attempt, epoch): (JobId, AttemptNo, LeaseEpoch),
+    ) -> NewEvent {
+        let ids = AttemptIds {
+            job,
+            attempt,
+            epoch,
+        };
+        self.notice(level, code, message, Some(ids))
+    }
+
+    /// Removes what preparing left of an attempt that was never accepted or whose agent
+    /// never started; everything else stays.
+    async fn discard_unstarted(&self, epoch: LeaseEpoch) {
+        worktree::discard_unused(&self.ctx, epoch).await;
+        cleanup::discard_job_dir(&self.ctx, self, epoch).await;
+    }
+
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         tasks.retain(|t| !t.is_finished());
         tasks.push(tokio::spawn(task));
@@ -565,6 +652,7 @@ impl Executor {
                 session_id: None,
                 stop,
                 resources: command.resources.clone(),
+                working_dir: None,
                 finished_seq: None,
                 pending_collect: Vec::new(),
             },
@@ -637,10 +725,12 @@ impl Executor {
                 let event = self.rejected(ids, &rejection);
                 self.commit_now(vec![event]).await;
                 self.attempts().remove(&ids.epoch.get());
+                self.discard_unstarted(ids.epoch).await;
                 return;
             }
             PrepareEnd::Stopped => {
                 self.end_unaccepted(&command).await;
+                self.discard_unstarted(ids.epoch).await;
                 return;
             }
             PrepareEnd::Ready(prepared) => prepared,
@@ -649,12 +739,24 @@ impl Executor {
         // if the attempt is not accepted.
         let telemetry = prepared.telemetry.take();
         if !self.accept(&command, &prepared).await {
+            drop(telemetry);
+            self.discard_unstarted(ids.epoch).await;
             return;
         }
         let link = telemetry.as_ref().map(Registration::session_link);
         let end = self.run_launched(ids, *prepared, link, stop).await;
+        let started = end
+            .exit
+            .as_ref()
+            .is_none_or(|exit| exit.end != ProcessEnd::NotStarted);
         self.finish(ids, end).await;
         self.ctx.attempt_ended.notify_one();
+        if !started {
+            // Nothing ran, so the hub asks for no files.
+            drop(telemetry);
+            self.discard_unstarted(ids.epoch).await;
+            return;
+        }
         if let Some(telemetry) = telemetry {
             self.spawn(telemetry.retire_after(otlp::RETIRE_DELAY));
         }
@@ -680,6 +782,7 @@ impl Executor {
             spec,
             dir,
             plan,
+            commit,
             telemetry: _,
         } = prepared;
         let stop_requested_now =
@@ -717,6 +820,7 @@ impl Executor {
             runtime: runtime_id.clone(),
             working_dir: spec.working_dir.clone(),
             model: spec.definition().model.clone(),
+            commit,
             fingerprint,
             telemetry,
         };
@@ -947,6 +1051,7 @@ impl Executor {
             runtime,
             working_dir,
             model,
+            commit,
             fingerprint,
             telemetry,
         } = setup;
@@ -992,7 +1097,7 @@ impl Executor {
                         transcript_path: transcript.as_deref().map(path),
                         model: model.clone(),
                         quota_start: self.ctx.rate_limits_of(&runtime),
-                        commit: None,
+                        commit: commit.clone(),
                     });
                     self.ctx.events.push(started.into()).await;
                     // After job_started, so the hub has the session when the account

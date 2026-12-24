@@ -1166,6 +1166,85 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     Ok(())
 }
 
+/// The node records which files the hub has. Once it has them all and the job ended a week
+/// ago, the job directory goes when the node starts, and a later `collect` is ignored.
+#[tokio::test]
+async fn a_job_directory_goes_a_week_after_its_files_were_uploaded() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let collect = serde_json::json!({
+        "type": "collect", "job": 1, "attempt": 1, "leaseEpoch": 1,
+        "items": ["raw_output", "transcript"],
+    });
+    conn.send_value(&collect);
+    let states = || -> TestResult<(String, String, String)> {
+        let db = rusqlite::Connection::open(setup.node_dir().join("node.db"))?;
+        Ok(db.query_row(
+            "SELECT raw_output_state, transcript_state, otel_state FROM job_dirs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (raw, transcript, otel) = states()?;
+        if raw == "uploaded" && transcript != "pending" {
+            assert_eq!(otel, "pending", "nobody asked for it");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{raw} {transcript}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    node.shutdown().await?;
+
+    let dir = JobDir::for_attempt(
+        &setup.node_dir(),
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    assert!(dir.raw_archive().is_file());
+    let db = rusqlite::Connection::open(setup.node_dir().join("node.db"))?;
+    db.execute_batch(
+        "UPDATE job_dirs SET otel_state = 'nothing';
+         UPDATE launches SET ended_at_ms = ended_at_ms - 8 * 24 * 3600 * 1000;",
+    )?;
+    drop(db);
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while dir.path().exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the directory stays"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Ignored, not answered with notices about missing files; the next job's events follow.
+    conn.send_value(&collect);
+    conn.send_value(&setup.start_job(2, 2));
+    let events = conn
+        .events_until(|e| {
+            e.iter()
+                .any(|e| e["event"]["kind"] == "job_finished" && e["event"]["job"] == 2)
+        })
+        .await;
+    let artifacts = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "artifact")
+        .count();
+    assert_eq!(artifacts, 1, "only the first one, sent again");
+    assert!(!has_kind(&events, "notice"), "{events:?}");
+    node.shutdown().await?;
+    Ok(())
+}
+
 /// `collect {transcript}` uploads the runtime's transcript and sends the usage the runtime
 /// reads from it: the records, a summary of the source and, last, the artifact, so that a
 /// node stopping in between is asked again. An unreadable line becomes a notice.

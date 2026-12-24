@@ -20,6 +20,12 @@ ALTER TABLE nodes ADD COLUMN forgotten_at_ms INTEGER;
 -- When the blob's file was removed to free space; NULL while it is stored. The row stays because artifacts refer to it.
 -- A removed blob counts against no budget, reads as missing, and is stored again when it is uploaded again.
 ALTER TABLE blobs ADD COLUMN removed_at_ms INTEGER;
+-- When a node was last told that the hub has the blob (its upload was completed, or a status or an upload was answered
+-- "complete"); its `artifact` event may still be on the way, so the file stays for a day after. NULL before version 4.
+ALTER TABLE blobs ADD COLUMN held_at_ms INTEGER;
+-- The files that may be removed, and the attempts a file belongs to.
+CREATE INDEX blobs_stored ON blobs (sha256) WHERE removed_at_ms IS NULL AND node IS NOT NULL;
+CREATE INDEX artifacts_blob ON artifacts (sha256);
 -- The bytes stored per node and per job, summed for every upload.
 CREATE INDEX blobs_node ON blobs (node);
 CREATE INDEX blobs_job ON blobs (job);

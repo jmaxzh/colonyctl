@@ -8,6 +8,7 @@ import type {
   NodeName,
   NodeView,
   RuntimeView,
+  StorageWarning,
   TaskCounts,
   TaskId,
   TaskView,
@@ -212,6 +213,23 @@ export function pauseNotice(paused: HubPause | null): string | null {
   return `New work paused: reconciling with ${named}${more > 0 ? ` and ${more} more` : ''}`;
 }
 
+const GIB = 1024 ** 3;
+
+/**
+ * The top bar's notice while the hub refuses the files nodes upload, because its disk or a
+ * node's share of it is full; `null` while it takes them.
+ */
+export function storageNotice(warnings: readonly StorageWarning[]): string | null {
+  if (warnings.length === 0) return null;
+  const disk = warnings.find((warning) => warning.kind === 'disk_low');
+  const nodes = warnings.flatMap((warning) => (warning.node === null ? [] : [warning.node]));
+  const reasons = [
+    ...(disk === undefined ? [] : [`${(disk.bytes / GIB).toFixed(1)} GiB free on the hub`]),
+    ...(nodes.length === 0 ? [] : [`limit reached for ${nodes.join(', ')}`]),
+  ];
+  return `Files not saved: ${reasons.join('; ')}`;
+}
+
 // ---------------------------------------------------------------------------
 // Board state: the snapshot plus the stream's updates
 // ---------------------------------------------------------------------------
@@ -226,6 +244,8 @@ export interface BoardData {
   nodes: ReadonlyMap<NodeName, NodeView>;
   /** Set while the hub assigns no new work to any node (it reconciles after losing state). */
   hubPaused: HubPause | null;
+  /** Why the hub refuses files that nodes upload; empty while it takes them. */
+  storageWarnings: readonly StorageWarning[];
   /** When each job view arrived (board clock), to advance running durations. */
   receivedAt: ReadonlyMap<JobId, number>;
 }
@@ -247,6 +267,7 @@ export function emptyBoard(): BoardData {
     jobs: new Map(),
     nodes: new Map(),
     hubPaused: null,
+    storageWarnings: [],
     receivedAt: new Map(),
   };
 }
@@ -280,6 +301,7 @@ export function applySnapshot(
     jobs,
     nodes: new Map(snapshot.nodes.map((node) => [node.name, node])),
     hubPaused: snapshot.hubPaused,
+    storageWarnings: snapshot.storageWarnings,
     receivedAt: received,
   };
 }

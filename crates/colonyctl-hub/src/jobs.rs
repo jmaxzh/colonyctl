@@ -20,6 +20,9 @@ use crate::views;
 /// The longest default title taken from the prompt's first line.
 const TITLE_BYTES: usize = 200;
 
+/// The longest `ref` of a `git_worktree` workspace.
+const MAX_REF_BYTES: usize = 255;
+
 /// The result of a dispatch: the response and whether a new job was created.
 pub(crate) struct Dispatched {
     /// The response body.
@@ -87,10 +90,16 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             "timeoutS must be at least 1",
         ));
     }
-    if !matches!(request.workspace, WorkspaceSpec::Directory { .. }) {
+    // The node checks the ref with git; this only keeps out what no ref can be.
+    if let WorkspaceSpec::GitWorktree {
+        git_ref: Some(git_ref),
+        ..
+    } = &request.workspace
+        && (git_ref.is_empty() || git_ref.len() > MAX_REF_BYTES)
+    {
         return Err(Fail::invalid(
             Some("workspace"),
-            "only directory workspaces are supported in this version",
+            format!("`ref` must have 1 to {MAX_REF_BYTES} bytes"),
         ));
     }
     let Some(def) = core.config.agents.get(&request.agent) else {

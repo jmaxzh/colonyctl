@@ -2,7 +2,8 @@
 //! starts with a full snapshot; then `job`, `task`, `node` and `counts` updates follow,
 //! and with `?job=<id>` the job's new steps. A comment every 15 seconds keeps the
 //! connection open. A subscriber that falls behind gets a fresh snapshot, and so does
-//! every subscriber when the hub's pause (`hubPaused`) begins, changes or ends.
+//! every subscriber when the hub's pause (`hubPaused`) begins, changes or ends, or its
+//! storage warnings change.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -62,9 +63,9 @@ impl Feed {
     }
 
     fn change(&mut self, id: u64, change: Change) -> Result<(), Fail> {
-        if change == Change::HubPaused {
-            // Rare (after a restore from a backup): a fresh snapshot carries the pause and
-            // every node's `pausedReason`.
+        if matches!(change, Change::HubPaused | Change::Storage) {
+            // Rare (after a restore from a backup, or when the hub runs out of room): a fresh
+            // snapshot carries the pause, every node's `pausedReason` and the warnings.
             return self.snapshot();
         }
         let core = Arc::clone(&self.core);
@@ -90,7 +91,7 @@ impl Feed {
                     Some(node) => out.push(BoardEvent::Node { node }),
                     None => gone = true,
                 },
-                Change::HubPaused => {}
+                Change::HubPaused | Change::Storage => {}
                 Change::Step { job, attempt, seq } => {
                     if self.job == Some(*job)
                         && let Some(step) = views::step(conn, *job, *attempt, *seq)?

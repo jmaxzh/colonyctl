@@ -20,6 +20,11 @@
       ],
       "default": null
     },
+    "no_worktree": {
+      "description": "With `repo`: run in the node's own checkout as it is, without a worktree. Only for\njobs that change no code.",
+      "type": "boolean",
+      "default": false
+    },
     "node": {
       "description": "Run the job on this node only (see `list_nodes`); it waits while the node is offline,\nbusy, draining or out of quota. Leave it out to let the hub choose.",
       "anyOf": [
@@ -35,6 +40,26 @@
     "prompt": {
       "description": "The prompt.",
       "type": "string"
+    },
+    "ref": {
+      "description": "With `repo`: the branch of the remote, tag or commit to check out (default: the\nremote's default branch).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "repo": {
+      "description": "Instead of `workspace`: a git repository registered on the nodes, by name (never a\npath or a URL). The job runs in a new worktree of its own.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RepoName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "requires": {
       "description": "Extra requirements, for example `{\"resources\": [\"phone\"]}`.",
@@ -84,15 +109,22 @@
       "default": null
     },
     "workspace": {
-      "description": "The working directory on the node: `{\"kind\": \"directory\", \"path\": \"...\"}`. It must\nlie under one of the node's allowed workspace roots.",
-      "$ref": "#/$defs/WorkspaceSpec"
+      "description": "The working directory on the node: `{\"kind\": \"directory\", \"path\": \"...\"}`. It must\nlie under one of the node's allowed workspace roots. Give either this or `repo`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "additionalProperties": false,
   "required": [
     "agent",
-    "prompt",
-    "workspace"
+    "prompt"
   ],
   "$defs": {
     "AgentName": {

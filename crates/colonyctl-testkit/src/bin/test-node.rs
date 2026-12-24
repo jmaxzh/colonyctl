@@ -3,20 +3,29 @@
 //!
 //! Usage: `test-node <node data dir> <hub url> <fake-codex> <CODEX_HOME> <workspace root>`.
 //! It reads the node token from `node-token` in the data directory, starts the node with
-//! `colonyctl_testkit::node_config` and the Codex runtime running `fake-codex`, prints
+//! `node.toml` from there, or `colonyctl_testkit::node_config` without one, and the Codex runtime running `fake-codex`, prints
 //! `ready` on stdout, and shuts the node down cleanly when its stdin closes.
+//!
+//! `test-node hold <held> <go>` is a command for a resource's `pre_use` instead: it creates
+//! the file `held` and ends once the file `go` exists.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use colonyctl_node::layout::NODE_TOKEN_FILE_NAME;
+use colonyctl_node::layout::{NODE_CONFIG_FILE_NAME, NODE_TOKEN_FILE_NAME};
 use colonyctl_node::{Node, NodeOptions};
+use colonyctl_protocol::config::NodeConfig;
 use colonyctl_protocol::node::auth::NodeToken;
 use colonyctl_testkit::{TestResult, fake_codex_registry, node_config};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, held, go] = args.as_slice()
+        && command == "hold"
+    {
+        return hold(Path::new(held), Path::new(go));
+    }
     let [node_dir, hub_url, fake_codex, codex_home, workspace] = args.as_slice() else {
         eprintln!(
             "usage: test-node <node data dir> <hub url> <fake-codex> <CODEX_HOME> <workspace root>"
@@ -49,6 +58,16 @@ fn main() -> ExitCode {
     }
 }
 
+fn hold(held: &Path, go: &Path) -> ExitCode {
+    if std::fs::write(held, "").is_err() {
+        return ExitCode::FAILURE;
+    }
+    while !go.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    ExitCode::SUCCESS
+}
+
 async fn run(
     node_dir: PathBuf,
     hub_url: &str,
@@ -58,11 +77,15 @@ async fn run(
 ) -> TestResult {
     let text = std::fs::read_to_string(node_dir.join(NODE_TOKEN_FILE_NAME))?;
     let token: NodeToken = text.trim().parse()?;
+    let config = match std::fs::read_to_string(node_dir.join(NODE_CONFIG_FILE_NAME)) {
+        Ok(text) => NodeConfig::from_toml_str(&text)?,
+        Err(_) => node_config(&workspace),
+    };
     let options = NodeOptions::new(
         node_dir,
         hub_url,
         token,
-        node_config(&workspace),
+        config,
         fake_codex_registry(&fake_codex, &codex_home),
     );
     let node = Node::start(options).await?;

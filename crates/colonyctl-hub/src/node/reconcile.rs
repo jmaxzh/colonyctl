@@ -2,7 +2,8 @@
 //! §7.2). Runs once the backlog of a new connection is applied (with the attempts from
 //! `authenticate`), and on every heartbeat after that. Commands are re-sent only on a new
 //! connection: within one connection the WebSocket delivers every command. A new
-//! connection also re-sends `collect` for attempt files that have not arrived.
+//! connection also re-sends `collect` for attempt files that have not arrived, while the
+//! hub has room for them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +11,7 @@ use colonyctl_protocol::domain::JobState;
 use colonyctl_protocol::node::{AttemptPhase, CollectItem, RunningAttempt, StopReason};
 use rusqlite::{Connection, params};
 
+use crate::blobs;
 use crate::core::{Core, Effects, Fail};
 use crate::sched;
 use crate::store::{self, AttemptCore};
@@ -129,17 +131,7 @@ pub(crate) fn reconcile(
             // Commands are not queued: ask again for the files that have not arrived
             // (the hub may have stopped before it sent `collect`, or the node before it
             // uploaded).
-            for missing in store::uncollected_attempts(tx, node, now, &collect_items)? {
-                fx.send(
-                    node,
-                    store::collect_frame(
-                        missing.job,
-                        missing.attempt,
-                        missing.lease_epoch,
-                        missing.items,
-                    ),
-                );
-            }
+            blobs::collect_missing(core, tx, fx, node, &collect_items, now)?;
         }
         Ok(revoked)
     })?;

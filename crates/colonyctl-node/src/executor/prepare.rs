@@ -9,6 +9,8 @@ pub(super) struct Prepared {
     pub(super) spec: JobSpec,
     pub(super) dir: JobDir,
     pub(super) plan: LaunchPlan,
+    /// The commit checked out for a `git_worktree` workspace.
+    pub(super) commit: Option<String>,
     /// The attempt's telemetry endpoint; dropping it closes the endpoint.
     pub(super) telemetry: Option<Registration>,
 }
@@ -95,8 +97,7 @@ impl Executor {
                 ),
             ));
         }
-        let working_dir =
-            policy::resolve_workspace(config, &self.ctx.data_dir, &command.workspace)?;
+        let (working_dir, commit) = self.workspace(command).await?;
         let held = self.held_resources(Some(command.lease_epoch));
         policy::take_resources(config, &command.resources, &held).await?;
 
@@ -106,12 +107,15 @@ impl Executor {
             command.attempt,
             command.lease_epoch,
         );
+        // Waits while cleaning up removes what an earlier run of the node left there.
+        let creating = self.ctx.worktrees.dirs.lock(dir.path()).await;
         dir.create().map_err(|e| runtime_rejection(&e))?;
         let dir_path = dir.path().to_string_lossy().into_owned();
         let recorded = self.ctx.store.with_conn(|conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO job_dirs (path, lease_epoch, job, attempt, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO job_dirs (path, lease_epoch, job, attempt, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT DO UPDATE SET removed_at_ms = NULL",
                 params![
                     dir_path,
                     epoch_i64(command.lease_epoch),
@@ -127,6 +131,7 @@ impl Executor {
                 format!("cannot record the job directory: {e}"),
             ));
         }
+        drop(creating);
         // Into `skills/<name>/`, where the runtime finds them.
         bundle::install(&self.ctx, command, &dir).await?;
         let marker = AttemptMarker::new(
@@ -164,8 +169,72 @@ impl Executor {
             spec,
             dir,
             plan,
+            commit,
             telemetry,
         })
+    }
+
+    /// The attempt's working directory, and the commit checked out for it if it gets a
+    /// worktree of its own.
+    async fn workspace(&self, command: &StartJob) -> Result<(PathBuf, Option<String>), Rejection> {
+        let config = &self.ctx.config;
+        let trees = &self.ctx.worktrees;
+        // From here on cleaning up knows that the attempt works there.
+        let note_dir = |dir: &std::path::Path| {
+            if let Some(attempt) = self.attempts().get_mut(&command.lease_epoch.get()) {
+                attempt.working_dir = Some(dir.to_path_buf());
+            }
+        };
+        if let WorkspaceSpec::GitWorktree { repo, git_ref } = &command.workspace {
+            // Not minutes of fetching for a job whose device is in use.
+            let held = self.held_resources(Some(command.lease_epoch));
+            policy::check_resources(config, &command.resources, &held).await?;
+            let created =
+                worktree::create(&self.ctx, command, repo, git_ref.as_deref(), note_dir).await?;
+            return Ok((created.path, Some(created.commit)));
+        }
+        let unreadable = |e: crate::db::DbError| {
+            Rejection::new(
+                RejectReason::Capacity,
+                format!("the recorded worktrees cannot be read: {e}"),
+            )
+        };
+        // A directory in an earlier job's worktree: not while it is being removed, and only
+        // when that job really got it.
+        let recorded = match &command.workspace {
+            WorkspaceSpec::Directory { path } => {
+                match colonyctl_platform::paths::resolve(std::path::Path::new(path)) {
+                    Ok(dir) => worktree::containing(&self.ctx.store, &dir).map_err(unreadable)?,
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        let _using = match &recorded {
+            Some(found) => Some(trees.dirs.lock(&found.path).await),
+            None => None,
+        };
+        if let Some(found) = &recorded {
+            let now = worktree::of_epoch(&self.ctx.store, found.epoch).map_err(unreadable)?;
+            if !now.is_some_and(|now| now.used && now.state == worktree::State::Ready) {
+                return Err(Rejection::new(
+                    RejectReason::WorkspaceUnavailable,
+                    format!(
+                        "worktree `{}` was removed or is about to be",
+                        found.path.display()
+                    ),
+                ));
+            }
+        }
+        let dir = policy::resolve_workspace(
+            config,
+            &self.ctx.data_dir,
+            &trees.root,
+            &command.workspace,
+            recorded.is_some(),
+        )?;
+        note_dir(&dir);
+        Ok((dir, None))
     }
 
     /// Commits `launching` with `job_accepted`, unless a stop arrived first. Returns

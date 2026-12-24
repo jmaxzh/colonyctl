@@ -117,7 +117,12 @@ How a definition is applied per job (items marked *spike* are verified before im
   `SKILL.md` and, on Windows, paths too long for programs (development §4); the runtime takes them from there.
 - **Workspaces.** A job runs in a directory the dispatch names, or (M2) in a repository the nodes register under a name
   (`[repos.<name>]`): by default in a new git worktree at the branch, tag or commit the dispatch asks for, on request in
-  the registered checkout itself. Dispatchers need not know where a machine keeps the repository.
+  the registered checkout itself. Dispatchers need not know where a machine keeps the repository. The node asks the
+  remote which refs it has and fetches only the one it needs, never prompts for a login (git, credential helpers and ssh),
+  and runs no hooks. The owner's checkout gets objects, the fetched remote-tracking branch or tag and git's record of
+  the worktree, nothing else. Fetching and creating run one at a time per repository and may take 15 minutes. A
+  worktree of a job whose agent never started is removed at once; a later job can run in any other one by its path
+  while it is there. When worktrees go is in §9.7.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
   own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
@@ -490,9 +495,22 @@ Claude, and records that it did.
   log record bodies leave the node only where the runtime allows. Attributes that identify people (`user.email`,
   `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*`) never leave it, whatever a runtime
   allows; in the uploaded telemetry archive their values are masked. Accounts are stored as HMACs with a
-  per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Nothing
-  is deleted yet: M2 removes job directories, worktrees without anything to keep, and the files in the hub's blob store
-  by age, and `colonyctl purge` (M3) deletes database rows by age or job.
+  per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Files
+  are removed by age: the hub's copies of raw output, transcripts and telemetry after `[hub] keep_files_days` (30), job
+  directories on the nodes after `[node] keep_job_dirs_days` (7) once the hub has their files, or after two weeks
+  without, with a notice on the job. Database rows stay until `colonyctl purge` (M3) deletes them by age or job.
+- **Worktrees** are removed `[node] keep_worktrees_days` (7) after the last job in them ended, and only when nothing in
+  them would be lost: `git status` shows no changed or untracked file, whatever the user's configuration hides; every
+  commit in the reflog of its `HEAD` can be reached from a branch, tag or remote-tracking branch; there are no submodules,
+  no repository or worktree inside, no lock and no unfinished git operation. Files the repository ignores, such as build
+  output, go with it. Whatever cannot be checked keeps a worktree, and `doctor` lists those that stay with the reason. The
+  node marks and renames the worktree first (on Windows that fails while a program uses it), deletes it without
+  following links, and then removes git's record of this one worktree; it never runs `git worktree prune`, which would
+  also drop the owner's worktrees on a disk that is not there. Only directories recorded in `node.db` are touched. The
+  node looks when it starts and every hour.
+- **Room on the hub.** The hub refuses files that would leave its disk less than 1 GiB or exceed 64 GiB per node or 16 GiB
+  per job, counting only what it still stores. It asks nodes for missing files again every hour for two weeks, while it
+  has room, and says on the board and in `doctor` when it has not.
 - Reported costs are client-side estimates; for subscription users the real cost is quota.
 
 ### 9.8 Analysis
@@ -521,7 +539,7 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint; a Claude Code job's settings set every signal's own endpoint, protocol and headers too, so that user settings cannot send its telemetry elsewhere (Claude Code ignores these variables in a repository's settings; managed settings can, `doctor` warns) |
 | Other system users sending telemetry to an attempt's endpoint | not prevented: Codex gets the endpoint, token included, on its command line, which other users can read (`ps` on Unix); any local process that has it can send records there, which the node attributes to the attempt (`otel` events; `usage` records, for Claude Code the usage of record, so forged ones show as a reconciliation mismatch). The damage is bounded: requests are limited to 4 MiB, the attempt's archive to 256 MiB (then it stops growing, with a notice), events by the node's backlog limits, and when the records name different account ids no account HMAC is sent, but a notice, so another user cannot attribute the attempt to an account of their choice once the agent reports its own |
 | Secrets leaking | kept in user-only files (the node's token, `secrets.toml`); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files); values of a Claude Code job's MCP configuration that Claude Code would expand (`${VAR}`) reach it only through variables of their own, as literal text, so a definition cannot read the node's environment |
-| A workspace's repository naming commands for git to run | the node runs `git status` in the workspace for the environment fingerprint (§9.6), with the repository's configuration, as the node's user and outside any sandbox, also for `read-only` jobs. It switches `core.fsmonitor` and the untracked cache off and takes no optional locks, so no file system monitor starts and nothing is written; commit and branch are read from the git directory without running git. Other configured commands, such as a clean filter for a file whose timestamps changed, can still run: workspace roots are directories the node's owner lists, trusted like a project whose hooks Claude Code runs |
+| A workspace's repository naming commands for git to run | the node runs `git status` in the workspace for the environment fingerprint (§9.6), with the repository's configuration, as the node's user and outside any sandbox, also for `read-only` jobs. It switches `core.fsmonitor` and the untracked cache off and takes no optional locks, so no file system monitor starts and nothing is written; commit and branch are read from the git directory without running git. Other configured commands, such as a clean filter for a file whose timestamps changed, can still run: workspace roots are directories the node's owner lists, trusted like a project whose hooks Claude Code runs. Creating a worktree runs no hooks and no file system monitor, but the filters the owner configured (Git LFS) |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
 | Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |
 | Disk exhaustion | byte limits per frame, event, attachment, job and node (blob uploads name their attempt and are counted per job and node); backlog limit and disk watermark on the node |

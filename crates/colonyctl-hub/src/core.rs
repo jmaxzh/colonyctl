@@ -97,6 +97,8 @@ pub(crate) enum Change {
     /// The nodes the hub waits to reconcile with changed (`BoardSnapshot.hubPaused`, and
     /// every node's `pausedReason`).
     HubPaused,
+    /// Whether the hub has room for nodes' files changed (`BoardSnapshot.storageWarnings`).
+    Storage,
     /// A new step of a job.
     Step {
         /// The job.
@@ -332,6 +334,8 @@ pub(crate) struct Core {
     /// Serialises the uploads of one blob of one node (`(node, sha256)`): a stuck upload
     /// holds up only retries of the same blob, never other uploads.
     pub blob_locks: Mutex<HashMap<(String, String), BlobLock>>,
+    /// The uploads refused for lack of room since the hub started (`blobs`).
+    pub refused_uploads: Mutex<crate::blobs::RefusedUploads>,
     next_conn: AtomicU64,
 }
 
@@ -390,6 +394,7 @@ impl Core {
             handshakes: Mutex::new((0, 0)),
             unauthenticated: AtomicUsize::new(0),
             blob_locks: Mutex::new(HashMap::new()),
+            refused_uploads: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
         }
     }
