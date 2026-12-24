@@ -48,6 +48,11 @@ pub struct HubOptions {
     /// (nodes reach it through SSH reverse tunnels); port 0 picks a free port, which
     /// [`HubHandle::node_addr`] reports.
     pub node_addr: SocketAddr,
+    /// Set for the first start after the data directory was restored from a backup
+    /// (`colonyctl up --after-restore`): jobs from before the backup that may have run since
+    /// are not run again (ADR 0025). Every start with it ends the jobs that are queued then,
+    /// so it is not for ordinary starts.
+    pub after_restore: bool,
 }
 
 impl HubOptions {
@@ -60,6 +65,7 @@ impl HubOptions {
             api_addr: SocketAddr::new(loopback, config.hub.api_port),
             node_addr: SocketAddr::new(loopback, config.hub.node_port),
             config,
+            after_restore: false,
         }
     }
 }

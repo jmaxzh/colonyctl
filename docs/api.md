@@ -280,8 +280,8 @@ threshold. Older tasks ("Earlier") and the board's `?s=<session>` links use `GET
 with `before`).
 
 **The hub's pause.** `hubPaused` is set while the hub assigns no new work to any node because it waits to reconcile with
-nodes that showed it lost state, for example after a restore from a backup (protocol §7.1): `nodes` names them, in the
-order they showed it, and `since` is when the first did (hub clock). Meanwhile every `NodeView` has
+its nodes after it lost state, for example after a restore from a backup (protocol §7.1): `nodes` names those it still
+waits for, and `since` is since when (hub clock). Meanwhile every `NodeView` has
 `acceptsNewWork: false` and `pausedReason: reconciling`, and queued jobs have `waitingFor: null`; the board's top bar
 names the nodes. Otherwise `hubPaused` is `null` and `pausedReason` is an online node's own reason, if it is paused.
 

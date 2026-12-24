@@ -924,14 +924,14 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
         // those it reported, ended as `lost` above and are never assigned again; without
         // this, one node that never returns would stop all work.
         for pending in store::reconcile_pending(tx)? {
-            if gone(&pending.node) && store::remove_reconcile_pending(tx, &pending.node)? {
+            if gone(&pending.node)
+                && store::remove_reconcile_pending(tx, fx, &pending.node, now)?
+            {
                 tracing::warn!(
                     node = %pending.node,
-                    "a node that showed lost state stayed offline beyond lost_after_s: \
+                    "a node stayed offline beyond lost_after_s after the hub lost state: \
                      no longer waiting to reconcile with it"
                 );
-                fx.hub_paused = true;
-                fx.kick = true;
             }
         }
         quiet(core, tx, fx, now)?;

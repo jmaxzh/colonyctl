@@ -54,11 +54,17 @@ pub(crate) fn reconcile(
         // A node the hub still waits to reconcile with showed lost state at an earlier
         // connection: that stays a sign of lost state until the hub has reconciled with it,
         // with the highest lease epoch that connection reported, also when it reconnected
-        // before its backlog was in and its new `authenticate` shows nothing new.
-        let facts = match store::reconcile_pending(tx)?
-            .into_iter()
-            .find(|p| p.node == node)
-        {
+        // before its backlog was in and its new `authenticate` shows nothing new. The same
+        // holds for a node that is waited for because another one showed the loss, or
+        // because the hub was started with `--after-restore`.
+        let pending = store::reconcile_pending(tx)?;
+        // The jobs that may have run without the hub's records saying so.
+        let restored = if pending.is_empty() {
+            None
+        } else {
+            store::restore_cutoff(tx)?
+        };
+        let facts = match pending.into_iter().find(|p| p.node == node) {
             Some(pending) => ConnFacts {
                 lost_state_sign: true,
                 highest_lease_epoch: facts.highest_lease_epoch.max(pending.highest_lease_epoch),
@@ -76,7 +82,10 @@ pub(crate) fn reconcile(
                 .get(&h.lease_epoch)
                 .filter(|r| r.job.get() == h.job && r.attempt.get() == h.attempt)
             {
-                None => not_reported(tx, fx, node, h, new_connection, now)?,
+                None => {
+                    let restored = restored.is_some_and(|cutoff| h.job <= cutoff);
+                    not_reported(tx, fx, node, h, new_connection, restored, now)?;
+                }
                 Some(r) => {
                     matched.insert(h.lease_epoch);
                     adopt_phase(tx, fx, h, r, now)?;
@@ -147,15 +156,22 @@ pub(crate) fn reconcile(
     Ok(())
 }
 
-/// The hub has a live attempt the node does not report.
+/// The hub has a live attempt the node does not report. `restored`: the hub is reconciling
+/// after a restore from a backup and the job is from before it.
 fn not_reported(
     tx: &Connection,
     fx: &mut Effects,
     node: &str,
     h: &AttemptCore,
     new_connection: bool,
+    restored: bool,
     now: i64,
 ) -> Result<(), Fail> {
+    if restored && new_connection {
+        // The node may have rejected the attempt since the backup, and another node run the
+        // job, or have run it itself and forgotten it: never sent again.
+        return store::end_attempt_unreported(tx, fx, h, store::Unreported::HubRestored, now);
+    }
     if h.phase == "assigned" {
         // Never accepted: on a new connection `start_job` was lost with the old one.
         if new_connection && let Some(job) = store::job(tx, h.job)? {
@@ -221,6 +237,9 @@ pub(crate) struct ConnFacts {
 ///
 /// - its job exists, is unfinished and has no other live attempt, and its number is
 ///   free;
+/// - the job is not newer than the last restore ([`store::restore_cutoff`]): the hub gives
+///   out numbers again that were in use between the backup and the restore, and the node
+///   may run the job that had the number then;
 /// - there is a sign that the hub lost state: this connection's `authenticate` showed
 ///   lost state or a changed node instance, or the node rejected the job with
 ///   `stale_epoch` and has not been reconciled since;
@@ -248,6 +267,15 @@ pub(crate) fn adopt(
     let Some(job) = store::job(tx, r.job.get())? else {
         return Ok(false);
     };
+    if store::restore_cutoff(tx)?.is_some_and(|cutoff| job.id > cutoff) {
+        tracing::debug!(
+            node,
+            job = job.id,
+            epoch,
+            "the job is newer than the restore: not adopting"
+        );
+        return Ok(false);
+    }
     if job.state == JobState::Finished
         || !store::live_attempts_of_job(tx, job.id)?.is_empty()
         || store::attempt(tx, job.id, r.attempt.get())?.is_some()

@@ -133,6 +133,12 @@ pub struct UpArgs {
     /// Register the hub to start at login (not available yet).
     #[arg(long)]
     pub install: bool,
+    /// Start once like this after restoring the data directory from a backup. Jobs from
+    /// before the backup that may have run since are not run again: new work waits until
+    /// every node reported what it runs, then the jobs that are still queued from before end
+    /// as `lost`.
+    #[arg(long, conflicts_with = "install")]
+    pub after_restore: bool,
 }
 
 /// `dispatch`.

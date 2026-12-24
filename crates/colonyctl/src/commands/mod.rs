@@ -22,7 +22,7 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
     let out = Output { json: cli.json };
     match cli.command {
         Command::Up(args) if args.install => Err(not_yet("up --install", "M2")),
-        Command::Up(_) => local::up(&Home::locate()?, out).await,
+        Command::Up(args) => local::up(&Home::locate()?, args.after_restore, out).await,
         Command::Node { command } => match command {
             NodeCommand::Run => local::node_run(&Home::locate()?, out).await,
             NodeCommand::Install(_) => Err(not_yet("node install", "M2")),

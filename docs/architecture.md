@@ -201,9 +201,9 @@ cc-connect or Orca) speak this protocol.
   (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely on
   its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest job
   id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new instance
-  id and reconciles, assigning no new work to any node until it has reconciled with the node that showed the loss (or
-  that node is lost). From M2 it waits for every node, and then ends the jobs from before the restore that are still
-  queued as `lost` instead of running them, since nodes forget jobs they have reported. Lease epochs come from one
+  id and reconciles, assigning no new work to any node until it has reconciled with every node (or they are lost). Then it
+  ends the jobs from before the restore that are still queued as `lost` instead of running them, since nodes forget jobs
+  they have reported (§7, "Backup and restore"). Lease epochs come from one
   hub-wide counter, so an epoch identifies an attempt on a node even when a restored hub hands out a job id again.
 - **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
   events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.
@@ -267,6 +267,13 @@ queued ─► assigned ─► running ─► completed | agent_error | infra_err
   node's report of how it ended wins and the stop request is recorded separately.
 - **Time.** Events carry node time and node boot id; the hub records receive time and estimates clock skew from
   heartbeats. Durations use node time; "quiet for N minutes" only counts while the node is online.
+- **Backup and restore.** A backup is a copy of the data directory without `node/`, made while the hub is stopped (or
+  of the database with SQLite's own backup). After putting it back, the hub is started once with `up --after-restore`.
+  It then waits for every node (at most `lost_after_s`), takes over the attempts nodes still run, and ends every job from
+  before the restore that is still queued as `lost`: whether it ran since the backup cannot be known, and running it a
+  second time is worse than asking the dispatcher. Jobs dispatched after the restore wait and then run. A hub started
+  without the option does the same as soon as a node shows that records are missing, but until then it can run such a
+  job again (protocol §7.1).
 - **Idempotent dispatch** via `client_request_id`. **Upgrades** (M2) via `node drain --wait` and `node install` of the new
   binary, later `self-update` (v0.1.0): the old program is stopped, the node's database backed up, the old files renamed,
   the new ones put in place and started; if the new program does not become ready, program and database go back together.

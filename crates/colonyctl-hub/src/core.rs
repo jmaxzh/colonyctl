@@ -263,6 +263,9 @@ pub(crate) struct Core {
     pub api_addr: SocketAddr,
     /// When this hub process started (hub clock).
     pub started_ms: i64,
+    /// The highest job id in use when this hub process started, before `--after-restore`
+    /// skipped ahead: the restore cutoff if a node shows that the database was restored.
+    pub job_at_start: u64,
     db: Mutex<Connection>,
     /// The API token (64 hex characters).
     pub api_token: String,
@@ -317,6 +320,7 @@ pub(crate) struct CoreParts {
     pub account_hmac_key: AccountHmacKey,
     pub node_keys: NodeKeys,
     pub first_change_id: u64,
+    pub job_at_start: u64,
     pub agent_hashes: HashMap<String, Sha256Digest>,
 }
 
@@ -332,6 +336,7 @@ impl Core {
             config: parts.config,
             api_addr: parts.api_addr,
             started_ms: now_ms(),
+            job_at_start: parts.job_at_start,
             db: Mutex::new(parts.db),
             api_token: parts.api_token,
             account_hmac_key: parts.account_hmac_key,
@@ -596,6 +601,7 @@ mod tests {
             account_hmac_key: AccountHmacKey::random(),
             node_keys: NodeKeys::load(&dir.path().join("node-keys"))?,
             first_change_id: 0,
+            job_at_start: 0,
             agent_hashes: HashMap::new(),
         }));
         let (tx, mut queue) = mpsc::unbounded_channel();

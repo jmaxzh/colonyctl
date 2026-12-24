@@ -67,15 +67,54 @@ impl TestHub {
     }
 
     pub async fn start_in(dir: TempDir, config: &str) -> TestResult<Self> {
+        Self::start_in_with(dir, config, false).await
+    }
+
+    /// Starts a hub in an existing directory, `after_restore` like `up --after-restore`.
+    pub async fn start_in_with(
+        dir: TempDir,
+        config: &str,
+        after_restore: bool,
+    ) -> TestResult<Self> {
         let config = HubConfig::from_toml_str(config)?;
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let mut options = HubOptions::new(dir.path().join("home"), config);
         options.api_addr = any;
         options.node_addr = any;
+        options.after_restore = after_restore;
         let hub = Hub::start(options).await?;
         let token = std::fs::read_to_string(dir.path().join("home").join("api-token"))?;
         let api = Api::new(hub.api_url(), token.trim().to_owned());
         Ok(Self { hub, dir, api })
+    }
+
+    /// Stops the hub and starts it again in the same directory.
+    pub async fn restart(self, config: &str) -> TestResult<Self> {
+        self.hub.shutdown().await?;
+        Self::start_in(self.dir, config).await
+    }
+
+    /// Stops the hub, copies its database aside (a backup) and starts it again.
+    pub async fn back_up(self, config: &str) -> TestResult<Self> {
+        self.hub.shutdown().await?;
+        let home = self.dir.path().join("home");
+        std::fs::copy(home.join("colonyctl.db"), self.dir.path().join("backup.db"))?;
+        Self::start_in(self.dir, config).await
+    }
+
+    /// Stops the hub, puts the database from [`Self::back_up`] back and starts it,
+    /// `after_restore` like `up --after-restore`.
+    pub async fn restore(self, config: &str, after_restore: bool) -> TestResult<Self> {
+        self.hub.shutdown().await?;
+        let home = self.dir.path().join("home");
+        for leftover in ["colonyctl.db-wal", "colonyctl.db-shm"] {
+            match std::fs::remove_file(home.join(leftover)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        std::fs::copy(self.dir.path().join("backup.db"), home.join("colonyctl.db"))?;
+        Self::start_in_with(self.dir, config, after_restore).await
     }
 
     pub fn data_dir(&self) -> PathBuf {

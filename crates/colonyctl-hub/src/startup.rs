@@ -10,7 +10,7 @@ use colonyctl_protocol::node::auth::NodeToken;
 use colonyctl_protocol::node::{RejectCode, Rejected};
 use rusqlite::params;
 
-use crate::core::{Core, CoreParts, Outgoing, wait_shutdown};
+use crate::core::{Core, CoreParts, Effects, Outgoing, wait_shutdown};
 use crate::hub::{HubHandle, HubOptions, LOCAL_NODE_NAME};
 use crate::layout::{ACCOUNT_HMAC_KEY_FILE, API_TOKEN_FILE_NAME, NODE_KEYS_FILE, SECRETS_DIR_NAME};
 use crate::util::now_ms;
@@ -33,6 +33,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         config,
         api_addr,
         node_addr,
+        after_restore,
     } = options;
     if api_addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         return Err(invalid(format!(
@@ -55,7 +56,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
     let lock = DataDirLock::acquire(&data_dir, HUB_LOCK_FILE_NAME)?;
     let built = agents::build_all(&config, &data_dir).map_err(invalid)?;
 
-    let db = db::open(&data_dir.join(db::DB_FILE_NAME))?;
+    let mut db = db::open(&data_dir.join(db::DB_FILE_NAME))?;
     let now = now_ms();
     db.execute(
         "INSERT OR IGNORE INTO hub_meta (key, value) VALUES ('instance_id', ?1)",
@@ -73,6 +74,18 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         [],
     )
     .map_err(db::DbError::from)?;
+    let job_at_start = store::counter_highest(&db, "job").map_err(db_fail)?;
+    if after_restore {
+        // Before any node can connect.
+        let tx = db.transaction().map_err(db::DbError::from)?;
+        store::after_restore(&tx, &mut Effects::default(), now).map_err(db_fail)?;
+        tx.commit().map_err(db::DbError::from)?;
+        tracing::warn!(
+            cutoff = job_at_start,
+            "started after a restore from a backup: no new work until every node is \
+             reconciled; jobs up to the cutoff that no node reports then end as lost"
+        );
+    }
     for agent in &built {
         for bundle in &agent.bundles {
             blobs::store_own(&data_dir, &db, &bundle.sha256, &bundle.bytes).map_err(db_fail)?;
@@ -128,6 +141,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         account_hmac_key,
         node_keys,
         first_change_id: crate::util::u64_of(first_change_id),
+        job_at_start,
         agent_hashes,
     }));
 

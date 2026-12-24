@@ -5,6 +5,7 @@
 mod ingest;
 pub(crate) mod reconcile;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -538,25 +539,23 @@ fn authenticated(
         if lost_state {
             store::raise_counter(tx, "lease_epoch", highest_epoch)?;
             store::raise_counter(tx, "job", highest_job)?;
-            tx.execute(
-                "INSERT INTO hub_meta (key, value) VALUES ('instance_id', ?1)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                [InstanceId::new_random().to_string()],
-            )?;
-            tx.execute(
-                "INSERT INTO hub_meta (key, value) VALUES ('state_lost_at_ms', ?1)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                [now.to_string()],
-            )?;
-            // No new work for any node until the hub has reconciled with this one: it may
-            // still run jobs that are queued in the hub's records (protocol §7.1). What it
+            // No new work for any node until the hub has reconciled with this one and with
+            // every other it has not reconciled with since it started: they may run, or have
+            // run, jobs that are queued in the hub's records (protocol §7.1). What this one
             // reports running is kept, in case it goes away before the reconciliation.
-            fx.hub_paused |=
-                store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
+            store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
+            let reconciled: HashSet<String> = core
+                .live()
+                .iter()
+                .filter(|(_, n)| n.reconciled_at_ms > 0)
+                .map(|(name, _)| name.clone())
+                .collect();
+            store::record_lost_state(tx, core.job_at_start, |n| reconciled.contains(n), now)?;
+            fx.hub_paused = true;
             tracing::warn!(
                 node,
                 "a node reported more than the hub knows: the hub lost state and assigns no \
-                 new work until it has reconciled with this node"
+                 new work until it has reconciled with its nodes"
             );
         }
         let paused = if !compatible {
@@ -781,9 +780,8 @@ fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
         }
         // The hub has reconciled with a node that showed it lost state: new work may go
         // to every node again once no other such node is pending (protocol §7.1).
-        if store::remove_reconcile_pending(tx, &node)? {
-            tracing::info!(node = %node, "reconciled with a node that showed lost state");
-            fx.hub_paused = true;
+        if store::remove_reconcile_pending(tx, fx, &node, now_ms())? {
+            tracing::info!(node = %node, "reconciled with a node after the hub lost state");
         }
         Ok(())
     });
