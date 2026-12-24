@@ -5,6 +5,7 @@
 pub mod doctor;
 pub mod jobs;
 pub mod local;
+pub mod nodes;
 
 use std::sync::Arc;
 
@@ -26,8 +27,16 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
         Command::Node { command } => match command {
             NodeCommand::Run => local::node_run(&Home::locate()?, out).await,
             NodeCommand::Install(_) => Err(not_yet("node install", "M2")),
-            NodeCommand::Drain(_) => Err(not_yet("node drain", "M2")),
-            NodeCommand::Forget(_) => Err(not_yet("node forget", "M2")),
+            NodeCommand::Add(args) => nodes::add(&Home::locate()?.api_client()?, args, out).await,
+            NodeCommand::Drain(args) => {
+                nodes::drain(&Home::locate()?.api_client()?, args, out).await
+            }
+            NodeCommand::Resume(args) => {
+                nodes::resume(&Home::locate()?.api_client()?, args, out).await
+            }
+            NodeCommand::Forget(args) => {
+                nodes::forget(&Home::locate()?.api_client()?, args, out).await
+            }
         },
         Command::Init(args) => local::init(&Home::locate()?, args, out),
         Command::Doctor => doctor::doctor(&Home::locate()?, out).await,

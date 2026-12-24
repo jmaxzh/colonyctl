@@ -302,6 +302,7 @@ async fn dispatch_identifies_the_codex_turn() {
         "agent": "tester",
         "prompt": "Run the tests.",
         "workspace": {"kind": "directory", "path": "/work/repo"},
+        "node": "win-laptop",
         "requires": {"resources": ["phone"]},
         "client_request_id": "k-1",
         "timeout_s": 600
@@ -339,6 +340,7 @@ async fn dispatch_identifies_the_codex_turn() {
     );
     assert_eq!(body["clientRequestId"], "k-1");
     assert_eq!(body["timeoutS"], 600);
+    assert_eq!(body["node"], "win-laptop");
     assert_eq!(body["requires"]["resources"], json!(["phone"]));
     assert_eq!(
         body["workspace"],

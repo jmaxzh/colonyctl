@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use colonyctl_protocol::api::StepKindList;
 use colonyctl_protocol::domain::{JobState, Platform};
 use colonyctl_protocol::ids::{
-    AgentName, AttemptNo, ClientRequestId, JobId, Label, ResourceName, TaskId,
+    AgentName, AttemptNo, ClientRequestId, JobId, Label, NodeName, ResourceName, TaskId,
 };
 use serde::de::DeserializeOwned;
 
@@ -88,10 +88,16 @@ pub enum NodeCommand {
     Run,
     /// Register this machine as a node of a hub (not available yet).
     Install(LaterArgs),
-    /// Stop taking new work (not available yet).
-    Drain(LaterArgs),
-    /// Remove a node from the hub (not available yet).
-    Forget(LaterArgs),
+    /// Register a node on this hub and write its token to a file for that machine.
+    Add(AddNodeArgs),
+    /// Give a node no new jobs until `node resume`; its running jobs go on.
+    Drain(DrainArgs),
+    /// Let a draining node take new jobs again.
+    Resume(NodeNameArgs),
+    /// Revoke a node's token and stop using it. Jobs still running on it end as `lost`
+    /// (`node drain --wait` first lets them finish); its history stays, and the name can be
+    /// added again.
+    Forget(NodeNameArgs),
 }
 
 impl Cli {
@@ -106,8 +112,7 @@ impl Cli {
             | Command::Purge(args)
             | Command::SelfUpdate(args) => Some(args),
             Command::Node {
-                command:
-                    NodeCommand::Install(args) | NodeCommand::Drain(args) | NodeCommand::Forget(args),
+                command: NodeCommand::Install(args),
             } => Some(args),
             _ => None,
         };
@@ -125,6 +130,37 @@ pub struct LaterArgs {
         num_args = 0..
     )]
     args: Vec<String>,
+}
+
+/// `node add`.
+#[derive(Debug, Args)]
+pub struct AddNodeArgs {
+    /// The new node's name: 1-64 letters, digits, `.`, `_` or `-`.
+    #[arg(value_name = "NAME")]
+    pub name: NodeName,
+    /// Where to write the node's token. The file must not exist; only you can read it. The
+    /// token is not printed, and the hub cannot show it again.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: PathBuf,
+}
+
+/// `node drain`.
+#[derive(Debug, Args)]
+pub struct DrainArgs {
+    /// The node.
+    #[arg(value_name = "NAME")]
+    pub name: NodeName,
+    /// Wait until no job runs on the node, however long that takes.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+/// `node resume` and `node forget`.
+#[derive(Debug, Args)]
+pub struct NodeNameArgs {
+    /// The node.
+    #[arg(value_name = "NAME")]
+    pub name: NodeName,
 }
 
 /// `up`.
@@ -170,6 +206,10 @@ pub struct DispatchArgs {
     /// under one of the node's `workspace_roots`.
     #[arg(long, short)]
     pub workspace: Option<PathBuf>,
+    /// Run the job on this node only (see `status --nodes`), and wait while it is offline,
+    /// busy, draining or out of quota. Default: the hub chooses.
+    #[arg(long, value_name = "NAME")]
+    pub node: Option<NodeName>,
     /// An extra exclusive resource, for example `phone` (repeatable).
     #[arg(long = "resource", value_name = "NAME", value_parser = parse_checked::<ResourceName>)]
     pub resources: Vec<ResourceName>,
@@ -355,6 +395,8 @@ mod tests {
             "android",
             "--platform",
             "windows",
+            "--node",
+            "win-laptop",
             "--timeout-s",
             "600",
             "--json",
@@ -368,6 +410,7 @@ mod tests {
         assert_eq!(args.task, Some(TaskId::new("t1")));
         assert_eq!(args.resources, vec![ResourceName::new("phone")]);
         assert_eq!(args.platform, Some(Platform::Windows));
+        assert_eq!(args.node, Some(NodeName::new("win-laptop")));
         assert_eq!(args.timeout_s, Some(600));
         // A prompt is required, from the command line or a file, not both.
         assert!(parse(&["dispatch", "--agent", "a"]).is_err());
@@ -433,6 +476,34 @@ mod tests {
         );
         assert!(parse(&["logs", "7", "--kinds", "nonsense"]).is_err());
         assert!(parse(&["logs", "7", "--attempt", "0"]).is_err());
+    }
+
+    #[test]
+    fn node_commands() {
+        let command = |args: &[&str]| match ok(args).command {
+            Command::Node { command } => command,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            command(&["node", "add", "mac-mini", "--token-file", "t"]),
+            NodeCommand::Add(args) if args.name.as_str() == "mac-mini"
+        ));
+        // Where the token goes must be said: it is never printed.
+        assert!(parse(&["node", "add", "mac-mini"]).is_err());
+        assert!(matches!(
+            command(&["node", "drain", "mac-mini", "--wait"]),
+            NodeCommand::Drain(DrainArgs { wait: true, .. })
+        ));
+        assert!(matches!(
+            command(&["node", "resume", "mac-mini"]),
+            NodeCommand::Resume(_)
+        ));
+        assert!(parse(&["node", "forget"]).is_err());
+        let Command::Up(args) = ok(&["up", "--after-restore"]).command else {
+            panic!("not up");
+        };
+        assert!(args.after_restore);
+        assert!(parse(&["up", "--install", "--after-restore"]).is_err());
     }
 
     #[test]
