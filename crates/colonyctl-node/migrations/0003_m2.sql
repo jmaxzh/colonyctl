@@ -26,6 +26,10 @@ CREATE TABLE worktrees (
     created_at_ms      INTEGER NOT NULL,
     ready_at_ms        INTEGER,
     removing_at_ms     INTEGER,
+    -- When the node last looked whether the worktree can be removed, and why it stays although it is old enough;
+    -- NULL when nothing but its age keeps it. `colonyctl doctor` lists the reasons.
+    checked_at_ms      INTEGER,
+    kept_reason        TEXT,
     CHECK ((git_pid IS NULL) = (git_start_time IS NULL)),
     CHECK (git_pid IS NULL OR boot_id IS NOT NULL),
     CHECK (state <> 'ready' OR (git_commit IS NOT NULL AND ready_at_ms IS NOT NULL)),

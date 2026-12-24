@@ -359,7 +359,7 @@ fn harness_parts(
     let mut registry = RuntimeRegistry::new();
     registry.register(runtime.clone());
     let url = url::Url::parse("ws://127.0.0.1:9/v1/node").unwrap_or_else(|e| panic!("{e}"));
-    let ctx = Context::new(
+    let mut ctx = Context::new(
         store,
         events,
         config,
@@ -367,6 +367,7 @@ fn harness_parts(
         registry,
         BlobClient::new(&url),
     );
+    ctx.worktrees.git = crate::testgit::TestGit::new(dir.path()).runner();
     (ctx, runtime, work, dir)
 }
 
@@ -593,6 +594,8 @@ fn stop(job: u64, epoch: u64) -> StopJob {
         grace_s: 5,
     }
 }
+
+mod worktrees;
 
 #[tokio::test]
 async fn an_attempt_runs_and_reports_its_end() {

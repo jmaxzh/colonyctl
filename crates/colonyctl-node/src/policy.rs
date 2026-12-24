@@ -140,22 +140,60 @@ fn protected_dirs(node_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The working directory for a workspace: a directory under one of `[policy]
-/// workspace_roots`, resolved (links, junctions, case), not overlapping protected
-/// directories, and existing. Workspaces that name a repository are refused.
+/// The directories workspaces may lie in: `[policy] workspace_roots`, the checkouts of
+/// the registered repositories, and `worktree_root`.
+pub(crate) fn workspace_roots<'a>(
+    config: &'a NodeConfig,
+    worktree_root: &'a Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    config
+        .policy
+        .workspace_roots
+        .iter()
+        .chain(config.repos.values().map(|repo| &repo.path))
+        .cloned()
+        .chain(std::iter::once(worktree_root.to_path_buf()))
+}
+
+/// Whether `path` (resolved) overlaps a protected directory.
+fn overlaps_protected(node_dir: &Path, path: &Path) -> bool {
+    protected_dirs(node_dir)
+        .iter()
+        .any(|protected| paths::resolve(protected).is_ok_and(|p| paths::overlaps(path, &p)))
+}
+
+/// Refuses a new worktree at `path` (resolved) in a directory colonyctl or an agent keeps
+/// its configuration in, except in `worktrees/` of the node's data directory.
+pub(crate) fn check_worktree_place(node_dir: &Path, path: &Path) -> Result<(), Rejection> {
+    let own = paths::resolve(&node_dir.join(crate::layout::WORKTREES_DIR_NAME));
+    if own.is_ok_and(|own| paths::is_within(path, &own)) || !overlaps_protected(node_dir, path) {
+        return Ok(());
+    }
+    Err(Rejection::new(
+        RejectReason::PolicyDenied,
+        format!(
+            "the worktree root of `{}` overlaps a directory colonyctl or an agent keeps its \
+             configuration in",
+            path.display()
+        ),
+    ))
+}
+
+/// The working directory for a workspace that exists already: a directory under one of the
+/// [`workspace_roots`], or the checkout of a registered repository; resolved (links,
+/// junctions, case), not overlapping protected directories, and existing. `in_worktree`
+/// says that the directory lies in a worktree the node recorded and an agent used: such a
+/// one may lie in the node's data directory.
 pub(crate) fn resolve_workspace(
     config: &NodeConfig,
     node_dir: &Path,
+    worktree_root: &Path,
     workspace: &WorkspaceSpec,
+    in_worktree: bool,
 ) -> Result<PathBuf, Rejection> {
     let path = match workspace {
         WorkspaceSpec::Directory { path } => PathBuf::from(path),
-        WorkspaceSpec::GitWorktree { .. } | WorkspaceSpec::Repository { .. } => {
-            return Err(Rejection::new(
-                RejectReason::UnsupportedOption,
-                "repository workspaces are not supported by this node yet",
-            ));
-        }
+        WorkspaceSpec::Repository { repo } => crate::repos::registered(config, repo)?,
         _ => {
             return Err(Rejection::new(
                 RejectReason::UnsupportedOption,
@@ -166,26 +204,28 @@ pub(crate) fn resolve_workspace(
     let denied = |detail: String| Rejection::new(RejectReason::PolicyDenied, detail);
     let resolved = paths::resolve(&path)
         .map_err(|e| denied(format!("workspace `{}`: {e}", path.display())))?;
-    let inside = config
-        .policy
-        .workspace_roots
-        .iter()
-        .any(|root| paths::resolve(root).is_ok_and(|root| paths::is_within(&resolved, &root)));
+    let inside = workspace_roots(config, worktree_root)
+        .any(|root| paths::resolve(&root).is_ok_and(|root| paths::is_within(&resolved, &root)));
     if !inside {
         return Err(denied(format!(
             "workspace `{}` is not under one of this node's workspace roots",
             path.display()
         )));
     }
-    for protected in protected_dirs(node_dir) {
-        if let Ok(protected) = paths::resolve(&protected)
-            && paths::overlaps(&resolved, &protected)
-        {
-            return Err(denied(format!(
-                "workspace `{}` overlaps a directory colonyctl or an agent keeps its configuration in",
-                path.display()
-            )));
-        }
+    let gone = !in_worktree
+        && resolved.symlink_metadata().is_err()
+        && paths::resolve(worktree_root).is_ok_and(|root| paths::is_within(&resolved, &root));
+    if gone {
+        return Err(Rejection::new(
+            RejectReason::WorkspaceUnavailable,
+            format!("worktree `{}` does not exist any more", path.display()),
+        ));
+    }
+    if !in_worktree && overlaps_protected(node_dir, &resolved) {
+        return Err(denied(format!(
+            "workspace `{}` overlaps a directory colonyctl or an agent keeps its configuration in",
+            path.display()
+        )));
     }
     if !resolved.is_dir() {
         return Err(Rejection::new(
@@ -302,6 +342,25 @@ pub(crate) async fn take_resources(
     wanted: &[ResourceName],
     held: &[ResourceName],
 ) -> Result<(), Rejection> {
+    probe_resources(config, wanted, held, true).await
+}
+
+/// Probes the resources an attempt needs without taking them: before work that takes long
+/// and would be for nothing.
+pub(crate) async fn check_resources(
+    config: &NodeConfig,
+    wanted: &[ResourceName],
+    held: &[ResourceName],
+) -> Result<(), Rejection> {
+    probe_resources(config, wanted, held, false).await
+}
+
+async fn probe_resources(
+    config: &NodeConfig,
+    wanted: &[ResourceName],
+    held: &[ResourceName],
+    take: bool,
+) -> Result<(), Rejection> {
     for name in wanted {
         let Some(def) = config.resources.get(name) else {
             return Err(Rejection::new(
@@ -341,7 +400,7 @@ pub(crate) async fn take_resources(
                 ));
             }
         }
-        if let Some(pre_use) = &def.pre_use {
+        if let Some(pre_use) = def.pre_use.as_ref().filter(|_| take) {
             let outcome = run_probe(def, pre_use).await;
             if outcome.state != ResourceState::Free {
                 return Err(Rejection::new(
@@ -545,10 +604,11 @@ mod tests {
             std::fs::create_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
         }
         let config = config(&work);
+        let trees = node_dir.join("worktrees");
         let dirspec = |p: &Path| WorkspaceSpec::Directory {
             path: p.to_string_lossy().into_owned(),
         };
-        let resolved = resolve_workspace(&config, &node_dir, &dirspec(&inside))
+        let resolved = resolve_workspace(&config, &node_dir, &trees, &dirspec(&inside), false)
             .unwrap_or_else(|e| panic!("{}", e.detail));
         // Programs get the plain form, never `\\?\` (cmd.exe refuses it).
         assert!(
@@ -557,7 +617,7 @@ mod tests {
         );
         assert!(resolved.is_dir());
         let reason = |config: &NodeConfig, p: &Path| {
-            resolve_workspace(config, &node_dir, &dirspec(p))
+            resolve_workspace(config, &node_dir, &trees, &dirspec(p), false)
                 .err()
                 .map(|r| r.reason)
         };

@@ -1,0 +1,753 @@
+//! The repositories registered in `node.toml` (`[repos.<name>]`): running git, and fetching
+//! the commit a job asks for (ADR 0025).
+//!
+//! git runs in a process tree of its own, never prompts (neither git, a credential helper
+//! nor ssh), runs no hooks of the repository, and its output is capped. The registered
+//! checkout belongs to the machine's owner: the node adds objects, the remote-tracking
+//! branch or tag it fetched, and worktrees to it, and changes nothing else. In particular
+//! it never prunes, neither remote-tracking branches nor other worktrees.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::PoisonError;
+use std::time::Duration;
+
+use colonyctl_platform::{AttemptMarker, ProcessIdentity, ProcessTree};
+use colonyctl_protocol::config::NodeConfig;
+use colonyctl_protocol::ids::RepoName;
+use colonyctl_protocol::node::RejectReason;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+use crate::policy::Rejection;
+
+/// The most bytes kept of a git command's standard error.
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// The most bytes kept of a git command's standard output unless the caller allows more.
+pub(crate) const MAX_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// How long the output pipes are read after git itself exited: a process it left behind
+/// (a credential cache, a shared ssh connection) may hold them open.
+const PIPE_DRAIN: Duration = Duration::from_secs(2);
+
+/// The remote jobs' branches and tags come from.
+pub(crate) const REMOTE: &str = "origin";
+
+/// Environment variables that point git at another repository than the directory it is
+/// started in; the node may have inherited them.
+const REPOSITORY_VARS: [&str; 9] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+];
+
+/// Settings every git command runs with, whatever the user's and the repository's
+/// configuration say.
+const SETTINGS: [&str; 7] = [
+    // No hooks: a checkout would run the repository's `post-checkout`.
+    "core.hooksPath=/dev/null",
+    // A program the configuration names, and a daemon.
+    "core.fsmonitor=false",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    // No background maintenance that outlives the command.
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "credential.interactive=false",
+];
+
+/// Why a git command gave no result.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GitError {
+    /// git could not be started.
+    #[error("cannot run git: {0}")]
+    Spawn(String),
+    /// Waiting for it failed.
+    #[error("git: {0}")]
+    Wait(String),
+    /// It took too long and was ended.
+    #[error("git did not finish within {} s", .0.as_secs())]
+    Timeout(Duration),
+    /// It failed; its (masked) explanation.
+    #[error("{0}")]
+    Failed(String),
+    /// It printed more than the caller reads.
+    #[error("git printed more than {0} bytes")]
+    TooLong(usize),
+}
+
+/// A git command to run.
+pub(crate) struct GitCommand<'a> {
+    dir: &'a Path,
+    args: Vec<OsString>,
+    settings: Vec<String>,
+    env: Vec<(OsString, OsString)>,
+    limit: usize,
+    timeout: Option<Duration>,
+    marker: Option<&'a AttemptMarker>,
+    on_spawn: Option<&'a (dyn Fn(ProcessIdentity) + Send + Sync)>,
+}
+
+impl<'a> GitCommand<'a> {
+    /// `git <args>` in `dir`.
+    pub fn new<S: AsRef<OsStr>>(dir: &'a Path, args: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            dir,
+            args: args
+                .into_iter()
+                .map(|a| a.as_ref().to_os_string())
+                .collect(),
+            settings: Vec::new(),
+            env: Vec::new(),
+            limit: MAX_STDOUT_BYTES,
+            timeout: None,
+            marker: None,
+            on_spawn: None,
+        }
+    }
+
+    /// Another argument.
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// Another setting (`-c <key>=<value>`).
+    pub fn setting(mut self, setting: impl Into<String>) -> Self {
+        self.settings.push(setting.into());
+        self
+    }
+
+    /// Another environment variable.
+    pub fn env(mut self, name: &str, value: impl AsRef<OsStr>) -> Self {
+        self.env.push((name.into(), value.as_ref().to_os_string()));
+        self
+    }
+
+    /// Reads up to `limit` bytes of output.
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    /// Ends the command when it takes longer.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Runs it for an attempt: its processes carry the attempt's marker, and `on_spawn`
+    /// records the process before anything waits for it.
+    pub fn for_attempt(mut self, owner: &'a GitOwner<'a>) -> Self {
+        self.marker = Some(owner.marker);
+        self.on_spawn = Some(owner.on_spawn);
+        self
+    }
+}
+
+/// The attempt git works for while its worktree is created.
+pub(crate) struct GitOwner<'a> {
+    /// The attempt's marker.
+    pub marker: &'a AttemptMarker,
+    /// Records the process of every git command.
+    pub on_spawn: &'a (dyn Fn(ProcessIdentity) + Send + Sync),
+}
+
+/// What a git command that ran to its end left.
+#[derive(Debug)]
+pub(crate) struct GitOutput {
+    /// Whether it exited with 0.
+    pub success: bool,
+    /// Its standard output.
+    pub stdout: String,
+    /// Its standard error, without credentials in URLs, cut to [`MAX_STDERR_BYTES`].
+    pub stderr: String,
+}
+
+/// Runs git.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Git {
+    /// Environment variables for every command, for tests that isolate git from the user's
+    /// configuration.
+    env: Vec<(OsString, OsString)>,
+}
+
+impl Git {
+    /// A git with extra environment variables.
+    #[cfg(test)]
+    pub fn with_env(env: Vec<(OsString, OsString)>) -> Self {
+        Self { env }
+    }
+
+    /// A variable as git gets it: from the extra environment, else the node's own.
+    fn var(&self, name: &str) -> Option<OsString> {
+        self.env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os(name))
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Runs a command to its end, whatever its exit code. Dropping the future ends git and
+    /// everything it started.
+    pub async fn output(&self, command: GitCommand<'_>) -> Result<GitOutput, GitError> {
+        let mut cmd = Command::new("git");
+        for setting in SETTINGS
+            .iter()
+            .copied()
+            .chain(command.settings.iter().map(String::as_str))
+        {
+            cmd.arg("-c").arg(setting);
+        }
+        cmd.arg("-C").arg(command.dir).args(&command.args);
+        for name in REPOSITORY_VARS {
+            cmd.env_remove(name);
+        }
+        cmd.envs(self.env.iter().map(|(k, v)| (k, v)))
+            // Never a question on a terminal or in a window; a login that needs one fails.
+            // An empty GIT_ASKPASS also switches off `core.askPass` and SSH_ASKPASS.
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("GCM_INTERACTIVE", "never")
+            // Messages the node reads.
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "")
+            .envs(command.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // git looks for a repository in the parents of the directory it starts in, unless
+        // the parent is named here: a directory that is no repository is then an error, not
+        // a reason to work on whatever repository lies above it.
+        if let Some(parent) = command.dir.parent() {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        if let Some(marker) = command.marker {
+            marker.apply(&mut cmd);
+        }
+        let mut tree = ProcessTree::spawn(cmd).map_err(|e| GitError::Spawn(e.to_string()))?;
+        if let Some(marker) = command.marker {
+            tree = tree.with_marker(marker.clone());
+        }
+        if let Some(on_spawn) = command.on_spawn {
+            on_spawn(tree.identity());
+        }
+        let stdout = tokio::spawn(read_capped(tree.take_stdout(), command.limit));
+        let stderr = tokio::spawn(read_capped(tree.take_stderr(), MAX_STDERR_BYTES));
+        let wait = async {
+            let mut pause = Duration::from_millis(2);
+            loop {
+                match tree.root_try_wait() {
+                    Ok(Some(status)) => return Ok(status.success()),
+                    Ok(None) => {}
+                    Err(e) => return Err(GitError::Wait(e.to_string())),
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+        };
+        let success = match command.timeout {
+            Some(limit) => tokio::time::timeout(limit, wait)
+                .await
+                .map_err(|_| GitError::Timeout(limit))??,
+            None => wait.await?,
+        };
+        let (out, err) = (finish(stdout).await, finish(stderr).await);
+        let Some((out, cut)) = out else {
+            return Err(GitError::Wait("its output could not be read".to_owned()));
+        };
+        if cut {
+            return Err(GitError::TooLong(command.limit));
+        }
+        let (err, _) = err.unwrap_or_default();
+        Ok(GitOutput {
+            success,
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: mask_url_credentials(String::from_utf8_lossy(&err).trim()),
+        })
+    }
+
+    /// Runs a command that must succeed; returns its standard output.
+    pub async fn run(&self, command: GitCommand<'_>) -> Result<String, GitError> {
+        let output = self.output(command).await?;
+        if output.success {
+            return Ok(output.stdout);
+        }
+        Err(GitError::Failed(if output.stderr.is_empty() {
+            "git failed without an explanation".to_owned()
+        } else {
+            output.stderr
+        }))
+    }
+
+    /// The ssh command git uses for `repo`, told never to ask anything. It keeps the one
+    /// the environment or the configuration names (`GIT_SSH_COMMAND`, `core.sshCommand`,
+    /// `GIT_SSH`), which may carry a key or a port.
+    async fn ssh_command(&self, repo: &Path) -> String {
+        let configured = match self.var("GIT_SSH_COMMAND") {
+            Some(command) => Some(command.to_string_lossy().into_owned()),
+            None => self
+                .run(GitCommand::new(
+                    repo,
+                    ["config", "--get", "core.sshCommand"],
+                ))
+                .await
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty()),
+        };
+        let command = configured.or_else(|| {
+            self.var("GIT_SSH")
+                .map(|program| format!("\"{}\"", program.to_string_lossy()))
+        });
+        quiet_ssh(command.as_deref().unwrap_or("ssh"))
+    }
+}
+
+/// `command` with the option that keeps it from asking for a password or a host key.
+fn quiet_ssh(command: &str) -> String {
+    // PuTTY's plink knows no `-o`.
+    if command.to_ascii_lowercase().contains("plink") {
+        format!("{command} -batch")
+    } else {
+        format!("{command} -o BatchMode=yes")
+    }
+}
+
+type Capped = tokio::task::JoinHandle<(Vec<u8>, bool)>;
+
+/// Reads a pipe to its end and keeps at most `limit` bytes; the flag says whether there
+/// were more.
+async fn read_capped(pipe: Option<impl AsyncRead + Unpin>, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut cut = false;
+    let Some(mut pipe) = pipe else {
+        return (kept, cut);
+    };
+    let mut buffer = vec![0u8; 64 * 1024];
+    while let Ok(read) = pipe.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(kept.len()).min(read);
+        kept.extend_from_slice(&buffer[..room]);
+        cut |= room < read;
+    }
+    (kept, cut)
+}
+
+async fn finish(mut reader: Capped) -> Option<(Vec<u8>, bool)> {
+    match tokio::time::timeout(PIPE_DRAIN, &mut reader).await {
+        Ok(result) => result.ok(),
+        Err(_) => {
+            reader.abort();
+            None
+        }
+    }
+}
+
+/// `text` without the user name and password of URLs (`https://user:token@host/`).
+fn mask_url_credentials(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        masked.push_str(before);
+        let authority = after
+            .find(|c: char| c == '/' || c == '\'' || c == '"' || c.is_whitespace())
+            .unwrap_or(after.len());
+        rest = match after[..authority].rfind('@') {
+            Some(end) => {
+                masked.push_str("***");
+                &after[end..]
+            }
+            None => after,
+        };
+    }
+    masked.push_str(rest);
+    masked
+}
+
+fn lasting(detail: impl Into<String>) -> Rejection {
+    Rejection::new(RejectReason::WorkspaceUnavailable, detail)
+}
+
+/// A failure that may be gone at the next try: the network, a login, time.
+pub(crate) fn temporary(detail: impl Into<String>) -> Rejection {
+    Rejection::new(RejectReason::RepoUnavailable, detail)
+}
+
+/// The rejection for a command that did not reach the remote or could not write its
+/// result.
+fn unavailable(name: &RepoName, what: &str, error: &GitError) -> Rejection {
+    let detail = format!("repository `{name}`: {what}: {error}");
+    match error {
+        GitError::Spawn(_) => lasting(detail),
+        _ => temporary(detail),
+    }
+}
+
+/// The checkout registered as `name`; it must exist.
+pub(crate) fn registered(config: &NodeConfig, name: &RepoName) -> Result<PathBuf, Rejection> {
+    let Some(repo) = config.repos.get(name) else {
+        return Err(lasting(format!(
+            "repository `{name}` is not registered on this node (`[repos.{name}]` in node.toml)"
+        )));
+    };
+    if !repo.path.is_dir() {
+        return Err(lasting(format!(
+            "repository `{name}`: `{}` is not an existing directory",
+            repo.path.display()
+        )));
+    }
+    Ok(repo.path.clone())
+}
+
+/// Whether `text` can be a commit id: 7 to 64 hexadecimal digits.
+fn looks_like_commit(text: &str) -> bool {
+    (7..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A full object id (SHA-1 or SHA-256), as git prints it.
+pub(crate) fn object_id(text: &str) -> Option<String> {
+    let text = text.trim();
+    (matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
+}
+
+/// What `git ls-remote --symref` said about the remote.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteRefs {
+    /// The branch `HEAD` names, without `refs/heads/`.
+    default_branch: Option<String>,
+    /// The object id and full name of every ref listed.
+    refs: Vec<(String, String)>,
+}
+
+fn parse_ls_remote(text: &str) -> RemoteRefs {
+    let mut found = RemoteRefs::default();
+    for line in text.lines() {
+        let Some((value, name)) = line.split_once('\t') else {
+            continue;
+        };
+        match value.strip_prefix("ref: ") {
+            Some(target) if name == "HEAD" => {
+                found.default_branch = target.strip_prefix("refs/heads/").map(str::to_owned);
+            }
+            Some(_) => {}
+            None => found.refs.push((value.to_owned(), name.to_owned())),
+        }
+    }
+    found
+}
+
+/// Fetches what `git_ref` names (`None`: the remote's default branch) into the registered
+/// checkout `repo` and returns the commit. A branch of the remote comes first, then a tag,
+/// then a commit id.
+///
+/// The remote is asked which refs it has, instead of guessing from git's messages, and
+/// only the one that is needed is fetched: so a branch that was deleted there is an error
+/// and never a stale local copy, and a wrong name (`workspace_unavailable`) is told from a
+/// remote that does not answer (`repo_unavailable`).
+pub(crate) async fn fetch(
+    git: &Git,
+    name: &RepoName,
+    repo: &Path,
+    git_ref: Option<&str>,
+    owner: &GitOwner<'_>,
+) -> Result<String, Rejection> {
+    match git
+        .output(GitCommand::new(
+            repo,
+            ["config", "--get", "remote.origin.url"],
+        ))
+        .await
+    {
+        Ok(output) if output.success => {}
+        Ok(output) if output.stderr.is_empty() => {
+            // Also when the directory is no repository, which `rev-parse` explains.
+            git.run(GitCommand::new(repo, ["rev-parse", "--git-dir"]))
+                .await
+                .map_err(|e| lasting(format!("repository `{name}`: {e}")))?;
+            return Err(lasting(format!(
+                "repository `{name}` has no remote `{REMOTE}`"
+            )));
+        }
+        Ok(output) => return Err(lasting(format!("repository `{name}`: {}", output.stderr))),
+        Err(e) => return Err(unavailable(name, "cannot read its configuration", &e)),
+    }
+    if let Some(wanted) = git_ref {
+        let valid = git
+            .output(GitCommand::new(
+                repo,
+                [
+                    "check-ref-format".to_owned(),
+                    format!("refs/heads/{wanted}"),
+                ],
+            ))
+            .await
+            .map_err(|e| unavailable(name, "cannot check the ref", &e))?;
+        if !valid.success {
+            return Err(lasting(format!(
+                "repository `{name}`: `{wanted}` is not a branch, tag or commit id"
+            )));
+        }
+        // A full commit id means the same wherever it comes from.
+        if let Some(id) = object_id(wanted)
+            && let Some(commit) = commit_of(git, repo, &id).await
+        {
+            return Ok(commit);
+        }
+    }
+    let ssh = git.ssh_command(repo).await;
+    let remote = |args: Vec<String>| {
+        GitCommand::new(repo, args)
+            .env("GIT_SSH_COMMAND", &ssh)
+            .for_attempt(owner)
+    };
+    let ls_remote: Vec<String> = ["ls-remote", "--symref", "--end-of-options", REMOTE, "HEAD"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(
+            git_ref
+                .into_iter()
+                .flat_map(|r| [format!("refs/heads/{r}"), format!("refs/tags/{r}")]),
+        )
+        .collect();
+    let listed = git
+        .run(remote(ls_remote))
+        .await
+        .map_err(|e| unavailable(name, "cannot reach its remote", &e))?;
+    let listed = parse_ls_remote(&listed);
+    let id_of = |full: &str| {
+        listed
+            .refs
+            .iter()
+            .find(|(_, name)| name == full)
+            .and_then(|(id, _)| object_id(id))
+    };
+    let fetch_ref = |spec: String| {
+        let args: Vec<String> = [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--end-of-options",
+            REMOTE,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain([spec])
+        .collect();
+        remote(args)
+    };
+    let branch = match git_ref {
+        Some(wanted) => id_of(&format!("refs/heads/{wanted}")).map(|_| wanted.to_owned()),
+        None => {
+            let default = match listed.default_branch {
+                Some(branch) => Some(branch),
+                // A server that does not say what HEAD names: what the clone noted.
+                None => git
+                    .run(GitCommand::new(
+                        repo,
+                        ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                    ))
+                    .await
+                    .ok()
+                    .and_then(|text| text.trim().strip_prefix("origin/").map(str::to_owned)),
+            };
+            Some(default.ok_or_else(|| {
+                lasting(format!(
+                    "repository `{name}`: its remote names no default branch; give a ref"
+                ))
+            })?)
+        }
+    };
+    if let Some(branch) = branch {
+        git.run(fetch_ref(format!(
+            "+refs/heads/{branch}:refs/remotes/{REMOTE}/{branch}"
+        )))
+        .await
+        .map_err(|e| unavailable(name, &format!("cannot fetch branch `{branch}`"), &e))?;
+        return commit_of(git, repo, &format!("refs/remotes/{REMOTE}/{branch}"))
+            .await
+            .ok_or_else(|| {
+                lasting(format!(
+                    "repository `{name}`: branch `{branch}` has no commit"
+                ))
+            });
+    }
+    let wanted = git_ref.unwrap_or_default();
+    let tag = format!("refs/tags/{wanted}");
+    if let Some(id) = id_of(&tag) {
+        // The remote's tag, not a local one of the same name; a missing one is added, an
+        // existing one never moved.
+        let local = git
+            .output(GitCommand::new(
+                repo,
+                ["show-ref", "--verify", "--quiet", &tag],
+            ))
+            .await
+            .map_err(|e| unavailable(name, "cannot read its tags", &e))?;
+        let spec = if local.success {
+            tag.clone()
+        } else {
+            format!("{tag}:{tag}")
+        };
+        git.run(fetch_ref(spec))
+            .await
+            .map_err(|e| unavailable(name, &format!("cannot fetch tag `{wanted}`"), &e))?;
+        // By the id the remote named, not by FETCH_HEAD, which the owner's own `git fetch`
+        // may have replaced.
+        return commit_of(git, repo, &id).await.ok_or_else(|| {
+            lasting(format!(
+                "repository `{name}`: tag `{wanted}` names no commit"
+            ))
+        });
+    }
+    if looks_like_commit(wanted) {
+        if let Some(commit) = commit_of(git, repo, wanted).await {
+            return Ok(commit);
+        }
+        // Every branch, as `git fetch` does it.
+        git.run(remote(
+            [
+                "fetch",
+                "--quiet",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--end-of-options",
+                REMOTE,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        ))
+        .await
+        .map_err(|e| unavailable(name, "cannot fetch", &e))?;
+        if let Some(commit) = commit_of(git, repo, wanted).await {
+            return Ok(commit);
+        }
+        // Servers may give out a commit no branch has (a merge request's, for example).
+        if object_id(wanted).is_some()
+            && git.run(fetch_ref(wanted.to_owned())).await.is_ok()
+            && let Some(commit) = commit_of(git, repo, wanted).await
+        {
+            return Ok(commit);
+        }
+    }
+    let hint = if wanted.starts_with("origin/") || wanted.starts_with("refs/") {
+        " (name a branch as the remote does, without `origin/` or `refs/heads/`)"
+    } else {
+        ""
+    };
+    Err(lasting(format!(
+        "repository `{name}`: its remote has no branch or tag `{wanted}`, and it is no commit \
+         there{hint}"
+    )))
+}
+
+/// The full id of the commit `name` leads to in `repo`, if it is there.
+async fn commit_of(git: &Git, repo: &Path, name: &str) -> Option<String> {
+    let text = git
+        .run(GitCommand::new(
+            repo,
+            [
+                "rev-parse".to_owned(),
+                "--verify".to_owned(),
+                "--quiet".to_owned(),
+                "--end-of-options".to_owned(),
+                format!("{name}^{{commit}}"),
+            ],
+        ))
+        .await
+        .ok()?;
+    object_id(&text)
+}
+
+/// Locks by path: one per repository for fetching and creating worktrees, one per worktree
+/// and per job directory for using and removing it.
+#[derive(Debug, Default)]
+pub(crate) struct PathLocks {
+    locks: std::sync::Mutex<
+        std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    >,
+}
+
+impl PathLocks {
+    /// Waits for the lock of `path` (compared as given: use one spelling per path).
+    pub async fn lock(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            // Locks nobody holds or waits for are dropped.
+            locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+            std::sync::Arc::clone(locks.entry(path.to_path_buf()).or_default())
+        };
+        lock.lock_owned().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_in_urls_are_masked() {
+        for (text, masked) in [
+            (
+                "fatal: unable to access 'https://me:tok-1@git.example.com/a.git/': x",
+                "fatal: unable to access 'https://***@git.example.com/a.git/': x",
+            ),
+            (
+                "https://tok@h and ssh://git@h:22/x",
+                "https://***@h and ssh://***@h:22/x",
+            ),
+            ("https://h/a@b", "https://h/a@b"),
+            ("no url", "no url"),
+        ] {
+            assert_eq!(mask_url_credentials(text), masked);
+        }
+    }
+
+    #[test]
+    fn ssh_never_asks() {
+        assert_eq!(quiet_ssh("ssh"), "ssh -o BatchMode=yes");
+        assert_eq!(quiet_ssh("ssh -i key"), "ssh -i key -o BatchMode=yes");
+        assert_eq!(
+            quiet_ssh("\"C:/PuTTY/plink.exe\""),
+            "\"C:/PuTTY/plink.exe\" -batch"
+        );
+    }
+
+    #[test]
+    fn the_default_branch_is_read_from_the_remote() {
+        let id = "a".repeat(40);
+        let refs = parse_ls_remote(&format!(
+            "ref: refs/heads/trunk\tHEAD\n{id}\tHEAD\n{id}\trefs/heads/x\n{id}\trefs/tags/x^{{}}\n"
+        ));
+        assert_eq!(refs.default_branch.as_deref(), Some("trunk"));
+        let names: Vec<&str> = refs.refs.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["HEAD", "refs/heads/x", "refs/tags/x^{}"]);
+        assert_eq!(parse_ls_remote(""), RemoteRefs::default());
+    }
+
+    #[test]
+    fn commit_ids() {
+        assert!(looks_like_commit("c0ffee1"));
+        assert!(!looks_like_commit("c0ffee"));
+        assert!(!looks_like_commit("feature"));
+        assert_eq!(object_id(&"A".repeat(40)), Some("a".repeat(40)));
+        assert_eq!(object_id("c0ffee1"), None);
+    }
+}

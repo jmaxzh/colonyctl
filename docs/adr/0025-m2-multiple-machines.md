@@ -124,8 +124,9 @@ there.
 
 - A worktree that fails one of these conditions stays, and `doctor` lists it with the reason. Ignored files (build
   output) do not keep it. Only directories the node recorded are ever removed.
-- The node removes a worktree itself: it renames the directory first, which fails while a program uses it, then marks and
-  deletes it, without following links, and tells git last (`git worktree prune`). An interrupted deletion goes on later.
+- The node removes a worktree itself: it marks its record and renames the directory, which on Windows fails while a program
+  uses it, then deletes it, without following links, and removes git's record of this one worktree last. An interrupted
+  deletion goes on later. Not `git worktree prune`: it also drops the owner's worktrees whose disk is not there.
 - Launch records are never removed with the directories: they are what keeps an attempt from running twice.
 - The hub's limits per node and per job count only files it still has. A file it had no room for is asked for again
   every hour while there is room, for 14 days. When it refuses files, the board and `doctor` say so.

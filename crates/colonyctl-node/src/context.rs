@@ -14,8 +14,11 @@ use colonyctl_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
 
 use crate::blob::BlobClient;
 use crate::bundle::BundleCache;
+use crate::layout::WORKTREES_DIR_NAME;
 use crate::otlp;
+use crate::repos::Git;
 use crate::store::Store;
+use crate::worktree::Worktrees;
 use crate::writer::EventQueue;
 
 /// Shared state of one node program.
@@ -40,6 +43,8 @@ pub(crate) struct Context {
     pub account_hmac_key: Arc<RwLock<Option<AccountHmacKey>>>,
     /// Verified skill bundles, by digest (`bundles/` in the data directory).
     pub bundles: BundleCache,
+    /// Runs git and guards the worktrees and job directories.
+    pub worktrees: Worktrees,
     /// What the runtimes reported when last detected.
     detected: RwLock<Vec<RuntimeInfo>>,
     /// The latest quota snapshot per runtime and limit.
@@ -55,10 +60,16 @@ impl Context {
         runtimes: RuntimeRegistry,
         blobs: BlobClient,
     ) -> Self {
+        let worktree_root = config
+            .node
+            .worktree_root
+            .clone()
+            .unwrap_or_else(|| data_dir.join(WORKTREES_DIR_NAME));
         Self {
             store,
             events,
             config,
+            worktrees: Worktrees::new(worktree_root, Git::default()),
             bundles: BundleCache::new(&data_dir),
             data_dir,
             runtimes,

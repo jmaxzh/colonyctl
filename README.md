@@ -142,6 +142,22 @@ colonyctl logs 1 --tail 20
 `dispatch` prints the job id (`#1` for the first job); `wait` returns when it has finished; `status --json` and the
 other commands print the API's JSON. `colonyctl stop 1` stops a job.
 
+To give jobs a checkout of their own, register the repository in `node.toml` and name it instead of a path:
+
+```toml
+[repos.my-repo]
+path = 'C:\src\my-repo'
+```
+
+```powershell
+colonyctl dispatch --agent coder --repo my-repo --ref feature/login --prompt "Fix the failing login test."
+```
+
+The node fetches the branch (or tag, or commit; without `--ref` the remote's default branch) from `origin` and runs the
+job in a new git worktree, on no branch, so your own checkout stays as it is. A week after the last job in it ended the
+node removes the worktree, unless it holds changed or untracked files or commits that no branch or remote has;
+`colonyctl doctor` lists those it keeps. `--no-worktree` runs the job in your checkout itself.
+
 **6. Let an orchestrator agent dispatch.** `colonyctl mcp` serves the MCP tools (`dispatch_job`, `wait_jobs`,
 `get_job`, `get_job_steps`, `stop_job`, ...; [docs/api.md §7](docs/api.md#7-mcp-tools)) to the hub of this machine.
 

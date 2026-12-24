@@ -16,7 +16,7 @@
 //! | `secrets.toml` | values of `${node:NAME}` secret references, user-only ([`SECRETS_FILE_NAME`], [`crate::secrets`]) |
 //! | `bundles/<sha256>.tar` | verified skill bundles fetched from the hub, kept while a job directory lists them |
 //! | `jobs/<job>-<attempt>-<epoch>/` | attempt directories ([`colonyctl_runtimes::JobDir`]); `bundles.txt` in each lists the bundles its attempt used |
-//! | `worktrees/` | git worktrees for jobs (`[node] worktree_root`; M2) |
+//! | `worktrees/` | git worktrees for jobs, unless `[node] worktree_root` names another place |
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,10 @@ pub use crate::secrets::SECRETS_FILE_NAME;
 
 /// The subdirectory of colonyctl's data directory that is the node's data directory.
 pub const NODE_DIR_NAME: &str = "node";
+
+/// The default place of jobs' git worktrees in the node's data directory (`[node]
+/// worktree_root`).
+pub const WORKTREES_DIR_NAME: &str = "worktrees";
 
 /// The node token's default file name in the node's data directory.
 pub const NODE_TOKEN_FILE_NAME: &str = "node-token";
