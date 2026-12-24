@@ -122,10 +122,12 @@ How a definition is applied per job (items marked *spike* are verified before im
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
   app's `node_repl`, for example), so a listed server counts as active unless its `runtimeStatus` is `disabled` or
   `config/read` in the job's Codex says `enabled = false`.
-- An agent with `user_plugins = true` (M2) is the exception: it runs with the plugins and MCP servers of the node's own
+- An agent with `user_plugins = true` is the exception: it runs with the plugins and MCP servers of the node's own
   Codex configuration, for example Codex's computer use, which tests of graphical programs need. ChatGPT apps stay
   switched off. It needs Codex and `full-access`, and only nodes with `[policy] allow_user_plugins` run it. The switch
   is all or nothing, because Codex loads plugins that no configuration names and that cannot be switched off one by one.
+  The check after start then accepts the user's servers, records them with the session (`session_info.activeMcp`), and
+  still fails the job when the server of ChatGPT apps (`codex_apps`) is active.
 - Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
   trailing positional prompt.
 - The Claude Code column follows the CLI reference and the TypeScript declarations of Anthropic's Agent SDK
@@ -183,7 +185,10 @@ How a definition is applied per job (items marked *spike* are verified before im
   wait of 15 s that doubles with each further rejection in a row, up to 10 minutes; lasting ones (missing resource or
   runtime, policy, workspace, invalid request) keep that node away from the job, and a job no node is left for ends as
   `infra_error`, so one machine does not reject the same job at every heartbeat.
-- **Quota.** Nodes report the quota of their agent accounts in heartbeats and, while a job runs, as events. Only windows of
+- **Quota.** Nodes report the quota of their agent accounts in heartbeats and, while a job runs, as events. They ask Codex
+  for it before they connect (for at most 15 s), after every job and every 10 minutes while idle, which starts no turn;
+  Codex's updates during a job say only what changed and are merged into what is known. Claude Code cannot be asked, so
+  its limits come from its last job. Only windows of
   the account's main limit count, and only until they reset, or for 30 minutes when no reset time is known. A node whose
   window is used up gets no new jobs of the runtime until it resets, unless the account has credits, when the node is
   ranked last; one at its spending limit gets none, credits or not. A waiting job says so, with the reset time

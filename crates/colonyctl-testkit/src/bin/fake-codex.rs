@@ -14,7 +14,8 @@
 //! `CODEX_HOME`, one JSON object per line.
 //!
 //! The `success` scenario reports the account's quota (`account/rateLimits/updated`)
-//! after its last response, as Codex does.
+//! after its last response, as Codex does. `rateLimits` in `fake-codex.json` replaces what
+//! `account/rateLimits/read` answers.
 //!
 //! Like Codex, it refuses `-c` keys with quotes. Like Codex 0.180 without a thread,
 //! `mcpServerStatus/list` lists every MCP server of its `-c` overrides and of its
@@ -96,6 +97,8 @@ enum Scenario {
     Crash,
     /// Reports an MCP server that is not the job's as active.
     ExtraMcp,
+    /// Reports the MCP server of ChatGPT apps as active.
+    ChatgptApps,
     /// Spawns a grandchild and keeps running when its stdin closes.
     IgnoreStdin,
     /// Exits at once with a configuration error.
@@ -124,6 +127,7 @@ impl Scenario {
             "until-interrupted" => Self::UntilInterrupted,
             "crash" => Self::Crash,
             "extra-mcp" => Self::ExtraMcp,
+            "chatgpt-apps" => Self::ChatgptApps,
             "ignore-stdin" => Self::IgnoreStdin,
             "config-error" => Self::ConfigError,
             "until-released" => Self::UntilReleased,
@@ -226,6 +230,10 @@ fn app_server(args: &[String]) -> ExitCode {
         totals: Tokens::default(),
         responses: Vec::new(),
         run_id: run_id(),
+        quota: settings
+            .get("rateLimits")
+            .filter(|q| q.is_object())
+            .cloned(),
         rollout: None,
         records: 0,
     };
@@ -492,6 +500,8 @@ struct Fake {
     responses: Vec<Tokens>,
     /// Unique to this process: names its rollout file and its response ids.
     run_id: String,
+    /// `rateLimits` in fake-codex.json: the account's quota instead of the default.
+    quota: Option<Value>,
     /// The thread's rollout file, once `thread/start` created it.
     rollout: Option<PathBuf>,
     /// How many `token_usage_record` lines the rollout has.
@@ -672,7 +682,10 @@ impl Fake {
             ),
             "account/rateLimits/read" => self.respond(
                 &id,
-                json!({ "rateLimits": rate_limits(42), "rateLimitsByLimitId": null }),
+                json!({
+                    "rateLimits": self.quota.clone().unwrap_or_else(|| rate_limits(42)),
+                    "rateLimitsByLimitId": null
+                }),
             ),
             _ => self.send(&json!({
                 "jsonrpc": "2.0",
@@ -834,7 +847,8 @@ impl Fake {
 
     /// Every configured MCP server, switched off or not, like Codex 0.180 without a
     /// thread: the job's own (from `-c`), the configuration files' and, in the
-    /// `extra-mcp` scenario, an active `github` server.
+    /// `extra-mcp` scenario, an active `github` server, in `chatgpt-apps` the one of ChatGPT
+    /// apps.
     fn mcp_status(&self, id: &Value) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut config = self.effective_config(&cwd);
@@ -846,6 +860,9 @@ impl Fake {
             .unwrap_or_default();
         if self.scenario == Scenario::ExtraMcp {
             servers.insert("github".to_owned());
+        }
+        if self.scenario == Scenario::ChatgptApps {
+            servers.insert("codex_apps".to_owned());
         }
         let data: Vec<Value> = servers
             .iter()
@@ -891,6 +908,7 @@ impl Fake {
         match self.scenario {
             Scenario::Success
             | Scenario::ExtraMcp
+            | Scenario::ChatgptApps
             | Scenario::IgnoreStdin
             | Scenario::RolloutMismatch => {
                 self.notify(

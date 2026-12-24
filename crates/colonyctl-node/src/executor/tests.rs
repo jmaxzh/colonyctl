@@ -49,6 +49,8 @@ struct FakeRuntime {
     inputs: Vec<FingerprintInput>,
     /// A quota snapshot the session observes during its turn.
     rate_limit: Option<RateLimitSnapshot>,
+    /// How often the account's quota was read.
+    quota_reads: AtomicUsize,
 }
 
 impl FakeRuntime {
@@ -63,6 +65,7 @@ impl FakeRuntime {
             details: None,
             inputs: Vec::new(),
             rate_limit: None,
+            quota_reads: AtomicUsize::new(0),
         }
     }
 }
@@ -91,7 +94,14 @@ impl Runtime for FakeRuntime {
     }
 
     async fn quota(&self) -> Option<QuotaSnapshot> {
-        None
+        self.quota_reads.fetch_add(1, Ordering::SeqCst);
+        Some(QuotaSnapshot {
+            runtime: self.id(),
+            observed_at: Timestamp::now(),
+            plan: None,
+            windows: vec![quota(5.0)],
+            raw: Value::Null,
+        })
     }
 
     async fn prepare(&self, job: &JobSpec, dir: &JobDir) -> Result<LaunchPlan, RuntimeError> {
@@ -1192,4 +1202,43 @@ async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
         Some((colonyctl_protocol::node::ResourceState::Free, None))
     );
     assert!(h.executor.held_resources(None).is_empty());
+}
+
+/// The quota is read every ten minutes while nothing runs, not while an attempt does (its
+/// session reports it), and after every attempt; the hub hears of it at once.
+#[tokio::test]
+async fn the_quota_is_read_while_idle_and_after_attempts() {
+    let half_an_hour = Duration::from_secs(31 * 60);
+    let reads = |h: &Harness| h.runtime.quota_reads.load(Ordering::SeqCst);
+    let watch = |h: &Harness| {
+        let (ctx, executor) = (h.ctx.clone(), h.executor.clone());
+        tokio::spawn(async move { crate::quota::keep_fresh(&ctx, &executor).await })
+    };
+
+    let busy = harness(Script::Hang);
+    busy.ctx.detect_runtimes().await;
+    busy.send(&busy.start_job(1, 1)).await;
+    let idle = harness(Script::Complete);
+    idle.ctx.detect_runtimes().await;
+    tokio::time::pause();
+    let watches = [watch(&busy), watch(&idle)];
+    tokio::time::sleep(half_an_hour).await;
+    assert_eq!((reads(&busy), reads(&idle)), (0, 3));
+    let news = tokio::time::timeout(Duration::from_millis(1), idle.ctx.heartbeat_due.notified());
+    assert!(news.await.is_ok());
+    let windows = idle.ctx.rate_limits();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].used_percent, Some(5.0));
+
+    tokio::time::resume();
+    idle.send(&idle.start_job(1, 1)).await;
+    idle.settle().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reads(&idle) < 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(reads(&idle), 4);
+    for watch in watches {
+        watch.abort();
+    }
 }

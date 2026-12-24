@@ -246,6 +246,9 @@ Version 1.2 (M2) adds, all optional for receivers of 1.1:
   repository and none whose definition sets `userPlugins` (which it would ignore, running the agent without its
   plugins). With no other node such a dispatch fails with `unsatisfiable_requirements` (requirement `repo` or
   `user_plugins`).
+- A 1.2 node's snapshots are complete: it merges what an agent reports sparsely into what it knows of the window and the
+  account before it sends them. For Codex, `limitId` is `primary` or `secondary` (`<limit>/primary` for a limit of its
+  own), `spend` for the account's spending limit, and `account` when Codex reports credits without any window.
 - A hub of 1.1 reads `repo_unavailable` as an unknown, hence lasting reason, so a node sends it `capacity` instead,
   which is temporary too; `detail` says what happened.
 
