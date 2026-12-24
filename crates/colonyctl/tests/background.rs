@@ -175,6 +175,7 @@ fn a_node_in_the_background() -> TestResult {
     assert!(process.is_running());
     assert_eq!(status["background"], true, "{status}");
     assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert!(!stream(&setup)?.1, "only `up` runs the hub's own node");
     assert_eq!(status["sessionId"].is_u64(), cfg!(windows), "{status}");
     assert!(!undecided.exists(), "the upgrade is decided");
     assert!(backup.exists(), "its backup stays until the next start");
@@ -214,6 +215,19 @@ fn a_program_that_cannot_start_says_why() -> TestResult {
     Ok(())
 }
 
+/// The node's event stream and whether its records say that it is the hub's own node.
+fn stream(setup: &Setup) -> TestResult<(String, bool)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        setup.home().join("node").join("node.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    Ok(
+        conn.query_row("SELECT stream_id, hubs_own FROM node_identity", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?,
+    )
+}
+
 /// The hub with its local node. The login link of the board is not written to the log.
 #[test]
 fn a_hub_in_the_background() -> TestResult {
@@ -228,6 +242,13 @@ fn a_hub_in_the_background() -> TestResult {
     let log = setup.log("hub");
     assert!(log.contains("the hub runs on"), "{log}");
     assert!(!log.contains("login?code="), "{log}");
+
+    // The hub's own node gets a new token at every start, and stays the same node.
+    let before = stream(&setup)?;
+    assert!(before.1, "not started as the hub's own node");
+    setup.start(colonyctl(), &["up", "--background"])?;
+    setup.until("hub", "ready", None)?;
+    assert_eq!(stream(&setup)?, before);
     Ok(())
 }
 

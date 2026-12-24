@@ -81,13 +81,14 @@ async fn run(
         Ok(text) => NodeConfig::from_toml_str(&text)?,
         Err(_) => node_config(&workspace),
     };
-    let options = NodeOptions::new(
+    let mut options = NodeOptions::new(
         node_dir,
         hub_url,
         token,
         config,
         fake_codex_registry(&fake_codex, &codex_home),
     );
+    options.hubs_own = true;
     let node = Node::start(options).await?;
     println!("ready");
     // Shut down cleanly when the test closes stdin.

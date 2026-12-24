@@ -23,8 +23,8 @@ use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::ids::{BootId, Generation, InstanceId, JobId, LeaseEpoch, Seq, StreamId};
 use colonyctl_protocol::node::limits::{MAX_EVENT_BYTES, MAX_EVENTS_PER_BATCH, MAX_FRAME_BYTES};
 use colonyctl_protocol::node::{
-    Ack, DroppedEvent, EventBatch, EventClass, EventEnvelope, KnownEvent, NodeEvent, OutboxStats,
-    StreamPosition,
+    Ack, DroppedEvent, EventBatch, EventClass, EventEnvelope, JobKey, KnownEvent, NodeEvent,
+    OutboxStats, StreamPosition,
 };
 use colonyctl_protocol::steps::truncate_text;
 use colonyctl_protocol::usage::UsageSource;
@@ -90,6 +90,8 @@ pub(crate) struct Position {
     pub highest_lease_epoch: Option<LeaseEpoch>,
     /// The highest job id seen in any `start_job`.
     pub highest_job_id: Option<JobId>,
+    /// The highest lease epoch of earlier registrations ([`Store::claim`]).
+    pub foreign_lease_epoch: Option<LeaseEpoch>,
 }
 
 /// Backlog limits of the outbox.
@@ -144,6 +146,7 @@ pub(crate) struct LaunchRow {
     pub lease_epoch: u64,
     pub job: u64,
     pub attempt: u32,
+    pub job_key: Option<JobKey>,
     pub state: String,
     pub boot_id: String,
     pub marker: String,
@@ -369,10 +372,11 @@ impl Store {
     /// What `authenticate` reports.
     pub fn position(&self) -> Result<Position, DbError> {
         let inner = self.lock();
-        let (epoch, job): (Option<i64>, Option<i64>) = inner.conn.query_row(
-            "SELECT highest_lease_epoch, highest_job_id FROM node_identity WHERE id = 1",
+        let (epoch, job, foreign): (Option<i64>, Option<i64>, Option<i64>) = inner.conn.query_row(
+            "SELECT highest_lease_epoch, highest_job_id, foreign_lease_epoch
+                   FROM node_identity WHERE id = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let highest = inner.stream.next_seq.saturating_sub(1);
         Ok(Position {
@@ -380,7 +384,74 @@ impl Store {
             acked_seq: (inner.stream.acked_seq > 0).then(|| Seq::new(inner.stream.acked_seq)),
             highest_lease_epoch: epoch.map(|e| LeaseEpoch::new(to_u64(e))),
             highest_job_id: job.map(|j| JobId::new(to_u64(j))),
+            foreign_lease_epoch: foreign.map(|e| LeaseEpoch::new(to_u64(e))),
         })
+    }
+
+    /// Makes the records those of the registration the token `token_id` belongs to; called once
+    /// at start, after recovery and before anything is sent. It is the same registration as
+    /// before when the token is, when nothing was remembered yet, or when the node was and is
+    /// the hub's own (`hubs_own`), whose token `colonyctl up` replaces at every start.
+    ///
+    /// Otherwise the node was registered anew, under another name or with another hub. What
+    /// it held for the earlier registration can reach no one: that token is not used any more,
+    /// and the new registration must not get it as its own. So a new stream starts, events not
+    /// sent yet are dropped, ended attempts are no longer reported, and the highest job id and
+    /// lease epoch are forgotten, which the hub would take for a sign that it lost state. The
+    /// launch records stay, with the highest epoch among them: the hub must not use an epoch
+    /// again that names an attempt here. Returns how many events were dropped, or `None` for
+    /// the same registration.
+    pub fn claim(&self, token_id: &str, hubs_own: bool) -> Result<Option<usize>, DbError> {
+        let mut inner = self.lock();
+        let (known, was_hubs_own): (Option<String>, bool) = inner.conn.query_row(
+            "SELECT token_id, hubs_own FROM node_identity WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let same = match &known {
+            None => true,
+            Some(known) => known == token_id || (was_hubs_own && hubs_own),
+        };
+        if same {
+            // `node run` with the token `up` wrote is still the hub's own node.
+            let hubs_own = hubs_own || (was_hubs_own && known.as_deref() == Some(token_id));
+            inner.conn.execute(
+                "UPDATE node_identity SET token_id = ?1, hubs_own = ?2 WHERE id = 1",
+                params![token_id, hubs_own],
+            )?;
+            return Ok(None);
+        }
+        let stream_id = StreamId::new_random();
+        let generation = Generation::new(1);
+        let tx = inner.conn.transaction()?;
+        let dropped = tx.execute("DELETE FROM outbox", [])?;
+        tx.execute(
+            "UPDATE launches SET foreign_attempt = 1,
+                    finished_seq = CASE WHEN finished_seq IS NULL THEN NULL ELSE 0 END",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE node_identity
+                SET token_id = ?1, hubs_own = ?2, stream_id = ?3, generation = ?4, next_seq = 1,
+                    acked_seq = 0, last_hub_instance = NULL,
+                    foreign_lease_epoch = nullif(max(coalesce(foreign_lease_epoch, 0),
+                        coalesce(highest_lease_epoch, 0),
+                        (SELECT coalesce(max(lease_epoch), 0) FROM launches)), 0),
+                    highest_lease_epoch = NULL, highest_job_id = NULL
+              WHERE id = 1",
+            params![token_id, hubs_own, stream_id.to_string(), generation.get()],
+        )?;
+        tx.commit()?;
+        inner.stream = StreamState {
+            stream_id,
+            generation,
+            next_seq: 1,
+            acked_seq: 0,
+        };
+        inner.max_sent = [0; 3];
+        inner.bytes = 0;
+        inner.dropped_usage.clear();
+        Ok(Some(dropped))
     }
 
     /// Records the job id and lease epoch of a `start_job`, so that a hub that lost state
@@ -1006,7 +1077,7 @@ fn unsent_before(
 
 const LAUNCH_SELECT: &str = "SELECT lease_epoch, job, attempt, state, boot_id, marker, pid,
                                     process_start_time, session_id, stop_requested,
-                                    resources_json, finished_json
+                                    resources_json, finished_json, job_key
                                FROM launches";
 
 fn launch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaunchRow> {
@@ -1015,6 +1086,9 @@ fn launch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaunchRow> {
         lease_epoch: to_u64(row.get(0)?),
         job: to_u64(row.get(1)?),
         attempt: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+        job_key: row
+            .get::<_, Option<String>>(12)?
+            .and_then(|key| key.parse().ok()),
         state: row.get(3)?,
         boot_id: row.get(4)?,
         marker: row.get(5)?,

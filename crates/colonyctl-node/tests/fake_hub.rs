@@ -665,6 +665,8 @@ impl AgentSession for FakeSession {
 struct Setup {
     dir: tempfile::TempDir,
     token: NodeToken,
+    /// Whether the node is started as the hub's own (`NodeOptions::hubs_own`).
+    hubs_own: bool,
     runtime: Arc<FakeRuntime>,
     /// `[policy] mcp_commands`.
     mcp_commands: Vec<McpCommandRule>,
@@ -677,6 +679,7 @@ impl Setup {
         Ok(Self {
             dir,
             token: NodeToken::generate(),
+            hubs_own: false,
             runtime: Arc::new(FakeRuntime {
                 script,
                 gate,
@@ -707,14 +710,15 @@ impl Setup {
         config.node.min_free_disk_bytes = 0;
         let mut runtimes = RuntimeRegistry::new();
         runtimes.register(self.runtime.clone());
-        Node::start(NodeOptions::new(
+        let mut options = NodeOptions::new(
             self.node_dir(),
             hub.url(),
             self.token.clone(),
             config,
             runtimes,
-        ))
-        .await
+        );
+        options.hubs_own = self.hubs_own;
+        Node::start(options).await
     }
 
     fn start_job(&self, job: u64, epoch: u64) -> Value {
@@ -761,6 +765,7 @@ fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Val
         task: TaskId::new("cli:1"),
         attempt: AttemptNo::FIRST,
         lease_epoch: LeaseEpoch::new(epoch),
+        job_key: None,
         agent: AgentDefSnapshot::new(AgentName::new("tester"), false, definition)
             .unwrap_or_else(|e| panic!("{e}")),
         workspace: WorkspaceSpec::Directory {
@@ -1448,5 +1453,97 @@ async fn skill_bundles_are_fetched_once_and_unpacked() -> TestResult {
     );
     assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 2);
     node.shutdown().await?;
+    Ok(())
+}
+
+/// Crashes the node while it runs job 4 (epoch 9, with a key), with nothing acknowledged;
+/// returns the `hello` it sent.
+async fn leave_unsent_events(hub: &mut FakeHub, setup: &Setup) -> TestResult<Hello> {
+    let node = setup.start(hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    let mut start = setup.start_job(4, 9);
+    start["jobKey"] = "ab".repeat(16).into();
+    conn.send_value(&start);
+    conn.events_until(|e| has_kind(e, "job_started")).await;
+    let heartbeat = conn.heartbeat().await;
+    assert_eq!(heartbeat["running"][0]["jobKey"], "ab".repeat(16));
+    drop(node);
+    drop(conn);
+    Ok(hello)
+}
+
+/// The node's data directory registered again, under another name or with another hub: the
+/// new registration gets nothing of the old one's, and the epochs in the records are named
+/// as another registration's, no sign that this hub lost state.
+#[tokio::test]
+async fn another_registration_starts_afresh() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let mut setup = Setup::new(Script::Hang, None)?;
+    let before = leave_unsent_events(&mut hub, &setup).await?;
+
+    setup.token = NodeToken::generate();
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_ne!(hello.stream_id, before.stream_id);
+    assert_eq!(hello.generation.get(), 1);
+    assert_eq!(hello.node_instance, before.node_instance);
+    assert_eq!(authenticate.highest_seq, None);
+    assert_eq!(authenticate.acked_seq, None);
+    assert_eq!(authenticate.highest_lease_epoch, None);
+    assert_eq!(authenticate.highest_job_id, None);
+    assert_eq!(authenticate.foreign_lease_epoch, Some(LeaseEpoch::new(9)));
+    assert!(authenticate.running.is_empty(), "{authenticate:?}");
+    let heartbeat = conn.heartbeat().await;
+    assert_eq!(heartbeat["outbox"]["pendingEvents"], 0, "{heartbeat}");
+    // Another job of this hub has the old one's number.
+    conn.send_value(&setup.start_job(4, 10));
+    let events = conn.events_until(|e| has_kind(e, "job_started")).await;
+    assert!(
+        events.iter().all(|e| e["event"]["leaseEpoch"] == 10),
+        "{events:?}"
+    );
+    assert_eq!(events[0]["seq"], 1);
+    node.shutdown().await?;
+
+    // The same registration again: nothing changes.
+    drop(conn);
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (again, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(again.stream_id, hello.stream_id);
+    assert_eq!(authenticate.highest_lease_epoch, Some(LeaseEpoch::new(10)));
+    assert_eq!(authenticate.foreign_lease_epoch, Some(LeaseEpoch::new(9)));
+    assert_eq!(authenticate.running.len(), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// `colonyctl up` gives the hub's own node a fresh token at every start: that is the same
+/// registration, and nothing is lost. A node of an earlier version remembers no token and
+/// keeps its stream.
+#[tokio::test]
+async fn a_fresh_token_of_the_hubs_own_node_keeps_the_stream() -> TestResult {
+    for upgraded in [false, true] {
+        let mut hub = FakeHub::start().await?;
+        let mut setup = Setup::new(Script::Hang, None)?;
+        setup.hubs_own = !upgraded;
+        let before = leave_unsent_events(&mut hub, &setup).await?;
+        if upgraded {
+            let db = rusqlite::Connection::open(setup.node_dir().join("node.db"))?;
+            db.execute("UPDATE node_identity SET token_id = NULL", [])?;
+        }
+        setup.token = NodeToken::generate();
+        let node = setup.start(&hub).await?;
+        let mut conn = hub.connection().await;
+        let (hello, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+        assert_eq!(hello.stream_id, before.stream_id);
+        assert_eq!(authenticate.highest_lease_epoch, Some(LeaseEpoch::new(9)));
+        assert_eq!(authenticate.foreign_lease_epoch, None);
+        let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+        assert!(has_kind(&events, "job_accepted"));
+        node.shutdown().await?;
+    }
     Ok(())
 }

@@ -10,6 +10,12 @@
 -- The node the dispatch named (`DispatchRequest.node`): only that node may run the job. NULL: the hub chooses.
 ALTER TABLE jobs ADD COLUMN target_node TEXT REFERENCES nodes (name);
 
+-- Which job this is, whatever its number: 128 random bits as 32 hexadecimal characters, set for every job. A hub
+-- restored from a backup can give a job id out twice; the nodes report the key with a job's attempts (protocol 1.2), so
+-- an old attempt is never taken for the new job. Not shown by the API.
+ALTER TABLE jobs ADD COLUMN job_key TEXT CHECK (job_key IS NULL OR length(job_key) = 32);
+UPDATE jobs SET job_key = lower(hex(randomblob(16)));
+
 -- 1 while the node is draining (`node drain`): it gets no new jobs, also after a restart of the hub. Apart from
 -- `enabled` (the node may not connect) and `paused_reason` (reset with every connection).
 ALTER TABLE nodes ADD COLUMN draining INTEGER NOT NULL DEFAULT 0 CHECK (draining IN (0, 1));

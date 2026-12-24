@@ -244,6 +244,7 @@ fn start_job(working_dir: &str) -> StartJob {
         task: TaskId::new("cli:1"),
         attempt: AttemptNo::FIRST,
         lease_epoch: LeaseEpoch::new(3),
+        job_key: None,
         agent,
         workspace: WorkspaceSpec::Directory {
             path: working_dir.to_owned(),

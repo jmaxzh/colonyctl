@@ -464,6 +464,7 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
         task: TaskId::new("cli:1"),
         attempt: AttemptNo::FIRST,
         lease_epoch: LeaseEpoch::new(epoch),
+        job_key: None,
         agent: AgentDefSnapshot::new(AgentName::new("tester"), false, definition)
             .unwrap_or_else(|e| panic!("{e}")),
         workspace: WorkspaceSpec::Directory {

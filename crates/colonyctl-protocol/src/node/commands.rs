@@ -4,10 +4,15 @@
 //! command in order, so nothing is re-sent because of a heartbeat. Every job command
 //! carries the job, the attempt number and the lease epoch; nodes reject stale ones.
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::ProtocolVersion;
+use super::auth::ParseAuthError;
 use super::blob::BlobRef;
 use super::handshake::PauseReason;
 use crate::domain::{AgentDefSnapshot, WorkspaceSpec};
@@ -36,6 +41,10 @@ pub struct StartJob {
     pub attempt: AttemptNo,
     /// The lease epoch of this assignment.
     pub lease_epoch: LeaseEpoch,
+    /// Which job this is, whatever its number (protocol 1.2): a hub restored from a backup
+    /// can give a job id out twice. The node keeps it and reports it with the attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_key: Option<JobKey>,
     /// The definition snapshot.
     pub agent: AgentDefSnapshot,
     /// How to prepare the working directory.
@@ -51,6 +60,78 @@ pub struct StartJob {
     /// The job's timeout in seconds, counted by the node from process start. The hub
     /// enforces it too.
     pub timeout_s: Option<u64>,
+}
+
+/// The random identity of a job (protocol 1.2), given to it at dispatch: 128 bits, written
+/// as 32 lowercase hexadecimal characters. Only the hub and the nodes that got the job know
+/// it, so reporting it shows that an attempt is really of this job; `Debug` leaves it out.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobKey([u8; 16]);
+
+impl JobKey {
+    /// A fresh key from the operating system's CSPRNG.
+    pub fn random() -> Self {
+        let mut bytes = [0u8; 16];
+        rand::fill(&mut bytes[..]);
+        Self(bytes)
+    }
+
+    /// Wraps raw bytes.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key as 32 lowercase hexadecimal characters.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl fmt::Debug for JobKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JobKey(<redacted>)")
+    }
+}
+
+impl FromStr for JobKey {
+    type Err = ParseAuthError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut bytes = [0u8; 16];
+        if text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(ParseAuthError("job key"));
+        }
+        hex::decode_to_slice(text, &mut bytes).map_err(|_| ParseAuthError("job key"))?;
+        Ok(Self(bytes))
+    }
+}
+
+impl Serialize for JobKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for JobKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
+
+impl JsonSchema for JobKey {
+    fn schema_name() -> Cow<'static, str> {
+        "JobKey".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "The random identity of a job, given to it at dispatch. Not shown to anyone but the nodes that get the job."
+        })
+    }
 }
 
 /// Stop an attempt: interrupt the agent, then end its process tree after the grace
