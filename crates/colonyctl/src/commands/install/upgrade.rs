@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
+use colonyctl_node::inspect::fold_write_ahead_log;
 use colonyctl_platform::service::BIN_DIR_NAME;
 use colonyctl_platform::{create_private_dir, write_private_file};
 use colonyctl_protocol::Timestamp;
@@ -76,13 +77,22 @@ impl Upgrade {
         };
         for file in new {
             let to = bin.join(upgrade.named(&file.name, "new"));
-            copy(&file.from, &to)
-                .and_then(|()| make_executable(&to))
-                .with_context(|| {
+            if let Err(e) = copy(&file.from, &to).and_then(|()| make_executable(&to)) {
+                upgrade.discard(home);
+                return Err(e).with_context(|| {
                     format!("cannot copy {} to {}", file.from.display(), to.display())
-                })?;
+                });
+            }
         }
         Ok(upgrade)
+    }
+
+    /// Removes the staged programs of an upgrade that is not applied.
+    pub fn discard(&self, home: &Home) {
+        let bin = home.dir.join(BIN_DIR_NAME);
+        for program in &self.programs {
+            let _ = fs::remove_file(bin.join(self.named(&program.name, "new")));
+        }
     }
 
     /// Whether it replaces an installed program.
@@ -95,8 +105,8 @@ impl Upgrade {
         self.backed_up
     }
 
-    /// Backs up `databases` (relative to the data directory), with what is still in their
-    /// write-ahead logs, and moves the new programs in. No program may use the directory.
+    /// Backs up `databases` (relative to the data directory), each as one file with what is
+    /// still in its write-ahead log, and moves the new programs in. No program may use the directory.
     /// After an error, call [`Upgrade::undo`].
     pub fn apply(&mut self, home: &Home, databases: &[PathBuf]) -> anyhow::Result<()> {
         self.databases = databases
@@ -108,12 +118,8 @@ impl Upgrade {
         let backup = self.backup_dir(home);
         create_private_dir(&backup)?;
         for database in &self.databases {
-            for (file, saved) in database_files(&home.dir.join(database), &backup) {
-                if file.exists() {
-                    copy(&file, &saved)
-                        .with_context(|| format!("cannot back up {}", file.display()))?;
-                }
-            }
+            back_up(&home.dir.join(database), &backup)
+                .with_context(|| format!("cannot back up {}", database.display()))?;
         }
         self.backed_up = true;
         self.write(home)?;
@@ -140,15 +146,16 @@ impl Upgrade {
     }
 
     /// Puts the old programs and databases back, however far the upgrade came. No program may
-    /// use the directory.
+    /// use the directory. It only renames and removes files, so it works on a full disk, which
+    /// may be why the new program failed. Each step is seen to be done by what it leaves, so
+    /// after an interruption anywhere the next call goes on.
     pub fn undo(&self, home: &Home) -> anyhow::Result<()> {
         // The databases first: the new program can open an old database, the old program
         // cannot open a migrated one.
         if self.backed_up {
             let backup = self.backup_dir(home);
             for database in &self.databases {
-                let files = database_files(&home.dir.join(database), &backup);
-                restore(&files)
+                restore(&home.dir.join(database), &backup)
                     .with_context(|| format!("cannot restore {}", database.display()))?;
             }
         }
@@ -164,8 +171,8 @@ impl Upgrade {
                 }
                 rename(&old, &current)?;
             }
-            let _ = fs::remove_file(bin.join(self.named(&program.name, "new")));
         }
+        self.discard(home);
         commit(home)?;
         clean(home);
         Ok(())
@@ -228,44 +235,42 @@ fn remove_matching(dir: &Path, matches: impl Fn(&str) -> bool) {
     }
 }
 
-/// A database's files and their backups: the database, then its write-ahead log. (The third
-/// file, `-shm`, is rebuilt from the log.)
-fn database_files(database: &Path, backup: &Path) -> [(PathBuf, PathBuf); 2] {
-    let name = database.file_name().unwrap_or_default();
-    let with = |path: &Path, suffix: &str| {
-        let mut path = path.as_os_str().to_owned();
-        path.push(suffix);
-        PathBuf::from(path)
-    };
-    let saved = backup.join(name);
-    [
-        (database.to_path_buf(), saved.clone()),
-        (with(database, "-wal"), with(&saved, "-wal")),
-    ]
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
 }
 
-/// Puts a database back. Its old content replaces the new one in one step, after the new
-/// log is gone: read together with it, the old database would be damaged.
-fn restore([(database, saved), (wal, saved_wal)]: &[(PathBuf, PathBuf); 2]) -> anyhow::Result<()> {
-    let mut ready = database.as_os_str().to_owned();
-    ready.push(".restored");
-    let ready = PathBuf::from(ready);
-    copy(saved, &ready)?;
-    let mut shm = database.as_os_str().to_owned();
-    shm.push("-shm");
-    for file in [wal, &PathBuf::from(shm)] {
-        match fs::remove_file(file) {
+/// Copies a database that no program uses into the directory `backup`, as one file: putting it
+/// back is one step then. (A program that was killed leaves a write-ahead log.)
+fn back_up(database: &Path, backup: &Path) -> anyhow::Result<()> {
+    let saved = backup.join(database.file_name().unwrap_or_default());
+    copy(database, &saved)?;
+    let log = with_suffix(database, "-wal");
+    if log.exists() {
+        copy(&log, &with_suffix(&saved, "-wal"))?;
+        fold_write_ahead_log(&saved)?;
+    }
+    Ok(())
+}
+
+/// Moves a database back from the directory `backup`. If it is not there, it is back already.
+fn restore(database: &Path, backup: &Path) -> anyhow::Result<()> {
+    let saved = backup.join(database.file_name().unwrap_or_default());
+    if !saved.exists() {
+        return Ok(());
+    }
+    // The new program's log first: read together with it, the old database would be damaged.
+    for suffix in ["-wal", "-shm"] {
+        let file = with_suffix(database, suffix);
+        match fs::remove_file(&file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(e).with_context(|| format!("cannot remove {}", file.display()));
             }
             _ => {}
         }
     }
-    rename(&ready, database)?;
-    if saved_wal.exists() {
-        copy(saved_wal, wal)?;
-    }
-    Ok(())
+    rename(&saved, database)
 }
 
 /// Copies a file and waits until it is on the disk.

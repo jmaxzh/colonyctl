@@ -20,7 +20,7 @@ use crate::commands::install::upgrade;
 use crate::failure::Failure;
 use crate::home::Home;
 use crate::output::Output;
-use crate::program::{Reporter, stop_requested};
+use crate::program::{Reporter, answer_stop, stop_requested};
 
 /// The commented starting `colonyctl.toml`.
 pub const HUB_SAMPLE: &str = include_str!("../samples/colonyctl.toml");
@@ -104,7 +104,12 @@ async fn serve_hub(
         print_started(home, &hub, out);
     }
 
-    wait_for_stop(home, args.background.then_some(BackgroundProgram::Hub)).await;
+    wait_for_stop(
+        home,
+        args.background.then_some(BackgroundProgram::Hub),
+        &node,
+    )
+    .await;
     if !out.json && !args.background {
         println!("Stopping...");
     }
@@ -220,17 +225,32 @@ async fn serve_node(
     } else {
         println!("colonyctl node connecting to {hub_url}. Press Ctrl+C to stop.");
     }
-    wait_for_stop(home, background.then_some(BackgroundProgram::Node)).await;
+    wait_for_stop(home, background.then_some(BackgroundProgram::Node), &node).await;
     node.shutdown().await.context("stopping the node")?;
     Ok(())
 }
 
 /// Waits for a request to stop: a signal, or for a program in the background also its file.
-async fn wait_for_stop(home: &Home, background: Option<BackgroundProgram>) {
+/// One that must interrupt no job is declined while `node`, the node of this program, has one.
+/// Jobs on other nodes go on without the hub.
+async fn wait_for_stop(home: &Home, background: Option<BackgroundProgram>, node: &NodeHandle) {
     let requested = async {
-        match background {
-            Some(program) => stop_requested(home, program).await,
-            None => std::future::pending().await,
+        let Some(program) = background else {
+            return std::future::pending().await;
+        };
+        loop {
+            let request = stop_requested(home, program).await;
+            if !request.only_if_idle {
+                return;
+            }
+            let jobs = node.close_if_idle().err().unwrap_or(0);
+            if let Err(e) = answer_stop(home, program, &request, jobs) {
+                tracing::warn!("cannot answer the request to stop: {e:#}");
+            }
+            if jobs == 0 {
+                return;
+            }
+            tracing::info!(jobs, "asked to stop if idle; jobs run, so it goes on");
         }
     };
     tokio::select! {

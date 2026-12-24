@@ -61,6 +61,7 @@ impl Setup {
         let child = Command::new(program)
             .args(args)
             .env("COLONYCTL_HOME", self.home())
+            .env("CODEX_HOME", self.root.path().join("codex"))
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -71,11 +72,7 @@ impl Setup {
     }
 
     fn status(&self, program: &str) -> Option<Value> {
-        let dir = match program {
-            "hub" => self.home(),
-            _ => self.home().join("node"),
-        };
-        let text = std::fs::read_to_string(dir.join(format!("{program}-status.json"))).ok()?;
+        let text = std::fs::read_to_string(self.file(program, "status")).ok()?;
         serde_json::from_str(&text).ok()
     }
 
@@ -95,15 +92,47 @@ impl Setup {
     }
 
     fn ask_to_stop(&self, program: &str, process: ProcessIdentity) -> TestResult {
+        let request = json!({"pid": process.pid, "startTime": process.start_time});
+        std::fs::write(self.file(program, "stop"), request.to_string())?;
+        Ok(())
+    }
+
+    /// Asks `program` to stop if no job runs; the jobs it says do.
+    fn ask_if_idle(&self, program: &str, process: ProcessIdentity, id: &str) -> TestResult<u64> {
+        let request = json!({"pid": process.pid, "startTime": process.start_time,
+            "onlyIfIdle": true, "id": id});
+        std::fs::write(self.file(program, "stop"), request.to_string())?;
+        until(|| {
+            let text = std::fs::read_to_string(self.file(program, "stop-answer")).ok()?;
+            let answer: Value = serde_json::from_str(&text).ok()?;
+            (answer["id"] == id).then(|| answer["jobs"].as_u64())?
+        })
+        .map_err(|e| format!("no answer: {e}").into())
+    }
+
+    fn file(&self, program: &str, kind: &str) -> PathBuf {
         let dir = match program {
             "hub" => self.home(),
             _ => self.home().join("node"),
         };
-        std::fs::write(
-            dir.join(format!("{program}-stop.json")),
-            json!({"pid": process.pid, "startTime": process.start_time}).to_string(),
-        )?;
-        Ok(())
+        dir.join(format!("{program}-{kind}.json"))
+    }
+
+    /// Runs a CLI command with `--json` against this data directory's hub.
+    fn cli(&self, args: &[&str]) -> TestResult<Value> {
+        let output = Command::new(colonyctl())
+            .arg("--json")
+            .args(args)
+            .env("COLONYCTL_HOME", self.home())
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("COLONYCTL_JOB_ID")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(format!("{args:?}: {output:?}").into());
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
     }
 
     /// Waits for the started process to end; its exit code.
@@ -249,6 +278,66 @@ fn a_hub_in_the_background() -> TestResult {
     setup.start(colonyctl(), &["up", "--background"])?;
     setup.until("hub", "ready", None)?;
     assert_eq!(stream(&setup)?, before);
+    Ok(())
+}
+
+/// A stop that must interrupt no job, as `down` and an upgrade ask for: declined while the
+/// local node runs one, which goes on, and obeyed afterwards.
+#[test]
+fn a_hub_with_a_running_job_does_not_stop() -> TestResult {
+    let mut setup = Setup::new()?;
+    let fake_codex = colonyctl_testkit::workspace_binary(&colonyctl(), "fake-codex")?;
+    let (codex, work) = (
+        setup.root.path().join("codex"),
+        setup.root.path().join("work"),
+    );
+    std::fs::create_dir_all(&work)?;
+    colonyctl_testkit::write_fake_codex_scenario(&codex, "until-interrupted")?;
+    let append = |file: PathBuf, text: String| {
+        let before = std::fs::read_to_string(&file)?;
+        std::fs::write(file, before + &text)
+    };
+    append(
+        setup.home().join("colonyctl.toml"),
+        "\n[agents.tester]\nruntime = \"codex\"\npermissions = \"full-access\"\n".to_owned(),
+    )?;
+    // JSON strings are TOML strings.
+    append(
+        setup.home().join("node").join("node.toml"),
+        format!(
+            "\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"full-access\"\n\
+             workspace_roots = [{}]\n\n[runtimes.codex]\nexecutable = {}\n",
+            serde_json::to_string(&work)?,
+            serde_json::to_string(&fake_codex)?
+        ),
+    )?;
+    setup.start(colonyctl(), &["up", "--background"])?;
+    let (process, _) = setup.until("hub", "ready", None)?;
+    let work = work.to_string_lossy().into_owned();
+    let dispatch = [
+        "dispatch",
+        "--agent",
+        "tester",
+        "--prompt",
+        "x",
+        "--workspace",
+        &work,
+    ];
+    // The node connects a moment after the hub is ready.
+    let job = until(|| setup.cli(&dispatch).ok())?["job"].to_string();
+    let state = |state: &str| {
+        until(|| (setup.cli(&["status", &job]).ok()?["state"] == state).then_some(()))
+            .map_err(|e| format!("job {state}: {e}; log: {}", setup.log("hub")))
+    };
+    state("running")?;
+    assert_eq!(setup.ask_if_idle("hub", process, "first")?, 1);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(process.is_running());
+    state("running")?;
+    setup.cli(&["stop", &job])?;
+    state("finished")?;
+    assert_eq!(setup.ask_if_idle("hub", process, "second")?, 0);
+    assert_eq!(setup.exit_code()?, Some(0));
     Ok(())
 }
 

@@ -125,6 +125,7 @@ subdirectory, on the hub's machine and elsewhere.
 ├─ bin/                      the installed colonyctl, on Windows also colonyctl-background.exe (§4.4)
 ├─ logs/                     log files of programs in the background: <hub|node|launcher>-<date>.log, seven of each
 ├─ upgrade.json, upgrade-*/  an upgrade that is not decided yet; databases backed up by the latest one
+├─ tunnels.json              the `ssh` processes of the tunnels, while they run
 ├─ install.lock              only one `install` or `uninstall` at a time
 ├─ skills/<name>/            skill directories named by agents' `skills`; packed into bundles (below)
 └─ node/                     the node (colonyctl_node::layout)
@@ -251,7 +252,8 @@ in `colonyctl/src/commands/install.rs` and `install/upgrade.rs`, `colonyctl/src/
 **What is registered.** Per data directory, under a name with a hash of its path (`colonyctl-node-<hash>`), so that two
 data directories do not replace each other:
 
-- Windows: a scheduled task (`schtasks /Create /XML`) that runs `bin\colonyctl-background.exe "<data dir>" <node|hub>` when
+- Windows: a scheduled task (`schtasks /Create /XML`; a data directory whose path contains `%...%` is refused, since the
+  Task Scheduler would replace it) that runs `bin\colonyctl-background.exe "<data dir>" <node|hub>` when
   the user logs on. That command line is a contract between versions. The launcher puts itself into a job object that
   ends all its processes when it closes, starts `colonyctl.exe` next to it with `COLONYCTL_HOME` set and no console
   window, and starts it again after 2 seconds, doubling to 5 minutes, unless it ended with exit code 0.
@@ -274,14 +276,23 @@ which works from an SSH session too. The program looks for it twice a second, st
 takes longer than 45 seconds, or it was not ready yet, the task or the LaunchAgent is ended. The locks `hub.lock`,
 `node.lock` and `launcher.lock` tell when everything is gone. A program started by hand is never stopped.
 
-**Upgrading** is `install` with another version. It refuses while attempts run (read from `node.db` without migrating
-it) unless `--force`, copies the new files to `bin/*.new-<id>`, stops the program, and then, holding the locks, writes
-`upgrade.json`, backs up the databases with their write-ahead logs to `upgrade-<id>/`, renames the old files to
-`*.old-<id>` and the new ones into place, registers and starts. The new program **removes `upgrade.json` when it is
-ready**. That decides the upgrade: from then on nothing puts the old database back. If it fails twice, gives no sign of
-life for 30 seconds or is not ready after 3 minutes, databases and programs are put back in this order and the old
-program is started. An `install` that finds `upgrade.json` (the earlier one was interrupted) does the same first. What an
-upgrade left behind is removed when the program is ready after a later start.
+Unless `--force` was given, the request says `onlyIfIdle` and has an `id`, and the program decides, since only it knows of
+jobs it is still preparing. In one step it either sees that none is being prepared or runs and takes no new one (it
+rejects them as `draining`, which the hub tries again later), or declines and goes on. It answers in `*-stop-answer.json`
+(`id`, `jobs`). No answer within 15 seconds counts as declined, and the request is withdrawn. For the hub's `down` and
+`up --install` only the jobs of its local node count: they end with the program, while jobs on other nodes go on and
+report to the hub when it is back.
+
+**Upgrading** is `install` with another version. It copies the new files to `bin/*.new-<id>`, stops the program (see
+above), and then, holding the locks, writes `upgrade.json`, backs up each database to `upgrade-<id>/` as one file (what is
+still in the write-ahead log included), renames the old files to `*.old-<id>` and the new ones into place, registers and
+starts. The new program **removes `upgrade.json` when it is ready**. That decides the upgrade: from then on nothing puts
+the old database back. If it fails twice, gives no sign of life for 30 seconds or is not ready after 3 minutes, databases
+and programs are put back in this order. That only renames and removes files, so it works on a full disk, and it can be
+interrupted anywhere and called again. An `install` that finds `upgrade.json` (the earlier one was interrupted) does the
+same first. A token given with `--token-file` is replaced by the old one again. Whatever fails after the program was
+stopped, the program is started again if it was installed. What an upgrade left behind is removed when the program is
+ready after a later start.
 
 ## 5. Tests
 

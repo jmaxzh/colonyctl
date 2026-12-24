@@ -245,7 +245,10 @@ desktop of the other machine: agents run in that session.
    ```
 
    Connect once by hand (`ssh me@mac-mini`), so that the host key is known. The hub then keeps an SSH tunnel to it,
-   through which the node connects; no port is opened on either machine.
+   through which the node connects; no port is opened to the network on either machine. The hub refuses a destination for
+   which your `~/.ssh/config` forwards other ports (`LocalForward` and the like): give it a `Host` of its own. For a
+   machine behind a jump host (`ProxyJump`), set `BatchMode yes` for the jump host there, so that its `ssh` never waits for
+   an answer.
 
 2. Copy colonyctl (on Windows also `colonyctl-background.exe`) and the token file to the machine. Both programs can be
    built there, or taken from a CI run's artifacts (`chmod +x colonyctl` on macOS).
@@ -273,7 +276,8 @@ desktop of the other machine: agents run in that session.
 
 **Upgrade a node** with the new version's files on the machine: `colonyctl node drain mac-mini --wait` on the hub,
 `./colonyctl node install` there, `colonyctl node resume mac-mini` on the hub. If the new version does not start, the old
-one is put back with its database, and the command says why. macOS may ask again for permissions such as screen recording,
+one is put back with its database, and the command says why. If the command itself was interrupted, by a dropped
+connection for example, run it again: it first puts the old version back. macOS may ask again for permissions such as screen recording,
 which it grants to one version of a program. `colonyctl up --install` upgrades the hub in the same way.
 
 **Remove a node**: `colonyctl node uninstall` there (its data stays), `colonyctl node forget mac-mini` on the hub.

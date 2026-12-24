@@ -146,7 +146,7 @@ pub(crate) fn heartbeat(ctx: &Context, executor: &Executor) -> Heartbeat {
         free_disk_bytes: colonyctl_platform::free_disk_bytes(&ctx.data_dir).ok(),
         rate_limits: ctx.rate_limits(),
         outbox: ctx.store.stats().unwrap_or_default(),
-        draining: false,
+        draining: executor.is_closed(),
     }
 }
 

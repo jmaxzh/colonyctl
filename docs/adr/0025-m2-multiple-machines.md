@@ -46,10 +46,11 @@ left open:
 - **Upgrading** is `node install` with the new program: it stops the old one, backs up the node's database, moves the
   old files aside, puts the new ones in place by renaming and starts them. If the new program does not become ready,
   program and database are put back together: a newer program has migrated the database, which the old one refuses to
-  open. It refuses while jobs run, unless forced; `node drain --wait` comes first.
+  open. It refuses while the node prepares or runs jobs, which the node itself decides, unless forced; `node drain --wait` comes first.
 
 **Tunnels.** The hub runs the system's `ssh` for every node with `[nodes.<name>] ssh`, forwarding only the node port, with
-fixed options (no prompts, fail when the port cannot be forwarded, keep-alives). A tunnel counts as up when `ssh` says
+fixed options (no prompts, fail when the port cannot be forwarded, keep-alives). A destination for which the user's own
+`ssh` configuration forwards other ports is refused, since `ssh` would open those too. A tunnel counts as up when `ssh` says
 that the port is forwarded or when the node is connected. It is started again after 2 seconds, doubling to 60. The board
 shows its state apart from the node's, so "no tunnel" and "tunnel, but no node program" look different. After a silent
 drop the node's sshd has to end the dead session itself: `ClientAliveInterval 15` and `ClientAliveCountMax 3`. The

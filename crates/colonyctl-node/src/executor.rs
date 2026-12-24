@@ -33,6 +33,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -146,6 +147,9 @@ impl Attempt {
 pub(crate) struct Executor {
     ctx: Arc<Context>,
     attempts: Mutex<BTreeMap<u64, Attempt>>,
+    /// No new attempts: the program is about to stop. Changed and, before an attempt is
+    /// taken, read under the lock of `attempts`.
+    closed: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Lease epochs whose `collect` is being carried out; a repeated `collect` for one of
     /// them (the hub asks again on every new connection until the artifact arrives) is
@@ -332,6 +336,7 @@ impl Executor {
         Arc::new(Self {
             ctx,
             attempts: Mutex::new(BTreeMap::new()),
+            closed: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             collecting: Mutex::new(HashSet::new()),
             noticed: Mutex::new(HashSet::new()),
@@ -378,6 +383,25 @@ impl Executor {
 
     fn attempts(&self) -> MutexGuard<'_, BTreeMap<u64, Attempt>> {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes no new attempts from now on, provided that none is being prepared or runs;
+    /// otherwise changes nothing and returns how many are. In one step: no attempt comes in
+    /// between.
+    pub fn close_if_idle(&self) -> Result<(), usize> {
+        let attempts = self.attempts();
+        match attempts.values().filter(|a| a.is_active()).count() {
+            0 => {
+                self.closed.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            active => Err(active),
+        }
+    }
+
+    /// Whether [`Executor::close_if_idle`] closed it.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// Whether the attempt with this lease epoch is being prepared or runs.
@@ -649,23 +673,37 @@ impl Executor {
             return;
         }
         let (stop, stop_rx) = watch::channel(None);
-        self.attempts().insert(
-            ids.epoch.get(),
-            Attempt {
-                ids,
-                job_key: command.job_key,
-                phase: AttemptPhase::Preparing,
-                process: None,
-                session_id: None,
-                stop,
-                resources: command.resources.clone(),
-                working_dir: None,
-                finished_seq: None,
-                pending_collect: Vec::new(),
-            },
-        );
+        let attempt = Attempt {
+            ids,
+            job_key: command.job_key,
+            phase: AttemptPhase::Preparing,
+            process: None,
+            session_id: None,
+            stop,
+            resources: command.resources.clone(),
+            working_dir: None,
+            finished_seq: None,
+            pending_collect: Vec::new(),
+        };
+        if !self.take(attempt) {
+            let rejection =
+                Rejection::new(RejectReason::Draining, "the node program is about to stop");
+            let event = self.rejected(ids, &rejection);
+            self.commit_now(vec![event]).await;
+            return;
+        }
         let this = Arc::clone(self);
         self.spawn(async move { this.run_attempt(command, stop_rx).await });
+    }
+
+    /// Records a new attempt, unless the program takes none any more.
+    fn take(&self, attempt: Attempt) -> bool {
+        let mut attempts = self.attempts();
+        if self.is_closed() {
+            return false;
+        }
+        attempts.insert(attempt.ids.epoch.get(), attempt);
+        true
     }
 
     /// Sends an ended attempt's `job_finished` again, with a new sequence number.

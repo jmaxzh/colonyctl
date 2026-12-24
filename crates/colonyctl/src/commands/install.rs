@@ -29,7 +29,8 @@ use crate::failure::Failure;
 use crate::home::Home;
 use crate::output::Output;
 use crate::program::{
-    Held, ProgramStatus, State, lock_of, lock_state, read_status, remove_files, request_stop,
+    Held, ProgramStatus, State, StopRequest, lock_of, lock_state, read_status, remove_files,
+    request_stop, stop_answer, withdraw_stop,
 };
 use upgrade::{NewFile, Upgrade};
 
@@ -39,6 +40,8 @@ const INSTALL_LOCK_FILE_NAME: &str = "install.lock";
 /// How long the steps may take.
 #[derive(Debug, Clone, Copy)]
 struct Times {
+    /// For the program to answer whether it can stop.
+    answer: Duration,
     /// For the program to stop when asked, before it is ended.
     stop: Duration,
     /// For an ended program's locks to be free.
@@ -54,6 +57,7 @@ struct Times {
 impl Default for Times {
     fn default() -> Self {
         Self {
+            answer: Duration::from_secs(15),
             stop: Duration::from_secs(45),
             release: Duration::from_secs(20),
             first_status: Duration::from_secs(30),
@@ -69,6 +73,29 @@ struct Installed {
     /// Whether it replaced an installed program.
     upgraded: bool,
     status: ProgramStatus,
+}
+
+/// What an installation changed so far.
+#[derive(Default)]
+struct Changes {
+    /// The programs and databases.
+    new: Option<Upgrade>,
+    /// The token file and what it held before, if it existed.
+    token: Option<(PathBuf, Option<Vec<u8>>)>,
+}
+
+/// Why the program was not stopped.
+enum NotStopped {
+    /// It goes on as before.
+    Declined(Failure),
+    /// It may have stopped, or partly.
+    Failed(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for NotStopped {
+    fn from(e: E) -> Self {
+        Self::Failed(e.into())
+    }
 }
 
 /// Installs and removes one program on one data directory.
@@ -97,9 +124,9 @@ impl Installer<'_> {
         }
     }
 
-    /// The program's status if it runs in the background; `None` when it does not run. One
-    /// started by hand is somebody's terminal: it is not stopped, but refused.
-    fn running(&self) -> Result<Option<ProgramStatus>, Failure> {
+    /// Refuses when a program runs on the data directory that is not this one in the
+    /// background. One started by hand is somebody's terminal, and is not stopped.
+    fn refuse_others(&self) -> Result<(), Failure> {
         let held = |program| {
             let (dir, file) = lock_of(self.home, program);
             lock_state(&dir, file) == Held::Yes
@@ -119,41 +146,86 @@ impl Installer<'_> {
             }
             _ => {}
         }
-        if !hub && !node {
-            return Ok(None);
-        }
-        match read_status(self.home, self.program()) {
-            Some(status) if status.background && status.is_running() => Ok(Some(status)),
-            _ => Err(conflict(format!(
-                "the {} already runs on this data directory, started by hand; stop it first \
-                 (Ctrl+C where it runs)",
-                self.program().name()
-            ))),
-        }
-    }
-
-    /// Refuses while attempts run on this machine: they end with the program.
-    fn refuse_running_jobs(&self) -> Result<(), Failure> {
-        let running = inspect::running_attempts(&self.home.node_dir()).map_err(|e| {
-            Failure::internal(format!(
-                "cannot tell whether jobs run here ({e}); --force goes on without knowing"
-            ))
-        })?;
-        if running == 0 {
+        if !(hub || node) || self.running().is_some() {
             return Ok(());
         }
         Err(conflict(format!(
-            "{running} job(s) run on this machine and would be lost; wait for them with \
-             `colonyctl node drain <name> --wait` on the hub, or use --force"
+            "the {} already runs on this data directory, started by hand; stop it first \
+                 (Ctrl+C where it runs)",
+            self.program().name()
         )))
     }
 
-    /// Stops the program and returns the locks that keep it from starting again. `running` is
-    /// asked to stop first, so that it ends its agents and its database in order; one that is
-    /// not ready does not listen yet.
-    async fn stop(&self, running: Option<&ProgramStatus>) -> anyhow::Result<Vec<DataDirLock>> {
+    /// The status of the program if it runs in the background.
+    fn running(&self) -> Option<ProgramStatus> {
+        read_status(self.home, self.program())
+            .filter(|status| status.background && status.is_running())
+    }
+
+    /// Asks the program that `status` describes whether it can stop without interrupting a job.
+    /// If it can, it takes no new job from then on and stops.
+    async fn ask_to_stop(&self, status: &ProgramStatus) -> Result<(), Failure> {
+        let request = StopRequest::new(status.process(), true);
+        request_stop(self.home, self.program(), &request)?;
+        let mut deadline = Instant::now() + self.times.answer;
+        let mut withdrawn = false;
+        loop {
+            match stop_answer(self.home, self.program(), &request) {
+                Some(0) => return Ok(()),
+                Some(jobs) => {
+                    return Err(conflict(format!(
+                        "{jobs} job(s) run on this machine and would be lost; wait for them with \
+                         `colonyctl node drain <name> --wait` on the hub, or use --force"
+                    )));
+                }
+                None if !status.is_running() => return Ok(()),
+                None => {}
+            }
+            if Instant::now() >= deadline {
+                // Not to be obeyed later. If it was taken just now, the answer is on its way.
+                if withdrawn || withdraw_stop(self.home, self.program()) {
+                    return Err(conflict(format!(
+                        "the {} (pid {}) does not say whether jobs run here; --force stops it all \
+                         the same",
+                        self.program().name(),
+                        status.pid
+                    )));
+                }
+                withdrawn = true;
+                deadline = Instant::now() + self.times.answer;
+            }
+            tokio::time::sleep(self.times.poll).await;
+        }
+    }
+
+    /// Stops the program and returns the locks that keep it from starting again. It is asked
+    /// to stop first, so that it ends its agents and its database in order. Without `force` it
+    /// declines while jobs run, and then nothing has changed.
+    async fn stop(&self, force: bool) -> Result<Vec<DataDirLock>, NotStopped> {
+        let mut running = self.running();
+        if !force {
+            // One that is starting does not listen yet, but may take jobs in a moment.
+            let deadline = Instant::now() + self.times.first_status;
+            while running.as_ref().is_some_and(|s| s.state != State::Ready)
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(self.times.poll).await;
+                running = self.running();
+            }
+        }
         if let Some(status) = running.filter(|status| status.state == State::Ready) {
-            request_stop(self.home, self.program(), status.process())?;
+            if !force {
+                self.ask_to_stop(&status)
+                    .await
+                    .map_err(NotStopped::Declined)?;
+            } else if let Err(e) = request_stop(
+                self.home,
+                self.program(),
+                &StopRequest::new(status.process(), false),
+            ) {
+                // A full disk, for example. It is ended below.
+                tracing::warn!("cannot ask the program to stop: {e:#}");
+            }
             let deadline = Instant::now() + self.times.stop;
             while status.is_running() && Instant::now() < deadline {
                 tokio::time::sleep(self.times.poll).await;
@@ -179,9 +251,8 @@ impl Installer<'_> {
                         tokio::time::sleep(self.times.poll).await;
                     }
                     Err(e) => {
-                        return Err(e).with_context(|| {
-                            format!("the {} did not stop", self.program().name())
-                        });
+                        let what = format!("the {} did not stop", self.program().name());
+                        return Err(anyhow::Error::from(e).context(what).into());
                     }
                 }
             }
@@ -235,6 +306,9 @@ impl Installer<'_> {
 
     /// Installs `files` (none: the installed program itself runs this), registers the start
     /// at login and starts the program; the way to upgrade as well.
+    ///
+    /// Once the program was stopped, every failure goes through [`Installer::put_back`], which
+    /// starts it again.
     async fn install(
         &self,
         files: &[NewFile],
@@ -242,95 +316,137 @@ impl Installer<'_> {
         force: bool,
     ) -> Result<Installed, Failure> {
         let _lock = self.lock()?;
+        self.service.check().map_err(anyhow::Error::from)?;
         let was_registered = self.service.registered().map_err(anyhow::Error::from)?;
-        let running = self.running()?;
-        if running.is_some() && !force {
-            self.refuse_running_jobs()?;
+        self.refuse_others()?;
+        let earlier = Upgrade::read(self.home)?;
+        let mut changes = Changes::default();
+        if earlier.is_none() && !files.is_empty() {
+            // The slow part, and one that can fail, while the program still runs.
+            changes.new = Some(Upgrade::stage(self.home, files)?);
         }
-        if let Some(earlier) = Upgrade::read(self.home)? {
-            let _locks = self.stop(running.as_ref()).await?;
-            // The program may have become ready just now.
+        let why = match self.stop(force).await {
+            Ok(locks) => {
+                let changed = self.change(&mut changes, earlier, files, token);
+                drop(locks);
+                match changed {
+                    Ok(()) => match self.start().await {
+                        Ok(status) => return Ok(changes.installed(status)),
+                        Err(why) => format!("the program did not become ready: {why}"),
+                    },
+                    Err(e) => format!("{e:#}"),
+                }
+            }
+            Err(NotStopped::Declined(failure)) => {
+                if let Some(new) = &changes.new {
+                    new.discard(self.home);
+                }
+                return Err(failure);
+            }
+            Err(NotStopped::Failed(e)) => format!("{e:#}"),
+        };
+        match self.put_back(&changes, was_registered).await {
+            Back::Ready(status) => Ok(changes.installed(status)),
+            Back::Old(what) => Err(Failure::internal(format!("{why}. {what}"))),
+        }
+    }
+
+    /// Everything that has to happen while no program uses the data directory.
+    fn change(
+        &self,
+        changes: &mut Changes,
+        earlier: Option<Upgrade>,
+        files: &[NewFile],
+        token: Option<&NodeToken>,
+    ) -> anyhow::Result<()> {
+        if let Some(earlier) = earlier {
+            // The program may have become ready just before it was stopped.
             if upgrade::undecided(self.home) {
                 tracing::warn!("putting back what an interrupted upgrade left behind");
                 earlier.undo(self.home)?;
             }
+            if !files.is_empty() {
+                changes.new = Some(Upgrade::stage(self.home, files)?);
+            }
         }
-        let mut new = match files {
-            [] => None,
-            files => Some(Upgrade::stage(self.home, files)?),
-        };
-        let upgraded = new.as_ref().is_some_and(Upgrade::replaces);
+        if let Some(token) = token {
+            let config = self.home.read_node_config()?.unwrap_or_default();
+            let path = self.home.node_token_path(&config);
+            changes.token = Some((path.clone(), std::fs::read(&path).ok()));
+            write_private_file(&path, token.expose().as_bytes())?;
+        }
+        if let Some(new) = &mut changes.new {
+            new.apply(self.home, &self.databases())?;
+        }
+        self.service
+            .register()
+            .context("cannot register the start at login")
+    }
 
-        // From here on the program does not run; every way out starts it again if it did.
-        let locks = self
-            .stop(running.as_ref())
-            .await
-            .map_err(|e| Failure::internal(format!("nothing was replaced, since {e:#}")))?;
-        let changed = (|| {
-            if let Some(token) = token {
-                let config = self.home.read_node_config()?.unwrap_or_default();
-                let path = self.home.node_token_path(&config);
-                write_private_file(&path, token.expose().as_bytes())?;
-            }
-            if let Some(new) = &mut new {
-                new.apply(self.home, &self.databases())?;
-            }
-            self.service
-                .register()
-                .context("cannot register the start at login")
-        })();
-        let why = match changed {
-            Ok(()) => {
-                drop(locks);
-                match self.start().await {
-                    Ok(status) => return Ok(Installed { upgraded, status }),
-                    Err(why) => format!("the program did not become ready: {why}"),
+    /// The way out of an installation that failed after the program was stopped: undoes
+    /// `changes` and starts the program again if it was registered.
+    async fn put_back(&self, changes: &Changes, was_registered: bool) -> Back {
+        let undone = self.undo(changes).await;
+        let late = matches!(undone, Ok(Undone::Late));
+        let (what, token) = match undone {
+            Ok(Undone::Late) => (
+                "The new program stays: it had taken over the database".to_owned(),
+                None,
+            ),
+            Ok(Undone::All { token }) => (
+                if changes.new.as_ref().is_some_and(Upgrade::applied) {
+                    "The old program and its database were put back"
+                } else {
+                    "The program was not changed"
                 }
-            }
-            Err(e) => {
-                drop(locks);
-                format!("{e:#}")
-            }
+                .to_owned(),
+                token,
+            ),
+            Err(e) => (
+                format!(
+                    "Putting the old program and database back failed as well: {e:#}. Run the \
+                     command again once that is solved: it starts with putting them back"
+                ),
+                None,
+            ),
         };
-        let back = self.put_back(new.as_ref(), was_registered).await;
-        match back {
-            Ok(Back::Ready(status)) => Ok(Installed { upgraded, status }),
-            Ok(Back::Old(what)) => Err(Failure::internal(format!("{why}. {what}"))),
-            Err(e) => Err(Failure::internal(format!(
-                "{why}. Putting the old program and database back failed as well: {e:#}. Run the \
-                 command again once that is solved: it starts with putting them back"
-            ))),
+        let token = token
+            .map(|problem| format!(". The new token stays, since {problem}"))
+            .unwrap_or_default();
+        if !was_registered && !late {
+            return Back::Old(match self.service.unregister() {
+                Ok(()) => format!("{what}{token}. Nothing starts at login"),
+                Err(e) => format!("{what}{token}. The start at login may remain: {e}"),
+            });
+        }
+        match self.start().await {
+            Ok(status) if late => Back::Ready(status),
+            Ok(_) => Back::Old(format!("{what}{token}. It runs again")),
+            Err(e) => Back::Old(format!("{what}{token}. It does not run: {e}")),
         }
     }
 
-    /// Undoes an installation that failed.
-    async fn put_back(&self, new: Option<&Upgrade>, was_registered: bool) -> anyhow::Result<Back> {
-        let status = read_status(self.home, self.program()).filter(ProgramStatus::is_running);
-        let locks = self.stop(status.as_ref()).await?;
-        // Without the file it was ready after all, a moment too late. Its database counts then.
-        let late = new.is_some_and(Upgrade::applied) && !upgrade::undecided(self.home);
-        if !late && let Some(new) = new {
+    /// Undoes `changes` while no program runs.
+    async fn undo(&self, changes: &Changes) -> anyhow::Result<Undone> {
+        let _locks = self.stop(true).await.map_err(|e| match e {
+            NotStopped::Failed(e) => e,
+            NotStopped::Declined(failure) => anyhow::anyhow!("{failure}"),
+        })?;
+        if let Some(new) = &changes.new {
+            // Without the file it was ready after all, a moment too late. Its database counts.
+            if new.applied() && !upgrade::undecided(self.home) {
+                return Ok(Undone::Late);
+            }
             new.undo(self.home)?;
         }
-        if !was_registered && !late {
-            self.service.unregister()?;
-            return Ok(Back::Old(
-                "Nothing starts at login; the data directory is unchanged".to_owned(),
-            ));
-        }
-        drop(locks);
-        let before = if late {
-            "The new program stays: it had taken over the database"
-        } else if new.is_some() {
-            "The old program and its database were put back"
-        } else {
-            "The program was not changed"
-        };
-        Ok(match self.start().await {
-            Ok(status) if late => Back::Ready(status),
-            Ok(_) => Back::Old(format!("{before}, and it runs again")),
-            Err(e) => Back::Old(format!("{before}, but it does not run either: {e}")),
-        })
+        let token = changes.token.as_ref().and_then(|(path, before)| {
+            let restored = match before {
+                Some(before) => write_private_file(path, before).map_err(anyhow::Error::from),
+                None => std::fs::remove_file(path).map_err(anyhow::Error::from),
+            };
+            restored.err().map(|e| format!("{e:#}"))
+        });
+        Ok(Undone::All { token })
     }
 
     /// Stops the program and removes the start at login; the data stays. Returns whether
@@ -341,16 +457,31 @@ impl Installer<'_> {
             return Ok((false, Vec::new()));
         }
         let _lock = self.lock()?;
-        let running = self.running()?;
-        if running.is_some() && !force {
-            self.refuse_running_jobs()?;
+        self.refuse_others()?;
+        let was_running = self.running().is_some();
+        let removed = match self.stop(force).await {
+            // The locks are released before the program is started again.
+            Ok(_locks) => self.remove().await,
+            Err(NotStopped::Declined(failure)) => return Err(failure),
+            Err(NotStopped::Failed(e)) => Err(e),
+        };
+        match removed {
+            Ok(left) => Ok((registered || was_running, left)),
+            Err(e) if registered => Err(Failure::internal(match self.start().await {
+                Ok(_) => format!("{e:#}. The program runs again and still starts at login"),
+                Err(why) => format!("{e:#}. The program still starts at login; now: {why}"),
+            })),
+            Err(e) => Err(e.into()),
         }
-        let _locks = self.stop(running.as_ref()).await?;
-        let left = inspect::end_left_behind(&self.home.node_dir())
-            .await
-            .map_err(anyhow::Error::from)?;
-        self.service.unregister().map_err(anyhow::Error::from)?;
-        Ok((registered || running.is_some(), left))
+    }
+
+    async fn remove(&self) -> anyhow::Result<Vec<u64>> {
+        let left = inspect::end_left_behind(&self.home.node_dir()).await?;
+        if self.program() == BackgroundProgram::Hub {
+            colonyctl_hub::end_left_behind_tunnels(&self.home.dir).await;
+        }
+        self.service.unregister()?;
+        Ok(left)
     }
 
     fn lock(&self) -> Result<DataDirLock, Failure> {
@@ -364,6 +495,23 @@ impl Installer<'_> {
             e => anyhow::Error::from(e).into(),
         })
     }
+}
+
+impl Changes {
+    fn installed(&self, status: ProgramStatus) -> Installed {
+        Installed {
+            upgraded: self.new.as_ref().is_some_and(Upgrade::replaces),
+            status,
+        }
+    }
+}
+
+/// What undoing an installation did.
+enum Undone {
+    /// Everything is as before, except for the token if `token` says why not.
+    All { token: Option<String> },
+    /// Nothing: the new program was ready after all.
+    Late,
 }
 
 /// How an installation that failed ended.

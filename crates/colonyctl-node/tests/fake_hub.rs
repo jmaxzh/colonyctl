@@ -1086,6 +1086,42 @@ async fn a_stop_before_accepting_reports_stopped_not_started() -> TestResult {
     Ok(())
 }
 
+/// A stop that must interrupt no job: declined while an attempt is being prepared, which then
+/// goes on, as do new ones; once nothing runs, no new attempt gets in.
+#[tokio::test]
+async fn an_idle_node_closes_and_a_busy_one_does_not() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let gate = Arc::new(Notify::new());
+    let setup = Setup::new(Script::Complete, Some(gate.clone()))?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    while conn.heartbeat().await["running"][0]["phase"] != "preparing" {}
+    assert_eq!(node.close_if_idle(), Err(1));
+    assert_eq!(conn.heartbeat().await["draining"], false);
+    // A permit, whether or not the runtime waits already.
+    gate.notify_one();
+    let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    assert_eq!(count_kind(&events, "job_accepted"), 1);
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while node.close_if_idle().is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "still busy");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    conn.send_value(&setup.start_job(2, 2));
+    let events = conn.events_until(|e| has_kind(e, "job_rejected")).await;
+    let rejected = events
+        .iter()
+        .find(|e| e["event"]["kind"] == "job_rejected")
+        .ok_or("no rejection")?;
+    assert_eq!(rejected["event"]["reason"], "draining");
+    assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn attempts_left_by_a_crash_are_reported_lost() -> TestResult {
     let mut hub = FakeHub::start().await?;

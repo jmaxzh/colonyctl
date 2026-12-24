@@ -3,10 +3,11 @@
 //! is registered and no process is started or ended.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::*;
-use crate::program::Reporter;
+use crate::program::{Reporter, answer_stop, take_stop_request};
 
 const NODE: BackgroundProgram = BackgroundProgram::Node;
 const HUB: BackgroundProgram = BackgroundProgram::Hub;
@@ -17,17 +18,29 @@ const HUB: BackgroundProgram = BackgroundProgram::Hub;
 struct Machine {
     calls: Vec<&'static str>,
     registered: bool,
-    /// What `register` fails with.
+    /// `register` fails.
     refuses: bool,
+    /// `unregister` fails.
+    keeps: bool,
+    /// How many times `stop` fails before it works.
+    stop_fails: u32,
+    /// The service cannot be used at all.
+    unusable: bool,
     running: Vec<DataDirLock>,
     /// The programs that were started, by content.
     started: Vec<String>,
+    /// Ends the thread that answers requests to stop for the running program.
+    listening: Option<Arc<AtomicBool>>,
 }
 
 struct FakeService {
     home: Home,
     program: BackgroundProgram,
     state: Mutex<Machine>,
+    /// How many jobs the running program is preparing or running.
+    jobs: Arc<AtomicUsize>,
+    /// The running program does not answer.
+    deaf: bool,
 }
 
 impl FakeService {
@@ -41,6 +54,26 @@ impl FakeService {
 
     fn started(&self) -> Vec<String> {
         std::mem::take(&mut self.state().started)
+    }
+
+    /// Answers requests to stop as the real program does. It is the test's process, so it does
+    /// not end: `stop` ends it.
+    fn listen(&self) -> Arc<AtomicBool> {
+        let listening = Arc::new(AtomicBool::new(true));
+        let (on, jobs) = (Arc::clone(&listening), Arc::clone(&self.jobs));
+        let (home, program) = (self.home.clone(), self.program);
+        std::thread::spawn(move || {
+            while on.load(Ordering::SeqCst) {
+                if let Some(request) = take_stop_request(&home, program)
+                    && request.only_if_idle
+                {
+                    let jobs = jobs.load(Ordering::SeqCst);
+                    answer_stop(&home, program, &request, jobs).unwrap_or_else(|e| panic!("{e}"));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        listening
     }
 
     fn runs(&self) -> bool {
@@ -63,6 +96,13 @@ fn database_version(home: &Home) -> u32 {
 }
 
 impl Service for FakeService {
+    fn check(&self) -> Result<(), PlatformError> {
+        match self.state().unusable {
+            true => Err(PlatformError::NoService),
+            false => Ok(()),
+        }
+    }
+
     fn registered(&self) -> Result<bool, PlatformError> {
         Ok(self.state().registered)
     }
@@ -80,6 +120,9 @@ impl Service for FakeService {
     fn unregister(&self) -> Result<(), PlatformError> {
         let mut state = self.state();
         state.calls.push("unregister");
+        if state.keeps {
+            return Err(PlatformError::NoService);
+        }
         state.registered = false;
         Ok(())
     }
@@ -87,6 +130,9 @@ impl Service for FakeService {
     fn start(&self) -> Result<(), PlatformError> {
         let mut state = self.state();
         state.calls.push("start");
+        if !state.running.is_empty() {
+            return Ok(());
+        }
         let program = self.home.dir.join("bin").join(PROGRAM_FILE_NAME);
         let program = std::fs::read_to_string(program).unwrap_or_default();
         state.started.push(program.clone());
@@ -115,6 +161,9 @@ impl Service for FakeService {
             // Ready a moment too late, or in time.
             if !program.contains("late") {
                 reporter.ready();
+                if !self.deaf {
+                    state.listening = Some(self.listen());
+                }
             }
         }
         Ok(())
@@ -123,8 +172,23 @@ impl Service for FakeService {
     fn stop(&self) -> Result<(), PlatformError> {
         let mut state = self.state();
         state.calls.push("stop");
+        if state.stop_fails > 0 {
+            state.stop_fails -= 1;
+            return Err(PlatformError::NoService);
+        }
+        if let Some(listening) = state.listening.take() {
+            listening.store(false, Ordering::SeqCst);
+        }
         state.running.clear();
         Ok(())
+    }
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        if let Some(listening) = self.state().listening.take() {
+            listening.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -155,6 +219,8 @@ impl Setup {
             home,
             program,
             state: Mutex::default(),
+            jobs: Arc::default(),
+            deaf: false,
         };
         Self { dir, service }
     }
@@ -169,6 +235,11 @@ impl Setup {
             spec: ServiceSpec::new(self.service.program, &self.home().dir),
             service: &self.service,
             times: Times {
+                answer: if self.service.deaf {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(20)
+                },
                 // The test's process is the program's, so it never ends when asked to.
                 stop: Duration::from_millis(50),
                 release: Duration::from_millis(200),
@@ -192,6 +263,12 @@ impl Setup {
                 }
             })
             .collect()
+    }
+
+    /// The program is gone, and its status file does not name the test's process any more.
+    fn end_program(&self) {
+        self.service.stop().unwrap_or_else(|e| panic!("{e}"));
+        remove_files(self.home(), self.service.program);
     }
 
     async fn install(&self, text: &str) -> Result<Installed, Failure> {
@@ -307,10 +384,48 @@ async fn a_new_version_that_does_not_start_is_replaced_by_the_old_one() {
         setup.service.started();
         let text = message(setup.install(new).await);
         assert!(text.contains(why), "{new}: {text}");
-        assert!(text.contains("it runs again"), "{new}: {text}");
+        assert!(text.contains("It runs again"), "{new}: {text}");
         assert_eq!(setup.service.started(), [new, "v1"]);
         setup.assert_back("v1");
     }
+}
+
+/// Puts `rows` rows into the node's database, all of them only in its write-ahead log, as a
+/// program that was killed leaves them.
+fn write_like_a_killed_program(home: &Home, rows: i64) {
+    let database = home.node_dir().join(NODE_DB_FILE_NAME);
+    let log = home.node_dir().join("node.db-wal");
+    let conn = rusqlite::Connection::open(&database).unwrap_or_else(|e| panic!("{e}"));
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE IF NOT EXISTS t (x);",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    for _ in 0..rows {
+        conn.execute("INSERT INTO t VALUES (1)", [])
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let files = [&database, &log].map(|f| std::fs::read(f).unwrap_or_else(|e| panic!("{e}")));
+    drop(conn);
+    std::fs::write(&database, &files[0]).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(&log, &files[1]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn rows(home: &Home) -> Option<i64> {
+    rusqlite::Connection::open(home.node_dir().join(NODE_DB_FILE_NAME))
+        .and_then(|conn| conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)))
+        .ok()
+}
+
+/// A stage of an upgrade whose new program wrote to the database and was killed.
+fn killed_upgrade(setup: &Setup) -> Upgrade {
+    let home = setup.home();
+    let database = PathBuf::from("node").join("node.db");
+    let mut new = Upgrade::stage(home, &setup.files("v2")).unwrap_or_else(|e| panic!("{e:#}"));
+    new.apply(home, &[database])
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    write_like_a_killed_program(home, 5);
+    new
 }
 
 /// The write-ahead log belongs to the database: what is only there is backed up, and the new
@@ -318,34 +433,93 @@ async fn a_new_version_that_does_not_start_is_replaced_by_the_old_one() {
 #[test]
 fn the_write_ahead_log_is_part_of_the_backup() {
     let setup = Setup::new();
-    let home = setup.home();
-    let wal = home.node_dir().join("node.db-wal");
-    let write = |path: &Path, text: &str| {
-        std::fs::write(path, text).unwrap_or_else(|e| panic!("{e}"));
-    };
-    let database = PathBuf::from("node").join("node.db");
-    let files = setup.files("v2");
-    let stage = || Upgrade::stage(home, &files).unwrap_or_else(|e| panic!("{e:#}"));
+    write_like_a_killed_program(setup.home(), 2);
+    let new = killed_upgrade(&setup);
+    new.undo(setup.home()).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(rows(setup.home()), Some(2));
+}
 
-    write(&home.dir.join(&database), "old");
-    write(&wal, "old log");
-    let mut new = stage();
-    new.apply(home, std::slice::from_ref(&database))
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    write(&home.dir.join(&database), "new");
-    write(&wal, "new log");
-    new.undo(home).unwrap_or_else(|e| panic!("{e:#}"));
-    let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
-    assert_eq!(read(&home.dir.join(&database)), "old");
-    assert_eq!(read(&wal), "old log");
+/// A full disk is one reason why a new version fails: putting the old one back copies
+/// nothing. The backup cannot be read here, only renamed.
+#[cfg(windows)]
+#[test]
+fn undoing_needs_no_space() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_DELETE: u32 = 4;
+    let setup = Setup::new();
+    write_like_a_killed_program(setup.home(), 2);
+    let new = killed_upgrade(&setup);
+    let backup = std::fs::read_dir(&setup.home().dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("upgrade-"))
+        .unwrap_or_else(|| panic!("no backup"))
+        .path()
+        .join("node.db");
+    let unreadable = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_DELETE)
+        .open(&backup)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(std::fs::copy(&backup, setup.dir.path().join("copy")).is_err());
+    new.undo(setup.home()).unwrap_or_else(|e| panic!("{e:#}"));
+    drop(unreadable);
+    assert_eq!(rows(setup.home()), Some(2));
+}
 
-    let _ = std::fs::remove_file(&wal);
-    let mut new = stage();
-    new.apply(home, std::slice::from_ref(&database))
+/// Undoing was interrupted after any of its steps: the next call finishes it, and never puts
+/// something over what is back already.
+#[test]
+fn undoing_can_be_interrupted_anywhere() {
+    for steps in 0..=4 {
+        let setup = Setup::new();
+        put_in_place(&setup);
+        write_like_a_killed_program(setup.home(), 2);
+        let new = killed_upgrade(&setup);
+        let home = setup.home();
+        let bin = home.dir.join("bin");
+        let id = std::fs::read_dir(&home.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (e.path().is_dir()).then(|| name.strip_prefix("upgrade-").map(str::to_owned))?
+            })
+            .unwrap_or_else(|| panic!("no backup"));
+        let database = home.node_dir().join("node.db");
+        let program = |kind: &str| bin.join(format!("{PROGRAM_FILE_NAME}{kind}"));
+        let done: [&dyn Fn() -> std::io::Result<()>; 4] = [
+            &|| std::fs::remove_file(home.node_dir().join("node.db-wal")),
+            &|| {
+                let saved = home.dir.join(format!("upgrade-{id}")).join("node.db");
+                std::fs::rename(saved, &database)
+            },
+            &|| std::fs::rename(program(""), program(&format!(".old-failed-{id}"))),
+            &|| std::fs::rename(program(&format!(".old-{id}")), program("")),
+        ];
+        for step in &done[..steps] {
+            step().unwrap_or_else(|e| panic!("{steps}: {e}"));
+        }
+        for _ in 0..2 {
+            new.undo(home).unwrap_or_else(|e| panic!("{steps}: {e:#}"));
+            assert_eq!(rows(home), Some(2), "{steps}");
+            assert_eq!(setup.installed(), ["v1", "v1"], "{steps}");
+            assert_eq!(setup.leftovers(), [""; 0], "{steps}");
+        }
+    }
+}
+
+/// Puts `v1` into place without starting anything.
+fn put_in_place(setup: &Setup) {
+    let mut first =
+        Upgrade::stage(setup.home(), &setup.files("v1")).unwrap_or_else(|e| panic!("{e:#}"));
+    first
+        .apply(setup.home(), &[])
         .unwrap_or_else(|e| panic!("{e:#}"));
-    write(&wal, "new log");
-    new.undo(home).unwrap_or_else(|e| panic!("{e:#}"));
-    assert!(!wal.exists());
+    upgrade::commit(setup.home()).unwrap_or_else(|e| panic!("{e:#}"));
+    upgrade::clean(setup.home());
 }
 
 /// Failures before the new version is started.
@@ -368,11 +542,7 @@ async fn failures_on_the_way_change_nothing() {
     let wal = setup.home().node_dir().join("node.db-wal");
     let _ = std::fs::remove_file(&wal);
     std::fs::create_dir(&wal).unwrap_or_else(|e| panic!("{e}"));
-    // Forced: nor can the running jobs be counted then.
-    let failed = setup
-        .installer()
-        .install(&setup.files("v2"), None, true)
-        .await;
+    let failed = setup.install("v2").await;
     std::fs::remove_dir(&wal).unwrap_or_else(|e| panic!("{e}"));
     let text = message(failed);
     assert!(text.contains("cannot back up"), "{text}");
@@ -407,7 +577,7 @@ async fn an_interrupted_upgrade_is_undone_first() {
     for applied in [false, true] {
         let setup = Setup::new();
         ok(setup.install("v1").await);
-        setup.service.stop().unwrap_or_else(|e| panic!("{e}"));
+        setup.end_program();
         let mut interrupted =
             Upgrade::stage(setup.home(), &setup.files("v2")).unwrap_or_else(|e| panic!("{e:#}"));
         if applied {
@@ -419,7 +589,7 @@ async fn an_interrupted_upgrade_is_undone_first() {
         }
         // The next version fails too: what comes back is v1 with its database, not v2's.
         let text = message(setup.install("v3 fails").await);
-        assert!(text.contains("it runs again"), "{text}");
+        assert!(text.contains("It runs again"), "{text}");
         setup.assert_back("v1");
     }
 }
@@ -464,36 +634,127 @@ async fn the_installed_program_only_restarts() {
     setup.assert_back("v1");
 }
 
+/// The program itself says whether a job is being prepared or runs, when it is asked to stop.
 #[tokio::test]
 async fn running_jobs_are_not_interrupted_unless_forced() {
-    let setup = Setup::new();
-    ok(setup.install("v1").await);
-    let path = setup.home().node_dir().join(NODE_DB_FILE_NAME);
-    let conn = rusqlite::Connection::open(path).unwrap_or_else(|e| panic!("{e}"));
-    conn.execute(
-        "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state, boot_id, marker, accepted_at_ms)
-         VALUES (1, 1, 1, 't', 'codex', 'running', 'an earlier boot', 'm', 1)",
-        [],
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-    drop(conn);
-    setup.service.calls();
-    let refused = setup.install("v2").await;
-    assert_eq!(
-        refused.as_ref().err().map(Failure::code).as_deref(),
-        Some("conflict")
-    );
-    assert!(message(refused).contains("1 job(s) run on this machine"));
-    assert!(message(setup.installer().uninstall(false).await).contains("--force"));
-    assert_eq!(setup.service.calls(), [""; 0]);
-    assert!(setup.service.runs());
+    for program in [NODE, HUB] {
+        let setup = Setup::with(program);
+        ok(setup.install("v1").await);
+        upgrade::clean(setup.home());
+        setup.service.jobs.store(1, Ordering::SeqCst);
+        setup.service.calls();
+        let refused = setup.install("v2").await;
+        let code = refused.as_ref().err().map(Failure::code);
+        assert_eq!(code.as_deref(), Some("conflict"));
+        assert!(message(refused).contains("1 job(s) run on this machine"));
+        assert!(message(setup.installer().uninstall(false).await).contains("--force"));
+        assert_eq!(setup.service.calls(), [""; 0]);
+        setup.assert_back("v1");
 
+        let files = setup.files("v2");
+        ok(setup.installer().install(&files, None, true).await);
+        assert_eq!(setup.installed()[0], "v2");
+        setup.service.jobs.store(0, Ordering::SeqCst);
+        ok(setup.install("v3").await);
+    }
+}
+
+/// A program that does not answer may be running jobs: it is not ended, and the request does
+/// not stop it later.
+#[tokio::test]
+async fn a_program_that_does_not_answer_is_left_alone() {
+    let mut setup = Setup::new();
+    setup.service.deaf = true;
+    ok(setup.install("v1").await);
+    upgrade::clean(setup.home());
+    setup.service.calls();
+    assert!(message(setup.install("v2").await).contains("does not say"));
+    assert_eq!(setup.service.calls(), [""; 0]);
+    assert_eq!(take_stop_request(setup.home(), NODE), None);
+    setup.assert_back("v1");
     let files = setup.files("v2");
     ok(setup.installer().install(&files, None, true).await);
-    assert_eq!(setup.installed()[0], "v2");
-    // Records of a program that does not run are of a crash; nothing is running.
-    setup.service.stop().unwrap_or_else(|e| panic!("{e}"));
-    ok(setup.install("v3").await);
+}
+
+/// Whatever fails once the program was stopped, it runs again afterwards.
+#[tokio::test]
+async fn every_failure_after_the_stop_starts_the_program_again() {
+    // It cannot be ended.
+    let setup = Setup::new();
+    ok(setup.install("v1").await);
+    upgrade::clean(setup.home());
+    setup.service.state().stop_fails = 1;
+    let text = message(setup.install("v2").await);
+    assert!(text.contains("It runs again"), "{text}");
+    setup.assert_back("v1");
+
+    // An interrupted upgrade cannot be undone: its backup is no file here.
+    setup.end_program();
+    let database = PathBuf::from("node").join("node.db");
+    let mut interrupted =
+        Upgrade::stage(setup.home(), &setup.files("v2")).unwrap_or_else(|e| panic!("{e:#}"));
+    interrupted
+        .apply(setup.home(), std::slice::from_ref(&database))
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let log = setup.home().node_dir().join("node.db-wal");
+    std::fs::create_dir(&log).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(log.join("x"), "").unwrap_or_else(|e| panic!("{e}"));
+    setup.service.started();
+    let text = message(setup.install("v3").await);
+    assert!(text.contains("cannot restore"), "{text}");
+    assert_eq!(setup.service.started(), ["v2"], "{text}");
+    assert!(setup.service.runs());
+    std::fs::remove_dir_all(&log).unwrap_or_else(|e| panic!("{e}"));
+
+    // An interrupted upgrade was undone, but the new programs cannot be copied.
+    let setup = Setup::new();
+    ok(setup.install("v1").await);
+    setup.end_program();
+    let mut interrupted =
+        Upgrade::stage(setup.home(), &setup.files("v2")).unwrap_or_else(|e| panic!("{e:#}"));
+    interrupted
+        .apply(setup.home(), &[database])
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut files = setup.files("v3");
+    files[1].from = setup.dir.path().join("missing");
+    let text = message(setup.installer().install(&files, None, false).await);
+    assert!(text.contains("cannot copy"), "{text}");
+    setup.assert_back("v1");
+
+    // It stays registered, so it is still what the user has.
+    setup.service.state().keeps = true;
+    let text = message(setup.installer().uninstall(false).await);
+    assert!(text.contains("runs again"), "{text}");
+    setup.assert_back("v1");
+}
+
+/// The old token comes back with the old program.
+#[tokio::test]
+async fn a_failed_installation_keeps_the_old_token() {
+    let setup = Setup::new();
+    let file = setup.home().node_dir().join("node-token");
+    let stored = || std::fs::read_to_string(&file).ok();
+    let (old, new) = (NodeToken::generate(), NodeToken::generate());
+    let files = setup.files("v1 fails");
+    let failed = setup.installer().install(&files, Some(&old), false).await;
+    assert!(failed.is_err());
+    assert_eq!(stored(), None, "there was none");
+    let files = setup.files("v1");
+    ok(setup.installer().install(&files, Some(&old), false).await);
+    let files = setup.files("v2 fails");
+    let failed = setup.installer().install(&files, Some(&new), false).await;
+    assert!(failed.is_err());
+    assert_eq!(stored(), Some(old.expose().to_owned()));
+}
+
+/// What can never be registered is refused before anything is changed.
+#[tokio::test]
+async fn an_unusable_service_is_refused_first() {
+    let setup = Setup::new();
+    setup.service.state().unusable = true;
+    assert!(setup.install("v1").await.is_err());
+    assert_eq!(setup.service.calls(), [""; 0]);
+    assert!(!setup.home().dir.join("bin").exists());
 }
 
 /// A program somebody started in a terminal is not stopped, and hub and node do not mix.
@@ -529,7 +790,7 @@ async fn the_hub_with_its_local_node() {
     std::fs::write(&hub_db, "the hub's").unwrap_or_else(|e| panic!("{e}"));
     ok(setup.install("v1").await);
     let text = message(setup.install("v2 migrates fails").await);
-    assert!(text.contains("it runs again"), "{text}");
+    assert!(text.contains("It runs again"), "{text}");
     setup.assert_back("v1");
     let hub = std::fs::read_to_string(&hub_db);
     assert_eq!(hub.ok().as_deref(), Some("the hub's"));

@@ -72,7 +72,10 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
   `ClientAliveInterval 15` / `ClientAliveCountMax 3`. The machine's owner sets them; colonyctl changes no sshd
   configuration and ends no sshd process. The hub runs the system's `ssh` for each registered node with
   `[nodes.<name>] ssh`, starts it again after 2 to 60 seconds when it ends, and shows the tunnel's state apart from the
-  node's. It logs and shows no more of `ssh`'s output than the last error line.
+  node's. It logs and shows no more of `ssh`'s output than the last error line. `ssh` would also open the ports that the
+  user's own configuration forwards for the destination, so the hub asks `ssh -G` first and refuses a destination that has
+  any (`ClearAllForwardings` would drop the tunnel's own too). Its processes are recorded in `tunnels.json`; on Unix, where
+  they outlive a hub that was killed, the next start and `down` end them.
 - **One SQLite database on the hub** holds job state, events, leases and inbound progress, committed in one transaction
   before anything is acknowledged. The raw archive is written alongside and is not a source of truth for state.
 
@@ -567,7 +570,8 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 `doctor` checks which programs run and whether they are ready (from their status files, [development.md §4.4](development.md#44-in-the-background)),
 the session the node runs in (session id ≠ 0), whether the start at login is registered, the hub's tunnels, on a machine
-that only runs a node sshd's keep-alives (§3) and nothing about a hub, Git (2.31 or later, when
+that only runs a node sshd's keep-alives (§3) and `GatewayPorts` (with `yes` the tunnel's port is open to the network)
+and nothing about a hub, on the hub destinations whose `ssh` configuration forwards other ports, Git (2.31 or later, when
 repositories are registered), Codex's
 Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
 `ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files that

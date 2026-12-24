@@ -1,7 +1,7 @@
 //! Looking at a node's data directory from outside the node program, for installing,
 //! upgrading and uninstalling it (ADR 0025).
 //!
-//! Everything here opens `node.db` read-only: [`crate::db::open`] would migrate it, also
+//! `node.db` itself is only opened read-only: [`crate::db::open`] would migrate it, also
 //! while another version's node program uses it.
 
 use std::path::Path;
@@ -35,21 +35,24 @@ fn open(node_dir: &Path) -> Result<Option<Connection>, DbError> {
     Ok(Some(conn))
 }
 
-/// How many attempts the node with the data directory `node_dir` has recorded as running.
-/// They only do while its node program runs: after a crash the records stay until the next
-/// start.
-pub fn running_attempts(node_dir: &Path) -> Result<u32, NodeError> {
-    let Some(conn) = open(node_dir)? else {
-        return Ok(0);
-    };
-    let count = conn
-        .query_row(
-            &format!("SELECT count(*) FROM launches WHERE {OPEN}"),
-            [],
-            |r| r.get(0),
-        )
-        .map_err(DbError::from)?;
-    Ok(count)
+/// Moves what is still in the write-ahead log of the SQLite database `path` into the database
+/// itself and removes the log, so that the database is one file. For a copy no program uses.
+/// Does not migrate it.
+pub fn fold_write_ahead_log(path: &Path) -> Result<(), DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // The log goes with the last connection in this mode, or the change of mode fails.
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(DbError::Corrupt(format!(
+            "the write-ahead log cannot be merged (journal mode {mode})"
+        )));
+    }
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(())
 }
 
 /// Ends the agents a node program that no longer runs left behind, as its next start would
@@ -128,9 +131,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn running_attempts_are_counted_and_ended_without_changing_the_database() {
+    async fn what_was_left_behind_is_ended_without_changing_the_database() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(running_attempts(dir.path()).ok(), Some(0));
+        let left = end_left_behind(dir.path()).await;
+        assert_eq!(left.ok(), Some(Vec::new()));
         assert!(!dir.path().join(DB_FILE_NAME).exists());
 
         // An older version's database, still open as in its running program.
@@ -171,16 +175,43 @@ mod tests {
         };
         written().unwrap_or_else(|e| panic!("{e}"));
 
-        assert_eq!(running_attempts(dir.path()).ok(), Some(1));
+        let open_attempts = || -> Option<i64> {
+            conn.query_row(
+                &format!("SELECT count(*) FROM launches WHERE {OPEN}"),
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        };
         let left = end_left_behind(dir.path()).await;
         assert_eq!(left.ok(), Some(Vec::new()));
         assert!(!tree.identity().is_running());
         let _ = tree.wait().await;
-        assert_eq!(
-            running_attempts(dir.path()).ok(),
-            Some(1),
-            "the record stays"
-        );
+        assert_eq!(open_attempts(), Some(1), "the record stays");
         assert_eq!(db::schema_version(&conn).ok(), Some(1), "not migrated");
+    }
+
+    #[test]
+    fn a_write_ahead_log_is_folded_into_its_database() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (from, to) = (dir.path().join("a.db"), dir.path().join("b.db"));
+        let conn = Connection::open(&from).unwrap_or_else(|e| panic!("{e}"));
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // As after a crash: the rows are in the log only.
+        for suffix in ["", "-wal"] {
+            let path = |name: &str| dir.path().join(format!("{name}{suffix}"));
+            std::fs::copy(path("a.db"), path("b.db")).unwrap_or_else(|e| panic!("{e}"));
+        }
+        fold_write_ahead_log(&to).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!dir.path().join("b.db-wal").exists());
+        let copy = Connection::open(&to).unwrap_or_else(|e| panic!("{e}"));
+        let rows: i64 = copy
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(rows, 1);
     }
 }

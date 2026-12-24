@@ -231,6 +231,16 @@ pub struct NodeHandle {
 }
 
 impl NodeHandle {
+    /// Prepares a stop that interrupts no job: if no attempt is being prepared or runs, the
+    /// node takes no new one from now on (it rejects them as `draining`, so the hub tries
+    /// again later) until it is shut down. Otherwise nothing changes, and the error is how
+    /// many attempts there are.
+    pub fn close_if_idle(&self) -> Result<(), usize> {
+        self.executor
+            .as_ref()
+            .map_or(Ok(()), |executor| executor.close_if_idle())
+    }
+
     /// Stops the node program: closes the hub connection, ends the process trees of
     /// running attempts (which are then reported like after a crash, on the next start),
     /// stops the telemetry receiver, commits the outbox and releases the lock.

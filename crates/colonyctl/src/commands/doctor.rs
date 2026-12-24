@@ -4,7 +4,8 @@
 //! Claude Code (through the runtimes' own detection), the ports, the API, room for nodes'
 //! files on the hub, the tunnels, the start at login and, on a node, sshd (architecture §11).
 //!
-//! A machine that only runs a node gets no checks of the hub ([`is_node_only`]).
+//! What is checked depends on what the machine is for ([`Role`]): one that runs a node gets no
+//! checks of the hub, and where that cannot be told, what only matters to a hub is a warning.
 
 mod sshd;
 
@@ -12,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use colonyctl_hub::layout::{DB_FILE_NAME as HUB_DB_FILE_NAME, HUB_LOCK_FILE_NAME};
+use colonyctl_hub::other_forwards;
 use colonyctl_node::layout::{DB_FILE_NAME as NODE_DB_FILE_NAME, NODE_LOCK_FILE_NAME};
 use colonyctl_platform::service::BackgroundProgram;
 use colonyctl_platform::{PlatformError, interactive_session, is_private_file};
@@ -68,10 +70,12 @@ fn check(name: &'static str, status: Status, detail: impl Into<String>) -> Check
 /// Runs every check, finding Codex and Claude Code the way the node does; exits with 1
 /// when one failed.
 pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
-    let mut checks = run_checks(home, CodexOptions::new(), ClaudeOptions::new()).await;
-    checks.extend(login_check(home));
-    if is_node_only(home) {
-        checks.extend(sshd::keep_alive_check(&sshd::config_file()));
+    let installed = installed_programs(home);
+    let role = Role::of(home, installed.as_deref().unwrap_or_default());
+    let mut checks = run_checks(home, role, CodexOptions::new(), ClaudeOptions::new()).await;
+    checks.extend(login_check(home, installed));
+    if role == Role::Node {
+        checks.extend(sshd::checks(&sshd::config_file()));
     }
     let failed = checks.iter().any(|c| c.status == Status::Fail);
     if out.json {
@@ -89,32 +93,66 @@ pub async fn doctor(home: &Home, out: Output) -> Result<u8, Failure> {
     Ok(u8::from(failed))
 }
 
-/// Whether this machine only runs a node of a hub elsewhere: it has what a node has, and no
-/// hub ever ran here. (`init` writes `colonyctl.toml` on nodes too.)
-fn is_node_only(home: &Home) -> bool {
-    let token = home.node_token_path(&home.read_node_config().ok().flatten().unwrap_or_default());
-    !home.dir.join(HUB_DB_FILE_NAME).exists()
-        && (token.exists() || home.node_dir().join(NODE_DB_FILE_NAME).exists())
+/// What this machine is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// It runs the hub, with a node of its own.
+    Hub,
+    /// It runs a node of a hub elsewhere, and no hub.
+    Node,
+    /// Neither is installed or runs, and the data directory does not tell.
+    Unknown,
+}
+
+impl Role {
+    /// The role, given the programs that are `installed`. Those and the running ones decide,
+    /// before the files: a node may have been a hub once, and `init` writes `colonyctl.toml`
+    /// everywhere.
+    fn of(home: &Home, installed: &[BackgroundProgram]) -> Self {
+        let runs = |program| {
+            let (dir, file) = lock_of(home, program);
+            lock_state(&dir, file) == Held::Yes
+        };
+        if installed.contains(&BackgroundProgram::Hub) || runs(BackgroundProgram::Hub) {
+            return Self::Hub;
+        }
+        if installed.contains(&BackgroundProgram::Node) || runs(BackgroundProgram::Node) {
+            return Self::Node;
+        }
+        let token =
+            home.node_token_path(&home.read_node_config().ok().flatten().unwrap_or_default());
+        let node = token.exists() || home.node_dir().join(NODE_DB_FILE_NAME).exists();
+        if node && !home.dir.join(HUB_DB_FILE_NAME).exists() {
+            Self::Node
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// The programs that start at login; [`PlatformError::NoService`] where colonyctl installs
+/// nothing.
+fn installed_programs(home: &Home) -> Result<Vec<BackgroundProgram>, PlatformError> {
+    let mut installed = Vec::new();
+    for program in [BackgroundProgram::Hub, BackgroundProgram::Node] {
+        if service_of(home, program)?.1.registered()? {
+            installed.push(program);
+        }
+    }
+    Ok(installed)
 }
 
 /// What starts at login. Nothing where colonyctl installs nothing.
-fn login_check(home: &Home) -> Option<Check> {
+fn login_check(
+    home: &Home,
+    installed: Result<Vec<BackgroundProgram>, PlatformError>,
+) -> Option<Check> {
     const NAME: &str = "start at login";
-    let mut installed = Vec::new();
-    for program in [BackgroundProgram::Hub, BackgroundProgram::Node] {
-        let registered = match service_of(home, program) {
-            Ok((_, service)) => service.registered(),
-            Err(PlatformError::NoService) => return None,
-            Err(e) => Err(e),
-        };
-        match registered {
-            Ok(true) => installed.push(program),
-            Ok(false) => {}
-            Err(e) => {
-                return Some(check(NAME, Status::Warn, format!("cannot be checked: {e}")));
-            }
-        }
-    }
+    let installed = match installed {
+        Ok(installed) => installed,
+        Err(PlatformError::NoService) => return None,
+        Err(e) => return Some(check(NAME, Status::Warn, format!("cannot be checked: {e}"))),
+    };
     Some(match installed.as_slice() {
         [] => check(
             NAME,
@@ -196,14 +234,19 @@ fn program_check(name: &'static str, held: Held, status: Option<&ProgramStatus>)
 /// executables `node.toml` sets in `[runtimes.codex] executable` and
 /// `[runtimes.claude-code] executable`, otherwise with `codex` and `claude` (the default
 /// options in `colonyctl doctor`).
-pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions) -> Vec<Check> {
+pub async fn run_checks(
+    home: &Home,
+    role: Role,
+    codex: CodexOptions,
+    claude: ClaudeOptions,
+) -> Vec<Check> {
     let mut codex = codex;
     let mut codex_source = "found automatically";
     let mut claude = claude;
     let mut claude_source = "found automatically";
     let mut claude_allowed = false;
     let mut checks = Vec::new();
-    let node_only = is_node_only(home);
+    let node_only = role == Role::Node;
 
     // Data directory.
     let source = if home.from_env {
@@ -378,17 +421,18 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
                 "the node runs in the desktop session",
             ),
             Some(true) => check("session", Status::Ok, "interactive"),
-            Some(false) if node_session.is_none() && node_only => check(
+            Some(false) if node_session.is_none() => check(
                 "session",
                 Status::Warn,
-                "the node does not run, and this command runs outside the desktop session (over \
-             SSH?), so where the node will run cannot be told",
+                "no node program runs, and this command runs outside the desktop session (over \
+                 SSH?). An installed node starts in the desktop session; one started from here \
+                 would not, and Codex's sandboxed commands time out there",
             ),
             Some(false) => check(
                 "session",
                 Status::Fail,
-                "not interactive (Windows session 0): Codex's sandboxed commands time out; \
-             run colonyctl in the desktop session",
+                "the node runs outside the desktop session (Windows session 0), where Codex's \
+                 sandboxed commands time out; start it in the desktop session",
             ),
             None => check("session", Status::Warn, "cannot be checked"),
         },
@@ -465,10 +509,19 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
                 Status::Ok,
                 format!("{addr} is in use (by the running hub)"),
             ),
-            Err(e) => check(
+            Err(e) if role == Role::Hub => check(
                 name,
                 Status::Fail,
                 format!("{addr} cannot be used ({e}); another program holds it"),
+            ),
+            // On a node it is the hub's tunnel.
+            Err(e) => check(
+                name,
+                Status::Warn,
+                format!(
+                    "{addr} cannot be used ({e}); another program holds it. That matters only if \
+                     the hub is to run here"
+                ),
             ),
         });
     }
@@ -515,6 +568,29 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
     });
     checks.extend(storage);
     checks.extend(tunnels);
+    checks.extend(forward_checks(&hub_config, Path::new("ssh")).await);
+    checks
+}
+
+/// A warning for every tunnel the hub refuses, because the user's `ssh` configuration forwards
+/// ports for its destination too. `ssh -G` connects to nothing.
+async fn forward_checks(config: &HubConfig, ssh: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for (name, entry) in &config.nodes {
+        let Some(destination) = &entry.ssh else {
+            continue;
+        };
+        let problem = match other_forwards(ssh, destination).await {
+            Ok(forwards) if forwards.is_empty() => continue,
+            Ok(forwards) => format!(
+                "your ssh configuration forwards ports for `{destination}`, so the hub opens no \
+                 tunnel to it: {}",
+                forwards.join(", ")
+            ),
+            Err(e) => format!("`ssh -G {destination}` fails: {e}"),
+        };
+        checks.push(check("tunnel", Status::Warn, format!("{name}: {problem}")));
+    }
     checks
 }
 
@@ -860,7 +936,7 @@ mod tests {
         // Executables that do not exist: no real Codex or Claude Code runs in tests.
         let codex = CodexOptions::new().with_executable(dir.path().join("no-codex"));
         let claude = || ClaudeOptions::new().with_executable(dir.path().join("no-claude"));
-        let checks = run_checks(&home, codex, claude()).await;
+        let checks = run_checks(&home, Role::Hub, codex, claude()).await;
         let status = |name: &str| {
             checks
                 .iter()
@@ -899,6 +975,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         let checks = run_checks(
             &home,
+            Role::Hub,
             CodexOptions::new().with_executable(dir.path().join("x")),
             claude(),
         )
@@ -928,6 +1005,7 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
         let checks = run_checks(
             &home,
+            Role::Hub,
             CodexOptions::new().with_executable(dir.path().join("x")),
             claude(),
         )
@@ -993,6 +1071,7 @@ mod tests {
             .with_managed_settings_dir(dir.path().join("managed"));
         let checks = run_checks(
             &home,
+            Role::Hub,
             CodexOptions::new().with_executable(dir.path().join("no-codex")),
             claude,
         )
@@ -1053,7 +1132,7 @@ headers = { Authorization = "Bearer ${node:ISSUES_TOKEN}" }
         // Executables that do not exist: no real Codex or Claude Code runs in tests.
         let codex = || CodexOptions::new().with_executable(dir.path().join("no-codex"));
         let claude = || ClaudeOptions::new().with_executable(dir.path().join("no-claude"));
-        let checks = run_checks(&home, codex(), claude()).await;
+        let checks = run_checks(&home, Role::Hub, codex(), claude()).await;
         let mcp: Vec<&Check> = checks.iter().filter(|c| c.name == "mcp policy").collect();
         assert_eq!(mcp.len(), 3, "{mcp:?}");
         assert!(mcp.iter().all(|c| c.status == Status::Warn));
@@ -1088,7 +1167,7 @@ headers = { Authorization = "Bearer ${node:ISSUES_TOKEN}" }
              mcp_secrets = [\"MOBILE_TOKEN\", \"ISSUES_TOKEN\"]\n",
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        let checks = run_checks(&home, codex(), claude()).await;
+        let checks = run_checks(&home, Role::Hub, codex(), claude()).await;
         let mcp: Vec<&Check> = checks.iter().filter(|c| c.name == "mcp policy").collect();
         assert_eq!(mcp.len(), 1, "{mcp:?}");
         assert_eq!(mcp[0].status, Status::Ok);
@@ -1119,7 +1198,7 @@ mod node_tests {
         // Executables that do not exist: no real Codex or Claude Code runs in tests.
         let codex = CodexOptions::new().with_executable(dir.path().join("no-codex"));
         let claude = ClaudeOptions::new().with_executable(dir.path().join("no-claude"));
-        run_checks(home, codex, claude).await
+        run_checks(home, Role::of(home, &[]), codex, claude).await
     }
 
     fn find<'a>(checks: &'a [Check], name: &str) -> &'a Check {
@@ -1136,9 +1215,9 @@ mod node_tests {
         let home = home(&dir);
         // As `init` writes on every machine.
         std::fs::write(home.hub_config_path(), "").unwrap_or_else(|e| panic!("{e}"));
-        assert!(!is_node_only(&home), "nothing ran here yet");
+        assert_eq!(Role::of(&home, &[]), Role::Unknown, "nothing ran here yet");
         std::fs::write(home.node_dir().join("node-token"), "x").unwrap_or_else(|e| panic!("{e}"));
-        assert!(is_node_only(&home));
+        assert_eq!(Role::of(&home, &[]), Role::Node);
 
         Reporter::starting(&home, &[BackgroundProgram::Node], true).failed("the disk is full");
         let found = checks(&home, &dir).await;
@@ -1150,7 +1229,7 @@ mod node_tests {
         assert!(node.detail.contains("the disk is full"), "{node:?}");
 
         let mut reporter = Reporter::starting(&home, &[BackgroundProgram::Node], true);
-        let _lock = DataDirLock::acquire(&home.node_dir(), NODE_LOCK_FILE_NAME)
+        let lock = DataDirLock::acquire(&home.node_dir(), NODE_LOCK_FILE_NAME)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             find(&checks(&home, &dir).await, "node lock").status,
@@ -1169,7 +1248,44 @@ mod node_tests {
         }
 
         std::fs::write(home.dir.join(HUB_DB_FILE_NAME), "").unwrap_or_else(|e| panic!("{e}"));
-        assert!(!is_node_only(&home), "a hub ran here");
+        assert_eq!(Role::of(&home, &[]), Role::Node, "it runs a node");
+        drop(lock);
+        assert_eq!(Role::of(&home, &[]), Role::Unknown, "a hub ran here too");
+        let node = [BackgroundProgram::Node];
+        assert_eq!(Role::of(&home, &node), Role::Node);
+        let hub = [BackgroundProgram::Hub];
+        assert_eq!(Role::of(&home, &hub), Role::Hub);
+    }
+
+    /// A node that was a hub once, whose hub's tunnel holds the port: no failure either way.
+    #[tokio::test]
+    async fn a_node_with_a_hubs_database_does_not_fail() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let home = home(&dir);
+        let tunnel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap_or_else(|e| panic!("{e}"));
+        let port = tunnel.local_addr().map_or(0, |a| a.port());
+        let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|l| l.local_addr())
+            .map_or(0, |a| a.port());
+        std::fs::write(
+            home.hub_config_path(),
+            format!("[hub]\napi_port = {api}\nnode_port = {port}\n"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(home.dir.join(HUB_DB_FILE_NAME), "").unwrap_or_else(|e| panic!("{e}"));
+        for (role, expected) in [
+            (Role::Unknown, Some(Status::Warn)),
+            (Role::Node, None),
+            (Role::Hub, Some(Status::Fail)),
+        ] {
+            let codex = CodexOptions::new().with_executable(dir.path().join("no-codex"));
+            let claude = ClaudeOptions::new().with_executable(dir.path().join("no-claude"));
+            let found = run_checks(&home, role, codex, claude).await;
+            let port = found.iter().find(|c| c.name == "node port");
+            assert_eq!(port.map(|c| c.status), expected, "{role:?}");
+            let failures = found.iter().filter(|c| c.status == Status::Fail).count();
+            assert_eq!(failures, usize::from(role == Role::Hub), "{found:?}");
+        }
     }
 
     /// `[nodes.<name>] ssh` without a node, and a tunnel that is down.
@@ -1208,6 +1324,10 @@ mod node_tests {
         assert!(found[0].detail.starts_with("mac-mini: "), "{found:?}");
         assert!(found[0].detail.contains("no-ssh"), "{found:?}");
         assert!(found[1].detail.contains("no node `typo`"), "{found:?}");
+        // Without the hub too, `doctor` says what `ssh` would do.
+        let asked = forward_checks(&config, &dir.path().join("no-ssh")).await;
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].detail.contains("ssh -G me@mac-mini"), "{asked:?}");
         let _ = hub.shutdown().await;
     }
 }

@@ -163,7 +163,7 @@ permissions = "workspace-write"
    ssh = "me@mac-mini"       # 和 ssh 命令后面写的一样
    ```
 
-   先手工连一次（`ssh me@mac-mini`），让本机记住对方的主机密钥。之后调度端会一直维护一条 SSH 隧道，节点从隧道连回来，两边都不用开放端口。
+   先手工连一次（`ssh me@mac-mini`），让本机记住对方的主机密钥。之后调度端会一直维护一条 SSH 隧道，节点从隧道连回来，两边都不用向网络开放端口。如果你的 `~/.ssh/config` 给这个目标还配了别的端口转发（`LocalForward` 等），调度端会拒绝建隧道：请为它单独写一个 `Host`。要经过跳板机（`ProxyJump`）时，在配置里给跳板机加上 `BatchMode yes`，免得它的 `ssh` 一直等人输入。
 
 2. 把 colonyctl（Windows 上还有 `colonyctl-background.exe`）和令牌文件拷到那台机器。程序可以在那台机器上编译，也可以从 CI 的产物里下载（macOS 上要 `chmod +x colonyctl`）。
 
@@ -185,7 +185,7 @@ permissions = "workspace-write"
 
 `colonyctl status --nodes` 和看板会显示每个节点的状态，以及隧道出了什么问题。
 
-**升级节点**：把新版本的文件拷过去，在调度端运行 `colonyctl node drain mac-mini --wait`，在那台机器上运行 `./colonyctl node install`，再回调度端运行 `colonyctl node resume mac-mini`。新版本启动不了时，会自动换回旧程序和旧数据库，并说明原因。macOS 的屏幕录制等权限只授予某个版本的程序，升级后可能要重新授权。调度端用 `colonyctl up --install` 升级，做法相同。
+**升级节点**：把新版本的文件拷过去，在调度端运行 `colonyctl node drain mac-mini --wait`，在那台机器上运行 `./colonyctl node install`，再回调度端运行 `colonyctl node resume mac-mini`。新版本启动不了时，会自动换回旧程序和旧数据库，并说明原因。如果安装命令自己被打断（比如 SSH 连接断了），再运行一次即可，它会先换回旧版本。macOS 的屏幕录制等权限只授予某个版本的程序，升级后可能要重新授权。调度端用 `colonyctl up --install` 升级，做法相同。
 
 **移除节点**：在那台机器上运行 `colonyctl node uninstall`（数据保留），在调度端运行 `colonyctl node forget mac-mini`。
 

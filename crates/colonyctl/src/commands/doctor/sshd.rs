@@ -1,5 +1,6 @@
 //! Whether this node's sshd notices that the hub's connection silently died (spike S6). If it
-//! does not, it keeps the dead session and its port, and no new tunnel can take the port.
+//! does not, it keeps the dead session and its port, and no new tunnel can take the port. And
+//! whether it opens forwarded ports to the network.
 //! colonyctl only reads sshd's configuration; the machine's owner changes it.
 
 use std::path::{Path, PathBuf};
@@ -24,28 +25,47 @@ pub fn config_file() -> PathBuf {
 /// The settings that matter, as far as the configuration sets them. sshd takes the first value
 /// it finds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct KeepAlive {
+struct Settings {
     interval: Option<u64>,
     count: Option<u64>,
+    gateway_ports: Option<bool>,
 }
 
-/// The check, or `None` when there is no sshd configuration at `file`.
-pub fn keep_alive_check(file: &Path) -> Option<Check> {
-    let mut found = KeepAlive::default();
+/// The checks; none when there is no sshd configuration at `file`.
+pub fn checks(file: &Path) -> Vec<Check> {
+    let mut found = Settings::default();
     if let Err(e) = read(file, &mut found, 0) {
-        return (e.kind() != std::io::ErrorKind::NotFound).then(|| {
-            check(
-                NAME,
-                Status::Warn,
-                format!("{} cannot be read ({e}); {ADVICE}", file.display()),
-            )
-        });
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Vec::new();
+        }
+        return vec![check(
+            NAME,
+            Status::Warn,
+            format!("{} cannot be read ({e}); {ADVICE}", file.display()),
+        )];
     }
+    let mut checks = vec![keep_alive_check(file, found)];
+    // `clientspecified` does as the tunnel asks: loopback.
+    if found.gateway_ports == Some(true) {
+        checks.push(check(
+            NAME,
+            Status::Warn,
+            format!(
+                "{}: with `GatewayPorts yes`, the hub's tunnel listens on every network interface \
+                 of this machine, not only on 127.0.0.1; set it to `no` or `clientspecified`",
+                file.display()
+            ),
+        ));
+    }
+    checks
+}
+
+fn keep_alive_check(file: &Path, found: Settings) -> Check {
     // sshd's defaults: no keep-alives; three unanswered ones end a session.
     let interval = found.interval.unwrap_or(0);
     let count = found.count.unwrap_or(3);
     let longest = interval.saturating_mul(count);
-    Some(if (1..=LONGEST).contains(&longest) {
+    if (1..=LONGEST).contains(&longest) {
         check(
             NAME,
             Status::Ok,
@@ -61,13 +81,13 @@ pub fn keep_alive_check(file: &Path) -> Option<Check> {
                 file.display()
             ),
         )
-    })
+    }
 }
 
 const ADVICE: &str = "it needs these two lines, above the first `Match` line (restart sshd \
                       afterwards):\n        ClientAliveInterval 15\n        ClientAliveCountMax 3";
 
-fn read(file: &Path, found: &mut KeepAlive, depth: u8) -> std::io::Result<()> {
+fn read(file: &Path, found: &mut Settings, depth: u8) -> std::io::Result<()> {
     let text = std::fs::read_to_string(file)?;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -81,6 +101,11 @@ fn read(file: &Path, found: &mut KeepAlive, depth: u8) -> std::io::Result<()> {
             "match" => break,
             "clientaliveinterval" => found.interval = found.interval.or(seconds(value)),
             "clientalivecountmax" => found.count = found.count.or(value.parse().ok()),
+            "gatewayports" => {
+                found.gateway_ports = found
+                    .gateway_ports
+                    .or(Some(value.eq_ignore_ascii_case("yes")));
+            }
             "include" if depth < 4 => {
                 for file in included(file, value) {
                     let _ = read(&file, found, depth + 1);
@@ -165,7 +190,26 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(included.join("20-b.conf"), "ClientAliveInterval 0\n")
             .unwrap_or_else(|e| panic!("{e}"));
-        keep_alive_check(&file).map(|c| c.status)
+        checks(&file).first().map(|c| c.status)
+    }
+
+    #[test]
+    fn forwarded_ports_on_every_interface() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let file = dir.path().join("sshd_config");
+        for (text, warned) in [
+            ("GatewayPorts yes\n", true),
+            ("gatewayports clientspecified\nGatewayPorts yes\n", false),
+            ("GatewayPorts no\n", false),
+            ("Match User x\nGatewayPorts yes\n", false),
+            ("", false),
+        ] {
+            std::fs::write(&file, text).unwrap_or_else(|e| panic!("{e}"));
+            let found = checks(&file)
+                .iter()
+                .any(|c| c.status == Status::Warn && c.detail.contains("GatewayPorts"));
+            assert_eq!(found, warned, "{text}");
+        }
     }
 
     #[test]
@@ -194,9 +238,9 @@ mod tests {
     #[test]
     fn no_sshd_no_check() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        assert!(keep_alive_check(&dir.path().join("sshd_config")).is_none());
+        assert!(checks(&dir.path().join("sshd_config")).is_empty());
         // A directory cannot be read as a file.
-        let unreadable = keep_alive_check(dir.path()).map(|c| c.status);
+        let unreadable = checks(dir.path()).first().map(|c| c.status);
         assert_eq!(unreadable, Some(Status::Warn));
     }
 

@@ -421,7 +421,8 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
 - `node install [--token-file <file>|-] [--force]`, `node uninstall [--force]`, `up --install [--force]` and
   `down [--force]` work on this machine and not through the API ([development.md §4.4](development.md#44-in-the-background)).
-  They fail with `conflict` (exit 4) while jobs run here (unless `--force`), when the program was started by hand, or
+  They fail with `conflict` (exit 4) while jobs are being prepared or run on this machine (unless `--force`; for the hub,
+  only those of its local node count), when the program was started by hand, or
   when the hub and a node would share a data directory; with `invalid_request` (exit 2) on Linux; and with `internal`
   (exit 1) when the program did not become ready, saying why and what runs now.
 - Commands that later milestones add (`label`, `exp`, `reprocess`, `purge`, `self-update`) fail with `invalid_request`

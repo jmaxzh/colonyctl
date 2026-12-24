@@ -8,7 +8,9 @@
 //! versions, so fields are only added.
 //!
 //! A program in the background has no console to press Ctrl+C in, and its stopper may sit in
-//! another session (SSH), so a request to stop is a file too, naming the process it is for.
+//! another session (SSH), so a request to stop is a file too, naming the process it is for. It
+//! can ask to stop only if no job would be interrupted; the program decides that, since only
+//! it knows of the jobs it is preparing, and answers in a third file.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -86,8 +88,8 @@ impl ProgramStatus {
     }
 }
 
-/// The files of `program` in its own directory: status and request to stop.
-fn files(home: &Home, program: BackgroundProgram) -> [PathBuf; 2] {
+/// The files of `program` in its own directory: status, request to stop and answer to it.
+fn files(home: &Home, program: BackgroundProgram) -> [PathBuf; 3] {
     let dir = match program {
         BackgroundProgram::Hub => home.dir.clone(),
         BackgroundProgram::Node => home.node_dir(),
@@ -96,17 +98,18 @@ fn files(home: &Home, program: BackgroundProgram) -> [PathBuf; 2] {
     [
         dir.join(format!("{name}-status.json")),
         dir.join(format!("{name}-stop.json")),
+        dir.join(format!("{name}-stop-answer.json")),
     ]
 }
 
 /// The status file of `program`, whether or not its process still runs; `None` when there is
 /// none that can be read.
 pub fn read_status(home: &Home, program: BackgroundProgram) -> Option<ProgramStatus> {
-    let [status, _] = files(home, program);
+    let [status, ..] = files(home, program);
     serde_json::from_str(&std::fs::read_to_string(status).ok()?).ok()
 }
 
-/// Removes the status file and the request to stop of a program that does not run.
+/// Removes the files of a program that does not run.
 pub fn remove_files(home: &Home, program: BackgroundProgram) {
     for file in files(home, program) {
         let _ = std::fs::remove_file(file);
@@ -178,9 +181,10 @@ impl Reporter {
                     started_at: Timestamp::now(),
                     last_error: read_status(home, *program).map(why_it_ended),
                 };
-                let [status_file, stop_file] = files(home, *program);
-                // A request to stop an earlier process.
+                let [status_file, stop_file, answer_file] = files(home, *program);
+                // About an earlier process.
                 let _ = std::fs::remove_file(stop_file);
+                let _ = std::fs::remove_file(answer_file);
                 (status_file, status)
             })
             .collect();
@@ -246,48 +250,108 @@ fn why_it_ended(previous: ProgramStatus) -> LastError {
     }
 }
 
-/// The request to stop a program: the process it is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A request to stop a program that runs in the background.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StopRequest {
+pub struct StopRequest {
+    /// The process it is for.
     pid: u32,
     start_time: u64,
+    /// Only if no job is being prepared or runs in the program. It answers then: see
+    /// [`StopAnswer`]. Without this it stops at once and answers nothing.
+    #[serde(default)]
+    pub only_if_idle: bool,
+    /// Tells the answer to this request from one to an earlier request.
+    #[serde(default)]
+    id: String,
 }
 
-impl From<ProcessIdentity> for StopRequest {
-    fn from(process: ProcessIdentity) -> Self {
+impl StopRequest {
+    /// A request to `process`.
+    pub fn new(process: ProcessIdentity, only_if_idle: bool) -> Self {
         Self {
             pid: process.pid,
             start_time: process.start_time,
+            only_if_idle,
+            id: format!(
+                "{}-{:x}",
+                std::process::id(),
+                Timestamp::now().unix_millis()
+            ),
         }
     }
 }
 
-/// Asks `process`, which runs `program` in the background, to stop.
+/// What a program says to a request to stop only if it is idle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopAnswer {
+    id: String,
+    /// The jobs that keep it from stopping; it goes on as before. 0: it takes no new job from
+    /// now on and stops.
+    jobs: usize,
+}
+
+/// Leaves `request` for `program`.
 pub fn request_stop(
     home: &Home,
     program: BackgroundProgram,
-    process: ProcessIdentity,
+    request: &StopRequest,
 ) -> anyhow::Result<()> {
-    let [_, file] = files(home, program);
-    let text = serde_json::to_vec(&StopRequest::from(process))?;
-    Ok(write_private_file(&file, &text)?)
+    let [_, file, _] = files(home, program);
+    Ok(write_private_file(&file, &serde_json::to_vec(request)?)?)
+}
+
+/// Takes the latest request back; false when the program has taken it already.
+pub fn withdraw_stop(home: &Home, program: BackgroundProgram) -> bool {
+    let [_, file, _] = files(home, program);
+    std::fs::remove_file(file).is_ok()
+}
+
+/// The answer to `request`, once there is one: the jobs that keep the program from stopping.
+pub fn stop_answer(
+    home: &Home,
+    program: BackgroundProgram,
+    request: &StopRequest,
+) -> Option<usize> {
+    let [_, _, file] = files(home, program);
+    let answer: StopAnswer = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    (answer.id == request.id).then_some(answer.jobs)
+}
+
+/// Answers `request`: `jobs` keep the program from stopping, or it stops now (0).
+pub fn answer_stop(
+    home: &Home,
+    program: BackgroundProgram,
+    request: &StopRequest,
+    jobs: usize,
+) -> anyhow::Result<()> {
+    let [_, _, file] = files(home, program);
+    let answer = StopAnswer {
+        id: request.id.clone(),
+        jobs,
+    };
+    Ok(write_private_file(&file, &serde_json::to_vec(&answer)?)?)
+}
+
+/// Takes the request to stop this process, which runs `program`, if there is one.
+pub fn take_stop_request(home: &Home, program: BackgroundProgram) -> Option<StopRequest> {
+    let [_, file, _] = files(home, program);
+    let request: StopRequest = serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()?;
+    let me = process_identity(std::process::id()).ok().flatten()?;
+    if (request.pid, request.start_time) != (me.pid, me.start_time) {
+        return None;
+    }
+    // One that was withdrawn meanwhile does not count.
+    std::fs::remove_file(&file).ok()?;
+    Some(request)
 }
 
 /// Waits until this process, which runs `program` in the background, is asked to stop.
-pub async fn stop_requested(home: &Home, program: BackgroundProgram) {
-    let [_, file] = files(home, program);
-    let me = process_identity(std::process::id())
-        .ok()
-        .flatten()
-        .map(StopRequest::from);
+pub async fn stop_requested(home: &Home, program: BackgroundProgram) -> StopRequest {
     loop {
-        let request = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<StopRequest>(&text).ok());
-        if me.is_some() && request == me {
-            let _ = std::fs::remove_file(&file);
-            return;
+        if let Some(request) = take_stop_request(home, program) {
+            return request;
         }
         tokio::time::sleep(STOP_POLL).await;
     }
@@ -373,7 +437,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let home = home(&dir);
         std::fs::create_dir_all(home.node_dir()).unwrap_or_else(|e| panic!("{e}"));
-        let [file, _] = files(&home, NODE);
+        let [file, ..] = files(&home, NODE);
         let text = r#"{"version":"9.0.0","pid":4,"startTime":1,"sessionId":1,"background":true,
             "state":"ready","startedAt":"2026-12-24T08:00:00Z","lastError":null,"later":[1]}"#;
         std::fs::write(&file, text).unwrap_or_else(|e| panic!("{e}"));
@@ -396,11 +460,24 @@ mod tests {
             start_time: me.start_time - 1,
             ..me
         };
-        request_stop(&home, NODE, earlier).unwrap_or_else(|e| panic!("{e}"));
+        let ask = |process| {
+            let request = StopRequest::new(process, true);
+            request_stop(&home, NODE, &request).unwrap_or_else(|e| panic!("{e}"));
+            request
+        };
+        ask(earlier);
         let waiting = tokio::time::timeout(Duration::from_millis(700), stop_requested(&home, NODE));
         assert!(waiting.await.is_err());
-        request_stop(&home, NODE, me).unwrap_or_else(|e| panic!("{e}"));
+        let first = ask(me);
+        answer_stop(&home, NODE, &first, 2).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(stop_answer(&home, NODE, &first), Some(2));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let second = ask(me);
+        assert_eq!(stop_answer(&home, NODE, &second), None, "an earlier answer");
         let waiting = tokio::time::timeout(Duration::from_secs(10), stop_requested(&home, NODE));
-        assert!(waiting.await.is_ok());
+        assert_eq!(waiting.await.ok(), Some(second));
+        ask(me);
+        assert!(withdraw_stop(&home, NODE));
+        assert_eq!(take_stop_request(&home, NODE), None);
     }
 }
