@@ -8,8 +8,10 @@ use std::time::Duration;
 use colonyctl_protocol::node::AttemptPhase;
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use colonyctl_runtimes::LoginState;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::connection::stopped;
 use crate::context::Context;
 use crate::executor::Executor;
 
@@ -19,6 +21,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often quotas are read while no attempt runs.
 const IDLE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How long a reading may go on when the node stops. Reading starts the agent's program:
+/// given up at once, the program could still run, and use its files, after the node ended.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// The latest snapshot of every window, by runtime and `limitId`.
 pub(crate) type RateLimits = BTreeMap<(String, String), RateLimitSnapshot>;
@@ -46,14 +52,36 @@ pub(crate) async fn refresh(ctx: &Context) {
     }
 }
 
+/// [`refresh`], given up [`STOP_GRACE`] after `shutdown` turns true. Returns whether the node
+/// goes on.
+pub(crate) async fn refresh_unless_stopped(
+    ctx: &Context,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let given_up = async {
+        stopped(shutdown).await;
+        tokio::time::sleep(STOP_GRACE).await;
+    };
+    tokio::select! {
+        () = refresh(ctx) => {}
+        () = given_up => {}
+    }
+    !*shutdown.borrow()
+}
+
 /// Reads the quotas again after every attempt and every [`IDLE_INTERVAL`] while none runs,
-/// and lets the hub know at once. Never returns.
-pub(crate) async fn keep_fresh(ctx: &Context, executor: &Executor) {
+/// and lets the hub know at once, until `shutdown` turns true.
+pub(crate) async fn keep_fresh(
+    ctx: &Context,
+    executor: &Executor,
+    shutdown: &mut watch::Receiver<bool>,
+) {
     let mut due = Instant::now() + IDLE_INTERVAL;
     loop {
         let ended = tokio::select! {
             () = ctx.attempt_ended.notified() => true,
             () = tokio::time::sleep_until(due) => false,
+            () = stopped(shutdown) => return,
         };
         due = Instant::now() + IDLE_INTERVAL;
         // A running session reports its account's quota itself.
@@ -64,7 +92,9 @@ pub(crate) async fn keep_fresh(ctx: &Context, executor: &Executor) {
                 .all(|attempt| attempt.phase == AttemptPhase::Ended)
         };
         if ended || idle() {
-            refresh(ctx).await;
+            if !refresh_unless_stopped(ctx, shutdown).await {
+                return;
+            }
             ctx.heartbeat_due.notify_one();
         }
     }

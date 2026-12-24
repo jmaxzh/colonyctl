@@ -51,6 +51,9 @@ struct FakeRuntime {
     rate_limit: Option<RateLimitSnapshot>,
     /// How often the account's quota was read.
     quota_reads: AtomicUsize,
+    /// How long reading it takes, and how many readings came to their end.
+    quota_takes: Duration,
+    quota_done: AtomicUsize,
 }
 
 impl FakeRuntime {
@@ -66,6 +69,8 @@ impl FakeRuntime {
             inputs: Vec::new(),
             rate_limit: None,
             quota_reads: AtomicUsize::new(0),
+            quota_takes: Duration::ZERO,
+            quota_done: AtomicUsize::new(0),
         }
     }
 }
@@ -95,6 +100,10 @@ impl Runtime for FakeRuntime {
 
     async fn quota(&self) -> Option<QuotaSnapshot> {
         self.quota_reads.fetch_add(1, Ordering::SeqCst);
+        if !self.quota_takes.is_zero() {
+            tokio::time::sleep(self.quota_takes).await;
+        }
+        self.quota_done.fetch_add(1, Ordering::SeqCst);
         Some(QuotaSnapshot {
             runtime: self.id(),
             observed_at: Timestamp::now(),
@@ -1216,7 +1225,9 @@ async fn the_quota_is_read_while_idle_and_after_attempts() {
     let reads = |h: &Harness| h.runtime.quota_reads.load(Ordering::SeqCst);
     let watch = |h: &Harness| {
         let (ctx, executor) = (h.ctx.clone(), h.executor.clone());
-        tokio::spawn(async move { crate::quota::keep_fresh(&ctx, &executor).await })
+        // Nothing asks it to stop.
+        let (_, mut stop) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move { crate::quota::keep_fresh(&ctx, &executor, &mut stop).await })
     };
 
     let busy = harness(Script::Hang);
@@ -1244,5 +1255,32 @@ async fn the_quota_is_read_while_idle_and_after_attempts() {
     assert_eq!(reads(&idle), 4);
     for watch in watches {
         watch.abort();
+    }
+}
+
+/// A node that stops lets a reading of the quota end, since it runs the agent's program,
+/// but does not wait for one that hangs.
+#[tokio::test]
+async fn stopping_lets_a_quota_reading_end() {
+    for (takes, done) in [(1, 1), (60, 0)] {
+        let mut runtime = FakeRuntime::new(Script::Complete);
+        runtime.quota_takes = Duration::from_secs(takes);
+        let h = harness_with(runtime, |_| {});
+        h.ctx.detect_runtimes().await;
+        tokio::time::pause();
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let ctx = h.ctx.clone();
+        let reading =
+            tokio::spawn(
+                async move { crate::quota::refresh_unless_stopped(&ctx, &mut stopped).await },
+            );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(h.runtime.quota_reads.load(Ordering::SeqCst), 1);
+        stop.send_replace(true);
+        let asked = tokio::time::Instant::now();
+        assert_eq!(reading.await.ok(), Some(false));
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        assert_eq!(h.runtime.quota_done.load(Ordering::SeqCst), done);
+        tokio::time::resume();
     }
 }

@@ -117,14 +117,14 @@ impl Connector {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         self.ctx.detect_runtimes().await;
         // The hub gives an account that is used up no job, if it knows.
-        tokio::select! {
-            () = quota::refresh(&self.ctx) => {}
-            () = stopped(&mut shutdown) => return,
+        if !quota::refresh_unless_stopped(&self.ctx, &mut shutdown).await {
+            return;
         }
-        tokio::select! {
-            () = self.keep_connected(&mut shutdown) => {}
-            () = quota::keep_fresh(&self.ctx, &self.executor) => {}
-        }
+        let mut stop = shutdown.clone();
+        tokio::join!(
+            self.keep_connected(&mut shutdown),
+            quota::keep_fresh(&self.ctx, &self.executor, &mut stop),
+        );
     }
 
     async fn keep_connected(&self, shutdown: &mut watch::Receiver<bool>) {
@@ -481,7 +481,7 @@ impl Connector {
 }
 
 /// Returns once `shutdown` turns true (never if its sender is gone without that).
-async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|stop| *stop).await.is_err() {
         std::future::pending::<()>().await;
     }

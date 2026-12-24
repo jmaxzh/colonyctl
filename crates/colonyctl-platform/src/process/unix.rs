@@ -344,7 +344,18 @@ pub(super) fn recorded_tree_alive(root: ProcessIdentity) -> Result<bool, Platfor
         query(root.pid)?,
         Some(info) if info.alive && info.start_time == root.start_time
     );
-    Ok(root_alive || group_alive(root.pid))
+    Ok(root_alive || group_runs(root.pid))
+}
+
+/// Whether process group `pgid` has a member that runs. [`group_alive`] also says so for
+/// members that ended and only wait for their parent to collect them; those use nothing
+/// any more, and a parent that never collects them must not keep the tree alive for good.
+fn group_runs(pgid: u32) -> bool {
+    match signal_group(pgid, 0) {
+        Err(e) => e.raw_os_error() == Some(libc::EPERM),
+        // Where processes cannot be listed, the group counts as running.
+        Ok(()) => !can_read_environments() || group_members(pgid).map_or(true, |m| !m.is_empty()),
+    }
 }
 
 #[cfg(target_os = "linux")]
