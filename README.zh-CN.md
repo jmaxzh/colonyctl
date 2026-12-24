@@ -154,7 +154,7 @@ permissions = "workspace-write"
 | 小验证 | 先验证风险最大的几个前提：Codex 能否按任务加载 MCP 和技能、慢盘吞吐、Windows 自启、遥测会不会外发、Claude 的命令行参数、隧道 |
 | M1a | 在一台机器上跑通 Codex：调度端、节点程序、可靠投递、命令行、MCP、实时看板 |
 | M1b | 接入 Claude Code（用手写样例和替身程序测试，不调用真命令行）；收集遥测和会话记录；三个来源的用量对账；按任务加载 MCP 和技能；收紧调度端从备份恢复后接回任务的规则，命令行和 MCP 服务先确认对方是调度端再发令牌（[ADR 0024](docs/adr/0024-m1b-hub-hardening.md)） |
-| M2 | 多台机器：Windows/macOS/Linux 开机自启、设备租约、空闲探测、额度、升级 |
+| M2 | 多台机器：Windows 和 macOS 登录后自动启动、SSH 隧道、按名字指定代码仓库并为每个任务建 git worktree、指定机器、额度、停接新任务和升级、清理旧文件（[ADR 0025](docs/adr/0025-m2-multiple-machines.md)） |
 | M3 | 接入 ACP agent；实验、评估、指标目录 |
 | v0.1.0 | 文档站、发布流程，以及在 Windows、macOS、Linux 上验证快速上手步骤 |
 

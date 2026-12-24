@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "NodeConfig",
-  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\", [\"npx\", \"-y\", \"some-mcp\"]]\nmcp_urls = [\"https://mcp.example.com/\"]\nmcp_secrets = [\"MOBILE_TOKEN\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n\n[runtimes.claude-code]\nexecutable = \"C:/Users/me/.local/bin/claude.exe\"\n```",
+  "description": "`node.toml`: what a node's owner allows and offers. Requests the node cannot honour\nare refused, never approximated (ADR 0014).\n\n```toml\n[node]\nmax_parallel = 2\n\n[policy]\nallowed_runtimes = [\"codex\"]\nmax_permissions = \"workspace-write\"\nworkspace_roots = [\"C:/work/repos\"]\nmcp_commands = [\"C:/tools/mobile-mcp/mobile-mcp.exe\", [\"npx\", \"-y\", \"some-mcp\"]]\nmcp_urls = [\"https://mcp.example.com/\"]\nmcp_secrets = [\"MOBILE_TOKEN\"]\n\n[resources.phone]\ndescription = \"Android test phone\"\nprobe = [\"adb\", \"get-state\"]\n\n[repos.my-app]\npath = \"C:/work/my-app\"\n\n[runtimes.codex]\nexecutable = \"C:/tools/codex/codex.exe\"\n\n[runtimes.claude-code]\nexecutable = \"C:/Users/me/.local/bin/claude.exe\"\n```",
   "type": "object",
   "properties": {
     "node": {
@@ -10,6 +10,8 @@
       "default": {
         "data_dir": null,
         "hub_url": "ws://127.0.0.1:7601/v1/node",
+        "keep_job_dirs_days": 7,
+        "keep_worktrees_days": 7,
         "labels": [],
         "max_outbox_bytes": 268435456,
         "max_parallel": 1,
@@ -24,12 +26,24 @@
       "$ref": "#/$defs/NodePolicy",
       "default": {
         "accept_inline_definitions": false,
+        "allow_user_plugins": false,
         "allowed_runtimes": [],
         "max_permissions": "read-only",
         "mcp_commands": [],
         "mcp_secrets": [],
         "mcp_urls": [],
         "workspace_roots": []
+      }
+    },
+    "repos": {
+      "description": "Repositories jobs may name in their workspace, by name.",
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]{0,63}$": {
+          "$ref": "#/$defs/RepoDef"
+        }
       }
     },
     "resources": {
@@ -118,6 +132,11 @@
           "type": "boolean",
           "default": false
         },
+        "allow_user_plugins": {
+          "description": "Whether agents that set `user_plugins` may run: with every plugin and MCP server of\nthis machine's own Codex configuration, whatever `mcp_commands` and `mcp_urls` say.\nCodex cannot be limited to some of them. ChatGPT apps stay switched off.",
+          "type": "boolean",
+          "default": false
+        },
         "allowed_runtimes": {
           "description": "Runtimes jobs may use.",
           "type": "array",
@@ -183,6 +202,20 @@
           "type": "string",
           "default": "ws://127.0.0.1:7601/v1/node"
         },
+        "keep_job_dirs_days": {
+          "description": "How many days a job directory is kept after its job ended, once its files are\nuploaded; files the hub never took are kept twice as long. `0` keeps them for good.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 7,
+          "minimum": 0
+        },
+        "keep_worktrees_days": {
+          "description": "How many days a worktree colonyctl created is kept after the last job that used it\nended. One with uncommitted or untracked files, or with a commit no branch or remote\nhas, is kept however old it is. `0` keeps them all.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 7,
+          "minimum": 0
+        },
         "labels": {
           "description": "Labels for scheduling.",
           "type": "array",
@@ -226,7 +259,7 @@
           "default": null
         },
         "worktree_root": {
-          "description": "Where git worktrees for jobs are created; defaults to `worktrees` in the data\ndirectory.",
+          "description": "Where git worktrees for jobs are created (an absolute path); defaults to\n`worktrees` in the data directory. Allowed as a workspace without being listed in\n`workspace_roots`.",
           "type": [
             "string",
             "null"
@@ -254,6 +287,20 @@
           "type": "string",
           "const": "full-access"
         }
+      ]
+    },
+    "RepoDef": {
+      "description": "`[repos.<name>]`: a git repository on this machine. Jobs name it instead of a path\n(`git_worktree` and `repository` workspaces), so give one repository the same name on\nevery node. Its checkout is allowed as a workspace without being listed in\n`workspace_roots`.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The repository's checkout (an absolute path). The node fetches in it and creates\nworktrees from it, and otherwise leaves it as it is; a job with a `repository`\nworkspace runs in it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
       ]
     },
     "ResourceDef": {

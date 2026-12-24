@@ -14,6 +14,7 @@
 # quiet_after_s = 600                # a running job without activity this long is "quiet"
 # lost_after_s = 900                 # a node offline this long loses its running jobs
 # stop_grace_s = 30                  # how long a stopped agent may take to exit
+# keep_files_days = 30               # raw output, transcripts and telemetry of finished jobs (0: for good)
 
 # An agent definition. Dispatch it by name:
 #   colonyctl dispatch --agent coder --prompt "..."
@@ -27,6 +28,8 @@ permissions = "workspace-write"      # read-only, workspace-write or full-access
 # mcp = ["mobile"]
 # requires = { resources = ["phone"], labels = ["android"] }
 # verdict = "structured"             # the agent reports passed / failed / blocked
+# user_plugins = true                # run with the plugins of the node's own Codex configuration; only for
+#                                    # codex with full-access, on nodes with `allow_user_plugins`
 
 # An MCP server agents can use. Secrets are references, resolved on the node from
 # node/secrets.toml (NAME = "value"), never stored here.
@@ -39,3 +42,4 @@ permissions = "workspace-write"      # read-only, workspace-write or full-access
 # [nodes.win-laptop]
 # priority = 20
 # labels = ["android"]
+# ssh = "me@win-laptop"              # the hub keeps an SSH tunnel to it

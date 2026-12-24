@@ -19,6 +19,7 @@
         "api_port": 7600,
         "data_dir": null,
         "default_timeout_s": null,
+        "keep_files_days": 30,
         "lost_after_s": 900,
         "max_unfinished_jobs": 100,
         "max_unfinished_jobs_per_task": 20,
@@ -170,6 +171,13 @@
           "default": null,
           "minimum": 0
         },
+        "keep_files_days": {
+          "description": "How many days the hub keeps the files nodes uploaded for a job (raw output,\ntranscripts, telemetry) after the job finished; `0` keeps them for good. Steps,\nusage and results stay in the database either way.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "minimum": 0
+        },
         "lost_after_s": {
           "description": "How long a node may stay offline before its attempts are `lost`, in seconds. Once\na job was ended as `lost` this way and its waiters were woken, its outcome stays;\na `job_finished` that arrives later is recorded on the attempt only.",
           "type": "integer",
@@ -290,7 +298,7 @@
           "default": 0
         },
         "ssh": {
-          "description": "The SSH destination the hub keeps a reverse tunnel to (M2), for example\n`user@mac-mini`.",
+          "description": "The SSH destination the hub keeps a reverse tunnel to, as `ssh` takes it: for\nexample `user@mac-mini`, or a host of `~/.ssh/config`. Unset: no tunnel.",
           "type": [
             "string",
             "null"

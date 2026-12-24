@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
 use crate::domain::{Permissions, RuntimeId, SnapshotMcpServer, node_secret_refs};
-use crate::ids::{Label, ResourceName};
+use crate::ids::{Label, RepoName, ResourceName};
 
 /// `node.toml`: what a node's owner allows and offers. Requests the node cannot honour
 /// are refused, never approximated (ADR 0014).
@@ -27,6 +27,9 @@ use crate::ids::{Label, ResourceName};
 /// description = "Android test phone"
 /// probe = ["adb", "get-state"]
 ///
+/// [repos.my-app]
+/// path = "C:/work/my-app"
+///
 /// [runtimes.codex]
 /// executable = "C:/tools/codex/codex.exe"
 ///
@@ -45,9 +48,25 @@ pub struct NodeConfig {
     /// Exclusive resources by name.
     #[serde(default)]
     pub resources: BTreeMap<ResourceName, ResourceDef>,
+    /// Repositories jobs may name in their workspace, by name.
+    #[serde(default)]
+    pub repos: BTreeMap<RepoName, RepoDef>,
     /// Settings of individual runtimes.
     #[serde(default)]
     pub runtimes: RuntimeSettings,
+}
+
+/// `[repos.<name>]`: a git repository on this machine. Jobs name it instead of a path
+/// (`git_worktree` and `repository` workspaces), so give one repository the same name on
+/// every node. Its checkout is allowed as a workspace without being listed in
+/// `workspace_roots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepoDef {
+    /// The repository's checkout (an absolute path). The node fetches in it and creates
+    /// worktrees from it, and otherwise leaves it as it is; a job with a `repository`
+    /// workspace runs in it.
+    pub path: PathBuf,
 }
 
 /// `[runtimes]`: settings of individual runtimes.
@@ -95,8 +114,9 @@ pub struct NodeSection {
     pub data_dir: Option<PathBuf>,
     /// How many attempts run at once.
     pub max_parallel: u32,
-    /// Where git worktrees for jobs are created; defaults to `worktrees` in the data
-    /// directory.
+    /// Where git worktrees for jobs are created (an absolute path); defaults to
+    /// `worktrees` in the data directory. Allowed as a workspace without being listed in
+    /// `workspace_roots`.
     pub worktree_root: Option<PathBuf>,
     /// Labels for scheduling.
     pub labels: Vec<Label>,
@@ -113,6 +133,13 @@ pub struct NodeSection {
     /// exporters stay off, as in M1a, and Claude Code gets no OpenTelemetry variables of
     /// colonyctl's, so its telemetry follows the user's own Claude Code settings.
     pub telemetry: bool,
+    /// How many days a job directory is kept after its job ended, once its files are
+    /// uploaded; files the hub never took are kept twice as long. `0` keeps them for good.
+    pub keep_job_dirs_days: u32,
+    /// How many days a worktree colonyctl created is kept after the last job that used it
+    /// ended. One with uncommitted or untracked files, or with a commit no branch or remote
+    /// has, is kept however old it is. `0` keeps them all.
+    pub keep_worktrees_days: u32,
 }
 
 impl Default for NodeSection {
@@ -131,6 +158,8 @@ impl Default for NodeSection {
             max_outbox_bytes: 256 * 1024 * 1024,
             min_free_disk_bytes: 1024 * 1024 * 1024,
             telemetry: true,
+            keep_job_dirs_days: 7,
+            keep_worktrees_days: 7,
         }
     }
 }
@@ -176,6 +205,10 @@ pub struct NodePolicy {
     /// Whether inline (unnamed) agent definitions are accepted. Only effective with an
     /// honest hub (see above).
     pub accept_inline_definitions: bool,
+    /// Whether agents that set `user_plugins` may run: with every plugin and MCP server of
+    /// this machine's own Codex configuration, whatever `mcp_commands` and `mcp_urls` say.
+    /// Codex cannot be limited to some of them. ChatGPT apps stay switched off.
+    pub allow_user_plugins: bool,
 }
 
 impl NodePolicy {
@@ -438,6 +471,23 @@ impl NodeConfig {
             return Err(ConfigError::Invalid(format!(
                 "`policy.workspace_roots` entries must be absolute paths: `{}`",
                 root.display()
+            )));
+        }
+        if let Some(root) = self
+            .node
+            .worktree_root
+            .as_ref()
+            .filter(|r| !r.is_absolute())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "`node.worktree_root` must be an absolute path: `{}`",
+                root.display()
+            )));
+        }
+        if let Some((name, repo)) = self.repos.iter().find(|(_, r)| !r.path.is_absolute()) {
+            return Err(ConfigError::Invalid(format!(
+                "`repos.{name}.path` must be an absolute path: `{}`",
+                repo.path.display()
             )));
         }
         for (key, executable) in [

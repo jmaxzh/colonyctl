@@ -16,7 +16,7 @@
 //! | `secrets.toml` | values of `${node:NAME}` secret references, user-only ([`SECRETS_FILE_NAME`], [`crate::secrets`]) |
 //! | `bundles/<sha256>.tar` | verified skill bundles fetched from the hub, kept while a job directory lists them |
 //! | `jobs/<job>-<attempt>-<epoch>/` | attempt directories ([`colonyctl_runtimes::JobDir`]); `bundles.txt` in each lists the bundles its attempt used |
-//! | `worktrees/` | git worktrees for jobs (`[node] worktree_root`; after M1a) |
+//! | `worktrees/` | git worktrees for jobs (`[node] worktree_root`; M2) |
 
 use std::path::{Path, PathBuf};
 

@@ -59,6 +59,12 @@ pub(crate) fn check_definition(
             ),
         ));
     }
+    if definition.user_plugins && !policy.allow_user_plugins {
+        return Err(Rejection::new(
+            RejectReason::PolicyDenied,
+            "agents with `user_plugins` are not allowed on this node (`[policy] allow_user_plugins`)",
+        ));
+    }
     if definition.user_plugins {
         // Refused rather than run without the plugins it asks for.
         return Err(Rejection::new(
@@ -422,7 +428,15 @@ mod tests {
         assert_eq!(reason(&inline), Some(RejectReason::PolicyDenied));
         let mut plugins = snapshot(Permissions::ReadOnly, None);
         plugins.definition.user_plugins = true;
-        assert_eq!(reason(&plugins), Some(RejectReason::UnsupportedOption));
+        assert_eq!(reason(&plugins), Some(RejectReason::PolicyDenied));
+        let mut allowing = config.clone();
+        allowing.policy.allow_user_plugins = true;
+        assert_eq!(
+            check_definition(&allowing, &plugins)
+                .err()
+                .map(|r| r.reason),
+            Some(RejectReason::UnsupportedOption)
+        );
         let mut no_codex = config.clone();
         no_codex.policy.allowed_runtimes.clear();
         assert_eq!(

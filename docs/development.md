@@ -128,7 +128,7 @@ subdirectory, on the hub's machine and elsewhere.
    ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (colonyctl_runtimes::JobDir)
    │  ├─ skills/<name>/      the attempt's skills, unpacked from their bundles
    │  └─ bundles.txt         digests of the bundles the attempt used, one per line
-   └─ worktrees/             git worktrees for jobs (after M1a)
+   └─ worktrees/             git worktrees for jobs (M2), unless `[node] worktree_root` names another place
 ```
 
 An attempt directory holds, among others, the raw archive `protocol.ndjson` and `otel/otlp.bin`, the telemetry its
@@ -201,6 +201,25 @@ in M1a; Claude Code gets no OpenTelemetry variables of colonyctl's own (the `OTE
 still removed), so its own telemetry follows the user's Claude Code settings, as ADR 0023 leaves it, and the job has
 only its usage totals. The endpoint listens on loopback only, and the node forwards only allow-listed attributes to
 the hub.
+
+### 4.3 Repositories, tunnels, the user's plugins and how long files are kept
+
+Configuration of M2 ([ADR 0025](adr/0025-m2-multiple-machines.md)). The keys are read and checked; until the rest of M2
+uses them they change nothing, and jobs that need them are refused.
+
+| File | Key | Default | Meaning |
+|---|---|---|---|
+| `node.toml` | `[repos.<name>] path` | none | a git repository's checkout on this machine (absolute). Jobs name the repository, so it has the same name on every node. Names are `[a-z0-9][a-z0-9._-]{0,63}` |
+| `node.toml` | `[node] worktree_root` | `worktrees/` in the node's data directory | where jobs get their worktrees (absolute). Choose a short path on Windows |
+| `node.toml` | `[policy] allow_user_plugins` | `false` | whether agents with `user_plugins` may run: with every plugin and MCP server of the machine's own Codex configuration, whatever `mcp_commands` and `mcp_urls` say |
+| `node.toml` | `[node] keep_job_dirs_days` | `7` | days a job directory is kept after its job ended, once its files are uploaded; twice as long when the hub never took them. `0`: for good |
+| `node.toml` | `[node] keep_worktrees_days` | `7` | days a worktree is kept after the last job that used it ended; one with something to keep stays. `0`: for good |
+| `colonyctl.toml` | `[agents.<name>] user_plugins` | `false` | run the agent with the node's own Codex plugins; a configuration error unless `runtime = "codex"` and `permissions = "full-access"` |
+| `colonyctl.toml` | `[nodes.<name>] ssh` | none | the SSH destination the hub keeps a tunnel to: one word that does not start with `-` |
+| `colonyctl.toml` | `[hub] keep_files_days` | `30` | days the hub keeps the files nodes uploaded for a job after it finished. `0`: for good |
+
+A repository's checkout and the worktree root count as `workspace_roots` without being listed there. The files and
+worktrees of a job that is still using them are never removed.
 
 ## 5. Tests
 

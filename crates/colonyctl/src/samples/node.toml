@@ -8,6 +8,9 @@
 # labels = ["android"]               # for scheduling
 # hub_url = "ws://127.0.0.1:7601/v1/node"   # used by `colonyctl node run`
 # telemetry = true                   # receive the agents' OpenTelemetry on 127.0.0.1, per job
+# worktree_root = "C:/work/wt"       # where jobs get their git worktrees; keep the path short
+# keep_job_dirs_days = 7             # job directories, after the job ended (0: for good)
+# keep_worktrees_days = 7            # worktrees without anything to keep, after their last job (0: for good)
 
 [policy]
 allowed_runtimes = ["codex"]
@@ -27,12 +30,20 @@ mcp_urls = []
 # Names of the ${node:NAME} secrets (values in node/secrets.toml) that MCP server
 # definitions may use, for example "MOBILE_TOKEN". Empty allows none.
 mcp_secrets = []
+# Whether agents with `user_plugins` may run: with every plugin and MCP server of this
+# machine's own Codex configuration, whatever the lists above say.
+# allow_user_plugins = false
 # `colonyctl doctor` lists every agent MCP server this policy refuses and what to add.
 
 # An exclusive resource: only one job uses it at a time.
 # [resources.phone]
 # description = "Android test phone"
 # probe = ["adb", "get-state"]       # exit 0: present and free
+
+# A git repository jobs may name (`--repo my-app`) instead of a path. Use the same name on
+# every machine.
+# [repos.my-app]
+# path = "C:/work/my-app"
 
 # Where the node finds Codex. Unset, it runs the newest installation it finds (on Windows
 # inside the Codex app package, otherwise on PATH); set it when `colonyctl doctor` finds
