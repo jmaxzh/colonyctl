@@ -40,7 +40,8 @@
             "size_mismatch",
             "too_large",
             "digest_mismatch",
-            "not_found"
+            "not_found",
+            "expired"
           ]
         },
         {

@@ -1049,6 +1049,7 @@ pub(crate) async fn run(core: std::sync::Arc<Core>) {
     let mut shutdown = core.shutdown_rx();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut files = crate::blobs::Housekeeping::default();
     loop {
         let periodic = tokio::select! {
             _ = shutdown.wait_for(|down| *down) => return,
@@ -1059,9 +1060,7 @@ pub(crate) async fn run(core: std::sync::Arc<Core>) {
             if let Err(e) = tick(&core) {
                 tracing::warn!(error = %e, "periodic checks failed");
             }
-            if let Err(e) = crate::blobs::cleanup(&core) {
-                tracing::warn!(error = %e, "removing abandoned uploads failed");
-            }
+            files.tick(&core, now_ms());
         }
         if let Err(e) = assign(&core) {
             tracing::warn!(error = %e, "scheduling pass failed");

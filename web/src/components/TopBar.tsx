@@ -2,8 +2,8 @@ import type { ReactNode } from 'react';
 import { Badge, Button, Tooltip } from '@douyinfe/semi-ui-19';
 import { IconMoonStroked, IconSunStroked } from '@douyinfe/semi-icons';
 import type { ConnectionStatus } from '../api/client';
-import type { BoardCounts, HubPause } from '../api/types';
-import { activeRunning, pauseNotice, type CountKind } from '../lib/board';
+import type { BoardCounts, HubPause, StorageWarning } from '../api/types';
+import { activeRunning, pauseNotice, storageNotice, type CountKind } from '../lib/board';
 import { formatAgo, formatSpan } from '../lib/format';
 import type { ThemeMode } from '../hooks/useThemeMode';
 import { STATUS_META } from './statusMeta';
@@ -17,6 +17,8 @@ interface TopBarProps {
   syncedAgoMs: number | null;
   /** Set while the hub assigns no new work to any node. */
   hubPaused: HubPause | null;
+  /** Why the hub refuses files that nodes upload; empty while it takes them. */
+  storageWarnings: readonly StorageWarning[];
   mock: boolean;
   theme: ThemeMode;
   followsSystem: boolean;
@@ -81,6 +83,7 @@ export function TopBar({
   status,
   syncedAgoMs,
   hubPaused,
+  storageWarnings,
   mock,
   theme,
   followsSystem,
@@ -91,6 +94,7 @@ export function TopBar({
   const live = connection.ok && status === 'live';
   const next = theme === 'dark' ? 'light' : 'dark';
   const paused = pauseNotice(hubPaused);
+  const storage = storageNotice(storageWarnings);
   return (
     <header className={styles.bar}>
       <div className={styles.brand}>
@@ -109,6 +113,16 @@ export function TopBar({
           >
             <span className={styles.paused} role="status">
               {paused}
+            </span>
+          </Tooltip>
+        )}
+        {storage !== null && (
+          <Tooltip
+            content="The hub has no room for raw output, transcripts and telemetry. Jobs run on, and the nodes keep these files for two weeks. Free space on the hub's disk, or lower keep_files_days; the hub then asks for the files again."
+            position="bottom"
+          >
+            <span className={styles.paused} role="status">
+              {storage}
             </span>
           </Tooltip>
         )}

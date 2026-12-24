@@ -30,9 +30,9 @@
 - Versions: schema 1 came with M1a (protocol 1.0); schema 2 (migration `0002_m1b.sql`) adds what protocol 1.1 carries:
   `rate_limits.status`, `steps.parent_call_id` and the table `usage_sources`; schema 3 (`0003_indexes.sql`) adds
   only indexes; schema 4 (`0004_m2.sql`) adds what several machines and protocol 1.2 need: `jobs.target_node`,
-  `nodes.draining` and `forgotten_at_ms`, `blobs.removed_at_ms`, `attempts.git_commit` and the reject reason
-  `repo_unavailable`, credits in `rate_limits`, and indexes on `blobs`. The rest of M2 fills in the columns that
-  dispatching to a node, draining, forgetting and removing files need.
+  `nodes.draining` and `forgotten_at_ms`, `blobs.removed_at_ms` and `held_at_ms`, `attempts.git_commit` and the reject reason
+  `repo_unavailable`, credits in `rate_limits`, and indexes on `blobs` and `artifacts`. The rest of M2 fills in the columns that
+  dispatching to a node, draining and forgetting need.
 
 ## 2. Conventions
 
@@ -117,7 +117,7 @@ These tables keep the hub running. They are documented so they can be inspected;
 | `node_stream_gaps` | Sequence numbers lost for good: the node had already deleted them after an acknowledgement this hub no longer has (for example after the hub was restored from a backup). |
 | `leases` | Exclusive resources held by attempts, with epochs; at most one unreleased lease per `(node, resource)`. The node is authoritative and re-probes on `start_job`. |
 | `events` | The hub's append-only log of state changes; its `id` is the board stream's event id. |
-| `blobs` | Content-addressed blobs whose digest was verified (skill bundles, raw archives, transcripts), with their first uploader. `removed_at_ms` (schema 4) is when the file was removed to free space: the row stays because `artifacts` refer to it, counts against no budget and reads as missing until the content is uploaded again. |
+| `blobs` | Content-addressed blobs whose digest was verified (skill bundles, raw archives, transcripts), with their first uploader. `removed_at_ms` (schema 4) is when the file was removed to free space: the row stays because `artifacts` refer to it, counts against no budget and reads as missing until the content is uploaded again. `held_at_ms` is when a node was last told that the hub has the blob; its file stays for a day after that. Skill bundles have no `node` and are never removed. |
 | `blob_uploads` | Uploads in progress, per node and blob, with the attempt they belong to and how much has arrived. |
 
 ## 4. Usage: one row per API request
@@ -188,8 +188,8 @@ A mismatch means a record was lost or double-counted and is reported, not correc
 
 **M1a.** Codex attempts of M1a only had their raw archive collected, so they have only `usage_totals`; the API's
 `JobView.tokens` falls back to them ([api §3.2](api.md#32-jobs-and-outcomes)). The node keeps `session.json`, which
-names the rollout file, and from M1b the hub asks a node on every new connection for the transcripts of its attempts
-that ended in the last 7 days, have a session and have none (the newest 100 per connection): the node uploads those rollouts and reads their `codex_rollout` rows,
+names the rollout file, and from M1b the hub asks a node on every new connection (from M2 also every hour) for the
+transcripts of its attempts that ended in the last 14 days (7 before M2), have a session and have none (the newest 100 per connection): the node uploads those rollouts and reads their `codex_rollout` rows,
 and the attempts are reconciled then. Older attempts, and rollouts Codex has meanwhile compressed (`.jsonl.zst`, after
 seven days; not read), keep only their totals until `colonyctl reprocess` adds their rows.
 
@@ -257,6 +257,6 @@ delivery and execution guarantees:
 |---|---|
 | `node_identity` | One row: the node's `instance_id`, its current `stream_id`, the `generation` (incremented on every start), the next sequence number, the hub's cumulative ack (reported as `ackedSeq`), and the highest lease epoch and job id seen (reported so that a restored hub does not reuse them). |
 | `outbox` | Events committed before they are sent, by `(stream_id, seq)`, with the `generation` they were committed in, their class as `priority` (0 lifecycle, 1 telemetry, 2 output), which orders sending and decides what is dropped first under backlog pressure, and their original position if they were moved from an earlier stream. Lifecycle events are never dropped. Acknowledged rows are deleted in chunks. |
-| `launches` | The launch record of each attempt, keyed by its lease epoch: `launching` is committed together with `job_accepted` before the agent is spawned, the `pid` and `process_start_time` right after; `marker` is the attempt marker in the agent's environment. An attempt found unfinished after a crash is ended (its recorded process tree killed after checking the boot and the start time, or found by its marker when the pid was not recorded yet) and reported `lost`, never started again. `finished_json` keeps the committed `job_finished`, sent again with a new sequence number when a `start_job` for the ended attempt repeats. Kept at least as long as the job directory. |
-| `job_dirs` | The attempt directories (`jobs/<job>-<attempt>-<lease epoch>/`) with the raw archive's size and digest, its retention, and per kind of file (`raw_output_state`, `transcript_state`, `otel_state`) whether it is `pending`, `uploaded` or there was `nothing` to upload. |
-| `worktrees` | The git worktrees the node created for `git_worktree` workspaces, by path: the repository's name, the lease epoch of the attempt it was created for, the commit, the git process working on it (pid, start time, boot), and its `state`: `creating` (what is there after a crash is unfinished), `ready`, `removing`. The row is written before the directory exists and deleted after it is gone; a directory without a row is not colonyctl's and is never removed. An attempt whose launch record has `accepted_at_ms` has used its worktree. |
+| `launches` | The launch record of each attempt, keyed by its lease epoch: `launching` is committed together with `job_accepted` before the agent is spawned, the `pid` and `process_start_time` right after; `marker` is the attempt marker in the agent's environment. An attempt found unfinished after a crash is ended (its recorded process tree killed after checking the boot and the start time, or found by its marker when the pid was not recorded yet) and reported `lost`, never started again. `finished_json` keeps the committed `job_finished`, sent again with a new sequence number when a `start_job` for the ended attempt repeats. Never removed with the job directory: it is what keeps the attempt from running again. |
+| `job_dirs` | The attempt directories (`jobs/<job>-<attempt>-<lease epoch>/`) with the raw archive's size and digest, its retention, and per kind of file (`raw_output_state`, `transcript_state`, `otel_state`) whether it is `pending`, `uploaded` or there was `nothing` to upload. `removed_at_ms` is set when the directory was removed; a `collect` for it is then ignored. |
+| `worktrees` | The git worktrees the node created for `git_worktree` workspaces, by path: the repository's name, the lease epoch of the attempt it was created for, the commit, the git process working on it (pid, start time, boot), its `state`: `creating` (what is there after a crash is unfinished), `ready`, `removing`, and why it was kept when the node last looked (`checked_at_ms`, `kept_reason`). The row is written before the directory exists and deleted after it is gone; a directory without a row is not colonyctl's and is never removed. An attempt whose launch record has `accepted_at_ms` has used its worktree. |

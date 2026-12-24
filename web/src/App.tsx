@@ -200,6 +200,7 @@ export default function App({ api }: { api: BoardApi }) {
         status={board.status}
         syncedAgoMs={board.syncedAt === null ? null : now - board.syncedAt}
         hubPaused={data.hubPaused}
+        storageWarnings={data.storageWarnings}
         mock={api.mode === 'mock'}
         theme={theme.mode}
         followsSystem={theme.followsSystem}
