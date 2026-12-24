@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { BoardSnapshot, RuntimeView } from '../api/types';
+import type { BoardSnapshot, NodeView, RuntimeView } from '../api/types';
+import { demoData } from '../fixtures/demo';
 import {
   applyEvent,
   applySnapshot,
@@ -12,6 +13,7 @@ import {
   matchesCount,
   needsAttention,
   nextMatch,
+  nodeBadges,
   pauseNotice,
   runtimeSummary,
   visibleJobs,
@@ -202,6 +204,34 @@ describe('board state', () => {
       step: { job: 1, attempt: 1, seq: 1, nodeTime: hoursAgo(0), truncated: false, untrusted: { kind: 'thinking' as const, text: 'x' } },
     };
     expect(applyEvent(data, step, 2)).toBe(data);
+  });
+});
+
+describe('nodeBadges', () => {
+  const [node] = demoData().nodes as [NodeView, ...NodeView[]];
+  const badges = (over: Partial<NodeView>) => nodeBadges({ ...node, ...over }, NOW).map((badge) => badge.text);
+
+  it('is empty for a node that takes jobs', () => {
+    expect(badges({})).toEqual([]);
+    expect(badges({ quota: [{ runtime: 'codex', state: 'ok', resetsAt: null }] })).toEqual([]);
+  });
+
+  it('says why a node takes no jobs, or only the last ones', () => {
+    expect(badges({ online: false, draining: true })).toEqual(['offline', 'draining']);
+    expect(badges({ acceptsNewWork: false, pausedReason: 'reconciling' })).toEqual(['reconciling']);
+    expect(badges({ acceptsNewWork: false, pausedReason: 'incompatible_version' })).toEqual(['paused']);
+    const quota = (state: 'exhausted' | 'credits_only') => [{ runtime: 'codex' as const, state, resetsAt: '2026-12-21T18:00:00Z' }];
+    expect(badges({ quota: quota('credits_only') })).toEqual(['on credits']);
+    const [used] = nodeBadges({ ...node, quota: quota('exhausted') }, NOW);
+    expect(used).toMatchObject({ text: 'quota used up', color: 'orange' });
+    expect(used?.detail).toMatch(/^Codex · resets .*\d\d:\d\d$/);
+  });
+
+  it('tells a missing tunnel from a missing node program', () => {
+    const tunnel = (state: 'up' | 'down') => ({ state, lastError: null, since: hoursAgo(1) });
+    expect(badges({ tunnel: tunnel('up') })).toEqual([]);
+    expect(badges({ online: false, tunnel: tunnel('up') })).toEqual(['offline', 'tunnel up']);
+    expect(badges({ online: false, tunnel: tunnel('down') })).toEqual(['offline', 'tunnel down']);
   });
 });
 

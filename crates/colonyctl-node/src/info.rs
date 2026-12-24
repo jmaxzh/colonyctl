@@ -64,10 +64,10 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
                 paths::plain(&resolved).to_string_lossy().into_owned()
             })
             .collect(),
-        // Reported once the node can prepare such workspaces and run such agents; until
-        // then the hub offers it no job that needs them.
+        // Reported once the node can prepare such workspaces; until then the hub offers it
+        // no job that needs them.
         repos: Vec::new(),
-        user_plugins: false,
+        user_plugins: config.policy.allow_user_plugins,
     }
 }
 

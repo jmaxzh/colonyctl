@@ -273,17 +273,22 @@ fn account_state(answer: &Value) -> (LoginState, BillingMode) {
     }
 }
 
-/// A quota snapshot from an `account/rateLimits/read` answer.
+/// A quota snapshot from an `account/rateLimits/read` answer. `rateLimits` is the account's
+/// main limit, unless `rateLimitsByLimitId` has it apart from the one shown there.
 fn quota_snapshot(answer: Value) -> Option<QuotaSnapshot> {
     let observed_at = Timestamp::now();
-    let main = answer.get("rateLimits")?;
-    let (plan, mut windows) = parse::rate_limit_windows(main, observed_at).ok()?;
-    let main_id = main["limitId"].as_str().map(str::to_owned);
-    if let Some(others) = answer["rateLimitsByLimitId"].as_object() {
+    let first = answer.get("rateLimits")?;
+    let first_id = first["limitId"].as_str().map(str::to_owned);
+    let others = answer["rateLimitsByLimitId"].as_object();
+    let first_is_main = parse::is_main_limit(first)
+        || !others.is_some_and(|others| others.values().any(parse::is_main_limit));
+    let (plan, mut windows) = parse::rate_limit_windows(first, first_is_main, observed_at).ok()?;
+    if let Some(others) = others {
         for (id, snapshot) in others {
-            if Some(id) != main_id.as_ref()
-                && let Ok((_, more)) = parse::rate_limit_windows(snapshot, observed_at)
-            {
+            // Without a `limitId` in `rateLimits`, that is the main one.
+            let same = first_id.as_ref().map_or(id == "codex", |first| first == id);
+            let main = !first_is_main && parse::is_main_limit(snapshot);
+            if !same && let Ok((_, more)) = parse::rate_limit_windows(snapshot, main, observed_at) {
                 windows.extend(more);
             }
         }
@@ -539,6 +544,29 @@ mod tests {
         assert_eq!(quota.plan.as_deref(), Some("pro"));
         assert_eq!(quota.windows.len(), 2);
         assert!(quota.is_exhausted());
+        let main: Vec<_> = quota.windows.iter().map(|w| w.main).collect();
+        assert_eq!(main, [Some(true), Some(false)]);
+        // The limit shown first is another one than the account's main limit.
+        let quota = quota_snapshot(json!({
+            "rateLimits": {"limitId": "codex_other", "primary": {"usedPercent": 5}},
+            "rateLimitsByLimitId": {
+                "codex": {"limitId": "codex", "primary": {"usedPercent": 100}},
+                "codex_other": {"limitId": "codex_other", "primary": {"usedPercent": 5}}
+            }
+        }))
+        .unwrap_or_else(|| panic!("no quota"));
+        let main: Vec<_> = quota
+            .windows
+            .iter()
+            .map(|w| (w.limit_id.as_str(), w.main))
+            .collect();
+        assert_eq!(
+            main,
+            [
+                ("codex_other/primary", Some(false)),
+                ("primary", Some(true))
+            ]
+        );
         assert!(quota_snapshot(json!({})).is_none());
     }
 

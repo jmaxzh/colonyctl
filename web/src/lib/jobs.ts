@@ -1,5 +1,5 @@
 import type { JobUsage, JobView, Outcome, WaitingFor } from '../api/types';
-import { firstLine, formatClock } from './format';
+import { firstLine, formatClock, formatStarted } from './format';
 
 /**
  * What the status column shows (architecture §12): the outcome of a finished job, or
@@ -122,8 +122,12 @@ export function waitingText(wait: WaitingFor | null): string {
     }
     case 'capacity':
       return `Waiting for a free slot${on}`;
-    case 'quota':
-      return 'Waiting for agent quota';
+    case 'quota': {
+      const resets = wait.resetsAt === null ? '' : ` · resets ${formatStarted(wait.resetsAt, Date.now())}`;
+      return `Waiting for agent quota${on}${resets}`;
+    }
+    case 'draining':
+      return `Waiting for ${wait.node ?? 'a node'} to be resumed · it is draining`;
     case 'node_offline':
       return wait.node === null ? 'Waiting for a node to come online' : `Waiting for ${wait.node} to come online`;
     case 'rejected':
@@ -165,6 +169,8 @@ export function currentActivity(job: JobView): Activity {
     return { text: `Stopped by ${who}${when}`, tone: 'muted' };
   }
   if (status === 'lost') {
+    // The hub gives a reason when it is not the node being offline.
+    if (u.error !== null) return { text: firstLine(u.error), tone: 'muted' };
     const later = job.nodeOutcome === null ? '' : ` · node later reported ${OUTCOME_LABEL[job.nodeOutcome] ?? job.nodeOutcome}`;
     return { text: `Lost contact with ${job.node ?? 'the node'}${later}`, tone: 'muted' };
   }

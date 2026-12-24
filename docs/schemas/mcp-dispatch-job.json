@@ -20,6 +20,18 @@
       ],
       "default": null
     },
+    "node": {
+      "description": "Run the job on this node only (see `list_nodes`); it waits while the node is offline,\nbusy, draining or out of quota. Leave it out to let the hub choose.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NodeName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "prompt": {
       "description": "The prompt.",
       "type": "string"
@@ -95,6 +107,10 @@
       "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
     },
     "Platform": {
       "description": "An operating system family.",

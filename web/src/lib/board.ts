@@ -12,7 +12,41 @@ import type {
   TaskId,
   TaskView,
 } from '../api/types';
+import { formatStarted } from './format';
 import { displayStatus, isFailure, isUnfinished } from './jobs';
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+export interface NodeBadge {
+  text: string;
+  color: 'grey' | 'orange';
+  /** More about it, for a tooltip. */
+  detail: string | null;
+}
+
+/** Why a node takes no new jobs, or only the last ones, and what is wrong with its tunnel. */
+export function nodeBadges(node: NodeView, now: number): NodeBadge[] {
+  const badges: NodeBadge[] = [];
+  const add = (text: string, color: NodeBadge['color'] = 'grey', detail: string | null = null) =>
+    badges.push({ text, color, detail });
+  if (!node.online) add('offline');
+  if (node.tunnel !== null) {
+    const { state, lastError } = node.tunnel;
+    if (state === 'down') add('tunnel down', 'orange', lastError);
+    else if (state === 'connecting') add('tunnel connecting', 'grey', lastError);
+    else if (!node.online) add('tunnel up', 'grey', 'The machine is reachable, but its node program is not connected.');
+  }
+  if (node.online && node.pausedReason !== null) add(node.pausedReason === 'reconciling' ? 'reconciling' : 'paused');
+  if (node.draining) add('draining', 'grey', 'Takes no new jobs until it is resumed.');
+  for (const { runtime, state, resetsAt } of node.quota) {
+    const resets = resetsAt === null ? '' : ` · resets ${formatStarted(resetsAt, now)}`;
+    if (state === 'exhausted') add('quota used up', 'orange', `${runtimeLabel(runtime)}${resets}`);
+    else if (state === 'credits_only') add('on credits', 'grey', `${runtimeLabel(runtime)}: quota used up${resets}`);
+  }
+  return badges;
+}
 
 // ---------------------------------------------------------------------------
 // Browsing rules (architecture §12, api.md §5)

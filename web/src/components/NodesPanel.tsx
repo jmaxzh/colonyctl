@@ -1,7 +1,7 @@
 import { Badge, Progress, Tag, Tooltip } from '@douyinfe/semi-ui-19';
 import { IconLock, IconUnlock } from '@douyinfe/semi-icons';
 import type { JobId, JobView, NodeView, RateLimitSnapshot } from '../api/types';
-import { runtimeLabel, runtimeSummary } from '../lib/board';
+import { nodeBadges, runtimeLabel, runtimeSummary } from '../lib/board';
 import { displayStatus } from '../lib/jobs';
 import { formatAgo, formatClock } from '../lib/format';
 import { jobHref } from '../lib/url';
@@ -74,16 +74,20 @@ function NodeItem({
           <Badge dot type={node.online ? 'success' : 'tertiary'} className={styles.dot} />
         </Tooltip>
         <NodeLabel name={node.name} />
-        {!node.online && (
-          <Tag size="small" color="grey" type="light">
-            offline
-          </Tag>
-        )}
-        {node.online && !node.acceptsNewWork && (
-          <Tag size="small" color="grey" type="light">
-            {node.pausedReason === 'reconciling' ? 'reconciling' : 'draining'}
-          </Tag>
-        )}
+        {nodeBadges(node, now).map(({ text, color, detail }) => {
+          const tag = (
+            <Tag key={text} size="small" color={color} type="light">
+              {text}
+            </Tag>
+          );
+          return detail === null ? (
+            tag
+          ) : (
+            <Tooltip key={text} content={detail}>
+              {tag}
+            </Tooltip>
+          );
+        })}
         <span className={styles.load}>
           {quiet > 0 && <span className={styles.quiet}>{quiet} quiet · </span>}
           {node.running > 0 ? (

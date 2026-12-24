@@ -32,6 +32,13 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), PlatformEr
     result
 }
 
+/// Creates the file `path`, which must not exist, so that only the current user can read it,
+/// and returns it open for writing. For a secret written where the user says: nothing there
+/// is replaced, and no other user can have the file open. The parent directory must exist.
+pub fn create_private_file(path: &Path) -> Result<fs::File, PlatformError> {
+    imp::create_private(path)
+}
+
 /// Whether `path` (a file or a directory) is accessible only by the current user: on Unix
 /// no group or other permission bits; on Windows a protected DACL whose only entry allows
 /// the current user. `doctor` uses this for token files and the data directory.
@@ -488,6 +495,18 @@ mod tests {
             .map(|it| it.count())
             .unwrap_or(0);
         assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn a_new_private_file_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("token");
+        let mut file = create_private_file(&path).unwrap_or_else(|e| panic!("{e}"));
+        file.write_all(b"secret").unwrap_or_else(|e| panic!("{e}"));
+        drop(file);
+        assert!(is_private_file(&path).unwrap_or_else(|e| panic!("{e}")));
+        assert!(create_private_file(&path).is_err());
+        assert_eq!(fs::read(&path).ok().as_deref(), Some(&b"secret"[..]));
     }
 
     #[test]

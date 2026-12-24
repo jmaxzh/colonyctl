@@ -2,19 +2,23 @@
 //! Every function here runs inside a transaction and records what changed in
 //! [`Effects`].
 
+use std::collections::HashMap;
+
 use colonyctl_protocol::domain::{
-    AgentDefSnapshot, JobState, Outcome, Requirements, ResolvedAgentDef, Verdict, WorkspaceSpec,
+    AgentDefSnapshot, JobState, Outcome, Requirements, ResolvedAgentDef, RuntimeId, Verdict,
+    WorkspaceSpec,
 };
-use colonyctl_protocol::ids::{AgentName, AttemptNo, JobId, LeaseEpoch, TaskId};
+use colonyctl_protocol::ids::{AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, TaskId};
 use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::{
     Collect, CollectItem, HubFrame, RunningAttempt, StartJob, StopJob, StopReason,
 };
+use colonyctl_protocol::usage::{CreditsSnapshot, RateLimitSnapshot, RateLimitStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
 use crate::core::{Effects, Fail};
-use crate::util::{enum_str, i64_of, parse_enum, u32_of, u64_of};
+use crate::util::{enum_str, i64_of, parse_enum, ts, u32_of, u64_of};
 
 /// Attempt phases in which an attempt holds its node (`attempts.phase`).
 pub(crate) const LIVE_PHASES: &str = "('assigned', 'launching', 'running', 'stopping')";
@@ -34,11 +38,13 @@ pub(crate) struct JobCore {
     pub timeout_s: Option<u64>,
     pub state: JobState,
     pub attempts: u32,
+    /// The only node that may run the job, if the dispatch named one.
+    pub target_node: Option<String>,
 }
 
 impl JobCore {
     const COLUMNS: &'static str = "id, task, agent, agent_def, inline_definition, runtime, prompt, \
-        workspace_json, requires_json, timeout_s, state, attempts";
+        workspace_json, requires_json, timeout_s, state, attempts, target_node";
 
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let state: String = row.get(10)?;
@@ -55,6 +61,7 @@ impl JobCore {
             timeout_s: row.get::<_, Option<i64>>(9)?.map(u64_of),
             state: parse_enum(&state).unwrap_or(JobState::Queued),
             attempts: u32_of(row.get(11)?),
+            target_node: row.get(12)?,
         })
     }
 
@@ -320,7 +327,16 @@ pub(crate) enum Unreported {
     /// The node stayed offline beyond `lost_after_s`: whether it accepted the attempt
     /// meanwhile is unknown.
     NodeUnreachable,
+    /// The hub was restored from a backup and the node, connected with its backlog in, does
+    /// not report the attempt: it may have run it, or rejected it, since the backup.
+    HubRestored,
+    /// The node was forgotten: its token no longer works, so it can report nothing more.
+    NodeForgotten,
 }
+
+/// The error of a job that ended as `lost` because the hub was restored from a backup.
+const RESTORED_ERROR: &str = "the hub was restored from a backup, and whether this job ran \
+     since the backup is not known; dispatch it again if it should run";
 
 /// Ends an attempt the hub gave up on: `lost`, or `stopped` when a stop was requested
 /// before the node accepted it and the node, connected with its backlog in, reports
@@ -371,7 +387,18 @@ pub(crate) fn end_attempt_unreported(
         && job.attempts == attempt.attempt
         && job.state != JobState::Finished
     {
-        finish_job(conn, fx, job.id, outcome, &Ending::default(), now)?;
+        let ending = Ending {
+            error: match why {
+                Unreported::HubRestored => Some(RESTORED_ERROR.to_owned()),
+                Unreported::NodeForgotten => Some(format!(
+                    "node `{}` was forgotten before it reported how the job ended",
+                    attempt.node
+                )),
+                Unreported::NodeReportedNothing | Unreported::NodeUnreachable => None,
+            },
+            ..Ending::default()
+        };
+        finish_job(conn, fx, job.id, outcome, &ending, now)?;
     }
     fx.job(attempt.job);
     fx.nodes.insert(attempt.node.clone());
@@ -645,6 +672,62 @@ pub(crate) fn uncollected_attempts(
         .collect())
 }
 
+/// The latest stored snapshot of every quota window that has not reset at `now`, by node:
+/// what the hub knows of the nodes' quotas after it started, until their first heartbeat. A
+/// node whose account is used up would otherwise get a job the moment it connects.
+pub(crate) fn latest_rate_limits(
+    conn: &Connection,
+    now: i64,
+) -> Result<HashMap<String, Vec<RateLimitSnapshot>>, Fail> {
+    // With one `max()`, SQLite takes the other columns from the row that has it.
+    let mut stmt = conn.prepare(
+        "SELECT node, runtime, limit_id, max(node_observed_at_ms), plan, window_minutes, used, limit_units,
+                used_percent, resets_at_ms, status, has_credits, unlimited_credits, spend_limit_reached, main_limit
+           FROM rate_limits
+          WHERE resets_at_ms > ?1 AND node IN (SELECT name FROM nodes WHERE forgotten_at_ms IS NULL)
+          GROUP BY node, runtime, limit_id",
+    )?;
+    let rows = stmt.query_map([now], |r| {
+        let credits: (Option<bool>, Option<bool>) = (r.get(11)?, r.get(12)?);
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            RateLimitSnapshot {
+                runtime: RuntimeId::Codex,
+                limit_id: r.get(2)?,
+                observed_at: ts(r.get(3)?),
+                plan: r.get(4)?,
+                window_minutes: r.get(5)?,
+                used: r.get::<_, Option<i64>>(6)?.map(u64_of),
+                limit: r.get::<_, Option<i64>>(7)?.map(u64_of),
+                used_percent: r.get(8)?,
+                resets_at: r.get::<_, Option<i64>>(9)?.map(ts),
+                status: r
+                    .get::<_, Option<String>>(10)?
+                    .and_then(|s| parse_enum::<RateLimitStatus>(&s)),
+                credits: credits.0.map(|has_credits| CreditsSnapshot {
+                    has_credits,
+                    unlimited: credits.1.unwrap_or(false),
+                }),
+                spend_limit_reached: r.get(13)?,
+                main: r.get(14)?,
+            },
+        ))
+    })?;
+    let mut latest: HashMap<String, Vec<RateLimitSnapshot>> = HashMap::new();
+    for row in rows {
+        let (node, runtime, snapshot) = row?;
+        let Ok(runtime) = runtime.parse() else {
+            continue;
+        };
+        latest.entry(node).or_default().push(RateLimitSnapshot {
+            runtime,
+            ..snapshot
+        });
+    }
+    Ok(latest)
+}
+
 /// Takes the next value of a hub counter (`job` or `lease_epoch`).
 pub(crate) fn next_counter(conn: &Connection, name: &str) -> Result<u64, Fail> {
     let next: Option<i64> = conn
@@ -692,17 +775,19 @@ pub(crate) fn counter_highest(conn: &Connection, name: &str) -> Result<u64, Fail
 /// it lost state (data model §3.5): a JSON array of [`PendingNode`]. Absent means none.
 pub(crate) const RECONCILE_PENDING_KEY: &str = "reconcile_pending";
 
-/// A node whose `authenticate` showed that the hub lost state, and which the hub has not
-/// reconciled with yet. While any is pending the scheduler assigns no new work to any node
-/// (protocol §7.1).
+/// A node the hub has not reconciled with since it found that it lost state: one whose
+/// `authenticate` showed the loss, or one that may have run jobs the hub does not know of
+/// ([`record_lost_state`]). While any is pending the scheduler assigns no new work to any
+/// node (protocol §7.1).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingNode {
     /// The node.
     pub node: String,
-    /// When it showed the loss (hub clock).
+    /// Since when the hub waits for it (hub clock).
     pub since_ms: i64,
-    /// The attempts it reported in that `authenticate` (`running`). Should it stay offline
+    /// The attempts it reported in the `authenticate` that showed the loss (`running`);
+    /// empty for a node that showed none. Should it stay offline
     /// beyond `lost_after_s` before the hub reconciled with it, they are recorded and end
     /// as `lost` with its other attempts, so that their jobs, still queued in the hub's
     /// records, do not go to another node while it may still run them.
@@ -781,9 +866,118 @@ pub(crate) fn add_reconcile_pending(
     Ok(added)
 }
 
+/// The `hub_meta` key of the restore cutoff (data model §3.5): the highest job id in use
+/// when the hub started with a database restored from a backup. Jobs up to it may have run
+/// without this database knowing. Absent when the database was never restored.
+pub(crate) const RESTORE_CUTOFF_KEY: &str = "restore_cutoff_job";
+
+/// How far `up --after-restore` skips ahead with job ids and lease epochs, so that new ones
+/// never meet those given out between the backup and the restore.
+pub(crate) const RESTORE_SKIP: u64 = 100_000;
+
+/// The restore cutoff, if the database was ever restored.
+pub(crate) fn restore_cutoff(conn: &Connection) -> Result<Option<u64>, Fail> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT value FROM hub_meta WHERE key = ?1",
+            [RESTORE_CUTOFF_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    text.map(|text| {
+        text.parse()
+            .map_err(|_| Fail::Other(format!("hub_meta.{RESTORE_CUTOFF_KEY} is not a job id")))
+    })
+    .transpose()
+}
+
+/// Records that the hub lost state: a new instance id, the time, and `cutoff`, the highest
+/// job id in use when it started with the restored database (a later restore only raises the
+/// recorded one). Then the hub waits to reconcile with every enabled node it has not
+/// reconciled with since it started (`reconciled`): what such a node ran since the backup is
+/// not known yet, and one that shows no loss itself may be about to get a job that another
+/// one ran (ADR 0025).
+pub(crate) fn record_lost_state(
+    conn: &Connection,
+    cutoff: u64,
+    reconciled: impl Fn(&str) -> bool,
+    now: i64,
+) -> Result<(), Fail> {
+    let cutoff = restore_cutoff(conn)?.map_or(cutoff, |known| known.max(cutoff));
+    for (key, value) in [
+        ("instance_id", InstanceId::new_random().to_string()),
+        ("state_lost_at_ms", now.to_string()),
+        (RESTORE_CUTOFF_KEY, cutoff.to_string()),
+    ] {
+        conn.execute(
+            "INSERT INTO hub_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [key, &value],
+        )?;
+    }
+    let mut stmt = conn.prepare("SELECT name FROM nodes WHERE enabled = 1 ORDER BY name")?;
+    let nodes: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut pending = reconcile_pending(conn)?;
+    for node in nodes {
+        if !reconciled(&node) && !pending.iter().any(|p| p.node == node) {
+            pending.push(PendingNode {
+                node,
+                since_ms: now,
+                running: Vec::new(),
+                highest_lease_epoch: 0,
+            });
+        }
+    }
+    store_reconcile_pending(conn, &pending)
+}
+
+/// `up --after-restore`: records the restore before any node can connect, waits for every
+/// enabled node, and skips [`RESTORE_SKIP`] job ids and lease epochs.
+pub(crate) fn after_restore(conn: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
+    record_lost_state(conn, counter_highest(conn, "job")?, |_| false, now)?;
+    for counter in ["job", "lease_epoch"] {
+        raise_counter(
+            conn,
+            counter,
+            counter_highest(conn, counter)?.saturating_add(RESTORE_SKIP),
+        )?;
+    }
+    if reconcile_pending(conn)?.is_empty() {
+        end_restore(conn, fx, now)?;
+    }
+    Ok(())
+}
+
+/// The last node the hub waited for after a restore is reconciled or given up: every job up
+/// to the cutoff that is still queued ends as `lost`. No node reported it, which nodes also
+/// do not do for a job they ran and reported before the restore.
+fn end_restore(conn: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
+    let Some(cutoff) = restore_cutoff(conn)? else {
+        return Ok(());
+    };
+    let ending = Ending {
+        error: Some(RESTORED_ERROR.to_owned()),
+        ..Ending::default()
+    };
+    for job in queued_jobs(conn)? {
+        if job.id <= cutoff {
+            finish_job(conn, fx, job.id, Outcome::Lost, &ending, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes `node` from the nodes the hub waits to reconcile with. Returns whether it was
-/// there.
-pub(crate) fn remove_reconcile_pending(conn: &Connection, node: &str) -> Result<bool, Fail> {
+/// there. With the last one, the jobs of before the restore that are still queued end in the
+/// same transaction ([`end_restore`]): a hub that dies in between would run them.
+pub(crate) fn remove_reconcile_pending(
+    conn: &Connection,
+    fx: &mut Effects,
+    node: &str,
+    now: i64,
+) -> Result<bool, Fail> {
     let mut pending = reconcile_pending(conn)?;
     let before = pending.len();
     pending.retain(|p| p.node != node);
@@ -791,6 +985,11 @@ pub(crate) fn remove_reconcile_pending(conn: &Connection, node: &str) -> Result<
         return Ok(false);
     }
     store_reconcile_pending(conn, &pending)?;
+    if pending.is_empty() {
+        end_restore(conn, fx, now)?;
+    }
+    fx.hub_paused = true;
+    fx.kick = true;
     Ok(true)
 }
 

@@ -213,7 +213,7 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         workspace: WorkspaceSpec::Directory {
             path: crate::client::local_workspace_form(path),
         },
-        node: None,
+        node: args.node,
         requires: Requirements {
             resources: args.resources,
             platform: args.platform,
@@ -351,7 +351,8 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
     Ok(if timed_out { EXIT_WAIT_TIMED_OUT } else { 0 })
 }
 
-fn is_transient(failure: &Failure) -> bool {
+/// Whether the hub may only be restarting.
+pub fn is_transient(failure: &Failure) -> bool {
     matches!(
         failure.error.detail,
         ErrorDetail::HubUnreachable | ErrorDetail::Unavailable

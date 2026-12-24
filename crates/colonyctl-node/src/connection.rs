@@ -30,6 +30,7 @@ use url::Url;
 use crate::context::Context;
 use crate::executor::Executor;
 use crate::info;
+use crate::quota;
 use crate::store::{AckOutcome, SendCursor};
 
 /// The first reconnect delay; it doubles up to [`MAX_BACKOFF`].
@@ -115,12 +116,24 @@ impl Connector {
     /// Connects and reconnects until `shutdown` turns true.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         self.ctx.detect_runtimes().await;
+        // The hub gives an account that is used up no job, if it knows.
+        tokio::select! {
+            () = quota::refresh(&self.ctx) => {}
+            () = stopped(&mut shutdown) => return,
+        }
+        tokio::select! {
+            () = self.keep_connected(&mut shutdown) => {}
+            () = quota::keep_fresh(&self.ctx, &self.executor) => {}
+        }
+    }
+
+    async fn keep_connected(&self, shutdown: &mut watch::Receiver<bool>) {
         let mut backoff = Backoff::new();
         loop {
             if *shutdown.borrow() {
                 return;
             }
-            let closed = self.connect_once(&mut shutdown).await;
+            let closed = self.connect_once(shutdown).await;
             self.ctx.blobs.set_token(None);
             let delay = match closed {
                 Closed::Shutdown => return,
@@ -134,7 +147,7 @@ impl Connector {
                     None => {
                         tracing::error!(code = ?rejected.code, message = %rejected.message,
                             "the hub rejected this node and asked it not to retry");
-                        stopped(&mut shutdown).await;
+                        stopped(shutdown).await;
                         return;
                     }
                 },
@@ -142,7 +155,7 @@ impl Connector {
             tracing::debug!(?delay, "reconnecting after a delay");
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = stopped(&mut shutdown) => return,
+                () = stopped(shutdown) => return,
             }
         }
     }
@@ -340,6 +353,12 @@ impl Connector {
                 }
                 () = store.committed().notified() => {
                     if self.send_batches(&mut sink, &mut cursor).await.is_err() {
+                        return Closed::Established;
+                    }
+                }
+                () = self.ctx.heartbeat_due.notified() => {
+                    let frame = NodeFrame::Heartbeat(info::heartbeat(&self.ctx, &self.executor));
+                    if send(&mut sink, &frame).await.is_err() {
                         return Closed::Established;
                     }
                 }

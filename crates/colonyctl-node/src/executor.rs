@@ -654,6 +654,7 @@ impl Executor {
         let link = telemetry.as_ref().map(Registration::session_link);
         let end = self.run_launched(ids, *prepared, link, stop).await;
         self.finish(ids, end).await;
+        self.ctx.attempt_ended.notify_one();
         if let Some(telemetry) = telemetry {
             self.spawn(telemetry.retire_after(otlp::RETIRE_DELAY));
         }
@@ -1057,7 +1058,7 @@ impl Executor {
                     })
                 }
                 SessionEvent::RateLimit(snapshot) => {
-                    self.ctx.note_rate_limit(snapshot.clone());
+                    let snapshot = self.ctx.note_rate_limit(snapshot);
                     KnownEvent::RateLimit(RateLimitEvent {
                         job: Some(ids.job),
                         attempt: Some(ids.attempt),

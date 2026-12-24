@@ -4,7 +4,7 @@ use colonyctl_protocol::api::{
     DispatchRequest, DispatchResponse, ErrorDetail, JobActionResponse, StopRequest,
 };
 use colonyctl_protocol::domain::{Dispatcher, JobState, Outcome, WorkspaceSpec};
-use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, TaskId};
+use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, NodeName, TaskId};
 use colonyctl_protocol::node::limits::{MAX_FRAME_BYTES, MAX_PROMPT_BYTES};
 use colonyctl_protocol::node::{FrameError, HubFrame, StartJob, StopReason, encode_frame};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -93,12 +93,6 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             "only directory workspaces are supported in this version",
         ));
     }
-    if request.node.is_some() {
-        return Err(Fail::invalid(
-            Some("node"),
-            "choosing a node is not supported in this version",
-        ));
-    }
     let Some(def) = core.config.agents.get(&request.agent) else {
         return Err(Fail::api(
             ErrorDetail::UnknownAgent {
@@ -121,6 +115,7 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         &built.snapshot.definition,
         requires.clone(),
         &request.workspace,
+        request.node.as_ref().map(NodeName::as_str),
     );
     let timeout_s = request.timeout_s.or(core.config.hub.default_timeout_s);
     check_frame_size(&request, &built, &requires, timeout_s)?;
@@ -200,8 +195,8 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         let title = request.title.clone().unwrap_or_else(|| default_title(&request.prompt));
         tx.execute(
             "INSERT INTO jobs (id, task, title, agent, agent_def, runtime, model, prompt, workspace_json, requires_json,
-                               timeout_s, dispatcher_kind, dispatcher_session, dispatcher_turn, state, queued_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', ?15)",
+                               timeout_s, dispatcher_kind, dispatcher_session, dispatcher_turn, state, queued_at_ms, target_node)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', ?15, ?16)",
             params![
                 i64_of(job_id),
                 task.as_str(),
@@ -217,7 +212,8 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
                 enum_str(&request.dispatcher.kind),
                 request.dispatcher.session_id.as_ref().map(|s| s.as_str()),
                 request.dispatcher.turn_id.as_ref().map(|t| t.as_str()),
-                now
+                now,
+                needs.node
             ],
         )?;
         if let Some(key) = &request.client_request_id {
