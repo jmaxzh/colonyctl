@@ -1197,11 +1197,11 @@ fn timeouts(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<
 
 /// Runs the scheduler until shutdown: an assignment pass whenever something changed, and
 /// the periodic checks every second.
-pub(crate) async fn run(core: std::sync::Arc<Core>) {
+pub(crate) async fn run(core: std::sync::Arc<Core>, files_interval: std::time::Duration) {
     let mut shutdown = core.shutdown_rx();
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut files = crate::blobs::Housekeeping::default();
+    let mut files = crate::blobs::Housekeeping::new(files_interval);
     loop {
         let periodic = tokio::select! {
             _ = shutdown.wait_for(|down| *down) => return,
@@ -1212,7 +1212,7 @@ pub(crate) async fn run(core: std::sync::Arc<Core>) {
             if let Err(e) = tick(&core) {
                 tracing::warn!(error = %e, "periodic checks failed");
             }
-            files.tick(&core, now_ms());
+            files.tick(&core, std::time::Instant::now(), now_ms());
         }
         if let Err(e) = assign(&core) {
             tracing::warn!(error = %e, "scheduling pass failed");

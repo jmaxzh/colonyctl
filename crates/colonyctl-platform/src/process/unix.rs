@@ -49,7 +49,13 @@ pub(super) fn kill_recorded(
     match query(root.pid)? {
         // The root still runs: its group is the attempt's.
         Some(info) if info.alive && info.start_time == root.start_time && root.start_time != 0 => {
-            return kill_group_checked(root.pid);
+            let group = kill_group_checked(root.pid)?;
+            // The root itself too: it may have moved to another group.
+            let killed = to_pid(root.pid).is_some_and(|pid| {
+                // SAFETY: plain system call without pointers.
+                unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
+            });
+            return Ok(if killed { RecordedTree::Killed } else { group });
         }
         // The pid belongs to another process: the recorded group cannot exist any more,
         // because a pid is not reused while it is the id of a process group with members.
@@ -333,7 +339,12 @@ fn can_read_environments() -> bool {
 }
 
 pub(super) fn recorded_tree_alive(root: ProcessIdentity) -> Result<bool, PlatformError> {
-    Ok(group_alive(root.pid))
+    // The root runs, in whatever group it is now, or its group still has members.
+    let root_alive = matches!(
+        query(root.pid)?,
+        Some(info) if info.alive && info.start_time == root.start_time
+    );
+    Ok(root_alive || group_alive(root.pid))
 }
 
 #[cfg(target_os = "linux")]

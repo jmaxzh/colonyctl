@@ -18,10 +18,12 @@
 //! - [`process`]: process trees, process identities that survive pid reuse, attempt
 //!   markers, and ending a recorded tree after a restart.
 //! - [`system`]: the machine's boot id and free disk space.
+//! - [`clock`]: judging ages without trusting one reading of the clock.
 
 #![warn(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod clock;
 mod error;
 pub mod lock;
 pub mod paths;
@@ -30,6 +32,7 @@ pub mod process;
 pub mod session;
 pub mod system;
 
+pub use clock::AgeClock;
 pub use error::PlatformError;
 pub use lock::DataDirLock;
 pub use paths::{HOME_ENV_VAR, data_dir};

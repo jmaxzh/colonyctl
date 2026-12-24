@@ -40,3 +40,4 @@ mod writer;
 pub use cleanup::{KeptWorktree, kept_worktrees};
 pub use error::NodeError;
 pub use node::{Node, NodeHandle, NodeOptions};
+pub use repos::check_git;

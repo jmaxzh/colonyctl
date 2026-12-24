@@ -38,6 +38,49 @@ const DISCARD_PATIENCE: Duration = Duration::from_secs(10);
 /// How long git may take for a small change to its own records.
 pub(crate) const RECORD_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The file in a worktree root that shows it is the one worktrees were created in, and not the
+/// empty directory a disk is mounted at.
+pub(crate) const ROOT_MARKER: &str = ".colonyctl-worktrees";
+
+/// Whether the root of the worktree at `path` is there. Only then is a missing worktree gone.
+pub(crate) fn root_is_there(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|root| root.join(ROOT_MARKER).is_file())
+}
+
+/// Marks `root` when it is used for the first time. A root without the mark although
+/// worktrees are recorded there is refused: its disk is most likely away.
+fn claim_root(store: &Store, root: &Path) -> Result<(), Rejection> {
+    let marker = root.join(ROOT_MARKER);
+    if marker.is_file() {
+        return Ok(());
+    }
+    let recorded =
+        all(store).map_err(|e| temporary(format!("the recorded worktrees cannot be read: {e}")))?;
+    let used = recorded
+        .iter()
+        .filter_map(|worktree| worktree.path.parent())
+        .any(|parent| paths::is_within(parent, root) && paths::is_within(root, parent));
+    if used {
+        return Err(temporary(format!(
+            "worktrees are recorded in `{}`, but its file `{ROOT_MARKER}` is missing: the disk may \
+             not be mounted. If they are really gone, create an empty file of that name there",
+            root.display()
+        )));
+    }
+    std::fs::write(
+        &marker,
+        "colonyctl creates worktrees for jobs here. While this file is missing, it takes them to\n\
+         be on a disk that is not mounted.\n",
+    )
+    .map_err(|e| {
+        Rejection::new(
+            RejectReason::WorkspaceUnavailable,
+            format!("`{}` cannot be written: {e}", marker.display()),
+        )
+    })
+}
+
 /// What the node needs to create, use and remove worktrees.
 #[derive(Debug)]
 pub(crate) struct Worktrees {
@@ -200,6 +243,7 @@ pub(crate) async fn create(
     let dir_name = format!("{repo}-{}-{}", command.job.get(), command.lease_epoch.get());
     let resolved = root.join(&dir_name);
     policy::check_worktree_place(&ctx.data_dir, &resolved)?;
+    claim_root(&ctx.store, &paths::plain(&root))?;
     let path = policy::working_dir_for_programs(&resolved).ok_or_else(|| {
         lasting(format!(
             "worktree `{}`: its path is too long or has no plain form; set a shorter `[node] \
@@ -434,6 +478,9 @@ pub(crate) async fn discard_locked(ctx: &Context, epoch: LeaseEpoch) -> bool {
         }
     };
     if worktree.used || !end_git(&ctx.store, &worktree).await {
+        return false;
+    }
+    if !root_is_there(&worktree.path) {
         return false;
     }
     if let Err(e) = remove_tree(&worktree.path, DISCARD_PATIENCE).await {

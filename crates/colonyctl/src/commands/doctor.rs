@@ -207,8 +207,10 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
         }
     };
     // The policy the local node runs with: the defaults when node.toml is missing.
+    let mut repositories = 0;
     let policy = match home.read_node_config() {
         Ok(Some(config)) => {
+            repositories = config.repos.len();
             if config.runtimes.codex.executable.is_some() {
                 codex = colonyctl_runtimes::codex_options(&config);
                 codex_source = "from node.toml";
@@ -256,6 +258,20 @@ pub async fn run_checks(home: &Home, codex: CodexOptions, claude: ClaudeOptions)
     };
     if let Some(policy) = &policy {
         checks.extend(mcp_policy_checks(&hub_config, policy));
+    }
+    if repositories > 0 {
+        checks.push(match colonyctl_node::check_git().await {
+            Ok(version) => check(
+                "git",
+                Status::Ok,
+                format!("{version}, for {repositories} registered repositories"),
+            ),
+            Err(problem) => check(
+                "git",
+                Status::Warn,
+                format!("jobs cannot use the registered repositories: {problem}"),
+            ),
+        });
     }
     checks.extend(worktree_checks(&home.node_dir()));
 
