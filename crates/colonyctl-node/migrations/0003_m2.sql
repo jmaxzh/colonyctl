@@ -1,7 +1,22 @@
 -- colonyctl node database, schema version 3: git worktrees for jobs, and what of a job directory was uploaded (M2).
 --
--- `launches` stays as it is: it is what keeps an attempt from running twice, and its rows are not removed with the
--- directories. An attempt with `launches.accepted_at_ms` has used its worktree; one without has not.
+-- `launches` keeps an attempt from running twice, so its rows are not removed with the directories. An attempt with
+-- `launches.accepted_at_ms` has used its worktree; one without has not.
+
+-- The key of the attempt's job (`start_job.jobKey`, 32 hexadecimal characters), reported with the attempt. NULL when it
+-- came without one, or was launched before this version.
+ALTER TABLE launches ADD COLUMN job_key TEXT;
+-- 1 when the attempt belongs to an earlier registration of this node (another hub, or another name). The row still keeps
+-- its lease epoch from being used again; nothing is reported about it any more.
+ALTER TABLE launches ADD COLUMN foreign_attempt INTEGER NOT NULL DEFAULT 0 CHECK (foreign_attempt IN (0, 1));
+
+-- Which registration the stream, the unsent events and the highest epoch and job id belong to: the id of the token the
+-- node last ran with (not a secret), and whether `colonyctl up` ran it as the hub's own node, whose token is replaced at
+-- every start. NULL until this version ran once.
+ALTER TABLE node_identity ADD COLUMN token_id TEXT;
+ALTER TABLE node_identity ADD COLUMN hubs_own INTEGER NOT NULL DEFAULT 0 CHECK (hubs_own IN (0, 1));
+-- The highest lease epoch of earlier registrations, reported as `authenticate.foreignLeaseEpoch`.
+ALTER TABLE node_identity ADD COLUMN foreign_lease_epoch INTEGER;
 
 -- Worktrees the node created for `git_worktree` workspaces. The row is written before the directory exists and deleted
 -- once the directory is gone, so nothing colonyctl created is forgotten, and nothing else is ever removed: a directory

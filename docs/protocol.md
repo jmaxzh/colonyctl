@@ -95,6 +95,17 @@ The hub stores only `K` (and the id), not the token, and keeps `K` outside its d
 `<data dir>/secrets/node-keys`: the database is meant to be copied and analysed. `K` is still a credential: whoever
 holds it can complete the handshake as either side. `node forget` and a new token replace it.
 
+**One data directory, another registration.** A node keeps its token for as long as it is registered, so the node
+remembers the id of the token its records belong to. When it starts with another one, its directory was registered anew:
+forgotten and added under another name, or connected to another hub. What it holds for the earlier registration can reach
+no one, and the new one must not take it for its own. So the node starts a new stream, drops the events it had not sent
+(their files stay for 14 days), no longer reports those attempts, and reports neither their highest lease epoch nor
+their highest job id, which the hub would take for a sign that it lost state (§7.1). The launch records stay, and
+`authenticate.foreignLeaseEpoch` (1.2) names the highest epoch in them: the hub gives out only higher ones, so an epoch
+still names one attempt on the node. To a hub of 1.1 the node reports it as `highestLeaseEpoch`. The hub's own node is the
+exception: `colonyctl up` replaces its token at every start, and it stays the same registration. A node upgraded from a
+version that remembered no token keeps its stream.
+
 Every process that runs as the node's user, including the node's agents, can read the node token and impersonate the
 node (architecture §10). The node checks what a hub asks of it against its policy (`node.toml`), whoever the hub is.
 
@@ -109,7 +120,8 @@ node                                                     hub
  │ verify hubProof; on failure close without answering      │
  │ authenticate {nodeProof = MAC(K, T(node)), highestSeq,  │
  │               ackedSeq, highestLeaseEpoch,               │
- │               highestJobId, info, running}       ───────►│ verify nodeProof (failure → rejected auth_failed)
+ │               highestJobId, foreignLeaseEpoch,           │
+ │               info, running}                     ───────►│ verify nodeProof (failure → rejected auth_failed)
  │                                                          │ then: node disabled, generation, stream position,
  │                                                          │ supersede the older connection (§6.1, §7.1)
  │◄─────── welcome {node, protocol, lastAckedSeq,          │
@@ -238,6 +250,8 @@ Version 1.2 (M2) adds, all optional for receivers of 1.1:
 |---|---|
 | `node_info` | `repos [{name}]`, `userPlugins` (§8.1) |
 | `start_job` | the workspace `git_worktree` as defined now (`repo` is a registered name, `ref` optional; the form of 1.1, with a path or URL and a `branch`, was never implemented) and the new workspace `repository` (§8.2); in the definition snapshot `userPlugins`, left out when `false`, so other definitions keep their hash (§1.1) |
+| `start_job`, `running` in `authenticate` and `heartbeat` | `jobKey`, the job's random identity: the node keeps it with the launch and reports it with the attempt (§7.2) |
+| `authenticate` | `foreignLeaseEpoch` (§3) |
 | `job_rejected` | the reason `repo_unavailable` (§7.3) |
 | `job_started` | `commit` (§8.3) |
 | `rate_limit`, `heartbeat.rateLimits`, `quotaStart`, `quotaEnd` | in the snapshot `credits {hasCredits, unlimited}`, `spendLimitReached`, `main` (§8.3) |
@@ -376,19 +390,27 @@ node's own pause; the hub simply sends no `start_job`. A node leaves the set whe
 
 **Jobs from before the restore are not run again.** The hub records a cutoff (`hub_meta.restore_cutoff_job`): the
 highest job id in use when it started. A later loss only raises it, and a node in the set that shows the loss does not
-change it: that is the loss already recorded, also when the hub was restarted since. For jobs up to the cutoff the records do not tell
-whether they ran since the backup, for later ones they do:
+change it: that is the loss already recorded, also when the hub was restarted since. For jobs up to the cutoff the
+records do not tell whether they ran since the backup, for later ones they do.
 
-- While the set is not empty, an attempt of such a job that the hub has as live and its node does not report on a new
-  connection ends as `lost`; `start_job` is not sent again for it. The node may have rejected it since the backup, and
-  another node run the job.
-- When the last node leaves the set, every such job that is still queued ends as `lost`, in the same transaction. The
-  error says why; the dispatcher decides whether to dispatch it again.
-- Only attempts of such jobs are adopted (§7.2). The hub may give out a job id again that was in use between the backup
-  and the restore; the attempt a node reports under it belongs to the old job.
+A job that ran since ran on a node that shows the loss itself, because the hub acknowledged what the node reported about
+it, or on one that is not there to show it. So the hub keeps the nodes that **may have run jobs**
+(`hub_meta.restore_may_have_run`): those that showed the loss, came back with a new instance during the wait, or were
+given up while it waited. With `--after-restore` the loss is certain and it is every node. A single node's claim
+therefore ends only jobs that this node could have run:
+
+- While the set is not empty, an attempt of a job up to the cutoff that the hub has as live on such a node, and that the
+  node does not report on a new connection, ends as `lost`; `start_job` is not sent again for it. The node may have
+  rejected it since the backup, and another node run the job.
+- When the last node leaves the set, every job up to the cutoff that is still queued and that one of these nodes could
+  run ends as `lost`, in the same transaction. A node could run a job if it met the requirements of §7.2, without labels,
+  by anything it reported to offer since the job was dispatched, or if it never reported anything. The error says why;
+  the dispatcher decides whether to dispatch it again.
+- The hub may give out a job id again that was in use between the backup and the restore. The attempt a node reports
+  under it belongs to the old job, which its key tells (§7.2).
 
 A node that was away longer than `lost_after_s` and shows the loss after the hub was restarted once more raises the
-cutoff to the jobs of that start: what is still queued from before it then ends as `lost` too.
+cutoff to the jobs of that start: what is still queued from before it and this node could run then ends as `lost` too.
 
 **`colonyctl up --after-restore`** does all this at the start, before any node can connect: it records the cutoff, puts
 every enabled node into the set, and skips 100,000 job ids and lease epochs, so that new ones never meet those given out
@@ -429,12 +451,22 @@ Besides the row above, the hub adopts an attempt it does not know only when all 
   (runtime, resources present, platform, labels, permissions, MCP commands, URLs and secrets, skills, workspace roots,
   from the node's latest `node_info`), without what changes from moment to moment (free capacity, busy or leased
   resources). For a node that is gone (§7.1) the check leaves out labels and whether the node is enabled.
-- **The job is not newer than the last restore**: its id is not above the restore cutoff (§7.1), if there is one.
+- **It is an attempt of this job**: the `jobKey` the node reports with it equals the job's. Every job gets 128 random
+  bits when it is dispatched, `start_job` carries them, and only the nodes that got the job know them; the API does not
+  show them. The job id alone does not tell: a hub restored from a backup gives the same ids out again. An attempt
+  without a key (a node of 1.1, or launched before its upgrade) is adopted only if the job is not newer than the last
+  restore: its id is not above the restore cutoff (§7.1), if there is one.
 - **The attempt's lease epoch is not above the `highestLeaseEpoch`** of this connection's `authenticate`, or of the
   `authenticate` that showed the loss while the hub waits to reconcile with the node.
 
 Without them a node, or an agent that reads its node's token (architecture §10), could take over any queued job by
 reporting it in a heartbeat, also one whose requirements that node does not meet, and then report events for it.
+
+Events need no key: they apply only to an attempt the hub has for this node with the same lease epoch, job and attempt
+number, and that names one attempt also after a restore. The hub gives a node an epoch only while it is connected, that
+is after `authenticate` raised the counter above every epoch in the node's records; so what the hub has under an epoch is
+either the assignment the node knows, from before the backup, or an attempt it adopted by its key. Likewise a node that
+gets a `start_job` with an epoch it knows, but with another key, does not take it for the attempt it ran.
 
 ### 7.3 Commands, phases and rejections
 

@@ -35,7 +35,9 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use commands::{Collect, CollectItem, NodeSettings, Probe, StartJob, StopJob, StopReason};
+pub use commands::{
+    Collect, CollectItem, JobKey, NodeSettings, Probe, StartJob, StopJob, StopReason,
+};
 pub use events::{
     Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, DroppedEvent, ENV_FINGERPRINT_DOMAIN,
     EventBatch, EventClass, EventEnvelope, ExitInfo, InvalidEvent, JobAccepted, JobFinished,

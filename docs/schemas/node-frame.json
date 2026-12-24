@@ -258,6 +258,17 @@
             }
           ]
         },
+        "foreignLeaseEpoch": {
+          "description": "The highest lease epoch in the node's records from another registration (another hub,\nor another name on this one), if any (protocol 1.2). The hub gives out only higher\nones, so that an epoch still names one attempt on the node; it is no sign that the hub\nlost state, as `highest_lease_epoch` can be.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "highestJobId": {
           "description": "The highest job id the node has seen in any `start_job`, if any.",
           "anyOf": [
@@ -823,6 +834,11 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "JobKey": {
+      "description": "The random identity of a job, given to it at dispatch. Not shown to anyone but the nodes that get the job.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
     },
     "JobRejected": {
       "description": "The node refused the attempt while preparing it, before `job_accepted`. Nothing was\nstarted and nothing will be.",
@@ -2214,6 +2230,17 @@
         "job": {
           "description": "The job.",
           "$ref": "#/$defs/JobId"
+        },
+        "jobKey": {
+          "description": "The key of the attempt's job, as `start_job` gave it (protocol 1.2). Left out for an\nattempt that came without one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "leaseEpoch": {
           "description": "The lease epoch the attempt was started with.",

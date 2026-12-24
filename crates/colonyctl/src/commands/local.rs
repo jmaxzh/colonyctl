@@ -103,7 +103,8 @@ async fn start_local_node(
     write_private_file(&token_path, token.expose().as_bytes())
         .with_context(|| format!("cannot write {}", token_path.display()))?;
     let runtimes = default_registry(&config);
-    let options = NodeOptions::new(home.node_dir(), hub.node_url(), token, config, runtimes);
+    let mut options = NodeOptions::new(home.node_dir(), hub.node_url(), token, config, runtimes);
+    options.hubs_own = true;
     Node::start(options)
         .await
         .context("cannot start the local node")

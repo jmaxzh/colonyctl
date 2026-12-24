@@ -461,6 +461,9 @@ fn authenticated(
             || auth
                 .highest_job_id
                 .is_some_and(|j| j.get() > store::MAX_COUNTER)
+            || auth
+                .foreign_lease_epoch
+                .is_some_and(|e| e.get() > store::MAX_COUNTER)
             || auth.running.iter().any(|r| {
                 r.job.get() > store::MAX_COUNTER || r.lease_epoch.get() > store::MAX_COUNTER
             });
@@ -550,6 +553,11 @@ fn authenticated(
         }
         let highest_epoch = auth.highest_lease_epoch.map_or(0, |e| e.get());
         let highest_job = auth.highest_job_id.map_or(0, |j| j.get());
+        // Epochs of another registration name attempts in the node's records: they must not be
+        // given out to it, but this hub never knew them, so they show no loss.
+        if let Some(foreign) = auth.foreign_lease_epoch {
+            store::raise_counter(tx, "lease_epoch", foreign.get())?;
+        }
         if highest_epoch > store::counter_highest(tx, "lease_epoch")?
             || highest_job > store::counter_highest(tx, "job")?
         {
@@ -579,12 +587,17 @@ fn authenticated(
                     .collect();
                 store::record_lost_state(tx, core.job_at_start, |n| reconciled.contains(n), now)?;
             }
+            store::note_may_have_run(tx, node)?;
             fx.hub_paused = true;
             tracing::warn!(
                 node,
                 "a node reported more than the hub knows: the hub lost state and assigns no \
                  new work until it has reconciled with its nodes"
             );
+        }
+        if instance_changed && !store::reconcile_pending(tx)?.is_empty() {
+            // A new data directory: what the node ran with the old one it cannot show.
+            store::note_may_have_run(tx, node)?;
         }
         let paused = if !compatible {
             Some(PauseReason::IncompatibleVersion)
@@ -808,7 +821,7 @@ fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
         }
         // The hub has reconciled with a node that showed it lost state: new work may go
         // to every node again once no other such node is pending (protocol §7.1).
-        if store::remove_reconcile_pending(tx, fx, &node, now_ms())? {
+        if store::remove_reconcile_pending(core, tx, fx, &node, now_ms())? {
             tracing::info!(node = %node, "reconciled with a node after the hub lost state");
         }
         Ok(())

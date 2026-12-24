@@ -278,8 +278,8 @@ impl Executor {
                     tx.execute(
                         "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state,
                                                resources_json, working_dir, boot_id, marker,
-                                               timeout_s, accepted_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'launching', ?6, ?7, ?8, ?9, ?10, ?11)",
+                                               timeout_s, accepted_at_ms, job_key)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'launching', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                         params![
                             epoch_i64(ids.epoch),
                             i64::try_from(ids.job.get()).unwrap_or(i64::MAX),
@@ -294,7 +294,8 @@ impl Executor {
                                 .timeout_s
                                 .filter(|t| *t > 0)
                                 .map(|t| i64::try_from(t).unwrap_or(i64::MAX)),
-                            now_ms()
+                            now_ms(),
+                            command.job_key.map(|key| key.to_hex())
                         ],
                     )
                 }))
@@ -335,6 +336,7 @@ impl Executor {
             task: command.task.as_str().to_owned(),
             runtime: command.agent.definition.runtime.to_string(),
             marker: marker.value().to_owned(),
+            job_key: command.job_key,
             stop_reason: self
                 .attempts()
                 .get(&ids.epoch.get())

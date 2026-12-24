@@ -315,6 +315,10 @@ pub(crate) struct NodeState {
     pub accepts: bool,
     /// Draining (`colonyctl node drain`).
     pub draining: bool,
+    /// Forgotten (`colonyctl node forget`).
+    pub forgotten: bool,
+    /// When it was registered, the last time if it was forgotten before.
+    pub registered_at_ms: i64,
     /// The quota of its agent accounts, by runtime; one without an entry is not known.
     pub quota: BTreeMap<RuntimeId, Quota>,
     /// Live attempts on it.
@@ -377,7 +381,8 @@ pub(crate) fn excluded_by(rejection: &PastRejection, state: &NodeState, now: i64
 
 /// The node that rejected the job with `stale_epoch` and has not been reconciled since,
 /// if any. Such a job is offered to no node until then (protocol §7.3): the node knows a
-/// later attempt of it, which reconciliation adopts if it still runs.
+/// later attempt of it, which reconciliation adopts if it still runs. A node forgotten since,
+/// also when its name was registered again, is never reconciled and is not waited for.
 pub(crate) fn awaiting_reconciliation<'a>(
     rejections: &'a [PastRejection],
     states: &HashMap<String, NodeState>,
@@ -387,9 +392,11 @@ pub(crate) fn awaiting_reconciliation<'a>(
         .iter()
         .find(|r| {
             r.reason.handling() == RejectHandling::Reconcile
-                && states
-                    .get(&r.node)
-                    .is_none_or(|state| excluded_by(r, state, now))
+                && states.get(&r.node).is_none_or(|state| {
+                    !state.forgotten
+                        && state.registered_at_ms <= r.at_ms
+                        && excluded_by(r, state, now)
+                })
         })
         .map(|r| r.node.as_str())
 }
@@ -470,6 +477,49 @@ pub(crate) fn meets_lasting_requirements(
     Ok(failed_requirements(&caps, &needs)
         .iter()
         .all(|(kind, _)| now == NodeNow::Gone && *kind == RequirementKind::Label))
+}
+
+/// Whether `node` may have run `job` without this database knowing: whether it met the job's
+/// requirements, labels apart (they steer where jobs go and may have changed), by anything it
+/// reported to offer since the job was dispatched. What a node offers that never reported it
+/// is not known, so it may have run any job that did not name another.
+pub(crate) fn may_have_run(
+    core: &Core,
+    conn: &Connection,
+    node: &str,
+    job: &JobCore,
+) -> Result<bool, Fail> {
+    let Some(needs) = job_needs(conn, job)? else {
+        return Ok(true);
+    };
+    if needs.node.as_deref().is_some_and(|named| named != node) {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT s.taken_at_ms <= j.queued_at_ms, s.info_json
+           FROM node_snapshots s, jobs j WHERE s.node = ?1 AND j.id = ?2
+          ORDER BY s.taken_at_ms DESC, s.id DESC",
+    )?;
+    let mut rows = stmt.query(params![node, i64_of(job.id)])?;
+    let mut reported = false;
+    while let Some(row) = rows.next()? {
+        reported = true;
+        let Ok(info) = serde_json::from_str::<NodeInfo>(&row.get::<_, String>(1)?) else {
+            return Ok(true);
+        };
+        let caps = node_caps(core, node.to_owned(), false, Some(info));
+        if failed_requirements(&caps, &needs)
+            .iter()
+            .all(|(kind, _)| *kind == RequirementKind::Label)
+        {
+            return Ok(true);
+        }
+        // What it offered when the job was dispatched; older reports do not matter.
+        if row.get(0)? {
+            break;
+        }
+    }
+    Ok(!reported)
 }
 
 /// Whether a lasting rejection keeps the node away from the job.
@@ -689,7 +739,7 @@ pub(crate) fn node_states(
 ) -> Result<HashMap<String, NodeState>, Fail> {
     let mut states: HashMap<String, NodeState> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT n.name, n.enabled, n.draining,
+        "SELECT n.name, n.enabled, n.draining, n.forgotten_at_ms IS NOT NULL, n.created_at_ms,
                 (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
                 (SELECT max(taken_at_ms) FROM node_snapshots s WHERE s.node = n.name)
          FROM nodes n",
@@ -699,17 +749,21 @@ pub(crate) fn node_states(
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)? != 0,
             r.get::<_, i64>(2)? != 0,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(6)?,
         ))
     })?;
     for row in rows {
-        let (name, enabled, draining, running, info_changed) = row?;
+        let (name, enabled, draining, forgotten, registered_at_ms, running, info_changed) = row?;
         states.insert(
             name,
             NodeState {
                 accepts: enabled,
                 draining,
+                forgotten,
+                registered_at_ms,
                 running: u32::try_from(running).unwrap_or(u32::MAX),
                 info_changed_ms: info_changed.unwrap_or(0),
                 ..NodeState::default()
@@ -1023,7 +1077,7 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
         // this, one node that never returns would stop all work.
         for pending in store::reconcile_pending(tx)? {
             if gone(&pending.node)
-                && store::remove_reconcile_pending(tx, fx, &pending.node, now)?
+                && store::give_up_reconcile_pending(core, tx, fx, &pending.node, now)?
             {
                 tracing::warn!(
                     node = %pending.node,
