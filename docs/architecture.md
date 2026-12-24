@@ -127,10 +127,12 @@ How a definition is applied per job (items marked *spike* are verified before im
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
   app's `node_repl`, for example), so a listed server counts as active unless its `runtimeStatus` is `disabled` or
   `config/read` in the job's Codex says `enabled = false`.
-- An agent with `user_plugins = true` (M2) is the exception: it runs with the plugins and MCP servers of the node's own
+- An agent with `user_plugins = true` is the exception: it runs with the plugins and MCP servers of the node's own
   Codex configuration, for example Codex's computer use, which tests of graphical programs need. ChatGPT apps stay
   switched off. It needs Codex and `full-access`, and only nodes with `[policy] allow_user_plugins` run it. The switch
   is all or nothing, because Codex loads plugins that no configuration names and that cannot be switched off one by one.
+  The check after start then accepts the user's servers, records them with the session (`session_info.activeMcp`), and
+  still fails the job when the server of ChatGPT apps (`codex_apps`) is active.
 - Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
   trailing positional prompt.
 - The Claude Code column follows the CLI reference and the TypeScript declarations of Anthropic's Agent SDK
@@ -174,12 +176,12 @@ How a definition is applied per job (items marked *spike* are verified before im
 
 ## 5. Scheduling
 
-- Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
-  has any; platform and labels match; resources present; under the concurrency limit. Order by
-  priority (the hub's own machine is lowest), then by fewest running jobs.
-- From M2 the filter also asks for the node the dispatch names, the registered repository its workspace names, a node
-  that allows the user's plugins if the agent uses them, and a node that is not draining. The named node is compared
-  with the name from the node's token, not with a label, which nodes choose themselves.
+- Filter nodes: the node the dispatch names, if it names one; online; runtime installed and logged in; the runtime runs
+  skills (`capabilities`, §8) if the agent has any; platform and labels match; resources present; the registered
+  repository the workspace names; a node that allows the user's plugins if the agent uses them; not draining; quota left;
+  under the concurrency limit. Order by quota (nodes that only have credits left come last), then by priority (the hub's
+  own machine is lowest), then by fewest running jobs. The named node is compared with the name from the node's token, not
+  with a label, which nodes choose themselves.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
@@ -188,9 +190,18 @@ How a definition is applied per job (items marked *spike* are verified before im
   wait of 15 s that doubles with each further rejection in a row, up to 10 minutes; lasting ones (missing resource or
   runtime, policy, workspace, invalid request) keep that node away from the job, and a job no node is left for ends as
   `infra_error`, so one machine does not reject the same job at every heartbeat.
-- Nodes report agent quota in heartbeats. The scheduler does not use it yet. From M2 on it looks at the main limit of the
-  job's runtime: a node whose window is used up gets no new jobs of the runtime until it resets, unless the account has
-  credits, when the node is ranked last; one at its spending limit gets none. Not knowing the quota keeps no node away.
+- **Quota.** Nodes report the quota of their agent accounts in heartbeats and, while a job runs, as events. They ask Codex
+  for it before they connect (for at most 15 s), after every job and every 10 minutes while idle, which starts no turn;
+  Codex's updates during a job say only what changed and are merged into what is known. Claude Code cannot be asked, so
+  its limits come from its last job. Only windows of
+  the account's main limit count, and only until they reset, or for 30 minutes when no reset time is known. A node whose
+  window is used up gets no new jobs of the runtime until it resets, unless the account has credits, when the node is
+  ranked last; one at its spending limit gets none, credits or not. A waiting job says so, with the reset time
+  (`waitingFor.reason = quota`). Not knowing the quota keeps no node away. A hub that just started uses the last quota it
+  stored until the node's first heartbeat.
+- **Draining and forgetting nodes.** `node drain` keeps new jobs off a node until `node resume`; it is stored apart from the
+  connection's pause. `node forget` revokes the token, ends the node's attempts as `lost`, and ends the queued jobs that
+  no other node can run, with the reason.
 
 ## 6. Node protocol
 
@@ -206,9 +217,9 @@ cc-connect or Orca) speak this protocol.
   (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely on
   its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest job
   id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new instance
-  id and reconciles, assigning no new work to any node until it has reconciled with the node that showed the loss (or
-  that node is lost). From M2 it waits for every node, and then ends the jobs from before the restore that are still
-  queued as `lost` instead of running them, since nodes forget jobs they have reported. Lease epochs come from one
+  id and reconciles, assigning no new work to any node until it has reconciled with every node (or they are lost). Then it
+  ends the jobs from before the restore that are still queued as `lost` instead of running them, since nodes forget jobs
+  they have reported (§7, "Backup and restore"). Lease epochs come from one
   hub-wide counter, so an epoch identifies an attempt on a node even when a restored hub hands out a job id again.
 - **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
   events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.
@@ -272,6 +283,13 @@ queued ─► assigned ─► running ─► completed | agent_error | infra_err
   node's report of how it ended wins and the stop request is recorded separately.
 - **Time.** Events carry node time and node boot id; the hub records receive time and estimates clock skew from
   heartbeats. Durations use node time; "quiet for N minutes" only counts while the node is online.
+- **Backup and restore.** A backup is a copy of the data directory without `node/`, made while the hub is stopped (or
+  of the database with SQLite's own backup). After putting it back, the hub is started once with `up --after-restore`.
+  It then waits for every node (at most `lost_after_s`), takes over the attempts nodes still run, and ends every job from
+  before the restore that is still queued as `lost`: whether it ran since the backup cannot be known, and running it a
+  second time is worse than asking the dispatcher. Jobs dispatched after the restore wait and then run. A hub started
+  without the option does the same as soon as a node shows that records are missing, but until then it can run such a
+  job again (protocol §7.1).
 - **Idempotent dispatch** via `client_request_id`. **Upgrades** (M2) via `node drain --wait` and `node install` of the new
   binary, later `self-update` (v0.1.0): the old program is stopped, the node's database backed up, the old files renamed,
   the new ones put in place and started; if the new program does not become ready, program and database go back together.

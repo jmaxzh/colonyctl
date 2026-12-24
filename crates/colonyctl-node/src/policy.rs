@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use colonyctl_platform::paths;
 use colonyctl_protocol::config::{NodeConfig, ResourceDef};
-use colonyctl_protocol::domain::{AgentDefSnapshot, Platform, WorkspaceSpec};
+use colonyctl_protocol::domain::{
+    AgentDefSnapshot, Permissions, Platform, RuntimeId, WorkspaceSpec,
+};
 use colonyctl_protocol::ids::ResourceName;
 use colonyctl_protocol::node::{RejectReason, ResourceState};
 use tokio::process::Command;
@@ -65,11 +67,14 @@ pub(crate) fn check_definition(
             "agents with `user_plugins` are not allowed on this node (`[policy] allow_user_plugins`)",
         ));
     }
-    if definition.user_plugins {
-        // Refused rather than run without the plugins it asks for.
+    // The hub's configuration says so already; a hub can send anything.
+    if definition.user_plugins
+        && (definition.runtime != RuntimeId::Codex
+            || definition.permissions != Permissions::FullAccess)
+    {
         return Err(Rejection::new(
             RejectReason::UnsupportedOption,
-            "agents with `user_plugins` are not supported by this node yet",
+            "`user_plugins` needs the runtime `codex` and the permissions `full-access`",
         ));
     }
     if agent.inline && !policy.accept_inline_definitions {
@@ -494,7 +499,20 @@ mod tests {
             check_definition(&allowing, &plugins)
                 .err()
                 .map(|r| r.reason),
-            Some(RejectReason::UnsupportedOption)
+            Some(RejectReason::UnsupportedOption),
+            "only with `full-access`"
+        );
+        allowing.policy.max_permissions = Permissions::FullAccess;
+        plugins.definition.permissions = Permissions::FullAccess;
+        assert!(check_definition(&allowing, &plugins).is_ok());
+        allowing.policy.allowed_runtimes = vec![RuntimeId::ClaudeCode];
+        plugins.definition.runtime = RuntimeId::ClaudeCode;
+        assert_eq!(
+            check_definition(&allowing, &plugins)
+                .err()
+                .map(|r| r.reason),
+            Some(RejectReason::UnsupportedOption),
+            "only Codex"
         );
         let mut no_codex = config.clone();
         no_codex.policy.allowed_runtimes.clear();

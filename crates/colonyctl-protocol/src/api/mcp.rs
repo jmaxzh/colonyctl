@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, StopRequest};
 use super::wait::{WaitMode, WaitRequest};
 use crate::domain::{Dispatcher, JobState, Requirements, WorkspaceSpec};
-use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, RepoName, TaskId};
+use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, RepoName, TaskId};
 use crate::steps::StepKind;
 
 /// The number of steps `get_job_steps` returns when `limit` is not given.
@@ -175,6 +175,10 @@ pub struct DispatchJobParams {
     /// jobs that change no code.
     #[serde(default)]
     pub no_worktree: bool,
+    /// Run the job on this node only (see `list_nodes`); it waits while the node is offline,
+    /// busy, draining or out of quota. Leave it out to let the hub choose.
+    #[serde(default)]
+    pub node: Option<NodeName>,
     /// Extra requirements, for example `{"resources": ["phone"]}`.
     #[serde(default)]
     pub requires: Requirements,
@@ -207,7 +211,7 @@ impl DispatchJobParams {
             dispatcher,
             client_request_id: self.client_request_id,
             workspace,
-            node: None,
+            node: self.node,
             requires: self.requires,
             timeout_s: self.timeout_s,
         })

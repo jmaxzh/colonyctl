@@ -213,6 +213,24 @@ job loads only the MCP servers its agent names, not your own. The node's owner d
 `mcp_secrets`. All three allow nothing until you fill them; `colonyctl doctor` names the entry each server needs
 ([docs/development.md §4](docs/development.md#4-data-directory)).
 
+### Back up and restore
+
+Stop the hub and copy the data directory without `node/` (that is this machine's node, which keeps its own records). To
+copy only the database while the hub runs, use SQLite's backup (`sqlite3 colonyctl.db ".backup copy.db"`), not a plain
+copy. The directory holds credentials (`api-token`, `secrets/`): keep copies as private as the original.
+
+To restore, stop the hub, put the files back (delete `colonyctl.db-wal` and `colonyctl.db-shm` next to an older
+`colonyctl.db`), and start it **once** with
+
+```powershell
+colonyctl up --after-restore
+```
+
+The restored records do not know what ran since the backup. So the hub first waits until every node has reported (or
+stayed offline for `lost_after_s`, 15 minutes), takes over the jobs that still run, and ends every other unfinished job
+from before the restore as `lost`; dispatch those again if you need them. New jobs wait meanwhile and get ids 100,000
+higher. Nodes added after the backup have to be added again.
+
 ## How it works
 
 ```text

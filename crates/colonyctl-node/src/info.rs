@@ -66,9 +66,7 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
             .keys()
             .map(|name| RepoInfo { name: name.clone() })
             .collect(),
-        // Reported once the node can run such agents; until then the hub offers it no job
-        // that needs it.
-        user_plugins: false,
+        user_plugins: config.policy.allow_user_plugins,
     }
 }
 

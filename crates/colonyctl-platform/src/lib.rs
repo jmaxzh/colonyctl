@@ -33,7 +33,9 @@ pub mod system;
 pub use error::PlatformError;
 pub use lock::DataDirLock;
 pub use paths::{HOME_ENV_VAR, data_dir};
-pub use private_file::{create_private_dir, is_private_file, write_private_file};
+pub use private_file::{
+    create_private_dir, create_private_file, is_private_file, write_private_file,
+};
 pub use process::{
     ATTEMPT_MARKER_ENV_VAR, AttemptMarker, ProcessIdentity, ProcessTree, RecordedLaunch,
     RecordedTree, kill_recorded_tree, process_identity, recorded_tree_alive,

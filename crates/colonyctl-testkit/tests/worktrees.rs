@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use colonyctl_platform::ProcessIdentity;
 use colonyctl_protocol::config::{RepoDef, ResourceDef};
-use colonyctl_protocol::ids::{RepoName, ResourceName};
+use colonyctl_protocol::ids::{NodeName, RepoName, ResourceName};
 use colonyctl_testkit::{
     NodeProcess, TEST_AGENT, TestCluster, TestResult, eventually, fake_codex, hub_config,
     node_config, test_node,
@@ -68,12 +68,23 @@ impl Fixture {
         fixture.main = fixture.git(&seed, &["rev-parse", "HEAD"])?;
         fixture.git(&seed, &["push", "--quiet", "origin", "HEAD:main"])?;
 
-        let mut node = node_config(&fixture.cluster.workspace());
-        node.node.worktree_root = Some(fixture.root.clone());
+        fixture.configure(
+            &fixture.cluster.node_data_dir(),
+            &fixture.app,
+            &fixture.root,
+        )?;
+        Ok(fixture)
+    }
+
+    /// Writes the `node.toml` of a node with the checkout `app` and the worktree root
+    /// `root`.
+    fn configure(&self, node_dir: &Path, app: &Path, root: &Path) -> TestResult {
+        let mut node = node_config(&self.cluster.workspace());
+        node.node.worktree_root = Some(root.to_path_buf());
         node.repos.insert(
             RepoName::new("app"),
             RepoDef {
-                path: fixture.app.clone(),
+                path: app.to_path_buf(),
             },
         );
         node.resources.insert(
@@ -84,17 +95,43 @@ impl Fixture {
                 pre_use: Some(vec![
                     test_node!().to_string_lossy().into_owned(),
                     "hold".into(),
-                    fixture.held().to_string_lossy().into_owned(),
-                    fixture.go().to_string_lossy().into_owned(),
+                    self.held().to_string_lossy().into_owned(),
+                    self.go().to_string_lossy().into_owned(),
                 ]),
                 probe_timeout_s: 300,
             },
         );
-        std::fs::write(
-            fixture.cluster.node_data_dir().join("node.toml"),
-            toml::to_string(&node)?,
+        std::fs::write(node_dir.join("node.toml"), toml::to_string(&node)?)?;
+        Ok(())
+    }
+
+    /// Dispatches a job in a worktree of `app`, with `extra` fields in the request.
+    async fn dispatch(&self, extra: Value) -> TestResult<u64> {
+        let mut request = json!({"workspace": {"kind": "git_worktree", "repo": "app"}});
+        if let (Some(request), Some(extra)) = (request.as_object_mut(), extra.as_object()) {
+            request.extend(extra.clone());
+        }
+        self.cluster
+            .api()?
+            .dispatch(TEST_AGENT, "Test it.", Path::new("unused"), request)
+            .await
+    }
+
+    async fn finished(&self, job: u64) -> TestResult<Value> {
+        self.cluster
+            .api()?
+            .job_until_within(job, PATIENCE, |view| view["state"] == "finished")
+            .await
+    }
+
+    /// Moves the end of every attempt the (stopped) node knows back by `days`.
+    fn age(&self, days: i64) -> TestResult {
+        let db = rusqlite::Connection::open(self.cluster.node_data_dir().join("node.db"))?;
+        db.execute(
+            "UPDATE launches SET ended_at_ms = ended_at_ms - ?1",
+            [days * 24 * 3600 * 1000],
         )?;
-        Ok(fixture)
+        Ok(())
     }
 
     /// Exists once the preparation is where the test wants it.
@@ -158,17 +195,8 @@ impl Fixture {
     async fn survives_a_kill(self, resources: Value) -> TestResult {
         let mut node = self.spawn_node()?;
         self.cluster.node_online().await?;
-        let api = self.cluster.api()?;
-        let job = api
-            .dispatch(
-                TEST_AGENT,
-                "Test it.",
-                Path::new("unused"),
-                json!({
-                    "workspace": {"kind": "git_worktree", "repo": "app"},
-                    "requires": {"resources": resources},
-                }),
-            )
+        let job = self
+            .dispatch(json!({"requires": {"resources": resources}}))
             .await?;
         eventually(PATIENCE, || async { self.held().exists().then_some(()) }).await?;
         let db = self.cluster.node_db()?;
@@ -194,9 +222,7 @@ impl Fixture {
             .await?;
         }
         std::fs::write(self.go(), "")?;
-        let view = api
-            .job_until_within(job, PATIENCE, |view| view["state"] == "finished")
-            .await?;
+        let view = self.finished(job).await?;
         assert_eq!(view["outcome"], "completed", "{view}");
         // The same attempt: it had never been accepted.
         assert_eq!(view["attempts"], 1, "{view}");
@@ -261,4 +287,165 @@ async fn a_node_killed_while_it_checks_out_prepares_the_job_again() -> TestResul
 async fn a_node_killed_before_it_accepts_prepares_the_job_again() -> TestResult {
     let fixture = Fixture::start(|_, _| Ok(())).await?;
     fixture.survives_a_kill(json!(["gate"])).await
+}
+
+/// Two machines know the repository, each in its own place. A job that names one of them runs
+/// there and nowhere else: it waits while that node drains, and ends when it is forgotten.
+/// The worktrees of its earlier jobs stay on the machine.
+#[tokio::test]
+async fn a_job_in_a_repository_runs_on_the_node_it_names() -> TestResult {
+    let f = Fixture::start(|_, _| Ok(())).await?;
+    let api = f.cluster.api()?;
+    let other_dir = f.base.join("other").join("node");
+    colonyctl_platform::create_private_dir(&f.base.join("other"))?;
+    colonyctl_platform::create_private_dir(&other_dir)?;
+    let token = f
+        .cluster
+        .hub()?
+        .provision_node(&NodeName::new("other"))
+        .await?;
+    colonyctl_platform::write_private_file(
+        &other_dir.join("node-token"),
+        token.expose().as_bytes(),
+    )?;
+    let (app, root) = (f.base.join("app2"), f.base.join("wt2"));
+    let remote = plain(&f.base.join("o.git"));
+    f.git(&f.base, &["clone", "--quiet", &remote, "app2"])?;
+    f.configure(&other_dir, &app, &root)?;
+
+    let mut local = f.spawn_node()?;
+    let mut other = NodeProcess::spawn(
+        &test_node!(),
+        &other_dir,
+        &f.cluster.node_url(),
+        &fake_codex!(),
+        &f.cluster.codex_home(),
+        &f.cluster.workspace(),
+        &f.env(),
+    )?;
+    f.cluster.node_online().await?;
+    eventually(PATIENCE, || async {
+        let nodes = api.get("/api/v1/nodes").await.ok()?;
+        let ready = nodes
+            .as_array()?
+            .iter()
+            .all(|n| n["online"] == true && n["acceptsNewWork"] == true);
+        ready.then_some(())
+    })
+    .await?;
+
+    let job = f.dispatch(json!({"node": "other"})).await?;
+    let view = f.finished(job).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+    assert_eq!(view["node"], "other", "{view}");
+    assert_eq!(view["commit"], f.main.as_str(), "{view}");
+    let dir = PathBuf::from(view["workingDirectory"].as_str().unwrap_or_default());
+    assert_eq!(dir.parent(), Some(root.as_path()), "{view}");
+    assert!(!f.root.exists(), "the other machine did nothing");
+
+    // Draining: the job waits for its node although another one could run it.
+    let (status, body) = api.post("/api/v1/nodes/other/drain", &json!({})).await?;
+    assert_eq!(status, 200, "{body}");
+    let waiting = f.dispatch(json!({"node": "other"})).await?;
+    api.job_until(waiting, |view| view["waitingFor"]["reason"] == "draining")
+        .await?;
+    let (status, body) = api.post("/api/v1/nodes/other/resume", &json!({})).await?;
+    assert_eq!(status, 200, "{body}");
+    let view = f.finished(waiting).await?;
+    assert_eq!(
+        (&view["outcome"], &view["node"]),
+        (&json!("completed"), &json!("other"))
+    );
+
+    // Forgotten: nothing else may run it, so it ends; what the node has on disk stays.
+    api.post("/api/v1/nodes/other/drain", &json!({})).await?;
+    let never = f.dispatch(json!({"node": "other"})).await?;
+    let (status, body) = api.post("/api/v1/nodes/other/forget", &json!({})).await?;
+    assert_eq!(status, 200, "{body}");
+    let view = f.finished(never).await?;
+    assert_eq!(view["outcome"], "infra_error", "{view}");
+    assert_eq!(std::fs::read_dir(&root)?.count(), 2);
+    assert!(dir.join("b.txt").is_file());
+
+    other.stop(Duration::from_secs(30))?;
+    local.stop(Duration::from_secs(30))?;
+    f.cluster.shutdown().await
+}
+
+/// A job ran and finished after the backup was taken; the restored hub ends it as `lost`.
+/// Its worktree belongs to the node, which knows that an agent used it: it stays until it is
+/// old enough and holds nothing to lose, like any other.
+#[tokio::test]
+async fn the_worktree_of_a_job_lost_in_a_restore_stays_until_it_may_go() -> TestResult {
+    let mut f = Fixture::start(|_, _| Ok(())).await?;
+    let stop = Duration::from_secs(30);
+    // The hub knows the node; then the job is queued and the backup taken.
+    let mut node = f.spawn_node()?;
+    f.cluster.node_online().await?;
+    node.stop(stop)?;
+    let job = f.dispatch(json!({})).await?;
+    f.cluster.stop_hub(true).await?;
+    let backup = f.base.join("backup");
+    std::fs::create_dir(&backup)?;
+    let database = |from: &Path, to: &Path| -> TestResult {
+        for name in ["colonyctl.db", "colonyctl.db-wal", "colonyctl.db-shm"] {
+            let _ = std::fs::remove_file(to.join(name));
+            if from.join(name).exists() {
+                std::fs::copy(from.join(name), to.join(name))?;
+            }
+        }
+        Ok(())
+    };
+    database(&f.cluster.data_dir(), &backup)?;
+
+    f.cluster.start_hub_again().await?;
+    let mut node = f.spawn_node()?;
+    let view = f.finished(job).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+    let dir = PathBuf::from(view["workingDirectory"].as_str().unwrap_or_default());
+    // Everything is acknowledged, so the node will not report the job again.
+    eventually(PATIENCE, || async {
+        let db = f.cluster.node_db().ok()?;
+        let left: i64 = db
+            .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+            .ok()?;
+        (left == 0).then_some(())
+    })
+    .await?;
+    node.stop(stop)?;
+    std::fs::write(dir.join("notes.txt"), "what the agent found")?;
+
+    f.cluster.stop_hub(true).await?;
+    database(&backup, &f.cluster.data_dir())?;
+    f.cluster.start_hub_again().await?;
+    let mut node = f.spawn_node()?;
+    let view = f.finished(job).await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    // A new job is a new attempt with a worktree of its own.
+    let again = f.dispatch(json!({})).await?;
+    let view = f.finished(again).await?;
+    assert_eq!(view["outcome"], "completed", "{view}");
+    assert_ne!(view["workingDirectory"], dir.to_string_lossy().as_ref());
+    assert!(dir.join("notes.txt").is_file());
+    node.stop(stop)?;
+
+    // Old enough, but with a file git does not have.
+    f.age(8)?;
+    let kept = || async {
+        colonyctl_node::kept_worktrees(&f.cluster.node_data_dir())
+            .ok()?
+            .into_iter()
+            .find(|kept| kept.path == dir)
+    };
+    let mut node = f.spawn_node()?;
+    let reason = eventually(PATIENCE, kept).await?.reason;
+    assert!(reason.contains("untracked"), "{reason}");
+    assert!(dir.join("notes.txt").is_file());
+    node.stop(stop)?;
+
+    std::fs::remove_file(dir.join("notes.txt"))?;
+    let mut node = f.spawn_node()?;
+    eventually(PATIENCE, || async { (!dir.exists()).then_some(()) }).await?;
+    node.stop(stop)?;
+    f.cluster.shutdown().await
 }

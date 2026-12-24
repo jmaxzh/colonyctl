@@ -5,9 +5,11 @@
 //! Requirement matching is pure ([`failed_requirements`], [`unsatisfiable`],
 //! [`availability`]) so it can be tested without a database.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use colonyctl_protocol::api::{MissingRequirement, RequirementKind, WaitReason, WaitingFor};
+use colonyctl_protocol::api::{
+    MissingRequirement, QuotaState, RequirementKind, WaitReason, WaitingFor,
+};
 use colonyctl_protocol::config::mcp_url_allowed;
 use colonyctl_protocol::domain::{
     JobState, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, WorkspaceSpec,
@@ -19,8 +21,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::LOCAL_NODE_NAME;
 use crate::core::{Core, Effects, Fail};
 use crate::node::reconcile;
+use crate::quota::Quota;
 use crate::store::{self, JobCore};
-use crate::util::{enum_str, i64_of, now_ms, parse_enum, u64_of};
+use crate::util::{enum_str, i64_of, now_ms, parse_enum, ts, u64_of};
 
 /// Priority of the hub's own machine when `[nodes.local]` does not set one: below every
 /// other node (architecture §5).
@@ -73,14 +76,20 @@ pub(crate) struct Needs {
     pub user_plugins: bool,
     /// The directory of a directory workspace.
     pub directory: Option<String>,
+    /// The registered repository of a repository workspace.
+    pub repo: Option<String>,
+    /// The only node that may run the job, if the dispatch named one.
+    pub node: Option<String>,
 }
 
 impl Needs {
-    /// The needs of a definition with merged requirements and a workspace.
+    /// The needs of a definition with merged requirements, a workspace and the node the
+    /// dispatch named.
     pub(crate) fn new(
         def: &ResolvedAgentDef,
         requires: Requirements,
         workspace: &WorkspaceSpec,
+        node: Option<&str>,
     ) -> Self {
         let mcp_servers: Vec<(String, Vec<String>)> = def
             .mcp
@@ -120,12 +129,18 @@ impl Needs {
                 WorkspaceSpec::Directory { path } => Some(path.clone()),
                 _ => None,
             },
+            repo: workspace.repo().map(ToString::to_string),
+            node: node.map(str::to_owned),
         }
     }
 
     /// Every requirement as `(kind, value)`.
     fn all(&self) -> Vec<(RequirementKind, String)> {
-        let mut all = vec![(RequirementKind::Runtime, self.runtime.to_string())];
+        let mut all = Vec::new();
+        if let Some(node) = &self.node {
+            all.push((RequirementKind::Node, node.clone()));
+        }
+        all.push((RequirementKind::Runtime, self.runtime.to_string()));
         for resource in &self.requires.resources {
             all.push((RequirementKind::Resource, resource.to_string()));
         }
@@ -154,15 +169,24 @@ impl Needs {
         if let Some(directory) = &self.directory {
             all.push((RequirementKind::Workspace, directory.clone()));
         }
+        if let Some(repo) = &self.repo {
+            all.push((RequirementKind::Repo, repo.clone()));
+        }
         all
     }
 }
 
 /// Whether `node` satisfies one requirement. A node that never reported its
-/// information may satisfy anything.
+/// information may satisfy anything except being another node than the one named, and
+/// having a repository, which must have been reported: a misspelt name would otherwise
+/// queue the job for good.
 fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs) -> bool {
+    if kind == RequirementKind::Node {
+        // The name the hub derived from the node's token, not one the node reports.
+        return node.name == value;
+    }
     let Some(info) = &node.info else {
-        return true;
+        return kind != RequirementKind::Repo;
     };
     match kind {
         RequirementKind::Runtime => {
@@ -194,6 +218,8 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         // A node of protocol 1.1 reports nothing: it would ignore the definition's
         // `userPlugins` and run the job without them.
         RequirementKind::UserPlugins => info.user_plugins,
+        // A node of protocol 1.1 reports none.
+        RequirementKind::Repo => info.repos.iter().any(|repo| repo.name.as_str() == value),
         RequirementKind::Workspace => {
             let insensitive = matches!(info.os.platform, Some(Platform::Windows | Platform::Macos));
             info.workspace_roots
@@ -285,8 +311,12 @@ pub(crate) struct NodeState {
     pub ready: bool,
     /// Connected at all.
     pub online: bool,
-    /// Taking new work (enabled, not draining).
+    /// Taking new work (enabled).
     pub accepts: bool,
+    /// Draining (`colonyctl node drain`).
+    pub draining: bool,
+    /// The quota of its agent accounts, by runtime; one without an entry is not known.
+    pub quota: BTreeMap<RuntimeId, Quota>,
     /// Live attempts on it.
     pub running: u32,
     /// Resources with an unreleased lease, and the job holding each.
@@ -397,8 +427,9 @@ pub(crate) enum NodeNow {
 
 /// Whether `node`, by its latest `node_info` and the hub's configuration, meets the
 /// requirements of `job` that do not change from moment to moment: the scheduler's
-/// matching ([`failed_requirements`]: runtime, resources present, platform, labels,
-/// permissions, MCP commands, URLs and secrets, skills, workspace roots) without free
+/// matching ([`failed_requirements`]: the node the dispatch named, runtime, resources
+/// present, platform, labels, permissions, MCP commands, URLs and secrets, skills, user
+/// plugins, workspace roots, repository) without free
 /// capacity, busy or leased resources, login state and past rejections; for a node that
 /// is gone, without labels and whether it is enabled ([`NodeNow::Gone`]). A node that
 /// never reported its information meets nothing here. The check bounds which queued
@@ -454,6 +485,10 @@ pub(crate) enum Block {
     Offline,
     /// Not taking new work.
     Paused,
+    /// Draining until `node resume`.
+    Draining,
+    /// The account of the job's runtime is out of quota, until then if known.
+    Quota(Option<i64>),
     /// At `max_parallel`.
     Capacity,
     /// A resource is leased or busy.
@@ -471,6 +506,10 @@ pub(crate) fn availability(
     rejections: &[PastRejection],
     now: i64,
 ) -> Result<(), Block> {
+    // Before "offline": a node that is down for an upgrade needs `node resume` as well.
+    if state.draining {
+        return Err(Block::Draining);
+    }
     if !state.ready {
         return Err(Block::Offline);
     }
@@ -490,6 +529,11 @@ pub(crate) fn availability(
             .any(|r| r.runtime == needs.runtime && r.logged_in == Some(false))
     {
         return Err(Block::Paused);
+    }
+    if let Some(quota) = state.quota.get(&needs.runtime)
+        && quota.state == QuotaState::Exhausted
+    {
+        return Err(Block::Quota(quota.resets_at_ms));
     }
     let max_parallel = caps.info.as_ref().map_or(1, |i| i.max_parallel.max(1));
     if state.running >= max_parallel {
@@ -511,11 +555,19 @@ pub(crate) fn availability(
     Ok(())
 }
 
-/// Orders candidate nodes: higher priority first, then fewer running jobs, then name.
-pub(crate) fn rank(candidates: &mut [(&NodeCaps, &NodeState)]) {
+/// Orders candidate nodes for a job of `runtime`: those whose account only has credits left
+/// last, then higher priority first, then fewer running jobs, then name.
+pub(crate) fn rank(candidates: &mut [(&NodeCaps, &NodeState)], runtime: &RuntimeId) {
+    let on_credits = |state: &NodeState| {
+        state
+            .quota
+            .get(runtime)
+            .is_some_and(|quota| quota.state == QuotaState::CreditsOnly)
+    };
     candidates.sort_by(|(a, sa), (b, sb)| {
-        b.priority
-            .cmp(&a.priority)
+        on_credits(sa)
+            .cmp(&on_credits(sb))
+            .then(b.priority.cmp(&a.priority))
             .then(sa.running.cmp(&sb.running))
             .then(a.name.cmp(&b.name))
     });
@@ -581,7 +633,12 @@ pub(crate) fn job_needs(conn: &Connection, job: &JobCore) -> Result<Option<Needs
     let Some(workspace) = job.workspace() else {
         return Ok(None);
     };
-    Ok(Some(Needs::new(&def, job.requires(), &workspace)))
+    Ok(Some(Needs::new(
+        &def,
+        job.requires(),
+        &workspace,
+        job.target_node.as_deref(),
+    )))
 }
 
 /// The rejections of a job, oldest first. Temporary rejections in a row are counted per
@@ -632,7 +689,7 @@ pub(crate) fn node_states(
 ) -> Result<HashMap<String, NodeState>, Fail> {
     let mut states: HashMap<String, NodeState> = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT n.name, n.enabled,
+        "SELECT n.name, n.enabled, n.draining,
                 (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
                 (SELECT max(taken_at_ms) FROM node_snapshots s WHERE s.node = n.name)
          FROM nodes n",
@@ -641,16 +698,18 @@ pub(crate) fn node_states(
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, i64>(1)? != 0,
-            r.get::<_, i64>(2)?,
-            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, i64>(2)? != 0,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?,
         ))
     })?;
     for row in rows {
-        let (name, enabled, running, info_changed) = row?;
+        let (name, enabled, draining, running, info_changed) = row?;
         states.insert(
             name,
             NodeState {
                 accepts: enabled,
+                draining,
                 running: u32::try_from(running).unwrap_or(u32::MAX),
                 info_changed_ms: info_changed.unwrap_or(0),
                 ..NodeState::default()
@@ -672,12 +731,14 @@ pub(crate) fn node_states(
             state.leased.insert(resource, u64_of(job));
         }
     }
+    let now = now_ms();
     let live = core.live();
     for (name, state) in &mut states {
         if let Some(node) = live.get(name) {
             state.online = node.online();
             state.ready = node.conn.as_ref().is_some_and(|c| c.ready && c.compatible);
-            state.accepts = state.accepts && !node.draining;
+            state.draining |= node.draining;
+            state.quota = node.quota(now);
             state.last_heartbeat_ms = node.last_heartbeat_ms;
             state.reconciled_at_ms = node.reconciled_at_ms;
             state.resources = node
@@ -737,9 +798,9 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
                     Err(block) => blocks.push((caps.name.clone(), block)),
                 }
             }
-            rank(&mut candidates);
+            rank(&mut candidates, &needs.runtime);
             let Some(chosen) = candidates.first().map(|(c, _)| c.name.clone()) else {
-                waiting.insert(job.id, waiting_for(&blocks));
+                waiting.insert(job.id, waiting_for(&blocks, needs.node.as_ref()));
                 continue;
             };
             assign_to(tx, fx, &job, &chosen, now)?;
@@ -758,7 +819,9 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
     Ok(())
 }
 
-fn waiting_for(blocks: &[(String, Block)]) -> WaitingFor {
+/// What a queued job waits for, from why each capable node cannot take it: what ends first
+/// or says most. `target` is the node the dispatch named, which may not have connected yet.
+fn waiting_for(blocks: &[(String, Block)], target: Option<&String>) -> WaitingFor {
     let pick = |reason: WaitReason,
                 node: Option<&String>,
                 resource: Option<&String>,
@@ -781,7 +844,29 @@ fn waiting_for(blocks: &[(String, Block)]) -> WaitingFor {
     if let Some((node, _)) = blocks.iter().find(|(_, b)| *b == Block::Rejected) {
         return pick(WaitReason::Rejected, Some(node), None, None);
     }
-    let node = blocks.first().map(|(n, _)| n);
+    // The node whose quota comes back first; one that does not say when comes last.
+    if let Some((node, resets_at)) = blocks
+        .iter()
+        .filter_map(|(node, block)| match block {
+            Block::Quota(resets_at) => Some((node, *resets_at)),
+            _ => None,
+        })
+        .min_by_key(|(_, resets_at)| resets_at.unwrap_or(i64::MAX))
+    {
+        return WaitingFor {
+            resets_at: resets_at.map(ts),
+            ..pick(WaitReason::Quota, Some(node), None, None)
+        };
+    }
+    if !blocks.is_empty() && blocks.iter().all(|(_, b)| *b == Block::Draining) {
+        let node = blocks.first().map(|(n, _)| n);
+        return pick(WaitReason::Draining, node, None, None);
+    }
+    let node = blocks
+        .iter()
+        .find(|(_, b)| *b != Block::Draining)
+        .map(|(n, _)| n)
+        .or(target);
     pick(WaitReason::NodeOffline, node, None, None)
 }
 
@@ -853,6 +938,31 @@ pub(crate) fn any_eligible_node(core: &Core, tx: &Connection, job: &JobCore) -> 
     }))
 }
 
+/// Records the attempts that `pending` reported when it showed that the hub lost state and
+/// that the hub does not know, under the adoption rules, for a node that is gone: they then
+/// end with its other attempts, and their jobs are never assigned again.
+pub(crate) fn record_reported_attempts(
+    core: &Core,
+    tx: &Connection,
+    fx: &mut Effects,
+    pending: &store::PendingNode,
+    now: i64,
+) -> Result<(), Fail> {
+    let facts = reconcile::ConnFacts {
+        lost_state_sign: true,
+        highest_lease_epoch: pending.highest_lease_epoch,
+        reconciled_at_ms: 0,
+        node_now: NodeNow::Gone,
+    };
+    for reported in &pending.running {
+        let epoch = reported.lease_epoch.get();
+        if store::attempt_by_epoch(tx, &pending.node, epoch)?.is_none() {
+            reconcile::adopt(core, tx, fx, &pending.node, reported, &facts, now)?;
+        }
+    }
+    Ok(())
+}
+
 /// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`
 /// (and such a node no longer holds up new work if the hub waited to reconcile with it),
 /// running jobs become quiet, and jobs past their timeout are stopped.
@@ -884,20 +994,8 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
         // are recorded now, under the adoption rules (ADRs 0022, 0024), so that they end as
         // `lost` below with the node's other attempts and are never assigned again.
         for pending in store::reconcile_pending(tx)? {
-            if !gone(&pending.node) {
-                continue;
-            }
-            let facts = reconcile::ConnFacts {
-                lost_state_sign: true,
-                highest_lease_epoch: pending.highest_lease_epoch,
-                reconciled_at_ms: 0,
-                node_now: NodeNow::Gone,
-            };
-            for reported in &pending.running {
-                let epoch = reported.lease_epoch.get();
-                if store::attempt_by_epoch(tx, &pending.node, epoch)?.is_none() {
-                    reconcile::adopt(core, tx, fx, &pending.node, reported, &facts, now)?;
-                }
+            if gone(&pending.node) {
+                record_reported_attempts(core, tx, fx, &pending, now)?;
             }
         }
         let mut stmt = tx.prepare("SELECT DISTINCT node FROM attempts WHERE phase IN ('assigned', 'launching', 'running', 'stopping')")?;
@@ -924,14 +1022,14 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
         // those it reported, ended as `lost` above and are never assigned again; without
         // this, one node that never returns would stop all work.
         for pending in store::reconcile_pending(tx)? {
-            if gone(&pending.node) && store::remove_reconcile_pending(tx, &pending.node)? {
+            if gone(&pending.node)
+                && store::remove_reconcile_pending(tx, fx, &pending.node, now)?
+            {
                 tracing::warn!(
                     node = %pending.node,
-                    "a node that showed lost state stayed offline beyond lost_after_s: \
+                    "a node stayed offline beyond lost_after_s after the hub lost state: \
                      no longer waiting to reconcile with it"
                 );
-                fx.hub_paused = true;
-                fx.kick = true;
             }
         }
         quiet(core, tx, fx, now)?;
@@ -1070,8 +1168,6 @@ pub(crate) async fn run(core: std::sync::Arc<Core>) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use colonyctl_protocol::domain::{SnapshotMcpServer, SnapshotRequirements, VerdictMode};
     use colonyctl_protocol::node::{OsInfo, ResourceInfo, RuntimeInfo, Software};
 
@@ -1157,6 +1253,7 @@ mod tests {
             &def,
             requires,
             &WorkspaceSpec::Directory { path: dir.into() },
+            None,
         )
     }
 
@@ -1193,6 +1290,59 @@ mod tests {
         let mut allowing = info(Platform::Windows, &[], &["C:/work"]);
         allowing.user_plugins = true;
         assert!(failed_requirements(&caps("new", allowing, 0), &needs).is_empty());
+    }
+
+    /// The named node is compared by the name the hub knows it by, also when it never
+    /// reported its information; labels a node reports do not count.
+    #[test]
+    fn a_named_node_is_compared_by_name_before_anything_else() {
+        let mut needs = needs(&[], None, "C:/work/app");
+        needs.node = Some("lab".into());
+        let mut pretender = info(Platform::Windows, &[], &["C:/work"]);
+        pretender.labels = vec![Label::new("lab")];
+        let pretender = caps("pretender", pretender, 0);
+        assert_eq!(
+            failed_requirements(&pretender, &needs),
+            [(RequirementKind::Node, "lab".to_owned())]
+        );
+        let silent = |name: &str| NodeCaps {
+            name: name.into(),
+            info: None,
+            labels: vec![],
+            priority: 0,
+        };
+        assert_eq!(failed_requirements(&silent("new"), &needs).len(), 1);
+        assert!(failed_requirements(&silent("lab"), &needs).is_empty());
+        let missing = unsatisfiable(&[pretender, silent("new")], &needs).unwrap_or_default();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].requirement, RequirementKind::Node);
+        assert!(missing[0].nodes_with_it.is_empty());
+    }
+
+    /// A repository must have been reported by its name: a node of protocol 1.1 and one that
+    /// never connected do not have it.
+    #[test]
+    fn a_repository_needs_a_node_that_reports_it() {
+        use colonyctl_protocol::ids::RepoName;
+        use colonyctl_protocol::node::RepoInfo;
+        let mut needs = needs(&[], None, "C:/work/app");
+        needs.directory = None;
+        needs.repo = Some("app".into());
+        let older = caps("older", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let missing = [(RequirementKind::Repo, "app".to_owned())];
+        assert_eq!(failed_requirements(&older, &needs), missing);
+        let silent = NodeCaps {
+            name: "new".into(),
+            info: None,
+            labels: vec![],
+            priority: 0,
+        };
+        assert_eq!(failed_requirements(&silent, &needs), missing);
+        let mut registered = info(Platform::Windows, &[], &[]);
+        registered.repos = vec![RepoInfo {
+            name: RepoName::new("app"),
+        }];
+        assert!(failed_requirements(&caps("d", registered, 0), &needs).is_empty());
     }
 
     #[test]
@@ -1311,6 +1461,7 @@ mod tests {
                 &WorkspaceSpec::Directory {
                     path: "C:/work/repo".into(),
                 },
+                None,
             )
         };
         assert_eq!(job.mcp_urls, vec!["https://issues.example.com/mcp"]);
@@ -1628,23 +1779,129 @@ mod tests {
         };
         let idle = NodeState::default();
         let mut list = vec![(&a, &idle), (&b, &busy), (&c, &idle)];
-        rank(&mut list);
+        rank(&mut list, &RuntimeId::Codex);
         let order: Vec<&str> = list.iter().map(|(n, _)| n.name.as_str()).collect();
         assert_eq!(order, vec!["c", "b", "a"]);
     }
 
+    fn quota(state: QuotaState, resets_at_ms: Option<i64>) -> BTreeMap<RuntimeId, Quota> {
+        BTreeMap::from([(
+            RuntimeId::Codex,
+            Quota {
+                state,
+                resets_at_ms,
+            },
+        )])
+    }
+
+    /// A node on credits comes after every node with quota, whatever its priority and load;
+    /// not knowing the quota counts as having it.
+    #[test]
+    fn a_node_on_credits_is_ranked_last() {
+        let on_credits = caps("a", info(Platform::Linux, &[], &[]), 50);
+        let unknown = caps("b", info(Platform::Linux, &[], &[]), LOCAL_DEFAULT_PRIORITY);
+        let fine = caps("c", info(Platform::Linux, &[], &[]), 0);
+        let credits = NodeState {
+            quota: quota(QuotaState::CreditsOnly, None),
+            ..NodeState::default()
+        };
+        let busy = NodeState {
+            running: 1,
+            ..NodeState::default()
+        };
+        let ok = NodeState {
+            quota: quota(QuotaState::Ok, None),
+            ..NodeState::default()
+        };
+        let mut list = vec![(&on_credits, &credits), (&unknown, &busy), (&fine, &ok)];
+        rank(&mut list, &RuntimeId::Codex);
+        let order: Vec<&str> = list.iter().map(|(n, _)| n.name.as_str()).collect();
+        assert_eq!(order, vec!["c", "b", "a"]);
+        // The quota of another runtime does not matter.
+        rank(&mut list, &RuntimeId::ClaudeCode);
+        assert_eq!(list[0].0.name, "a");
+    }
+
+    #[test]
+    fn draining_and_used_up_quota_block_a_node() {
+        let node = caps("a", info(Platform::Windows, &[], &["C:/work"]), 0);
+        let job = needs(&[], None, "C:/work");
+        let ready = NodeState {
+            ready: true,
+            online: true,
+            accepts: true,
+            ..NodeState::default()
+        };
+        let availability = |state: NodeState| availability(&node, &state, &job, &[], 1000);
+        for state in [QuotaState::Ok, QuotaState::CreditsOnly, QuotaState::Unknown] {
+            let state = NodeState {
+                quota: quota(state, None),
+                ..ready.clone()
+            };
+            assert_eq!(availability(state), Ok(()));
+        }
+        assert_eq!(
+            availability(NodeState {
+                quota: quota(QuotaState::Exhausted, Some(9)),
+                ..ready.clone()
+            }),
+            Err(Block::Quota(Some(9)))
+        );
+        // Offline for an upgrade, but it needs `node resume` as well.
+        assert_eq!(
+            availability(NodeState {
+                draining: true,
+                ready: false,
+                ..ready
+            }),
+            Err(Block::Draining)
+        );
+    }
+
     #[test]
     fn waiting_reasons_follow_the_blocks() {
-        let w = waiting_for(&[
-            ("a".into(), Block::Offline),
-            ("b".into(), Block::Resource("phone".into(), Some(3))),
-        ]);
+        let w = waiting_for(
+            &[
+                ("a".into(), Block::Offline),
+                ("b".into(), Block::Resource("phone".into(), Some(3))),
+            ],
+            None,
+        );
         assert_eq!(w.reason, WaitReason::Resource);
         assert_eq!(w.held_by, Some(JobId::new(3)));
-        assert_eq!(waiting_for(&[]).reason, WaitReason::NodeOffline);
+        assert_eq!(waiting_for(&[], None).reason, WaitReason::NodeOffline);
         assert_eq!(
-            waiting_for(&[("a".into(), Block::Rejected)]).reason,
+            waiting_for(&[("a".into(), Block::Rejected)], None).reason,
             WaitReason::Rejected
+        );
+        // The quota that resets first.
+        let quota = |node: &str, resets_at| (node.to_owned(), Block::Quota(resets_at));
+        let w = waiting_for(
+            &[
+                ("d".into(), Block::Draining),
+                quota("a", None),
+                quota("b", Some(9_000)),
+                quota("c", Some(5_000)),
+            ],
+            None,
+        );
+        assert_eq!(w.reason, WaitReason::Quota);
+        assert_eq!(w.node, Some(NodeName::new("c")));
+        assert_eq!(w.resets_at, Some(ts(5_000)));
+        // "Draining" only when nothing else would help.
+        let draining = ("a".to_owned(), Block::Draining);
+        let w = waiting_for(std::slice::from_ref(&draining), None);
+        assert_eq!(w.reason, WaitReason::Draining);
+        let w = waiting_for(&[draining, ("b".into(), Block::Offline)], None);
+        assert_eq!(
+            (w.reason, w.node),
+            (WaitReason::NodeOffline, Some(NodeName::new("b")))
+        );
+        // The named node has not connected yet.
+        let named = "lab".to_owned();
+        assert_eq!(
+            waiting_for(&[], Some(&named)).node,
+            Some(NodeName::new("lab"))
         );
     }
 }

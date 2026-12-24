@@ -710,6 +710,16 @@ fn apply(
                     s.main
                 ],
             )?;
+            // Before the next heartbeat says so: the job this comes with may have used the
+            // quota up, and its end lets the next one start.
+            if core
+                .live()
+                .get_mut(node)
+                .is_some_and(|live| live.take_rate_limit(s))
+            {
+                fx.nodes.insert(node.to_owned());
+                fx.kick = true;
+            }
             Ok(true)
         }
         KnownEvent::Otel(e) => {

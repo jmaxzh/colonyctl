@@ -11,11 +11,13 @@ use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::node::auth::AccountHmacKey;
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use colonyctl_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
+use tokio::sync::Notify;
 
 use crate::blob::BlobClient;
 use crate::bundle::BundleCache;
 use crate::layout::WORKTREES_DIR_NAME;
 use crate::otlp;
+use crate::quota;
 use crate::repos::Git;
 use crate::store::Store;
 use crate::worktree::Worktrees;
@@ -48,7 +50,11 @@ pub(crate) struct Context {
     /// What the runtimes reported when last detected.
     detected: RwLock<Vec<RuntimeInfo>>,
     /// The latest quota snapshot per runtime and limit.
-    rate_limits: Mutex<BTreeMap<(String, String), RateLimitSnapshot>>,
+    rate_limits: Mutex<quota::RateLimits>,
+    /// An attempt ended: its account's quota is read again ([`quota::keep_fresh`]).
+    pub attempt_ended: Notify,
+    /// The hub should hear the news before the next heartbeat is due.
+    pub heartbeat_due: Notify,
 }
 
 impl Context {
@@ -78,6 +84,8 @@ impl Context {
             account_hmac_key: Arc::new(RwLock::new(None)),
             detected: RwLock::new(Vec::new()),
             rate_limits: Mutex::new(BTreeMap::new()),
+            attempt_ended: Notify::new(),
+            heartbeat_due: Notify::new(),
         }
     }
 
@@ -120,13 +128,28 @@ impl Context {
             .clone()
     }
 
-    /// Records a quota snapshot for heartbeats.
-    pub fn note_rate_limit(&self, snapshot: RateLimitSnapshot) {
-        let key = (snapshot.runtime.to_string(), snapshot.limit_id.clone());
-        self.rate_limits
+    /// Merges a quota snapshot that a session reported into what is known, for heartbeats, and
+    /// returns the result. Agents report sparsely: what a snapshot leaves out is not cleared
+    /// (`quota::merge`).
+    pub fn note_rate_limit(&self, snapshot: RateLimitSnapshot) -> RateLimitSnapshot {
+        let mut known = self
+            .rate_limits
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, snapshot);
+            .unwrap_or_else(PoisonError::into_inner);
+        quota::merge(&mut known, snapshot)
+    }
+
+    /// Replaces what is known of `runtime`'s quota with a complete reading.
+    pub fn set_rate_limits(&self, runtime: &RuntimeId, windows: Vec<RateLimitSnapshot>) {
+        let runtime = runtime.to_string();
+        let mut known = self
+            .rate_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        known.retain(|(of, _), _| *of != runtime);
+        for window in windows {
+            known.insert((runtime.clone(), window.limit_id.clone()), window);
+        }
     }
 
     /// The latest quota snapshot of each window of `runtime`'s account, for

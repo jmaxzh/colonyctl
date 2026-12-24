@@ -750,6 +750,7 @@ impl Executor {
             .as_ref()
             .is_none_or(|exit| exit.end != ProcessEnd::NotStarted);
         self.finish(ids, end).await;
+        self.ctx.attempt_ended.notify_one();
         if !started {
             // Nothing ran, so the hub asks for no files.
             drop(telemetry);
@@ -1162,7 +1163,7 @@ impl Executor {
                     })
                 }
                 SessionEvent::RateLimit(snapshot) => {
-                    self.ctx.note_rate_limit(snapshot.clone());
+                    let snapshot = self.ctx.note_rate_limit(snapshot);
                     KnownEvent::RateLimit(RateLimitEvent {
                         job: Some(ids.job),
                         attempt: Some(ids.attempt),

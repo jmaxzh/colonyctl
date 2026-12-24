@@ -24,8 +24,9 @@ pub const HUB_SAMPLE: &str = include_str!("../samples/colonyctl.toml");
 /// The commented starting `node.toml`; `{workspace_roots}` is replaced.
 const NODE_SAMPLE: &str = include_str!("../samples/node.toml");
 
-/// `colonyctl up`: the hub and its built-in node `local`, in the foreground until Ctrl+C.
-pub async fn up(home: &Home, out: Output) -> Result<u8, Failure> {
+/// `colonyctl up`: the hub and its built-in node `local`, in the foreground until Ctrl+C;
+/// `after_restore` for the first start after a restore from a backup.
+pub async fn up(home: &Home, after_restore: bool, out: Output) -> Result<u8, Failure> {
     let hub_config = home.read_hub_config()?;
     let node_config = home.read_node_config()?;
     if hub_config.is_none() || node_config.is_none() {
@@ -43,9 +44,9 @@ pub async fn up(home: &Home, out: Output) -> Result<u8, Failure> {
         );
     }
 
-    let hub = Hub::start(HubOptions::new(&home.dir, hub_config))
-        .await
-        .context("cannot start the hub")?;
+    let mut options = HubOptions::new(&home.dir, hub_config);
+    options.after_restore = after_restore;
+    let hub = Hub::start(options).await.context("cannot start the hub")?;
     let node = match start_local_node(home, &hub, node_config).await {
         Ok(node) => node,
         Err(e) => {

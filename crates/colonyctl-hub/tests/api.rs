@@ -231,25 +231,6 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
     hub.shutdown().await
 }
 
-/// The routes that manage nodes exist and say that they do nothing yet.
-#[tokio::test]
-async fn managing_nodes_is_not_available_yet() -> TestResult {
-    let hub = TestHub::start().await?;
-    for path in [
-        "/api/v1/nodes",
-        "/api/v1/nodes/win-laptop/drain",
-        "/api/v1/nodes/win-laptop/resume",
-        "/api/v1/nodes/win-laptop/forget",
-    ] {
-        let (status, body) = hub.api.post(path, &json!({})).await?;
-        assert_eq!(status, 400, "{path}: {body}");
-        assert_eq!(body["code"], "invalid_request");
-        let message = body["message"].as_str().unwrap_or_default();
-        assert!(message.ends_with("is not available yet"), "{message}");
-    }
-    hub.shutdown().await
-}
-
 /// The errors axum produces itself come with an `ApiError` body too.
 #[tokio::test]
 async fn oversized_bodies_and_wrong_methods_get_api_errors() -> TestResult {
@@ -383,14 +364,17 @@ async fn dispatch_errors() -> TestResult {
     assert_eq!(status, 422);
     assert_eq!(body["missing"][0]["requirement"], "workspace");
 
-    // A field the hub cannot honour yet is refused, never ignored.
-    let (status, body) = hub
-        .api
-        .dispatch("tester", "x", json!({"node": "win-laptop"}))
-        .await?;
-    assert_eq!(status, 400, "{body}");
-    assert_eq!(body["code"], "invalid_request");
-    assert_eq!(body["field"], "node");
+    // The same for a repository no node registers.
+    for kind in ["git_worktree", "repository"] {
+        let workspace = json!({"kind": kind, "repo": "app"});
+        let (status, body) = hub
+            .api
+            .dispatch("tester", "x", json!({"workspace": workspace}))
+            .await?;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["missing"][0]["requirement"], "repo");
+        assert_eq!(body["missing"][0]["value"], "app");
+    }
 
     let (status, body) = hub.api.dispatch("nobody", "x", json!({})).await?;
     assert_eq!(status, 404);

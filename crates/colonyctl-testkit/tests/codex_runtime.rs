@@ -571,6 +571,66 @@ async fn an_extra_active_mcp_server_refuses_the_job() -> TestResult {
     Ok(())
 }
 
+/// An agent with `user_plugins` runs with the user's own servers and those of their
+/// plugins, which the session reports; without it the same Codex refuses the job
+/// (`an_extra_active_mcp_server_refuses_the_job`).
+#[tokio::test]
+async fn an_agent_with_user_plugins_keeps_the_users_servers() -> TestResult {
+    let mut definition = definition();
+    definition.permissions = Permissions::FullAccess;
+    definition.user_plugins = true;
+    // `node_repl` is in the user's configuration, `github` comes from a plugin.
+    let attempt = Attempt::new("extra-mcp", definition)?;
+    let (session, mut events, _) = attempt.start().await?;
+    let seen = events_until(&mut events, |e| matches!(e, SessionEvent::SessionInfo(_))).await?;
+    let Some(SessionEvent::SessionInfo(details)) = seen.last() else {
+        panic!("no SessionInfo");
+    };
+    let active = details.active_mcp.as_ref().ok_or("no active servers")?;
+    assert_eq!(
+        active.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["github", "mobile", "node_repl"]
+    );
+    session.dispose(Duration::from_secs(10)).await?;
+    let (start, _) = attempt.log()?;
+    let argv: Vec<&str> = start["argv"]
+        .as_array()
+        .ok_or("no argv")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        "features.plugins=true",
+        "features.computer_use=true",
+        "features.apps=false",
+        "apps._default.enabled=false",
+    ] {
+        assert!(argv.contains(&expected), "{expected}: {argv:?}");
+    }
+    assert!(!argv.iter().any(|a| a.starts_with("mcp_servers.node_repl")));
+    assert!(!argv.iter().any(|a| a.starts_with("plugins.")));
+    Ok(())
+}
+
+/// ChatGPT apps include payments: no job runs with them, whatever its agent sets.
+#[tokio::test]
+async fn active_chatgpt_apps_refuse_every_job() -> TestResult {
+    for user_plugins in [false, true] {
+        let mut definition = definition();
+        definition.permissions = Permissions::FullAccess;
+        definition.user_plugins = user_plugins;
+        let attempt = Attempt::new("chatgpt-apps", definition)?;
+        match attempt.start().await {
+            Err(RuntimeError::IsolationFailed { active }) => assert_eq!(active, ["codex_apps"]),
+            Err(e) => return Err(format!("expected IsolationFailed, got {e}").into()),
+            Ok(_) => return Err("the job was not refused".into()),
+        }
+        let (_, received) = attempt.log()?;
+        assert!(!methods(&received).contains(&"turn/start"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_crash_mid_turn_is_reported_as_an_exit() -> TestResult {
     let attempt = Attempt::new("crash", definition())?;

@@ -28,6 +28,7 @@ pub mod layout;
 mod node;
 mod otlp;
 mod policy;
+mod quota;
 mod repos;
 pub mod secrets;
 mod store;

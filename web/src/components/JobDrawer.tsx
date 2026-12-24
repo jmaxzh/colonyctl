@@ -114,6 +114,9 @@ function StateBanner({ job, now, quietAfterS, steps }: { job: JobView; now: numb
       return banner('info', `${waitingText(job.waitingFor)}. Starts automatically when a node can take it.${rejected}`);
     }
     case 'lost':
+      // The hub gives a reason when it is not the node being offline: a restore, a
+      // forgotten node.
+      if (job.untrusted.error !== null) return banner('warning', job.untrusted.error, OUTCOME_LABEL.lost);
       return banner(
         'warning',
         job.nodeOutcome === null
@@ -203,11 +206,27 @@ function DrawerHeader({ job, task, nodes, now, quietAfterS, receivedAt, onAction
       value: (
         <span className={styles.nodeValue}>
           <NodeLabel name={job.node} />
+          {job.targetNode !== null && job.targetNode !== job.node && (
+            <span className={styles.subtle}>· only on {job.targetNode}</span>
+          )}
           {held.length > 0 && <span className={styles.subtle}>· holds {held.join(', ')}</span>}
           {job.attempts > 1 && <span className={styles.subtle}>· attempt {job.attempts}</span>}
         </span>
       ),
     },
+    ...(job.workingDirectory === null
+      ? []
+      : [
+          {
+            key: 'Directory',
+            value: (
+              <span>
+                <code className={styles.inlineCode}>{job.workingDirectory}</code>
+                {job.commit !== null && <span className={styles.subtle}> · {job.commit.slice(0, 10)}</span>}
+              </span>
+            ),
+          },
+        ]),
     { key: 'Timing', value: <span className={styles.numeric}>{timing(job, now, receivedAt)}</span> },
   ];
   if (job.stop !== null) {

@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents;
 use crate::core::{Core, Fail};
+use crate::quota;
 use crate::sched;
 use crate::store;
 use crate::util::{cut, i64_of, now_ms, parse_enum, ts, u32_of, u64_of};
@@ -472,7 +473,8 @@ pub(crate) fn tasks_page(
 /// Every node's view.
 pub(crate) fn nodes(core: &Core, conn: &Connection) -> Result<Vec<NodeView>, Fail> {
     let hub_paused = !store::reconcile_pending(conn)?.is_empty();
-    let mut stmt = conn.prepare("SELECT name FROM nodes ORDER BY name")?;
+    let mut stmt =
+        conn.prepare("SELECT name FROM nodes WHERE forgotten_at_ms IS NULL ORDER BY name")?;
     let names: Vec<String> = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -485,7 +487,7 @@ pub(crate) fn nodes(core: &Core, conn: &Connection) -> Result<Vec<NodeView>, Fai
     Ok(out)
 }
 
-/// One node's view.
+/// One node's view; `None` for a node that is not registered, also a forgotten one.
 pub(crate) fn node(core: &Core, conn: &Connection, name: &str) -> Result<Option<NodeView>, Fail> {
     let hub_paused = !store::reconcile_pending(conn)?.is_empty();
     node_view(core, conn, name, hub_paused)
@@ -513,7 +515,7 @@ fn node_view(
             "SELECT local, accepts_new_work, paused_reason, info_json, last_seen_at_ms,
                     (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
                     draining
-             FROM nodes n WHERE name = ?1",
+             FROM nodes n WHERE name = ?1 AND forgotten_at_ms IS NULL",
             [name],
             |r| {
                 Ok((
@@ -542,11 +544,16 @@ fn node_view(
         leased.insert(resource, u64_of(job));
     }
     let caps = sched::node_caps(core, name.to_owned(), local, info.clone());
-    let (online, live_resources, rate_limits) = {
+    let (online, live_resources, rate_limits, quota) = {
         let live = core.live();
         match live.get(name) {
-            Some(n) => (n.online(), n.resources.clone(), n.rate_limits.clone()),
-            None => (false, Vec::new(), Vec::new()),
+            Some(n) => (
+                n.online(),
+                n.resources.clone(),
+                n.rate_limits.clone(),
+                quota::views(n.quota(now_ms())),
+            ),
+            None => (false, Vec::new(), Vec::new(), Vec::new()),
         }
     };
     let resources = info
@@ -575,7 +582,7 @@ fn node_view(
         priority: caps.priority,
         max_parallel: info.as_ref().map_or(0, |i| i.max_parallel),
         running: u32_of(running),
-        accepts_new_work: online && accepts && !hub_paused,
+        accepts_new_work: online && accepts && !draining && !hub_paused,
         paused_reason: if hub_paused {
             Some(PauseReason::Reconciling)
         } else if online {
@@ -603,7 +610,7 @@ fn node_view(
             })
             .unwrap_or_default(),
         rate_limits,
-        quota: Vec::new(),
+        quota,
         last_seen_at: last_seen.map(ts),
     }))
 }

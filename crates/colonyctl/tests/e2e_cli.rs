@@ -233,6 +233,8 @@ fn quickstart_through_the_cli() -> TestResult {
         jobs_complete_and_stop(&dirs, &repo_arg)?;
     }
 
+    nodes_are_managed(&dirs)?;
+
     // A graceful shutdown: exit code 0, the locks released, no agent left behind.
     request_stop(&up)?;
     let status = until(Duration::from_secs(30), || up.0.try_wait().ok().flatten())
@@ -253,6 +255,50 @@ fn quickstart_through_the_cli() -> TestResult {
     // The data directory is free for the next `up`.
     let (again, _) = start_up(&dirs)?;
     drop(again);
+    Ok(())
+}
+
+/// Registers, drains, resumes and forgets a node; a dispatch that names it needs it to be
+/// registered.
+fn nodes_are_managed(dirs: &Dirs) -> TestResult {
+    let file = dirs.root.path().join("spare.token");
+    let path = file.to_string_lossy().into_owned();
+    let add = ["node", "add", "spare", "--token-file", &path];
+    let added = json_ok(dirs, &add)?;
+    assert_eq!(added["node"], "spare", "{added}");
+    let token = std::fs::read_to_string(&file)?;
+    assert!(token.starts_with("cnode1."));
+    assert!(!added.to_string().contains(token.trim()), "{added}");
+    std::fs::remove_file(&file)?;
+    assert_eq!(
+        run(dirs, &add)?.status.code(),
+        Some(4),
+        "the name is in use"
+    );
+
+    let drained = json_ok(dirs, &["node", "drain", "spare", "--wait"])?;
+    assert_eq!(drained["node"]["draining"], true, "{drained}");
+    let resumed = json_ok(dirs, &["node", "resume", "spare"])?;
+    assert_eq!(resumed["node"]["draining"], false, "{resumed}");
+    let work = dirs.work().to_string_lossy().into_owned();
+    let dispatch = [
+        "dispatch",
+        "--agent",
+        "coder",
+        "--prompt",
+        "x",
+        "--node",
+        "spare",
+        "--workspace",
+        &work,
+    ];
+    let job = json_ok(dirs, &dispatch)?["job"].to_string();
+    let forgotten = json_ok(dirs, &["node", "forget", "spare"])?;
+    assert_eq!(forgotten["changed"], true, "{forgotten}");
+    let view = json_ok(dirs, &["status", &job])?;
+    assert_eq!(view["outcome"], "infra_error", "{view}");
+    assert_eq!(run(dirs, &dispatch)?.status.code(), Some(5));
+    json_ok(dirs, &add)?;
     Ok(())
 }
 

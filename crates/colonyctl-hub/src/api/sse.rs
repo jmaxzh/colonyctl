@@ -70,6 +70,7 @@ impl Feed {
         }
         let core = Arc::clone(&self.core);
         let mut out = Vec::new();
+        let mut gone = false;
         core.read(|conn| {
             match &change {
                 Change::Job(job) => {
@@ -86,11 +87,10 @@ impl Feed {
                         out.push(BoardEvent::Counts { counts });
                     }
                 }
-                Change::Node(name) => {
-                    if let Some(node) = views::node(&core, conn, name)? {
-                        out.push(BoardEvent::Node { node });
-                    }
-                }
+                Change::Node(name) => match views::node(&core, conn, name)? {
+                    Some(node) => out.push(BoardEvent::Node { node }),
+                    None => gone = true,
+                },
                 Change::HubPaused | Change::Storage => {}
                 Change::Step { job, attempt, seq } => {
                     if self.job == Some(*job)
@@ -102,6 +102,10 @@ impl Feed {
             }
             Ok(())
         })?;
+        if gone {
+            // The node was forgotten, which no event says: a fresh snapshot leaves it out.
+            return self.snapshot();
+        }
         self.queue.extend(out.iter().filter_map(|e| event(id, e)));
         Ok(())
     }

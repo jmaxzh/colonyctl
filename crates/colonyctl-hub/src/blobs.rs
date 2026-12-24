@@ -964,6 +964,7 @@ mod tests {
             account_hmac_key: colonyctl_protocol::node::auth::AccountHmacKey::random(),
             node_keys: crate::keys::NodeKeys::load(&dir.path().join("node-keys"))?,
             first_change_id: 0,
+            job_at_start: 0,
             agent_hashes: std::collections::HashMap::new(),
         });
         core.write(|tx, _| {
