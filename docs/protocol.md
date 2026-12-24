@@ -370,8 +370,10 @@ node's own pause; the hub simply sends no `start_job`. A node leaves the set whe
   it from running the job. Jobs that end `lost` are not assigned again; without this, one node that never returns
   would stop all work.
 
-One window remains: after a restore, a node that did not run the lost attempts can connect before the node that did.
-Nothing has shown the loss yet, so the hub can give such a job to the first node, and the job then runs twice.
+M2 replaces the wait for one node by a wait for all of them, and ends every job up to a cutoff that is still queued
+afterwards as `lost` ([ADR 0025](adr/0025-m2-multiple-machines.md)). Until then one window remains: after a restore, a
+node that did not run the lost attempts can connect before the node that did. Nothing has shown the loss yet, so the hub
+can give such a job to the first node, and the job then runs twice.
 
 ### 7.2 Running attempts
 
@@ -445,7 +447,7 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
   with `treeGone: false`; the hub records the outcome as usual and raises a warning, and the node keeps reporting the
   attempt's resources as `busy` until the remaining processes are gone. On Unix, Codex's commands always run in a
   process group or session of their own; they are found by the attempt marker in their environment, and only a
-  process that drops it is not tracked; cgroups on Linux are considered for M2.
+  process that drops it is not tracked; cgroups on Linux are a later option.
 
 ## 8. Frames
 
@@ -482,14 +484,14 @@ Workspaces:
 
 `repo` is a registered name (`[a-z0-9][a-z0-9._-]{0,63}`), never a path or a URL.
 
-The node checks `start_job` against its policy using the snapshot's content only: runtime, permission level,
-workspace (`workspace_roots`, §10), the user's plugins (`allow_user_plugins`), each MCP server's command with its arguments (`mcp_commands`), URL (`mcp_urls`)
-and the secrets it refers to (`mcp_secrets`), all refused with `policy_denied` and a detail naming the server and the
-list. Skills need a runtime that reports them (otherwise `unsupported_option`). The runtime may refuse too: Claude
-Code refuses a `workspace-write` job with `policy_denied` when the settings it would load let the job edit outside
-its workspace (architecture §4), and a `${` in an MCP server's command, arguments or URL with `unsupported_option`.
-Because a hub holding `K` can send
-anything, the policy is what bounds it; the snapshot's `inline` flag only matters for an honest hub.
+The node checks `start_job` against its policy using the snapshot's content only: runtime, permission level, workspace
+(`workspace_roots`, §10), the user's plugins (`allow_user_plugins`), each MCP server's command with its arguments
+(`mcp_commands`), URL (`mcp_urls`) and the secrets it refers to (`mcp_secrets`), all refused with `policy_denied` and a
+detail naming the server and the list. Skills need a runtime that reports them (otherwise `unsupported_option`). The
+runtime may refuse too: Claude Code refuses a `workspace-write` job with `policy_denied` when the settings it would load
+let the job edit outside its workspace (architecture §4), and a `${` in an MCP server's command, arguments or URL with
+`unsupported_option`. Because a hub holding `K` can send anything, the policy is what bounds it; the snapshot's `inline`
+flag only matters for an honest hub.
 
 ### 8.3 Events (`event_batch` envelopes, tagged by `kind`)
 
@@ -613,7 +615,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Handshake step | 10 s |
 | Unauthenticated connections / handshakes per second | 16 / 10 |
 | Reconnect delay after `rejected` | at least 5 s |
-| Per job and per node | blob bytes limited by the hub (M1a: 16 GiB per job, 64 GiB per node, not configurable yet; the bytes stored count, and nothing is removed yet, so these are lifetime limits until M2 removes old blobs by age); a new upload is also refused while it, plus what unfinished uploads still have to send, would leave less than 1 GiB free on the hub's disk; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
+| Per job and per node | blob bytes limited by the hub (M1a: 16 GiB per job, 64 GiB per node, not configurable yet; the bytes stored count, and nothing is removed yet, so these are lifetime limits until M2 removes old files by age and counts only what is still stored); a new upload is also refused while it, plus what unfinished uploads still have to send, would leave less than 1 GiB free on the hub's disk; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
 | Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, colonyctl's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check; the agent then runs in, and `job_started.workingDirectory` reports, the plain form (on Windows without the `\\?\` prefix, which `cmd.exe` refuses); a directory whose plain form is longer than Windows programs accept without long path support (257 UTF-16 units) is refused as `workspace_unavailable` |
 
 ## 11. Conformance

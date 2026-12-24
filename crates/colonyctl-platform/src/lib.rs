@@ -1,7 +1,7 @@
 //! Platform differences: data directories, files readable only by the current user,
 //! interactive session checks and process trees that die with their owner (Windows Job
 //! Objects with kill-on-close, process groups elsewhere). Autostart in the user's login
-//! session and the credential store follow in M2.
+//! session follows in M2.
 //!
 //! This crate depends on nothing else in the workspace. See `docs/architecture.md` §7
 //! (execution semantics) and §11 (cross-platform).

@@ -3,9 +3,9 @@
 -- Additive (docs/data-model.md §1): new nullable columns, columns with a default, one more enum value and indexes.
 -- `attempts` is rebuilt for the enum value, as docs/data-model.md §1 describes. Conventions as in 0001_init.sql.
 --
--- `hub_meta` gets a key, which needs no change here: `restore_cutoff_job`, the highest job id given out before the
--- database was found or declared to be restored from a backup, as a decimal number. Jobs up to it may have run although
--- this database does not know; absent when the database was never restored.
+-- `hub_meta` gets a key, which needs no change here: `restore_cutoff_job`, the highest job id in use when the hub
+-- started with a database restored from a backup, as a decimal number. Jobs up to it may have run although this
+-- database does not know; absent when the database was never restored.
 
 -- The node the dispatch named (`DispatchRequest.node`): only that node may run the job. NULL: the hub chooses.
 ALTER TABLE jobs ADD COLUMN target_node TEXT REFERENCES nodes (name);

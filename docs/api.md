@@ -2,8 +2,9 @@
 
 > The API on `127.0.0.1:7600` that the CLI, the MCP server (`colonyctl mcp`) and the board use
 > ([architecture §10 and §12](architecture.md#12-interfaces), ADRs [0014](adr/0014-security-boundary.md),
-> [0019](adr/0019-m1a-interface-review.md) and [0025](adr/0025-m2-multiple-machines.md)). The Rust types live in the `colonyctl-protocol` crate (`api` module);
-> JSON Schemas are in [`schemas/`](schemas/) and the board's TypeScript types are generated into `web/src/generated/`.
+> [0019](adr/0019-m1a-interface-review.md) and [0025](adr/0025-m2-multiple-machines.md)). The Rust types live in the
+> `colonyctl-protocol` crate (`api` module); JSON Schemas are in [`schemas/`](schemas/) and the board's TypeScript types
+> are generated into `web/src/generated/`.
 
 ## 1. Conventions
 
@@ -131,7 +132,7 @@ does not wait: a client polls the node until `running` is 0.
 | `task` | the task to join; see §6 for the default |
 | `dispatcher` | `{kind, sessionId, turnId}`, see §6 |
 | `clientRequestId` | idempotency key, best a UUID (keys are global): a repeated dispatch with the same key and the same request returns the first job (`200`, `deduplicated: true`); the same key with a different request is `409 conflict` |
-| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "<name>", "ref": "..."}` (a new worktree of the repository the nodes register under that name in `node.toml`, `[repos.<name>]`, at `ref`, a branch of the remote, a tag or a commit; without `ref` at the remote's default branch) or `{"kind": "repository", "repo": "<name>"}` (that checkout itself, as it is; for jobs that change nothing). The last two are refused with `invalid_request` until the rest of M2 implements them. The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root (M2 revisits this) |
+| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "<name>", "ref": "..."}` (a new worktree of the repository the nodes register under that name in `node.toml`, `[repos.<name>]`, at `ref`, a branch of the remote, a tag or a commit; without `ref` at the remote's default branch) or `{"kind": "repository", "repo": "<name>"}` (that checkout itself, as it is; for jobs that change nothing). The last two are refused with `invalid_request` until the rest of M2 implements them. The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root; a repository's name needs no path |
 | `node` | the only node that may run the job; the job waits while that node is offline, busy or draining. Refused with `invalid_request` until the rest of M2 implements it |
 | `requires` | additive overrides: resources and labels are united with the definition's; platforms must agree |
 | `timeoutS` | seconds; `null` uses `[hub] default_timeout_s` |
@@ -399,6 +400,7 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
   current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1).
 - `status` (job lists) and `logs` print the API's pages; `--before` and `--after-seq` fetch the next ones.
-- Commands that later milestones add (`down`, `node install|drain|forget`, `up --install`, `label`, `exp`, `reprocess`,
-  `purge`, `self-update`) fail with `invalid_request` (exit 2). `up`, `node run`, `init` and `doctor` have no API
-  type; with `--json` they print a small object of their own. `doctor` exits with 1 when a check failed.
+- Commands that later milestones add (`down`, `node add|install|uninstall|drain|resume|forget`, `up --install`, `label`,
+  `exp`, `reprocess`, `purge`, `self-update`) fail with `invalid_request` (exit 2). `up`, `node run`, `init` and
+  `doctor` have no API type; with `--json` they print a small object of their own. `doctor` exits with 1 when a check
+  failed.

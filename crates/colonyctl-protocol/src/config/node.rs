@@ -134,7 +134,8 @@ pub struct NodeSection {
     /// colonyctl's, so its telemetry follows the user's own Claude Code settings.
     pub telemetry: bool,
     /// How many days a job directory is kept after its job ended, once its files are
-    /// uploaded; files the hub never took are kept twice as long. `0` keeps them for good.
+    /// uploaded. One with files the hub never took is kept for 14 days, or this long if
+    /// that is longer. `0` keeps them for good.
     pub keep_job_dirs_days: u32,
     /// How many days a worktree colonyctl created is kept after the last job that used it
     /// ended. One with uncommitted or untracked files, or with a commit no branch or remote

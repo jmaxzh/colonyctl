@@ -2,7 +2,8 @@
 
 > Status: v3, revised after a multi-angle review (reliability, security, architecture, data, product, delivery) on
 > 2026-12-22, and amended after the review of the M1a interfaces ([ADR 0019](adr/0019-m1a-interface-review.md)) and
-> by the M1a integration contract ([ADR 0020](adr/0020-m1a-integration-contract.md)).
+> by the M1a integration contract ([ADR 0020](adr/0020-m1a-integration-contract.md)). What is marked M2 is decided in
+> [ADR 0025](adr/0025-m2-multiple-machines.md) and being built.
 > Decisions and their reasons live in [adr/](adr/). When this document changes, the change comes with an ADR.
 
 ## 1. Goals and non-goals
@@ -69,7 +70,8 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
   reconnects). LAN mode with TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session
   and its listener on 7601 (spike S6) until its own keep-alive ends the session, so a node's sshd needs
   `ClientAliveInterval 15` / `ClientAliveCountMax 3`. The machine's owner sets them; colonyctl changes no sshd
-  configuration and ends no sshd process.
+  configuration and ends no sshd process. The hub runs the system's `ssh` for each node with `[nodes.<name>] ssh`,
+  starts it again after 2 to 60 seconds when it ends, and shows the tunnel's state apart from the node's.
 - **One SQLite database on the hub** holds job state, events, leases and inbound progress, committed in one transaction
   before anything is acknowledged. The raw archive is written alongside and is not a source of truth for state.
 
@@ -90,7 +92,7 @@ verdict = "structured"                     # the agent must report its verdict i
 [mcp.mobile]
 command = "npx"
 args = ["-y", "some-mobile-mcp"]
-env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from the OS credential store
+env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from its secrets.toml
 ```
 
 How a definition is applied per job (items marked *spike* are verified before implementation, see §15):
@@ -112,11 +114,18 @@ How a definition is applied per job (items marked *spike* are verified before im
   `skills/<name>/`, refusing links, paths that leave the directory, names that mean another file on Windows (device
   names such as `CON`, a trailing dot or space, `:`) on every platform, more than 64 MiB or 4096 files, a missing
   `SKILL.md` and, on Windows, paths too long for programs (development §4); the runtime takes them from there.
+- **Workspaces.** A job runs in a directory the dispatch names, or (M2) in a repository the nodes register under a name
+  (`[repos.<name>]`): by default in a new git worktree at the branch, tag or commit the dispatch asks for, on request in
+  the registered checkout itself. Dispatchers need not know where a machine keeps the repository.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
   own is active. Without the switches above, a ChatGPT-logged-in Codex loads its apps connector (about 300 tools,
   including payment and deployment tools) into every job. Codex 0.180 also lists switched-off servers (the desktop
   app's `node_repl`, for example), so a listed server counts as active unless its `runtimeStatus` is `disabled` or
   `config/read` in the job's Codex says `enabled = false`.
+- An agent with `user_plugins = true` (M2) is the exception: it runs with the plugins and MCP servers of the node's own
+  Codex configuration, for example Codex's computer use, which tests of graphical programs need. ChatGPT apps stay
+  switched off. It needs Codex and `full-access`, and only nodes with `[policy] allow_user_plugins` run it. The switch
+  is all or nothing, because Codex loads plugins that no configuration names and that cannot be switched off one by one.
 - Prompts are always passed on stdin: Claude Code's variadic flags (`--allowedTools`, `--mcp-config`) swallow a
   trailing positional prompt.
 - The Claude Code column follows the CLI reference and the TypeScript declarations of Anthropic's Agent SDK
@@ -163,16 +172,20 @@ How a definition is applied per job (items marked *spike* are verified before im
 - Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
   has any; platform and labels match; resources present; under the concurrency limit. Order by
   priority (the hub's own machine is lowest), then by fewest running jobs.
+- From M2 the filter also asks for the node the dispatch names, the registered repository its workspace names, a node
+  that allows the user's plugins if the agent uses them, and a node that is not draining. The named node is compared
+  with the name from the node's token, not with a label, which nodes choose themselves.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
   `job_rejected` if the resource is busy, and the hub requeues. Commands carry a lease epoch; nodes reject stale epochs.
-- **Rejections are handled by reason** (protocol §7.3): temporary ones (busy, capacity, draining, disk) wait for that
-  node's next heartbeat, and when the node rejects the job again also for a wait of 15 s that doubles with each further
-  rejection in a row, up to 10 minutes; lasting ones (missing resource or runtime, policy, workspace, invalid request)
-  keep that node away from the job, and a job no node is left for ends as `infra_error`, so one machine does not reject
-  the same job at every heartbeat.
-- Nodes report agent quota in heartbeats. The scheduler does not use it yet; from M2 on, nodes without quota left get no
-  new jobs and nodes close to their limit are ranked last.
+- **Rejections are handled by reason** (protocol §7.3): temporary ones (busy, capacity, draining, disk, a repository
+  that cannot be fetched now) wait for that node's next heartbeat, and when the node rejects the job again also for a
+  wait of 15 s that doubles with each further rejection in a row, up to 10 minutes; lasting ones (missing resource or
+  runtime, policy, workspace, invalid request) keep that node away from the job, and a job no node is left for ends as
+  `infra_error`, so one machine does not reject the same job at every heartbeat.
+- Nodes report agent quota in heartbeats. The scheduler does not use it yet. From M2 on it looks at the main limit of the
+  job's runtime: a node whose window is used up gets no new jobs of the runtime until it resets, unless the account has
+  credits, when the node is ranked last; one at its spending limit gets none. Not knowing the quota keeps no node away.
 
 ## 6. Node protocol
 
@@ -185,12 +198,13 @@ cc-connect or Orca) speak this protocol.
   comes from the token, never from a self-reported name; events must refer to attempts assigned to that node (job,
   attempt and lease epoch). The hub stores derived keys only, in a user-only file outside its database. `node install`
   reads the token from a file or stdin, never from the command line. Both sides send instance IDs; a changed instance
-  (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely
-  on its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest
-  job id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new
-  instance id and reconciles, assigning no new work to any node until it has reconciled with the node that showed the
-  loss (or that node is lost). Lease epochs come from one hub-wide counter, so an epoch identifies an attempt on a node
-  even when a restored hub hands out a job id again.
+  (new data directory) triggers reconciliation before new work is assigned. A hub restored from a backup cannot rely on
+  its instance id (it is restored too): nodes report their acknowledgement position, highest lease epoch and highest job
+  id, and a hub that sees values beyond its records records the lost events, raises its counters, takes a new instance
+  id and reconciles, assigning no new work to any node until it has reconciled with the node that showed the loss (or
+  that node is lost). From M2 it waits for every node, and then ends the jobs from before the restore that are still
+  queued as `lost` instead of running them, since nodes forget jobs they have reported. Lease epochs come from one
+  hub-wide counter, so an epoch identifies an attempt on a node even when a restored hub hands out a job id again.
 - **Node → hub: outbox.** Events go into a local SQLite (WAL, `synchronous=FULL`) outbox committed in batches (every 128
   events or 100 ms); acknowledged rows are deleted in chunks of at most 1,000 to keep write locks short on slow disks.
   Each event carries `(stream_id, generation, seq)`. The hub inserts with `UNIQUE(node, stream_id, seq)` and sends a
@@ -231,8 +245,8 @@ See [ADR 0015](adr/0015-execution-semantics.md).
   an attempt whose pid was not recorded yet, and a process group whose leader is gone is only killed when its members
   carry the marker. Codex runs every command in a process group or session of its own (`setpgid`, `setsid`), so on
   Unix the node also ends and watches a tree by its marker, which colonyctl forces into the commands' environment
-  (`shell_environment_policy.set`); a process that drops its environment is not tracked (cgroups are considered for
-  M2). A tree the node cannot end by its deadline is reported with `treeGone: false`; its resources stay busy.
+  (`shell_environment_policy.set`); a process that drops its environment is not tracked (cgroups on Linux are a
+  later option). A tree the node cannot end by its deadline is reported with `treeGone: false`; its resources stay busy.
 - **Who is authoritative.** The hub owns intent and history (assignment, stop requests, leases). The node owns execution
   facts (running or not, resource occupancy, how it ended). On disagreement, execution facts win, until the hub has
   decided a job's end: a job ended as `lost` (node offline beyond the threshold) keeps that outcome once waiters were
@@ -253,9 +267,9 @@ queued ─► assigned ─► running ─► completed | agent_error | infra_err
   node's report of how it ended wins and the stop request is recorded separately.
 - **Time.** Events carry node time and node boot id; the hub records receive time and estimates clock skew from
   heartbeats. Durations use node time; "quiet for N minutes" only counts while the node is online.
-- **Idempotent dispatch** via `client_request_id`. **Upgrades** (planned) via `node drain` and `node install` of the new
-  binary (M2), later `self-update` (v0.1.0); on Windows the running binary is renamed to `.old`, the new one put in place
-  and started, and `.old` removed on the next start.
+- **Idempotent dispatch** via `client_request_id`. **Upgrades** (M2) via `node drain --wait` and `node install` of the new
+  binary, later `self-update` (v0.1.0): the old program is stopped, the node's database backed up, the old files renamed,
+  the new ones put in place and started; if the new program does not become ready, program and database go back together.
 
 ## 8. Runtimes
 
@@ -458,8 +472,8 @@ Claude, and records that it did.
   `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*`) never leave it, whatever a runtime
   allows; in the uploaded telemetry archive their values are masked. Accounts are stored as HMACs with a
   per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Nothing
-  is deleted yet: M2 removes old files from nodes and from the hub's blob store by age, and `colonyctl purge` (M3)
-  deletes database rows by age or job.
+  is deleted yet: M2 removes job directories, worktrees without anything to keep, and the files in the hub's blob store
+  by age, and `colonyctl purge` (M3) deletes database rows by age or job.
 - Reported costs are client-side estimates; for subscription users the real cost is quota.
 
 ### 9.8 Analysis
@@ -481,13 +495,13 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Cross-site requests, DNS rebinding | Host allow-list and Origin checks; the board exchanges a one-time link printed by `up` for a `SameSite=Strict` cookie |
 | Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
 | Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
-| Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn |
+| Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn. An agent with `user_plugins` (M2) gets the servers and plugins, never the apps, and only where the node's owner allows it |
 | A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `colonyctl init` writes the URL and secret lists empty, with a comment; `colonyctl doctor` lists every agent MCP server the local node would refuse and the entry that would allow it; Claude Code settings that would let a `workspace-write` job edit outside its workspace refuse the job (§4) |
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
 | Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint; a Claude Code job's settings set every signal's own endpoint, protocol and headers too, so that user settings cannot send its telemetry elsewhere (Claude Code ignores these variables in a repository's settings; managed settings can, `doctor` warns) |
 | Other system users sending telemetry to an attempt's endpoint | not prevented: Codex gets the endpoint, token included, on its command line, which other users can read (`ps` on Unix); any local process that has it can send records there, which the node attributes to the attempt (`otel` events; `usage` records, for Claude Code the usage of record, so forged ones show as a reconciliation mismatch). The damage is bounded: requests are limited to 4 MiB, the attempt's archive to 256 MiB (then it stops growing, with a notice), events by the node's backlog limits, and when the records name different account ids no account HMAC is sent, but a notice, so another user cannot attribute the attempt to an account of their choice once the agent reports its own |
-| Secrets leaking | OS credential store (fallback: user-only file); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files); values of a Claude Code job's MCP configuration that Claude Code would expand (`${VAR}`) reach it only through variables of their own, as literal text, so a definition cannot read the node's environment |
+| Secrets leaking | kept in user-only files (the node's token, `secrets.toml`); passed to MCP servers via environment only, kept out of the agent's own tools where the runtime allows (Codex); masked by structure in every event before data leaves the node; the hub's database holds no credentials (node keys and the account HMAC key are user-only files); values of a Claude Code job's MCP configuration that Claude Code would expand (`${VAR}`) reach it only through variables of their own, as literal text, so a definition cannot read the node's environment |
 | A workspace's repository naming commands for git to run | the node runs `git status` in the workspace for the environment fingerprint (§9.6), with the repository's configuration, as the node's user and outside any sandbox, also for `read-only` jobs. It switches `core.fsmonitor` and the untracked cache off and takes no optional locks, so no file system monitor starts and nothing is written; commit and branch are read from the git directory without running git. Other configured commands, such as a clean filter for a file whose timestamps changed, can still run: workspace roots are directories the node's owner lists, trusted like a project whose hooks Claude Code runs |
 | Jobs on the same node reading each other's data | documented: jobs on one node are not isolated from each other |
 | Supply chain | git dependencies pinned by commit; `cargo-deny` source rules; release actions pinned by SHA |
@@ -497,38 +511,37 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off, restart on failure | LaunchAgent | systemd user service |
+| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off; it runs `colonyctl-background.exe`, which starts colonyctl without a console window, in a job object, and starts it again when it exits unexpectedly | LaunchAgent in the user's graphical session | not installed by colonyctl: run `colonyctl node run` yourself, for example from a systemd user service |
 | Process tree | Job Object with kill-on-close (`process-wrap`) | process group | process group |
 
 `doctor` checks the interactive session (session id ≠ 0), the scheduled-task settings above, Git for Windows, Codex's
 Windows sandbox readiness, Claude Code (its executable, version and `auth status`, an `ANTHROPIC_API_KEY` or
-`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files
-that matter for jobs: managed settings that set telemetry variables, user, project or local settings (of the local
-node's workspace roots) that set telemetry variables a job's settings do not replace and Claude Code takes from them,
-and sandbox network domains), free disk space and data-directory location.
-Claude Code's sandbox runs on macOS, Linux and WSL2, not on native Windows, where `workspace-write` Claude Code jobs
-edit files but get no shell tool. On Windows the node prefers the native `claude.exe` to npm's `claude.cmd`: a batch
-file runs through `cmd.exe`, which parses its command line again, and whether the verdict's JSON Schema
-(`--json-schema`) reaches Claude Code intact cannot be checked without the real CLI. When the `claude` the node runs
-is a batch file, its detection and `doctor` warn and suggest the native installer; a start the standard library
-refuses because an argument cannot be passed to a batch file safely (for example a line break) ends the attempt as
-`infra_error` with that explanation. A node outside the
-interactive session (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's
-sandbox (`read-only`, `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail
-that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox
-and are not refused for this, but only a node whose `max_permissions` allows them gets them; `colonyctl init` writes
-`workspace-write`, and `full-access` agents on the hub's machine are advised against (§10), so such a node with the
-`node.toml` that `init` writes runs no Codex job. `colonyctl up` runs in the
-foreground with a built-in local node; `up --install` (M2) registers autostart. `COLONYCTL_HOME` overrides the data directory; colonyctl makes it private (user-only), so it must be new, empty or
-already colonyctl's: an existing directory of other files is refused rather than having their permissions changed.
+`ANTHROPIC_AUTH_TOKEN` that switches billing, the Agent SDK type version followed, the sandbox, and settings files that
+matter for jobs: managed settings that set telemetry variables, user, project or local settings (of the local node's
+workspace roots) that set telemetry variables a job's settings do not replace and Claude Code takes from them, and
+sandbox network domains), free disk space and data-directory location. Claude Code's sandbox runs on macOS, Linux and
+WSL2, not on native Windows, where `workspace-write` Claude Code jobs edit files but get no shell tool. On Windows the
+node prefers the native `claude.exe` to npm's `claude.cmd`: a batch file runs through `cmd.exe`, which parses its
+command line again, and whether the verdict's JSON Schema (`--json-schema`) reaches Claude Code intact cannot be checked
+without the real CLI. When the `claude` the node runs is a batch file, its detection and `doctor` warn and suggest the
+native installer; a start the standard library refuses because an argument cannot be passed to a batch file safely (for
+example a line break) ends the attempt as `infra_error` with that explanation. A node outside the interactive session
+(session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's sandbox (`read-only`,
+`workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail that says why; its Codex
+runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox and are not refused for
+this, but only a node whose `max_permissions` allows them gets them; `colonyctl init` writes `workspace-write`, and
+`full-access` agents on the hub's machine are advised against (§10), so such a node with the `node.toml` that `init`
+writes runs no Codex job. `colonyctl up` runs in the foreground with a built-in local node; `up --install` and
+`node install` (M2) register the start at login on Windows and macOS and log to `logs/`. `COLONYCTL_HOME` overrides the
+data directory; colonyctl makes it private (user-only), so it must be new, empty or already colonyctl's: an existing
+directory of other files is refused rather than having their permissions changed.
 
 ## 12. Interfaces
 
-- **CLI**: `up [--install]`, `down`, `node install|run|drain|forget`, `dispatch`, `wait`, `stop`, `cancel`, `status`,
-  `logs`, `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`; the ones a later
-  milestone adds (§15) say so and exit with an error. Every command has
-  `--json` output (the API's types) and fixed exit codes (`docs/api.md` §8, which maps commands to MCP tools and
-  routes).
+- **CLI**: `up [--install]`, `down`, `node add|install|uninstall|run|drain|resume|forget`, `dispatch`, `wait`, `stop`,
+  `cancel`, `status`, `logs`, `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`;
+  the ones a later milestone adds (§15) say so and exit with an error. Every command has `--json` output (the API's
+  types) and fixed exit codes (`docs/api.md` §8, which maps commands to MCP tools and routes).
 - **MCP** (`rmcp`, stdio): `list_agents`, `list_nodes`, `list_jobs`, `get_job`, `get_job_steps`, `dispatch_job` (named
   agents only; `task`, `client_request_id`; unsatisfiable requirements fail immediately), `wait_jobs` (ids or task, any
   or all, `timeout_s` ≤ 280 because Codex's default MCP tool timeout is 300 s; returns finished, pending and a retry
@@ -552,7 +565,9 @@ colonyctl            CLI, MCP server, wiring
 ├─ colonyctl-node    node program, OTLP receiver, transcript collection, outbox
 │  └─ colonyctl-runtimes   codex / claude-code / acp
 ├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
-└─ colonyctl-platform      autostart, process trees, paths, credential store (depends on nothing)
+└─ colonyctl-platform      autostart, process trees, paths (depends on nothing)
+
+colonyctl-background Windows only (M2): starts colonyctl in the background, without a console window
 
 colonyctl-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
                      the fake-codex and fake-claude test doubles, end-to-end tests; may depend on every
@@ -596,7 +611,7 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 |---|---|
 | M1a | One machine, Codex only: hub, node, outbox, execution semantics, raw archive, CLI and MCP, read-only live board |
 | M1b | Claude Code (tested with fixtures and a test double), telemetry and transcripts, three-source usage reconciliation, per-job MCP and skills, fingerprints; before more machines: preconditions for adopting unknown attempts, lost state pauses every node, API clients check the hub ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
-| M2 | Multiple machines: autostart, tunnels, leases and probes, quotas, drain, removing old files from nodes and the hub; matching a workspace on another machine with the node's roots when the dispatcher cannot resolve its path (`docs/api.md` §3.1) |
+| M2 | Several machines ([ADR 0025](adr/0025-m2-multiple-machines.md)): start at login on Windows and macOS, SSH tunnels, repositories by name and a git worktree per job, choosing the node, the user's own Codex plugins where both sides allow them, quotas, draining and upgrades, no second run after a restore, removing old files from nodes and the hub |
 | M3 | ACP runtime (after spike S7), experiments, evaluations, metrics catalogue, analysis guide, `label`, `exp`, `reprocess`, `purge` |
 | v0.1.0 | `self-update`, docs site, third-party notices, release pipeline, quickstart verified on Windows, macOS and Linux |
 
@@ -614,4 +629,4 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 | Vendor login terms | only the user's own unmodified CLIs; credentials are never handled; documented in the README |
 | Agents run as the same user as the hub and the node | documented (§10); separate system user recommended for the hub; checking the peer process of API connections is not built, since a `full-access` agent can start processes outside its tree |
 | Claude Code's Bash tool sees the MCP servers' secret variables | documented; Codex excludes them from its tools' environment; a node-side launcher for MCP servers is a later option |
-| Unix descendants that leave the process group | not tracked; cgroups on Linux considered for M2 |
+| Unix descendants that leave the process group | found by the attempt marker; one that drops its environment is not tracked, cgroups on Linux are a later option |

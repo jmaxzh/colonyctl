@@ -26,7 +26,7 @@ verdict = "structured"                     # the agent must report its verdict i
 [mcp.mobile]
 command = "npx"
 args = ["-y", "some-mobile-mcp"]
-env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from the OS credential store
+env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from its secrets.toml
 "#;
 
 #[test]

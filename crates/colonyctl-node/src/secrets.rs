@@ -1,6 +1,6 @@
 //! Values of `${node:NAME}` secret references (architecture §10, ADR 0020).
 //!
-//! In M1a the node reads them from `secrets.toml` in its data directory, a flat TOML
+//! The node reads them from `secrets.toml` in its data directory, a flat TOML
 //! table of names and string values:
 //!
 //! ```toml
@@ -13,9 +13,6 @@
 //! changes apply without a restart; a missing file means no secrets. A reference whose
 //! name the file does not hold rejects the attempt
 //! ([`colonyctl_runtimes::RuntimeError::MissingSecret`], `invalid_request`).
-//!
-//! The operating system's credential store becomes the primary source in M2; this file
-//! stays as its fallback.
 
 use std::collections::BTreeMap;
 use std::fmt;

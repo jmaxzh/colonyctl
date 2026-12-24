@@ -17,8 +17,8 @@
 //! `setpgid` or `setsid`): a tree with a marker ([`ProcessTree::with_marker`]) is also
 //! ended and watched by its marker. Once the root is reaped, its group id may belong to
 //! another group, so the group is then only signalled when its members carry the marker.
-//! A process that drops its environment is not tracked; cgroups on Linux are considered
-//! for M2.
+//! A process that drops its environment is not tracked; cgroups on Linux are a
+//! later option.
 
 use std::process::ExitStatus;
 use std::time::Duration;

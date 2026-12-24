@@ -1,6 +1,6 @@
 [package]
 name = "colonyctl-platform"
-description = "Platform differences for colonyctl: autostart, process trees, paths and the credential store. Depends on nothing else in the workspace."
+description = "Platform differences for colonyctl: autostart, process trees and paths. Depends on nothing else in the workspace."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

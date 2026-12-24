@@ -158,11 +158,11 @@ not removed yet; when the node starts, it removes the cached bundles that no job
 A machine that only runs a node has the same `node/` directory and nothing else. Because `up` and `node run` use
 the same directory on one machine, they are the same node, and `node.lock` keeps them from running at once.
 
-### 4.1 Secrets in M1a
+### 4.1 Secrets
 
-MCP server definitions refer to secrets as `${node:NAME}`; the hub stores and forwards the references, and only the
-node resolves them, while preparing an attempt. Until the OS credential store arrives in M2, the node reads the
-values from `node/secrets.toml` (`colonyctl_node::secrets::FileSecrets`):
+MCP server definitions refer to secrets as `${node:NAME}`; the hub stores and forwards the references, and only the node
+resolves them, while preparing an attempt. The node reads the values from `node/secrets.toml`
+(`colonyctl_node::secrets::FileSecrets`):
 
 ```toml
 MOBILE_TOKEN = "..."
@@ -174,7 +174,7 @@ MOBILE_TOKEN = "..."
 - It is read again for every attempt, so changes apply without a restart. A missing file means no secrets; a
   reference the file does not hold rejects the attempt with `invalid_request`.
 - Values reach MCP servers through environment variables only and are masked in everything that leaves the node
-  (`LaunchPlan::resolve_secrets`). From M2 the credential store is the primary source and this file its fallback.
+  (`LaunchPlan::resolve_secrets`).
 - A definition may refer only to the names `node.toml` lists in `[policy] mcp_secrets`; any other reference rejects
   the attempt with `policy_denied` before the file is read. Likewise a URL MCP server must lie under a prefix in
   `[policy] mcp_urls`, and a command server must match `[policy] mcp_commands` (a string allows the command with any
@@ -212,7 +212,7 @@ uses them they change nothing, and jobs that need them are refused.
 | `node.toml` | `[repos.<name>] path` | none | a git repository's checkout on this machine (absolute). Jobs name the repository, so it has the same name on every node. Names are `[a-z0-9][a-z0-9._-]{0,63}` |
 | `node.toml` | `[node] worktree_root` | `worktrees/` in the node's data directory | where jobs get their worktrees (absolute). Choose a short path on Windows |
 | `node.toml` | `[policy] allow_user_plugins` | `false` | whether agents with `user_plugins` may run: with every plugin and MCP server of the machine's own Codex configuration, whatever `mcp_commands` and `mcp_urls` say |
-| `node.toml` | `[node] keep_job_dirs_days` | `7` | days a job directory is kept after its job ended, once its files are uploaded; twice as long when the hub never took them. `0`: for good |
+| `node.toml` | `[node] keep_job_dirs_days` | `7` | days a job directory is kept after its job ended, once its files are uploaded; for 14 days, or this long if that is longer, when the hub never took them. `0`: for good |
 | `node.toml` | `[node] keep_worktrees_days` | `7` | days a worktree is kept after the last job that used it ended; one with something to keep stays. `0`: for good |
 | `colonyctl.toml` | `[agents.<name>] user_plugins` | `false` | run the agent with the node's own Codex plugins; a configuration error unless `runtime = "codex"` and `permissions = "full-access"` |
 | `colonyctl.toml` | `[nodes.<name>] ssh` | none | the SSH destination the hub keeps a tunnel to: one word that does not start with `-` |

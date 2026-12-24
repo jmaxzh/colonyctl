@@ -203,7 +203,7 @@
           "default": "ws://127.0.0.1:7601/v1/node"
         },
         "keep_job_dirs_days": {
-          "description": "How many days a job directory is kept after its job ended, once its files are\nuploaded; files the hub never took are kept twice as long. `0` keeps them for good.",
+          "description": "How many days a job directory is kept after its job ended, once its files are\nuploaded. One with files the hub never took is kept for 14 days, or this long if\nthat is longer. `0` keeps them for good.",
           "type": "integer",
           "format": "uint32",
           "default": 7,
