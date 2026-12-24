@@ -7,10 +7,12 @@ use std::collections::BTreeSet;
 
 use colonyctl_protocol::domain::{JobState, Outcome, RuntimeId};
 use colonyctl_protocol::ids::StreamId;
+use colonyctl_protocol::node::limits::MAX_PATH_BYTES;
 use colonyctl_protocol::node::{
     CollectItem, EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo,
     ProcessEnd, SessionInfoEvent, StopReason,
 };
+use colonyctl_protocol::steps::truncate_text;
 use colonyctl_protocol::usage::{BillingMode, RateLimitStatus, UsageSource};
 use colonyctl_protocol::{Sha256Digest, canonical_json};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -380,6 +382,12 @@ fn owned(
     Ok(store::attempt_by_epoch(tx, node, epoch)?.filter(|a| a.job == job && a.attempt == attempt))
 }
 
+/// Whether `text` is a full git object id (SHA-1 or SHA-256): the board shows it and people
+/// paste it into commands.
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Applies a known event. Returns whether it changed state.
 fn apply(
     core: &Core,
@@ -511,11 +519,11 @@ fn apply(
                     e.process.pid,
                     i64_of(e.process.start_time),
                     e.runtime_version,
-                    e.working_directory,
+                    truncate_text(&e.working_directory, MAX_PATH_BYTES).0,
                     node_time,
                     now,
                     quota_start,
-                    e.commit
+                    e.commit.as_deref().filter(|id| is_object_id(id))
                 ],
             )?;
             let job = store::job(tx, a.job)?;
