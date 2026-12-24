@@ -385,6 +385,29 @@ async fn jobs_dispatched_after_the_restore_run() -> TestResult {
     hub.shutdown().await
 }
 
+/// A restart during the wait does not count the jobs dispatched since the restore as older
+/// ones when a node shows the loss afterwards.
+#[tokio::test]
+async fn a_restart_during_the_wait_keeps_new_jobs() -> TestResult {
+    let config = two_nodes("");
+    let (hub, a_spec, b_spec, old) = backup_with_a_queued_job(&config).await?;
+    let mut a = connect(&hub, a_spec).await?;
+    let start = start_job(&mut a).await?;
+    run_to_end(&mut a, &start).await?;
+    let a_spec = a.spec.clone();
+    let hub = hub.restore(&config, true).await?;
+    let new = hub.api.dispatch_ok("tester", "new").await?;
+    let hub = hub.restart(&config).await?;
+    assert_eq!(paused(&hub).await?, json!(["node-a", "node-b"]));
+    // Its acknowledged events are more than the restored hub received.
+    let a = connect(&hub, a_spec).await?;
+    assert!(!a.welcome.accepts_new_work);
+    let mut b = connect(&hub, b_spec).await?;
+    assert_eq!(start_job(&mut b).await?.job.get(), new);
+    assert_eq!(outcome(&hub, old).await?, "lost");
+    hub.shutdown().await
+}
+
 /// A node that never comes back is waited for until `lost_after_s`, no longer.
 #[tokio::test]
 async fn a_node_offline_beyond_lost_after_s_is_not_waited_for() -> TestResult {

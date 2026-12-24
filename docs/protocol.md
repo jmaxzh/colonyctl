@@ -375,7 +375,8 @@ node's own pause; the hub simply sends no `start_job`. A node leaves the set whe
   would stop all work.
 
 **Jobs from before the restore are not run again.** The hub records a cutoff (`hub_meta.restore_cutoff_job`): the
-highest job id in use when it started. A later loss only raises it. For jobs up to the cutoff the records do not tell
+highest job id in use when it started. A later loss only raises it, and a node in the set that shows the loss does not
+change it: that is the loss already recorded, also when the hub was restarted since. For jobs up to the cutoff the records do not tell
 whether they ran since the backup, for later ones they do:
 
 - While the set is not empty, an attempt of such a job that the hub has as live and its node does not report on a new

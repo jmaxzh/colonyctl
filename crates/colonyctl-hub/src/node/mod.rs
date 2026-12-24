@@ -565,14 +565,20 @@ fn authenticated(
             // every other it has not reconciled with since it started: they may run, or have
             // run, jobs that are queued in the hub's records (protocol §7.1). What this one
             // reports running is kept, in case it goes away before the reconciliation.
-            store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
-            let reconciled: HashSet<String> = core
-                .live()
-                .iter()
-                .filter(|(_, n)| n.reconciled_at_ms > 0)
-                .map(|(name, _)| name.clone())
-                .collect();
-            store::record_lost_state(tx, core.job_at_start, |n| reconciled.contains(n), now)?;
+            // A node the hub already waits for shows the loss that is recorded: the jobs
+            // dispatched since stay apart from those of before, also when the hub was
+            // restarted in between.
+            let added =
+                store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
+            if added || store::restore_cutoff(tx)?.is_none() {
+                let reconciled: HashSet<String> = core
+                    .live()
+                    .iter()
+                    .filter(|(_, n)| n.reconciled_at_ms > 0)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                store::record_lost_state(tx, core.job_at_start, |n| reconciled.contains(n), now)?;
+            }
             fx.hub_paused = true;
             tracing::warn!(
                 node,
