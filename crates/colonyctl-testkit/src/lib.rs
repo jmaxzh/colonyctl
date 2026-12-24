@@ -569,8 +569,19 @@ impl TestCluster {
     }
 
     /// Starts the node program in a process of its own (`test-node`, pass
-    /// [`test_node!`]), with the same configuration an in-process node would get.
+    /// [`test_node!`]), with the same configuration an in-process node would get, or with
+    /// `node.toml` in its data directory when the test wrote one.
     pub fn spawn_node(&self, test_node: &Path) -> TestResult<NodeProcess> {
+        self.spawn_node_with(test_node, &[])
+    }
+
+    /// Like [`TestCluster::spawn_node`], with environment variables of the node program, for
+    /// example to isolate the git it runs from the user's configuration.
+    pub fn spawn_node_with(
+        &self,
+        test_node: &Path,
+        env: &[(&str, &Path)],
+    ) -> TestResult<NodeProcess> {
         NodeProcess::spawn(
             test_node,
             &self.node_data_dir(),
@@ -578,6 +589,7 @@ impl TestCluster {
             &self.fake_codex,
             &self.codex_home(),
             &self.workspace(),
+            env,
         )
     }
 
