@@ -22,14 +22,16 @@ use std::time::{Duration, Instant};
 use colonyctl_platform::{AgeClock, paths};
 use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
 use colonyctl_protocol::node::NoticeLevel;
-use rusqlite::{OpenFlags, params};
+use rusqlite::{OptionalExtension, params};
 
 use crate::NodeError;
 use crate::context::Context;
 use crate::db::{self, DbError};
-use crate::executor::Executor;
-use crate::repos::{GitCommand, GitError, object_id};
-use crate::worktree::{self, State, Worktree, detached, epoch_i64, full_form, now_ms, remove_tree};
+use crate::executor::{AttemptIds, Executor};
+use crate::inspect;
+use crate::repos::{Git, GitCommand, GitError, object_id};
+use crate::store::{NewEvent, epoch_i64, now_ms};
+use crate::worktree::{self, State, Worktree, detached, full_form, remove_tree};
 
 /// How often the node looks for directories to remove.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(3600);
@@ -94,21 +96,42 @@ fn days(days: u32) -> Option<i64> {
 
 // ---- worktrees ----
 
-/// What becomes of a worktree.
+/// Why a worktree is not removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Finding {
+enum Stays {
     /// Its time has not come, or a job uses it.
     InTime,
-    /// It is old enough, but stays for this reason.
-    Keep(String),
-    /// Nothing would be lost; its repository's git directory.
-    Remove(PathBuf),
-    /// It is gone already.
+    /// It is old enough, but there is this reason to keep it.
+    Because(String),
+    /// It does not: it is gone already.
     Gone,
 }
 
-fn keep(reason: impl Into<String>) -> Finding {
-    Finding::Keep(reason.into())
+fn keep(reason: impl Into<String>) -> Stays {
+    Stays::Because(reason.into())
+}
+
+/// What cannot be found out keeps a worktree.
+fn unchecked(error: impl std::fmt::Display) -> Stays {
+    keep(format!("it cannot be checked: {error}"))
+}
+
+impl From<DbError> for Stays {
+    fn from(error: DbError) -> Self {
+        unchecked(error)
+    }
+}
+
+impl From<GitError> for Stays {
+    fn from(error: GitError) -> Self {
+        unchecked(error)
+    }
+}
+
+impl From<io::Error> for Stays {
+    fn from(error: io::Error) -> Self {
+        unchecked(error)
+    }
 }
 
 async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, now: Option<i64>) {
@@ -141,14 +164,11 @@ async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, n
     let (Some(age), Some(now)) = (days(ctx.config.node.keep_worktrees_days), now) else {
         return;
     };
-    let finding = match examine(ctx, executor, &row, now, age).await {
-        Ok(finding) => finding,
-        Err(e) => keep(format!("it cannot be checked: {e}")),
-    };
-    let reason = match finding {
-        Finding::InTime => None,
-        Finding::Keep(reason) => Some(reason),
-        Finding::Gone => {
+    let reason = match examine(ctx, executor, &row, now, age).await {
+        Ok(git_dir) => remove(ctx, &row, &git_dir).await,
+        Err(Stays::InTime) => None,
+        Err(Stays::Because(reason)) => Some(reason),
+        Err(Stays::Gone) => {
             // git's own record stays with git, which drops it in time: it may still name
             // commits made there.
             if let Err(e) = worktree::forget_row(&ctx.store, row.epoch) {
@@ -156,7 +176,6 @@ async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, n
             }
             return;
         }
-        Finding::Remove(git_dir) => remove(ctx, &row, &git_dir).await,
     };
     note(ctx, &row, reason.as_deref());
 }
@@ -177,17 +196,6 @@ fn note(ctx: &Context, row: &Worktree, reason: Option<&str>) {
     }
 }
 
-/// What a check could not find out; it keeps the worktree.
-#[derive(Debug, thiserror::Error)]
-enum CheckError {
-    #[error(transparent)]
-    Db(#[from] DbError),
-    #[error(transparent)]
-    Git(#[from] GitError),
-    #[error("{0}")]
-    Io(#[from] io::Error),
-}
-
 /// Decides about a worktree an agent used, with its lock held. It may go only when
 ///
 /// - `age` has passed since the last attempt in it ended, and none is active, being
@@ -202,51 +210,48 @@ enum CheckError {
 /// - every commit that was ever checked out in it can be reached from a branch, a tag or a
 ///   remote-tracking branch;
 /// - at last, the content of every file is that of the commit, whatever its size and time say.
+///
+/// Returns its repository's git directory, which removing it needs. The stages run in this
+/// order: an agent can rewrite the `.git` file, so no command that reads files, and could run a
+/// filter the repository's configuration names, runs before [`check_owner`].
 async fn examine(
     ctx: &Context,
     executor: &Executor,
     row: &Worktree,
     now: i64,
     age: i64,
-) -> Result<Finding, CheckError> {
-    let path = &row.path;
-    let last_used = match last_use(ctx, path)? {
-        LastUse::InUse => return Ok(Finding::InTime),
-        LastUse::Ended(at) => at,
-        LastUse::Unknown => return Ok(keep("no job is recorded that used it")),
-        LastUse::Uncertain => {
-            return Ok(keep(
-                "processes of a job in it could not be ended and may still run; it stays until the \
-                 machine restarts",
-            ));
-        }
+) -> Result<PathBuf, Stays> {
+    check_use(ctx, executor, &row.path, now, age)?;
+    let place = check_place(&row.path)?;
+    let look = Look {
+        git: &ctx.worktrees.git,
+        path: &row.path,
     };
-    if now.saturating_sub(last_used) < age || executor.uses(path) {
-        return Ok(Finding::InTime);
+    let owner = check_owner(ctx, &look, row, &place).await?;
+    check_registration(&look, &place, &owner).await?;
+    check_files(&look, &place, &owner).await?;
+    check_commits(&look).await?;
+    check_contents(
+        &look,
+        &ctx.data_dir.join(format!("index-{}", row.epoch.get())),
+    )
+    .await?;
+    // Checking may have taken minutes.
+    if executor.uses(&row.path) {
+        return Err(Stays::InTime);
     }
+    Ok(paths::plain(&owner.common_dir))
+}
 
-    // The directory itself: there, not a link, and where it was made.
-    let Some(full) = full_form(path)? else {
-        return Ok(if worktree::root_is_there(path) {
-            Finding::Gone
-        } else {
-            keep(ROOT_AWAY)
-        });
-    };
-    let resolved = paths::resolve(path)?;
-    if !same_path(&paths::plain(&resolved), path) {
-        return Ok(keep(format!(
-            "its path leads to `{}` now",
-            paths::plain(&resolved).display()
-        )));
-    }
-    let dot_git = full.join(".git").symlink_metadata();
-    if !dot_git.is_ok_and(|m| m.is_file()) {
-        return Ok(keep("its `.git` file was replaced or removed"));
-    }
+/// Runs git in a worktree without changing anything there.
+struct Look<'a> {
+    git: &'a Git,
+    path: &'a Path,
+}
 
-    let git = |args: &[&str]| {
-        let mut command = GitCommand::new(path, args)
+impl Look<'_> {
+    fn command(&self, args: &[&str]) -> GitCommand<'_> {
+        let mut command = GitCommand::new(self.path, args)
             .timeout(EXAMINE_TIMEOUT)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -261,43 +266,136 @@ async fn examine(
             command = command.setting(setting);
         }
         command
-    };
-    let run = |args: &[&str]| ctx.worktrees.git.run(git(args));
+    }
 
-    let dirs = run(&[
-        "rev-parse",
-        "--show-toplevel",
-        "--absolute-git-dir",
-        "--git-common-dir",
-    ])
-    .await?;
-    let mut dirs = dirs.lines().map(|line| path.join(line));
-    let (Some(top), Some(git_dir), Some(common)) = (dirs.next(), dirs.next(), dirs.next()) else {
-        return Ok(keep("git does not say what it belongs to"));
+    async fn run(&self, args: &[&str]) -> Result<String, GitError> {
+        self.git.run(self.command(args)).await
+    }
+
+    /// Whether `git status` shows a change to a tracked file, by the worktree's own index or
+    /// by `index`.
+    async fn changed(&self, index: Option<&Path>) -> Result<bool, Stays> {
+        let mut command = self.command(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+            "--no-renames",
+        ]);
+        if let Some(index) = index {
+            command = command.env("GIT_INDEX_FILE", index);
+        }
+        let status = self.git.output(command).await?;
+        if !status.success || !status.stderr.is_empty() {
+            return Err(keep(format!("`git status` says: {}", status.stderr)));
+        }
+        Ok(!status.stdout.is_empty())
+    }
+}
+
+/// Its age, and who uses it or may still do.
+fn check_use(
+    ctx: &Context,
+    executor: &Executor,
+    path: &Path,
+    now: i64,
+    age: i64,
+) -> Result<(), Stays> {
+    let last_used = match last_use(ctx, path)? {
+        LastUse::InUse => return Err(Stays::InTime),
+        LastUse::Ended(at) => at,
+        LastUse::Unknown => return Err(keep("no job is recorded that used it")),
+        LastUse::Uncertain => {
+            return Err(keep(
+                "processes of a job in it could not be ended and may still run; it stays until the \
+                 machine restarts",
+            ));
+        }
     };
-    let (top, git_dir, common) = (
+    if now.saturating_sub(last_used) < age || executor.uses(path) {
+        return Err(Stays::InTime);
+    }
+    Ok(())
+}
+
+/// Where a worktree is.
+struct Place {
+    /// The form for file operations below it ([`full_form`]).
+    full: PathBuf,
+    /// The form for comparisons ([`paths::resolve`]).
+    resolved: PathBuf,
+}
+
+/// The directory itself: there, not a link, and where it was made.
+fn check_place(path: &Path) -> Result<Place, Stays> {
+    let Some(full) = full_form(path)? else {
+        return Err(if worktree::root_is_there(path) {
+            Stays::Gone
+        } else {
+            keep(ROOT_AWAY)
+        });
+    };
+    let resolved = paths::resolve(path)?;
+    if !same_path(&paths::plain(&resolved), path) {
+        return Err(keep(format!(
+            "its path leads to `{}` now",
+            paths::plain(&resolved).display()
+        )));
+    }
+    let dot_git = full.join(".git").symlink_metadata();
+    if !dot_git.is_ok_and(|m| m.is_file()) {
+        return Err(keep("its `.git` file was replaced or removed"));
+    }
+    Ok(Place { full, resolved })
+}
+
+/// What git has of a worktree, in the owner's repository.
+struct Owner {
+    /// git's record of the worktree (`<common_dir>/worktrees/<name>`).
+    git_dir: PathBuf,
+    /// The repository's git directory.
+    common_dir: PathBuf,
+}
+
+/// Whose worktree it is: still one of the repository registered under the name it was made
+/// for. Runs only commands that read no files.
+async fn check_owner(
+    ctx: &Context,
+    look: &Look<'_>,
+    row: &Worktree,
+    place: &Place,
+) -> Result<Owner, Stays> {
+    let dirs = look
+        .run(&[
+            "rev-parse",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ])
+        .await?;
+    let mut dirs = dirs.lines().map(|line| look.path.join(line));
+    let (Some(top), Some(git_dir), Some(common)) = (dirs.next(), dirs.next(), dirs.next()) else {
+        return Err(keep("git does not say what it belongs to"));
+    };
+    let (top, git_dir, common_dir) = (
         paths::resolve(&top)?,
         paths::resolve(&git_dir)?,
         paths::resolve(&common)?,
     );
-    if !same_path(&top, &resolved)
-        || same_path(&git_dir, &common)
-        || !paths::is_within(&git_dir, &common)
-        || !names_worktree(&git_dir, &resolved)
+    if !same_path(&top, &place.resolved)
+        || same_path(&git_dir, &common_dir)
+        || !paths::is_within(&git_dir, &common_dir)
+        || !names_worktree(&git_dir, &place.resolved)
     {
-        return Ok(keep("it is not a worktree of a repository any more"));
+        return Err(keep("it is not a worktree of a repository any more"));
     }
-    // An agent can rewrite the `.git` file. No command that reads files, and could run a filter
-    // the repository's configuration names, runs before the repository is known to be the
-    // owner's.
     let Some(registered) = ctx.config.repos.get(&row.repo) else {
-        return Ok(keep(format!(
+        return Err(keep(format!(
             "its repository `{}` is not registered any more",
             row.repo
         )));
     };
-    let expected = ctx
-        .worktrees
+    let expected = look
         .git
         .run(
             GitCommand::new(&registered.path, ["rev-parse", "--git-common-dir"])
@@ -307,108 +405,112 @@ async fn examine(
     let expected = paths::resolve(&std::fs::canonicalize(
         registered.path.join(expected.trim_end()),
     )?)?;
-    if !same_path(&common, &expected) {
-        return Ok(keep(format!(
+    if !same_path(&common_dir, &expected) {
+        return Err(keep(format!(
             "its `.git` file names another repository than `{}`",
             row.repo
         )));
     }
-    if git_dir.join("locked").symlink_metadata().is_ok() {
-        return Ok(keep("it is locked (`git worktree lock`)"));
-    }
-    if let Some(reason) =
-        registration_problem(&run(&["worktree", "list", "--porcelain"]).await?, &resolved)
-    {
-        return Ok(Finding::Keep(reason));
-    }
-    if let Some(operation) = unfinished_operation(&git_dir) {
-        return Ok(keep(format!("a git operation is unfinished ({operation})")));
-    }
-    let own_refs = run(&[
-        "for-each-ref",
-        "refs/worktree",
-        "refs/bisect",
-        "refs/rewritten",
-    ])
-    .await?;
-    if !own_refs.trim().is_empty() {
-        return Ok(keep("it has refs of its own, which would go with it"));
-    }
+    Ok(Owner {
+        git_dir,
+        common_dir,
+    })
+}
 
-    // Submodules, and files `git status` is told not to look at.
-    if full.join(".gitmodules").symlink_metadata().is_ok() || git_dir.join("modules").exists() {
-        return Ok(keep("it has submodules"));
+/// What git's record of it holds: no lock, no unfinished operation, no refs of its own.
+async fn check_registration(look: &Look<'_>, place: &Place, owner: &Owner) -> Result<(), Stays> {
+    if owner.git_dir.join("locked").symlink_metadata().is_ok() {
+        return Err(keep("it is locked (`git worktree lock`)"));
     }
-    let files = ctx
-        .worktrees
-        .git
-        .run(git(&["ls-files", "-v", "--stage", "-z"]).limit(LIST_LIMIT))
+    let list = look.run(&["worktree", "list", "--porcelain"]).await?;
+    if let Some(reason) = registration_problem(&list, &place.resolved) {
+        return Err(keep(reason));
+    }
+    if let Some(operation) = unfinished_operation(&owner.git_dir) {
+        return Err(keep(format!("a git operation is unfinished ({operation})")));
+    }
+    let own_refs = look
+        .run(&[
+            "for-each-ref",
+            "refs/worktree",
+            "refs/bisect",
+            "refs/rewritten",
+        ])
         .await?;
-    if let Some(reason) = hidden_file(&files, &full) {
-        return Ok(Finding::Keep(reason));
+    if !own_refs.trim().is_empty() {
+        return Err(keep("it has refs of its own, which would go with it"));
+    }
+    Ok(())
+}
+
+/// Its files: no submodule, nothing foreign, nothing untracked or changed.
+async fn check_files(look: &Look<'_>, place: &Place, owner: &Owner) -> Result<(), Stays> {
+    // Submodules, and files `git status` is told not to look at.
+    if place.full.join(".gitmodules").symlink_metadata().is_ok()
+        || owner.git_dir.join("modules").exists()
+    {
+        return Err(keep("it has submodules"));
+    }
+    let files = look
+        .git
+        .run(
+            look.command(&["ls-files", "-v", "--stage", "-z"])
+                .limit(LIST_LIMIT),
+        )
+        .await?;
+    if let Some(reason) = hidden_file(&files, &place.full) {
+        return Err(keep(reason));
     }
 
-    let scanned = full.clone();
-    if let Some((what, place)) = detached(move || foreign_place(&scanned, device_of)).await? {
-        let place = place.strip_prefix(&full).unwrap_or(&place);
-        return Ok(keep(format!("{what} lies in it: `{}`", place.display())));
+    let scanned = place.full.clone();
+    if let Some((what, found)) = detached(move || foreign_place(&scanned, device_of)).await? {
+        let found = found.strip_prefix(&place.full).unwrap_or(&found);
+        return Err(keep(format!("{what} lies in it: `{}`", found.display())));
     }
 
     // By the `.gitignore` files alone: what the user's or the repository's private lists hide
     // (`core.excludesFile`, `.git/info/exclude`) is there to lose.
-    let untracked = ctx
-        .worktrees
-        .git
-        .output(git(&[
-            "ls-files",
-            "--others",
-            "--exclude-per-directory=.gitignore",
-            "-z",
-        ]))
-        .await;
-    match untracked {
+    let untracked = look.command(&[
+        "ls-files",
+        "--others",
+        "--exclude-per-directory=.gitignore",
+        "-z",
+    ]);
+    match look.git.output(untracked).await {
         Ok(list) if list.success && list.stderr.is_empty() && list.stdout.is_empty() => {}
         Ok(list) if !list.stderr.is_empty() => {
             // A warning can mean that git left a directory out.
-            return Ok(keep(format!("`git ls-files` says: {}", list.stderr)));
+            return Err(keep(format!("`git ls-files` says: {}", list.stderr)));
         }
-        Ok(_) | Err(GitError::TooLong(_)) => return Ok(keep("it has untracked files")),
+        Ok(_) | Err(GitError::TooLong(_)) => return Err(keep("it has untracked files")),
         Err(e) => return Err(e.into()),
     }
-    let status = ctx
-        .worktrees
-        .git
-        .output(git(&[
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-            "--ignore-submodules=none",
-            "--no-renames",
-        ]))
-        .await?;
-    if !status.success || !status.stderr.is_empty() {
-        return Ok(keep(format!("`git status` says: {}", status.stderr)));
+    if look.changed(None).await? {
+        return Err(keep("it has uncommitted changes"));
     }
-    if !status.stdout.is_empty() {
-        return Ok(keep("it has uncommitted changes"));
-    }
+    Ok(())
+}
 
+/// Every commit that was ever checked out in it is on a branch, a tag or a remote.
+async fn check_commits(look: &Look<'_>) -> Result<(), Stays> {
     let mut commits = BTreeSet::new();
-    for line in run(&["rev-list", "--walk-reflogs", "HEAD"]).await?.lines() {
+    let reflog = look.run(&["rev-list", "--walk-reflogs", "HEAD"]).await?;
+    for line in reflog.lines() {
         match object_id(line) {
             Some(id) => commits.insert(id),
-            None => return Ok(keep("the commits checked out in it cannot be read")),
+            None => return Err(keep("the commits checked out in it cannot be read")),
         };
     }
     if commits.is_empty() {
-        return Ok(keep("which commits were checked out in it is not known"));
+        return Err(keep("which commits were checked out in it is not known"));
     }
-    commits.extend(object_id(
-        &run(&["rev-parse", "--verify", "HEAD^{commit}"]).await?,
-    ));
+    let head = look
+        .run(&["rev-parse", "--verify", "HEAD^{commit}"])
+        .await?;
+    commits.extend(object_id(&head));
     let commits: Vec<String> = commits.into_iter().collect();
     for chunk in commits.chunks(COMMITS_PER_COMMAND) {
-        let mut command = git(&["rev-list", "--max-count=1"]);
+        let mut command = look.command(&["rev-list", "--max-count=1"]);
         for commit in chunk {
             command = command.arg(commit);
         }
@@ -416,58 +518,44 @@ async fn examine(
         for arg in ["--not", "--branches", "--tags", "--remotes", "--"] {
             command = command.arg(arg);
         }
-        let unreachable = ctx.worktrees.git.run(command).await?;
+        let unreachable = look.git.run(command).await?;
         if let Some(commit) = unreachable.lines().next() {
-            return Ok(keep(format!(
+            return Err(keep(format!(
                 "commit {} is on no branch, tag or remote",
                 commit.get(..12).unwrap_or(commit)
             )));
         }
     }
-    // Last, because it reads every file: with an index of its own, which knows no sizes and
-    // times, git compares contents.
-    let index = ctx.data_dir.join(format!("index-{}", row.epoch.get()));
+    Ok(())
+}
+
+/// The content of every file is the commit's. With `index`, a file of its own that knows no
+/// sizes and times, git compares contents. Last, because it reads every file.
+async fn check_contents(look: &Look<'_>, index: &Path) -> Result<(), Stays> {
     let clear = || {
-        for path in [index.clone(), index.with_extension("lock")] {
+        for path in [index.to_path_buf(), index.with_extension("lock")] {
             let _ = std::fs::remove_file(path);
         }
     };
     clear();
-    let compared = async {
-        ctx.worktrees
-            .git
-            .run(git(&["read-tree", "HEAD"]).env("GIT_INDEX_FILE", &index))
-            .await?;
-        ctx.worktrees
-            .git
-            .output(
-                git(&[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=no",
-                    "--ignore-submodules=none",
-                    "--no-renames",
-                ])
-                .env("GIT_INDEX_FILE", &index),
-            )
-            .await
-    }
-    .await;
+    let read = look
+        .git
+        .run(
+            look.command(&["read-tree", "HEAD"])
+                .env("GIT_INDEX_FILE", index),
+        )
+        .await;
+    let changed = match read {
+        Ok(_) => look.changed(Some(index)).await,
+        Err(e) => Err(e.into()),
+    };
     clear();
-    let compared = compared?;
-    if !compared.success || !compared.stderr.is_empty() {
-        return Ok(keep(format!("`git status` says: {}", compared.stderr)));
-    }
-    if !compared.stdout.is_empty() {
-        return Ok(keep(
+    if changed? {
+        return Err(keep(
             "contents differ from the commit, although sizes and times do not show it",
         ));
     }
-    // Checking may have taken minutes.
-    if executor.uses(path) {
-        return Ok(Finding::InTime);
-    }
-    Ok(Finding::Remove(paths::plain(&common)))
+    Ok(())
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -503,7 +591,7 @@ enum LastUse {
 
 /// The attempts whose working directory was `dir` or lies in it. For attempts that have not
 /// ended and processes that may still run, also those above it.
-fn last_use(ctx: &Context, dir: &Path) -> Result<LastUse, CheckError> {
+fn last_use(ctx: &Context, dir: &Path) -> Result<LastUse, DbError> {
     let boot = ctx.store.boot_id().as_str();
     // Nothing started before the machine did still runs.
     let launches: Vec<(PathBuf, Option<i64>, bool)> = ctx.store.with_conn(|conn| {
@@ -662,6 +750,30 @@ fn removed_form(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Marks a worktree as being removed, or as `ready` again.
+fn mark_removing(ctx: &Context, row: &Worktree, removing: bool) -> Result<(), DbError> {
+    let (state, at) = if removing {
+        ("removing", Some(now_ms()))
+    } else {
+        ("ready", None)
+    };
+    ctx.store.with_conn(|conn| {
+        conn.execute(
+            "UPDATE worktrees SET state = ?1, removing_at_ms = ?2 WHERE lease_epoch = ?3",
+            params![state, at, epoch_i64(row.epoch)],
+        )
+    })?;
+    Ok(())
+}
+
+/// Records that a worktree marked for removal stays. Should this fail, the next pass sees that
+/// nothing was renamed.
+fn unmark(ctx: &Context, row: &Worktree) {
+    if let Err(e) = mark_removing(ctx, row, false) {
+        tracing::error!(error = %e, "cannot record that a worktree stays");
+    }
+}
+
 /// Removes an examined worktree: marks it, renames it, deletes it, then git's record.
 /// Renaming fails on Windows while a program uses something in it, and then nothing has
 /// happened. The mark comes first so that after a crash a renamed directory is known to be
@@ -671,22 +783,11 @@ async fn remove(ctx: &Context, row: &Worktree, git_dir: &Path) -> Option<String>
     if renamed.symlink_metadata().is_ok() {
         return Some(format!("`{}` is in the way", renamed.display()));
     }
-    let set_state = |state: &str, at: Option<i64>| {
-        ctx.store.with_conn(|conn| {
-            conn.execute(
-                "UPDATE worktrees SET state = ?1, removing_at_ms = ?2 WHERE lease_epoch = ?3",
-                params![state, at, epoch_i64(row.epoch)],
-            )
-        })
-    };
-    if let Err(e) = set_state("removing", Some(now_ms())) {
+    if let Err(e) = mark_removing(ctx, row, true) {
         return Some(format!("its removal cannot be recorded: {e}"));
     }
     if let Err(e) = std::fs::rename(&row.path, &renamed) {
-        // Should this fail too, the next pass sees that nothing was renamed.
-        if let Err(e) = set_state("ready", None) {
-            tracing::error!(error = %e, "cannot record that a worktree stays");
-        }
+        unmark(ctx, row);
         return Some(format!("it is in use: {e}"));
     }
     finish_removal(ctx, row, &renamed, Some(git_dir)).await
@@ -700,15 +801,7 @@ async fn continue_removal(ctx: &Context, row: &Worktree) -> Option<String> {
     let renamed = removed_form(&row.path);
     if renamed.symlink_metadata().is_err() && row.path.symlink_metadata().is_ok() {
         // Marked, but not renamed. Someone may have used it since: examined again next time.
-        let reset = ctx.store.with_conn(|conn| {
-            conn.execute(
-                "UPDATE worktrees SET state = 'ready', removing_at_ms = NULL WHERE lease_epoch = ?1",
-                [epoch_i64(row.epoch)],
-            )
-        });
-        if let Err(e) = reset {
-            tracing::error!(error = %e, "cannot record that a worktree stays");
-        }
+        unmark(ctx, row);
         return None;
     }
     finish_removal(ctx, row, &renamed, None).await
@@ -743,9 +836,7 @@ async fn finish_removal(
 #[derive(Debug, Clone)]
 struct JobDirRow {
     path: PathBuf,
-    epoch: LeaseEpoch,
-    job: JobId,
-    attempt: AttemptNo,
+    ids: AttemptIds,
     /// The kinds of files that were not uploaded.
     pending: Vec<&'static str>,
     /// Whether the attempt was accepted and its agent may have started.
@@ -756,43 +847,71 @@ struct JobDirRow {
     foreign: bool,
 }
 
+const JOB_DIRS: &str = "SELECT d.path, d.lease_epoch, d.job, d.attempt, d.raw_output_state,
+        d.transcript_state, d.otel_state,
+        l.accepted_at_ms IS NOT NULL AND coalesce(l.process_end, '') <> 'not_started',
+        l.ended_at_ms, coalesce(l.foreign_attempt, 0)
+   FROM job_dirs d LEFT JOIN launches l ON l.lease_epoch = d.lease_epoch
+  WHERE d.removed_at_ms IS NULL";
+
+fn job_dir_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDirRow> {
+    let mut pending = Vec::new();
+    for (column, what) in [(4, "raw output"), (5, "transcript"), (6, "telemetry")] {
+        if row.get::<_, String>(column)? == "pending" {
+            pending.push(what);
+        }
+    }
+    let number = |i: i64| u64::try_from(i).unwrap_or_default();
+    Ok(JobDirRow {
+        path: PathBuf::from(row.get::<_, String>(0)?),
+        ids: AttemptIds {
+            epoch: LeaseEpoch::new(number(row.get(1)?)),
+            job: JobId::new(number(row.get(2)?)),
+            attempt: AttemptNo::new(row.get(3)?),
+        },
+        pending,
+        started: row.get(7)?,
+        ended_at: row.get(8)?,
+        foreign: row.get(9)?,
+    })
+}
+
+/// The job directories that were not removed yet, oldest first.
 fn job_dirs(ctx: &Context) -> Result<Vec<JobDirRow>, DbError> {
     ctx.store.with_conn(|conn| {
-        conn.prepare(
-            "SELECT d.path, d.lease_epoch, d.job, d.attempt, d.raw_output_state,
-                    d.transcript_state, d.otel_state,
-                    l.accepted_at_ms IS NOT NULL
-                      AND coalesce(l.process_end, '') <> 'not_started',
-                    l.ended_at_ms, coalesce(l.foreign_attempt, 0)
-               FROM job_dirs d LEFT JOIN launches l ON l.lease_epoch = d.lease_epoch
-              WHERE d.removed_at_ms IS NULL ORDER BY d.lease_epoch",
-        )?
-        .query_map([], |row| {
-            let mut pending = Vec::new();
-            for (column, what) in [(4, "raw output"), (5, "transcript"), (6, "telemetry")] {
-                if row.get::<_, String>(column)? == "pending" {
-                    pending.push(what);
-                }
-            }
-            let number = |i: i64| u64::try_from(i).unwrap_or_default();
-            Ok(JobDirRow {
-                path: PathBuf::from(row.get::<_, String>(0)?),
-                epoch: LeaseEpoch::new(number(row.get(1)?)),
-                job: JobId::new(number(row.get(2)?)),
-                attempt: AttemptNo::new(row.get(3)?),
-                pending,
-                started: row.get(7)?,
-                ended_at: row.get(8)?,
-                foreign: row.get(9)?,
-            })
-        })?
-        .collect()
+        conn.prepare(&format!("{JOB_DIRS} ORDER BY d.lease_epoch"))?
+            .query_map([], job_dir_row)?
+            .collect()
     })
+}
+
+fn job_dir_of(ctx: &Context, epoch: LeaseEpoch) -> Result<Option<JobDirRow>, DbError> {
+    ctx.store.with_conn(|conn| {
+        conn.query_row(
+            &format!("{JOB_DIRS} AND d.lease_epoch = ?1"),
+            [epoch_i64(epoch)],
+            job_dir_row,
+        )
+        .optional()
+    })
+}
+
+/// Records that a job directory was removed, together with `events`.
+fn note_removed(ctx: &Context, epoch: LeaseEpoch, events: Vec<NewEvent>) {
+    let marked = ctx.store.commit(events, |tx, _| {
+        tx.execute(
+            "UPDATE job_dirs SET removed_at_ms = ?1 WHERE lease_epoch = ?2",
+            params![now_ms(), epoch_i64(epoch)],
+        )
+    });
+    if let Err(e) = marked {
+        tracing::error!(error = %e, "cannot record that a job directory was removed");
+    }
 }
 
 async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now: Option<i64>) {
     if !row.started {
-        discard_job_dir(ctx, executor, row.epoch).await;
+        discard_job_dir(ctx, executor, row.ids.epoch).await;
         return;
     }
     let (Some(age), Some(ended_at), Some(now)) =
@@ -805,11 +924,11 @@ async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now:
     } else {
         age.max(i64::from(KEEP_UNSAVED_DAYS) * DAY_MS)
     };
-    if now.saturating_sub(ended_at) < age || executor.is_active(row.epoch) {
+    if now.saturating_sub(ended_at) < age || executor.is_active(row.ids.epoch) {
         return;
     }
     // No upload reads from it meanwhile.
-    let Some(_collecting) = executor.begin_collect(row.epoch) else {
+    let Some(_collecting) = executor.begin_collect(row.ids.epoch) else {
         return;
     };
     let _using = ctx.worktrees.dirs.lock(&row.path).await;
@@ -821,7 +940,7 @@ async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now:
     let events = if row.pending.is_empty() || row.foreign {
         Vec::new()
     } else {
-        vec![executor.job_notice(
+        vec![executor.notice(
             NoticeLevel::Warning,
             "files_not_saved",
             &format!(
@@ -830,25 +949,17 @@ async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now:
                 now.saturating_sub(ended_at) / DAY_MS,
                 row.pending.join(", ")
             ),
-            (row.job, row.attempt, row.epoch),
+            Some(row.ids),
         )]
     };
-    let marked = ctx.store.commit(events, |tx, _| {
-        tx.execute(
-            "UPDATE job_dirs SET removed_at_ms = ?1 WHERE lease_epoch = ?2",
-            params![now_ms(), epoch_i64(row.epoch)],
-        )
-    });
-    if let Err(e) = marked {
-        tracing::error!(error = %e, "cannot record that a job directory was removed");
-    }
+    note_removed(ctx, row.ids.epoch, events);
 }
 
 /// Removes the job directory of an attempt whose agent never started; nothing of it is
 /// uploaded. Anything else stays.
 pub(crate) async fn discard_job_dir(ctx: &Context, executor: &Executor, epoch: LeaseEpoch) {
-    let row = match job_dirs(ctx) {
-        Ok(rows) => rows.into_iter().find(|row| row.epoch == epoch),
+    let row = match job_dir_of(ctx, epoch) {
+        Ok(row) => row,
         Err(e) => {
             tracing::error!(error = %e, "cannot read the recorded job directories");
             return;
@@ -862,15 +973,7 @@ pub(crate) async fn discard_job_dir(ctx: &Context, executor: &Executor, epoch: L
     if executor.is_active(epoch) || !delete_job_dir(ctx, &row.path).await {
         return;
     }
-    let marked = ctx.store.with_conn(|conn| {
-        conn.execute(
-            "UPDATE job_dirs SET removed_at_ms = ?1 WHERE lease_epoch = ?2",
-            params![now_ms(), epoch_i64(epoch)],
-        )
-    });
-    if let Err(e) = marked {
-        tracing::error!(error = %e, "cannot record that a job directory was removed");
-    }
+    note_removed(ctx, epoch, Vec::new());
 }
 
 /// Deletes a recorded job directory, which must lie in the node's `jobs/`.
@@ -909,20 +1012,11 @@ pub struct KeptWorktree {
 /// the node program runs; without one, or with one of an earlier version, the list is
 /// empty.
 pub fn kept_worktrees(node_dir: &Path) -> Result<Vec<KeptWorktree>, NodeError> {
-    let path = node_dir.join(db::DB_FILE_NAME);
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
     let read = || -> Result<Vec<KeptWorktree>, DbError> {
-        let conn = rusqlite::Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        if db::schema_version(&conn)? < 3 {
-            return Ok(Vec::new());
+        match inspect::open(node_dir)? {
+            Some(conn) if db::schema_version(&conn)? >= 3 => Ok(kept(&conn)?),
+            _ => Ok(Vec::new()),
         }
-        Ok(kept(&conn)?)
     };
     Ok(read()?)
 }

@@ -527,7 +527,7 @@ pub async fn run_checks(
     }
 
     // API.
-    let mut tunnels = Vec::new();
+    let mut tunnels = None;
     let mut storage = Vec::new();
     checks.push(match home.api_client() {
         Err(failure) if hub_running != Held::Yes => {
@@ -547,7 +547,7 @@ pub async fn run_checks(
             Err(failure) => check("api", Status::Fail, failure.to_string()),
             Ok(()) => match client.get(&["api", "v1", "agents"], &[]).await {
                 Ok(_) => {
-                    tunnels = tunnel_checks(&hub_config, &client).await;
+                    tunnels = Some(tunnel_checks(&hub_config, &client).await);
                     storage = storage_checks(&client).await;
                     check(
                         "api",
@@ -567,8 +567,11 @@ pub async fn run_checks(
         },
     });
     checks.extend(storage);
-    checks.extend(tunnels);
-    checks.extend(forward_checks(&hub_config, Path::new("ssh")).await);
+    // The hub says itself which tunnels it refuses because of the user's `ssh` configuration.
+    checks.extend(match tunnels {
+        Some(tunnels) => tunnels,
+        None => forward_checks(&hub_config, Path::new("ssh")).await,
+    });
     checks
 }
 

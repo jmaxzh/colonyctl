@@ -421,11 +421,7 @@ fn token_node(conn: &Connection, token_id: &str) -> Result<Option<String>, Fail>
 
 /// The hub's instance id (`hub_meta.instance_id`).
 pub(crate) fn hub_instance(conn: &Connection) -> Result<InstanceId, Fail> {
-    let text: String = conn.query_row(
-        "SELECT value FROM hub_meta WHERE key = 'instance_id'",
-        [],
-        |r| r.get(0),
-    )?;
+    let text = store::meta(conn, "instance_id")?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     text.parse()
         .map_err(|_| Fail::Other("hub_meta.instance_id is not a UUID".to_owned()))
 }

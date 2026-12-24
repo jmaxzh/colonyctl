@@ -18,7 +18,6 @@ impl Executor {
                 return;
             }
         };
-        let instance = self.ctx.store.instance_id().to_string();
         let boot = self.ctx.store.boot_id().as_str().to_owned();
         for row in rows {
             let recorded = RecordedLaunch {
@@ -31,7 +30,7 @@ impl Executor {
                         start_time,
                     }),
                 boot_id: row.boot_id.clone(),
-                marker: AttemptMarker::new(&instance, row.lease_epoch),
+                marker: self.ctx.store.marker(LeaseEpoch::new(row.lease_epoch)),
             };
             let tree =
                 colonyctl_platform::kill_recorded_tree(&recorded, &boot, RECOVERY_KILL_TIMEOUT)

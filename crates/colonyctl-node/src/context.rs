@@ -3,7 +3,7 @@
 //! the hub's account HMAC key.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use colonyctl_protocol::config::NodeConfig;
@@ -101,6 +101,13 @@ impl Context {
             .account_hmac_key
             .write()
             .unwrap_or_else(PoisonError::into_inner) = key;
+    }
+
+    /// Whether the disk of `dir` has less free space than the node keeps (`[node]
+    /// min_free_disk_bytes`).
+    pub fn disk_low(&self, dir: &Path) -> bool {
+        let min_free = self.config.node.min_free_disk_bytes;
+        min_free > 0 && colonyctl_platform::free_disk_bytes(dir).is_ok_and(|free| free < min_free)
     }
 
     /// The redactor every event and archive is masked with.

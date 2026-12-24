@@ -42,11 +42,7 @@ impl Executor {
                 format!("this node runs {active} of {max} attempts already"),
             ));
         }
-        let min_free = self.ctx.config.node.min_free_disk_bytes;
-        if min_free > 0
-            && colonyctl_platform::free_disk_bytes(&self.ctx.data_dir)
-                .is_ok_and(|free| free < min_free)
-        {
+        if self.ctx.disk_low(&self.ctx.data_dir) {
             return Some(Rejection::new(
                 RejectReason::DiskFull,
                 "the data directory's disk is below its free-space watermark",
@@ -134,10 +130,7 @@ impl Executor {
         drop(creating);
         // Into `skills/<name>/`, where the runtime finds them.
         bundle::install(&self.ctx, command, &dir).await?;
-        let marker = AttemptMarker::new(
-            &self.ctx.store.instance_id().to_string(),
-            command.lease_epoch.get(),
-        );
+        let marker = self.ctx.store.marker(command.lease_epoch);
         let telemetry = self.ctx.telemetry.as_ref().map(|receiver| {
             let owner = otlp::Owner {
                 job: command.job,
@@ -328,10 +321,7 @@ impl Executor {
             attempt: command.attempt,
             epoch: command.lease_epoch,
         };
-        let marker = AttemptMarker::new(
-            &self.ctx.store.instance_id().to_string(),
-            command.lease_epoch.get(),
-        );
+        let marker = self.ctx.store.marker(command.lease_epoch);
         let row = UnacceptedRow {
             task: command.task.as_str().to_owned(),
             runtime: command.agent.definition.runtime.to_string(),

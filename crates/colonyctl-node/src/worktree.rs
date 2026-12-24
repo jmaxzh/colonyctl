@@ -12,8 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use colonyctl_platform::{AttemptMarker, ProcessIdentity, RecordedLaunch, RecordedTree, paths};
-use colonyctl_protocol::Timestamp;
+use colonyctl_platform::{ProcessIdentity, RecordedLaunch, RecordedTree, paths};
 use colonyctl_protocol::ids::{LeaseEpoch, RepoName};
 use colonyctl_protocol::node::{RejectReason, StartJob};
 use rusqlite::{OptionalExtension, Row as SqlRow, params};
@@ -22,7 +21,7 @@ use crate::context::Context;
 use crate::db::DbError;
 use crate::policy::{self, Rejection};
 use crate::repos::{self, Git, GitCommand, GitError, GitOwner, PathLocks, temporary};
-use crate::store::Store;
+use crate::store::{Store, epoch_i64, now_ms};
 
 /// How long fetching the repository and creating the worktree may take together, counted
 /// from when the attempt holds the repository's lock.
@@ -159,14 +158,6 @@ fn from_row(row: &SqlRow<'_>) -> rusqlite::Result<Worktree> {
     })
 }
 
-pub(crate) fn epoch_i64(epoch: LeaseEpoch) -> i64 {
-    i64::try_from(epoch.get()).unwrap_or(i64::MAX)
-}
-
-pub(crate) fn now_ms() -> i64 {
-    i64::try_from(Timestamp::now().unix_millis()).unwrap_or(i64::MAX)
-}
-
 /// Every recorded worktree, oldest first.
 pub(crate) fn all(store: &Store) -> Result<Vec<Worktree>, DbError> {
     store.with_conn(|conn| {
@@ -285,12 +276,6 @@ pub(crate) async fn create(
     }
 }
 
-/// Whether the disk of `dir` has less free space than the node keeps.
-fn disk_low(ctx: &Context, dir: &Path) -> bool {
-    let min_free = ctx.config.node.min_free_disk_bytes;
-    min_free > 0 && colonyctl_platform::free_disk_bytes(dir).is_ok_and(|free| free < min_free)
-}
-
 async fn create_locked(
     ctx: &Context,
     command: &StartJob,
@@ -308,7 +293,7 @@ async fn create_locked(
         )
     };
     // Checked now: another attempt may have filled it while this one waited.
-    if disk_low(ctx, &trees.root) {
+    if ctx.disk_low(&trees.root) {
         return Err(disk_full());
     }
     let not_recorded = |e: DbError| temporary(format!("the worktree cannot be recorded: {e}"));
@@ -328,7 +313,8 @@ async fn create_locked(
             )
         })
         .map_err(not_recorded)?;
-    let marker = marker_of(&ctx.store, epoch);
+    // The attempt's own marker, which its agent gets later.
+    let marker = ctx.store.marker(epoch);
     let on_spawn = |process: ProcessIdentity| {
         let recorded = ctx.store.with_conn(|conn| {
             conn.execute(
@@ -371,7 +357,7 @@ async fn create_locked(
     .setting("core.logAllRefUpdates=true")
     .for_attempt(&owner);
     if let Err(e) = trees.git.run(add).await {
-        if disk_low(ctx, &trees.root) {
+        if ctx.disk_low(&trees.root) {
             return Err(disk_full());
         }
         let detail = format!("repository `{repo}`: cannot create the worktree: {e}");
@@ -409,12 +395,6 @@ fn add_may_work_later(error: &GitError) -> bool {
         .any(|sign| text.contains(sign))
 }
 
-/// The marker git processes working for an attempt carry: the attempt's own, which its
-/// agent gets later.
-fn marker_of(store: &Store, epoch: LeaseEpoch) -> AttemptMarker {
-    AttemptMarker::new(&store.instance_id().to_string(), epoch.get())
-}
-
 /// Ends the git processes recorded for worktrees that were never used: an earlier run of
 /// the node program may have left them running (on Unix; on Windows they end with it).
 /// Called when the node starts, before anything is prepared.
@@ -435,7 +415,7 @@ async fn end_git(store: &Store, worktree: &Worktree) -> bool {
     let recorded = RecordedLaunch {
         root: worktree.git.filter(|git| git.start_time != 0),
         boot_id: worktree.boot_id.clone().unwrap_or_else(|| boot.to_owned()),
-        marker: marker_of(store, worktree.epoch),
+        marker: store.marker(worktree.epoch),
     };
     match colonyctl_platform::kill_recorded_tree(&recorded, boot, GIT_KILL_TIMEOUT).await {
         Ok(RecordedTree::Gone | RecordedTree::Killed) => true,
