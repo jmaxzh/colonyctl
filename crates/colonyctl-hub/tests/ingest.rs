@@ -91,6 +91,7 @@ fn started(start: &StartJob, session: Option<&str>) -> KnownEvent {
         transcript_path: None,
         model: Some("model-a".into()),
         quota_start: Some(vec![snapshot(Some(RateLimitStatus::Allowed))]),
+        commit: None,
     })
 }
 
@@ -127,6 +128,9 @@ fn snapshot(status: Option<RateLimitStatus>) -> RateLimitSnapshot {
         resets_at: None,
         observed_at: Timestamp::now(),
         status,
+        credits: None,
+        spend_limit_reached: None,
+        main: None,
     }
 }
 

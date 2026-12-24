@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AddNodeRequest",
+  "description": "`POST /api/v1/nodes` (API token only): register a node.",
+  "type": "object",
+  "properties": {
+    "name": {
+      "description": "The new node's name. A name in use is `409 conflict`, as is `local` (the hub's own\nmachine); the name of a node that was forgotten can be registered again.",
+      "$ref": "#/$defs/NodeName"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "name"
+  ],
+  "$defs": {
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    }
+  }
+}

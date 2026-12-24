@@ -118,6 +118,7 @@ impl HubConfig {
             server.validate(name)?;
         }
         for (agent, def) in &self.agents {
+            def.validate(agent)?;
             if let Some(server) = def.mcp.iter().find(|s| !self.mcp.contains_key(*s)) {
                 return Err(DefinitionError::UnknownMcpServer {
                     agent: agent.to_string(),

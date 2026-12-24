@@ -754,6 +754,7 @@ fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Val
         permissions: Permissions::WorkspaceWrite,
         requires: SnapshotRequirements::default(),
         verdict: VerdictMode::Structured,
+        user_plugins: false,
     };
     let command = StartJob {
         job: JobId::new(job),

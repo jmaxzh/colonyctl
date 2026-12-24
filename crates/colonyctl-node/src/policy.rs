@@ -59,6 +59,13 @@ pub(crate) fn check_definition(
             ),
         ));
     }
+    if definition.user_plugins {
+        // Refused rather than run without the plugins it asks for.
+        return Err(Rejection::new(
+            RejectReason::UnsupportedOption,
+            "agents with `user_plugins` are not supported by this node yet",
+        ));
+    }
     if agent.inline && !policy.accept_inline_definitions {
         return Err(Rejection::new(
             RejectReason::PolicyDenied,
@@ -129,7 +136,7 @@ fn protected_dirs(node_dir: &Path) -> Vec<PathBuf> {
 
 /// The working directory for a workspace: a directory under one of `[policy]
 /// workspace_roots`, resolved (links, junctions, case), not overlapping protected
-/// directories, and existing. Git worktrees come after M1a.
+/// directories, and existing. Workspaces that name a repository are refused.
 pub(crate) fn resolve_workspace(
     config: &NodeConfig,
     node_dir: &Path,
@@ -137,10 +144,10 @@ pub(crate) fn resolve_workspace(
 ) -> Result<PathBuf, Rejection> {
     let path = match workspace {
         WorkspaceSpec::Directory { path } => PathBuf::from(path),
-        WorkspaceSpec::GitWorktree { .. } => {
+        WorkspaceSpec::GitWorktree { .. } | WorkspaceSpec::Repository { .. } => {
             return Err(Rejection::new(
                 RejectReason::UnsupportedOption,
-                "git worktree workspaces are not supported by this node yet",
+                "repository workspaces are not supported by this node yet",
             ));
         }
         _ => {
@@ -381,6 +388,7 @@ mod tests {
             permissions,
             requires: SnapshotRequirements::default(),
             verdict: VerdictMode::Off,
+            user_plugins: false,
         };
         AgentDefSnapshot::new(AgentName::new("a"), false, definition)
             .unwrap_or_else(|e| panic!("{e}"))
@@ -412,6 +420,9 @@ mod tests {
         let mut inline = snapshot(Permissions::ReadOnly, None);
         inline.inline = true;
         assert_eq!(reason(&inline), Some(RejectReason::PolicyDenied));
+        let mut plugins = snapshot(Permissions::ReadOnly, None);
+        plugins.definition.user_plugins = true;
+        assert_eq!(reason(&plugins), Some(RejectReason::UnsupportedOption));
         let mut no_codex = config.clone();
         no_codex.policy.allowed_runtimes.clear();
         assert_eq!(

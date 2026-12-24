@@ -1,11 +1,12 @@
 # Node protocol
 
-> Version 1.1. The protocol between the hub and the node programs
+> Version 1.2. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
-> [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md)). It is public so that alternative
-> transports (for example a bridge to another agent runner) can speak it without Rust. The Rust types live in the
-> `colonyctl-protocol` crate (`node` module); the normative JSON Schemas are generated from them:
+> [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
+> [0025](adr/0025-m2-multiple-machines.md)). It is public so that alternative transports (for example a bridge to
+> another agent runner) can speak it without Rust. The Rust types live in the `colonyctl-protocol` crate (`node`
+> module); the normative JSON Schemas are generated from them:
 >
 > - [`schemas/node-frame.json`](schemas/node-frame.json): frames from node to hub
 > - [`schemas/hub-frame.json`](schemas/hub-frame.json): frames from hub to node
@@ -229,6 +230,25 @@ Each side keeps the other from seeing what the negotiated version does not defin
   later, and leaves them out otherwise (such a hub then believes the commands are not allowed, which is the safe
   side). Optional fields need no such care: receivers ignore unknown fields.
 
+### 5.2 What 1.2 adds
+
+Version 1.2 (M2) adds, all optional for receivers of 1.1:
+
+| Where | Addition |
+|---|---|
+| `node_info` | `repos [{name}]`, `userPlugins` (§8.1) |
+| `start_job` | the workspace `git_worktree` as defined now (`repo` is a registered name, `ref` optional; the form of 1.1, with a path or URL and a `branch`, was never implemented) and the new workspace `repository` (§8.2); in the definition snapshot `userPlugins`, left out when `false`, so other definitions keep their hash (§1.1) |
+| `job_rejected` | the reason `repo_unavailable` (§7.3) |
+| `job_started` | `commit` (§8.3) |
+| `rate_limit`, `heartbeat.rateLimits`, `quotaStart`, `quotaEnd` | in the snapshot `credits {hasCredits, unlimited}`, `spendLimitReached`, `main` (§8.3) |
+
+- A node of 1.1 reports no `repos` and no `userPlugins`, so the hub offers it no job whose workspace names a
+  repository and none whose definition sets `userPlugins` (which it would ignore, running the agent without its
+  plugins). With no other node such a dispatch fails with `unsatisfiable_requirements` (requirement `repo` or
+  `user_plugins`).
+- A hub of 1.1 reads `repo_unavailable` as an unknown, hence lasting reason, so a node sends it `capacity` instead,
+  which is temporary too; `detail` says what happened.
+
 ## 6. Node → hub: the outbox
 
 ### 6.1 Streams, generations, sequence numbers
@@ -416,7 +436,7 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 
   | Reason | Hub |
   |---|---|
-  | `resource_busy`, `capacity`, `draining`, `disk_full` | temporary: back to the queue (`waitingFor.reason = rejected`); not offered to this node again until its next heartbeat or probe result. From the second such rejection of the job by this node in a row, the job also waits before it is offered to this node again: 15 s after the second, doubling with each further one, at most 10 minutes, counted from the latest rejection; heartbeats during the wait do not end it. A rejection by this node for another reason, or an attempt it accepts, starts the count again; rejections by other nodes do not count. Otherwise a node whose disk stays above its watermark, or whose device its owner keeps using, would get the job back and reject it at every heartbeat |
+  | `resource_busy`, `capacity`, `draining`, `disk_full`, `repo_unavailable` (1.2) | temporary: back to the queue (`waitingFor.reason = rejected`); not offered to this node again until its next heartbeat or probe result. From the second such rejection of the job by this node in a row, the job also waits before it is offered to this node again: 15 s after the second, doubling with each further one, at most 10 minutes, counted from the latest rejection; heartbeats during the wait do not end it. A rejection by this node for another reason, or an attempt it accepts, starts the count again; rejections by other nodes do not count. Otherwise a node whose disk stays above its watermark, or whose device its owner keeps using, would get the job back and reject it at every heartbeat |
   | `resource_missing`, `runtime_unavailable`, `runtime_not_logged_in`, `policy_denied`, `unsupported_option`, `workspace_unavailable`, `invalid_request`, and reasons it does not know | lasting for this node: back to the queue, but not offered to this node again until its `node_info` changes; when no eligible node remains, the job finishes as `infra_error` with the error `<reason>: <detail>` |
   | `stale_epoch` | the hub's view is older than the node's (the node ran a later attempt of the job, which the hub lost, for example after a restore): no requeue. The job waits (`waitingFor.reason = rejected`) and is offered to no node, not even another one, until the hub has reconciled with the rejecting node (§7.2, at its next heartbeat or connection). A later attempt the node still runs is then adopted (under the conditions of §7.2); otherwise the job is assigned again with a new attempt and epoch |
 
@@ -436,7 +456,7 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 | `hello` | no | §4 |
 | `authenticate` | no | §4 |
 | `heartbeat` | latest only | `nodeTime`, `bootId`, `running`, `resources` (state `free`/`held`/`busy`/`missing`/`unknown`, `heldBy`), `freeDiskBytes`, `rateLimits`, `outbox` statistics, `draining`. Sent every `heartbeatIntervalS`; the hub estimates clock skew from it. Heartbeats run no probe commands: a resource that has a probe is `unknown` unless an attempt holds it (`held`) or processes of an ended attempt still run (`busy`). |
-| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`). An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1). `mcpUrls` are prefixes of the URLs of streamable HTTP MCP servers the node allows, compared after parsing: scheme, user, host and port equal, and the path equal to the prefix's or continuing it after a `/`. `mcpSecrets` are the `${node:NAME}` names MCP servers may refer to in `env` and `headers`. Both are empty unless the owner lists entries, and missing (a node of 1.0) means none |
+| `node_info` | latest only | OS, interactive session, detected runtimes (each with `capabilities {skills, telemetry, structuredVerdict}` from 1.1; missing or `false` means not supported, so a node of 1.0 supports none), resources, labels, `maxParallel`, the node's policy (allowed runtimes, maximum permissions, inline definitions, `mcpCommands`, `workspaceRoots`, and from 1.1 `mcpUrls` and `mcpSecrets`), and from 1.2 `repos` and `userPlugins`. An `mcpCommands` entry is a command, allowed with any arguments, or (from 1.1) an array of a command and the argument prefix every allowed invocation starts with (§5.1). `mcpUrls` are prefixes of the URLs of streamable HTTP MCP servers the node allows, compared after parsing: scheme, user, host and port equal, and the path equal to the prefix's or continuing it after a `/`. `mcpSecrets` are the `${node:NAME}` names MCP servers may refer to in `env` and `headers`. Both are empty unless the owner lists entries, and missing (a node of 1.0) means none. `repos` are the names of the repositories registered in `node.toml` (`[repos.<name>]`), never their paths; the same name on several nodes means the same repository. The checkout of each and the node's `worktree_root` are listed in `workspaceRoots` like any other root, so a directory workspace may lie in them (for example an earlier job's worktree) and the hub needs no path rule of its own for them. `userPlugins` says that the owner allows agents that use the machine's own Codex plugins (`[policy] allow_user_plugins`) |
 | `event_batch` | from the outbox | §6 |
 | `probe_result` | latest only | the answer to `probe`, which the M1a hub does not send yet (probes come with M2). The hub keeps a `free`, `busy` or `missing` without `heldBy` from it until the node's second heartbeat after it: the first one's `unknown` for that resource does not replace it, since heartbeats run no probe commands. Any other state a heartbeat reports replaces it at once. |
 
@@ -446,14 +466,24 @@ reporting it in a heartbeat, also one whose requirements that node does not meet
 |---|---|---|
 | `challenge`, `welcome`, `rejected` | §4 | |
 | `ack` | §6.2 | |
-| `start_job` | `job`, `task`, `attempt`, `leaseEpoch`, `agent` (the immutable definition snapshot with its hash, §1.1; secrets stay `${node:NAME}`), `workspace` (`directory` or `git_worktree`), `prompt` (≤ 512 KiB, passed on stdin), `bundles` (blob refs to fetch first), `resources`, `timeoutS`. The encoded frame is at most 1 MiB; the hub refuses a dispatch that would exceed it. | `job_accepted` or `job_rejected`, then `job_started`, steps, `job_finished` |
+| `start_job` | `job`, `task`, `attempt`, `leaseEpoch`, `agent` (the immutable definition snapshot with its hash, §1.1; secrets stay `${node:NAME}`), `workspace` (`directory`, or from 1.2 `git_worktree` or `repository`, below), `prompt` (≤ 512 KiB, passed on stdin), `bundles` (blob refs to fetch first), `resources`, `timeoutS`. The encoded frame is at most 1 MiB; the hub refuses a dispatch that would exceed it. | `job_accepted` or `job_rejected`, then `job_started`, steps, `job_finished` |
 | `stop_job` | `job`, `attempt`, `leaseEpoch`, `reason` (`requested`, `timeout`, `lease_revoked`), `graceS` | `job_finished` |
 | `collect` | `job`, `attempt`, `leaseEpoch`, `items` (`raw_output`, `transcript`, and from 1.1 `otel`: the raw requests the node's telemetry receiver archived, uploaded once the attempt's endpoint is closed, as `otlp.bin` in the format of [data model §3.2](data-model.md#32-what-happened-inside-an-attempt)). The hub sends `collect {raw_output, transcript, otel}` (the items the negotiated version defines) when it applies the `job_finished` of an attempt whose process started (`exit.end` other than `not_started`), and again on every new connection for the node's attempts that ended in the last 7 days, with the items whose artifact has not arrived (per item the newest 100 such attempts, so attempts that never get one, such as those without telemetry, do not keep a recent one from being asked again; `transcript` only for attempts with a session). The node ignores a `collect` for an attempt whose collection is in progress, uploads nothing for an item it has nothing for, and skips an item it does not know (one of a later version, read as `unknown`) while it still uploads the others. For `transcript` it also sends the per-request usage the runtime reads from the uploaded files (Codex: the rollout's `token_usage_record` lines, source `codex_rollout`), as `usage` events and one `usage_summary` per source, before the `artifact` events; this includes attempts that ended before the node read transcripts. | uploads, `usage` and `usage_summary` for transcripts, then `artifact` events |
 | `probe` | `probeId`, `resources` (empty = all), `runtimes` | `probe_result` |
 | `config` | `acceptsNewWork`, `pausedReason`, `heartbeatIntervalS` | |
 
+Workspaces:
+
+| `kind` | Fields | The agent runs in |
+|---|---|---|
+| `directory` | `path` | an existing directory on the node, under one of its `workspaceRoots` (§10) |
+| `git_worktree` | `repo`, `ref` (optional) | a new worktree of the registered repository `repo`: the node fetches the repository, then checks `ref` (a branch of the remote, a tag or a commit; `null`: the remote's default branch) out detached. A fetch that fails for now (network, credentials, a lock, a timeout) rejects the attempt with `repo_unavailable`; a `ref` that does not exist with `workspace_unavailable` |
+| `repository` | `repo` | the registered checkout itself, as it is; nothing is fetched |
+
+`repo` is a registered name (`[a-z0-9][a-z0-9._-]{0,63}`), never a path or a URL.
+
 The node checks `start_job` against its policy using the snapshot's content only: runtime, permission level,
-workspace (`workspace_roots`, §10), each MCP server's command with its arguments (`mcp_commands`), URL (`mcp_urls`)
+workspace (`workspace_roots`, §10), the user's plugins (`allow_user_plugins`), each MCP server's command with its arguments (`mcp_commands`), URL (`mcp_urls`)
 and the secrets it refers to (`mcp_secrets`), all refused with `policy_denied` and a detail naming the server and the
 list. Skills need a runtime that reports them (otherwise `unsupported_option`). The runtime may refuse too: Claude
 Code refuses a `workspace-write` job with `policy_denied` when the settings it would load let the job edit outside
@@ -469,13 +499,13 @@ Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional
 | `kind` | Class | Content |
 |---|---|---|
 | `job_accepted` | lifecycle | `job`, `attempt`, `leaseEpoch`; `launching` is committed |
-| `job_rejected` | lifecycle | `reason`: `resource_busy`, `resource_missing`, `runtime_unavailable`, `runtime_not_logged_in`, `policy_denied`, `unsupported_option`, `stale_epoch`, `capacity`, `draining`, `workspace_unavailable`, `disk_full`, `invalid_request` (§7.3); `detail` (≤ 8 KiB), `truncated` |
-| `job_started` | lifecycle | `sessionId`, `process {pid, startTime}`, `runtimeVersion`, `workingDirectory`, `transcriptPath`, `model`; 1.1: `quotaStart` (the latest `RateLimitSnapshot` the node holds of each window of the runtime's account) |
+| `job_rejected` | lifecycle | `reason`: `resource_busy`, `resource_missing`, `runtime_unavailable`, `runtime_not_logged_in`, `policy_denied`, `unsupported_option`, `stale_epoch`, `capacity`, `draining`, `workspace_unavailable`, `disk_full`, `invalid_request`, from 1.2 `repo_unavailable` (§7.3); `detail` (≤ 8 KiB), `truncated` |
+| `job_started` | lifecycle | `sessionId`, `process {pid, startTime}`, `runtimeVersion`, `workingDirectory`, `transcriptPath`, `model`; 1.1: `quotaStart` (the latest `RateLimitSnapshot` the node holds of each window of the runtime's account); 1.2: `commit` (the full object id the node checked out for a `git_worktree` workspace) |
 | `step` | output | `job`, `leaseEpoch`, `step {attempt, seq, nodeTime, source {offset, length} in protocol.ndjson, parserVersion, truncated, turnId, payload}`; payload kinds `thinking`, `message`, `tool_call`, `tool_result`, `file_change`, `plan`, `usage`, `error`, `lifecycle`; 1.1: `step.parentCallId` (the `callId` of the tool call that started the subagent the step belongs to) |
 | `turn_ended` | output | `turnId`, `status` (`completed`, `interrupted`, `failed`, `quota_exhausted`), `error` (≤ 8 KiB), `truncated` |
 | `usage` | telemetry | one record per API request: `source`, `requestId` (deduplication key with `source`), `modelRequested`, `modelServed`, `inputUncached`, `cacheRead`, `cacheWrite`, `output`, `reasoning`, `rawUsageJson` (≤ 16 KiB, otherwise `{"truncatedBytes": N}`); 1.1: `requestIdDerived` (`true` when the node built the id itself because the vendor gave none; left out when `false`) |
 | `usage_totals` | telemetry | cumulative totals, for reconciliation only |
-| `rate_limit` | telemetry | `limitId`, `plan`, `windowMinutes`, `used`/`limit` or `usedPercent`, `resetsAt`; 1.1: `status` (`allowed`, `allowed_warning`, `rejected`; values of later versions read as `unknown`) |
+| `rate_limit` | telemetry | `limitId`, `plan`, `windowMinutes`, `used`/`limit` or `usedPercent`, `resetsAt`; 1.1: `status` (`allowed`, `allowed_warning`, `rejected`; values of later versions read as `unknown`); 1.2: `credits {hasCredits, unlimited}` (what the account can use beyond its plan), `spendLimitReached`, `main` (`true` for a window of the account's main limit, `false` for one of a limit of its own, for example of a single model). All are `null` when the vendor does not say |
 | `otel` | telemetry | 1.1: `signal` (`logs`, `metrics`, `traces`), `records [{name, time, attributes, value, body}]` (`time` the record's own timestamp, `attributes` already filtered against the node's allow-list: account ids and e-mail addresses never leave the node, `value` a metric data point's number, `body` a small JSON value), `truncated`. One event holds some records of one export request; the node splits larger ones. In 1.0 a placeholder (`signal`, opaque `body`) that no node sent |
 | `artifact` | lifecycle | `artifactKind` (`raw_output`, `transcript`, `otel`, `file`), `name` (a display name: one path component, never used as a file name), `sha256`, `size`, `mediaType` |
 | `job_finished` | lifecycle | `outcome` as the node saw it, `verdict` report (summary ≤ 8 KiB), `exit {code, signal, end}`, `stopRequested`, `durationMs`, `error` (≤ 8 KiB), `treeGone`, `truncated`; 1.1: `quotaEnd` (as `quotaStart`, at the end). Releases the lease and wakes waiters. The hub decides the job's outcome; when a stop and a finish race, this report wins and the stop is recorded separately. |

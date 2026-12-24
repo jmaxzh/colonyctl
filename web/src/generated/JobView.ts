@@ -50,6 +50,20 @@ model: string | null,
  */
 node: NodeName | null, 
 /**
+ * The node the dispatch named, if it named one: the job runs there or waits for it.
+ */
+targetNode: NodeName | null, 
+/**
+ * The latest attempt's working directory on its node, once the agent started. For a
+ * `git_worktree` workspace, the worktree.
+ */
+workingDirectory: string | null, 
+/**
+ * The commit checked out for the latest attempt of a `git_worktree` workspace, once the
+ * agent started.
+ */
+commit: string | null, 
+/**
  * The scheduler state.
  */
 state: JobState, 

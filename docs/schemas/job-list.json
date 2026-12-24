@@ -168,6 +168,13 @@
           "format": "uint32",
           "minimum": 0
         },
+        "commit": {
+          "description": "The commit checked out for the latest attempt of a `git_worktree` workspace, once the\nagent started.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "durationMs": {
           "description": "How long the latest attempt's process ran, or has run so far, in milliseconds\n(node clock).",
           "type": [
@@ -299,6 +306,17 @@
             }
           ]
         },
+        "targetNode": {
+          "description": "The node the dispatch named, if it named one: the job runs there or waits for it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "task": {
           "description": "Its task.",
           "$ref": "#/$defs/TaskId"
@@ -346,6 +364,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "workingDirectory": {
+          "description": "The latest attempt's working directory on its node, once the agent started. For a\n`git_worktree` workspace, the worktree.",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -423,7 +448,8 @@
             "draining",
             "workspace_unavailable",
             "disk_full",
-            "invalid_request"
+            "invalid_request",
+            "repo_unavailable"
           ]
         },
         {
@@ -602,6 +628,11 @@
           "description": "The eligible nodes rejected it for a temporary reason (see `lastRejection`); it is\noffered to such a node again when the node reports a change, and from the second\nsuch rejection by the same node in a row only after a wait as well (15 s, doubling\nwith each further one, at most 10 minutes).",
           "type": "string",
           "const": "rejected"
+        },
+        {
+          "description": "Every eligible node is draining (`colonyctl node drain`).",
+          "type": "string",
+          "const": "draining"
         }
       ]
     },
@@ -634,6 +665,17 @@
         "reason": {
           "description": "The reason.",
           "$ref": "#/$defs/WaitReason"
+        },
+        "resetsAt": {
+          "description": "When the node's quota resets, for `quota`, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "resource": {
           "description": "The resource, for `resource`.",

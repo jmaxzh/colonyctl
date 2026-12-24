@@ -93,6 +93,12 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             "only directory workspaces are supported in this version",
         ));
     }
+    if request.node.is_some() {
+        return Err(Fail::invalid(
+            Some("node"),
+            "choosing a node is not supported in this version",
+        ));
+    }
     let Some(def) = core.config.agents.get(&request.agent) else {
         return Err(Fail::api(
             ErrorDetail::UnknownAgent {

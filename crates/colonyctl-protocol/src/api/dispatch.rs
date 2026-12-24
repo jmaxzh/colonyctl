@@ -8,7 +8,7 @@ use ts_rs::TS;
 use super::views::{JobView, StepView, TaskView};
 use crate::Sha256Digest;
 use crate::domain::{Dispatcher, JobState, Requirements, WorkspaceSpec};
-use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, SessionId, TaskId};
+use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, SessionId, TaskId};
 use crate::steps::StepKind;
 
 /// The domain of [`DispatchRequest::idempotency_hash`].
@@ -39,7 +39,12 @@ pub struct DispatchRequest {
     #[serde(default)]
     pub client_request_id: Option<ClientRequestId>,
     /// Where the job runs.
+    #[serde(deserialize_with = "WorkspaceSpec::deserialize_strict")]
     pub workspace: WorkspaceSpec,
+    /// Run the job on this node only; `None` lets the hub choose. While the node is offline,
+    /// busy or draining the job waits for it.
+    #[serde(default)]
+    pub node: Option<NodeName>,
     /// Requirements added to the definition's (resources and labels are united;
     /// platforms must agree).
     #[serde(default)]

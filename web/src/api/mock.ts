@@ -62,6 +62,7 @@ function snapshot(): BoardSnapshot {
     jobs: structuredClone(jobs),
     nodes: structuredClone(data.nodes),
     hubPaused: null,
+    storageWarnings: [],
   };
 }
 

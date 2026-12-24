@@ -332,6 +332,24 @@
       "description": "The operating system's boot identifier on a node. Changes on every reboot; process\nidentities are only comparable within one boot.",
       "type": "string"
     },
+    "CreditsSnapshot": {
+      "description": "Credits an agent account can use beyond its plan (protocol 1.2).",
+      "type": "object",
+      "properties": {
+        "hasCredits": {
+          "description": "Whether the account has credits left.",
+          "type": "boolean"
+        },
+        "unlimited": {
+          "description": "Whether its credits are unlimited.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hasCredits",
+        "unlimited"
+      ]
+    },
     "CumulativeUsage": {
       "description": "Cumulative totals reported by a runtime (for example Codex protocol totals). Kept for\nreconciliation only: they must equal the sum of the per-request records.",
       "type": "object",
@@ -854,6 +872,14 @@
           "description": "The attempt.",
           "$ref": "#/$defs/AttemptNo"
         },
+        "commit": {
+          "description": "The commit the node checked out for a `git_worktree` workspace, as a full object id\n(protocol 1.2); `None` for other workspaces.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "job": {
           "description": "The job.",
           "$ref": "#/$defs/JobId"
@@ -1271,6 +1297,14 @@
           "description": "The operating system.",
           "$ref": "#/$defs/OsInfo"
         },
+        "repos": {
+          "description": "The repositories registered on the node (`[repos.<name>]`, protocol 1.2), which\n`git_worktree` and `repository` workspaces name. Empty for an older node, which gets\nno such job.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RepoInfo"
+          }
+        },
         "resources": {
           "description": "Declared resources.",
           "type": "array",
@@ -1289,8 +1323,13 @@
           "description": "The node program.",
           "$ref": "#/$defs/Software"
         },
+        "userPlugins": {
+          "description": "Whether the node runs agents with its own Codex plugins and MCP servers (`[policy]\nallow_user_plugins`, protocol 1.2). `false` for an older node, which gets no job\nwhose definition sets `userPlugins`.",
+          "type": "boolean",
+          "default": false
+        },
         "workspaceRoots": {
-          "description": "Directories under which directory workspaces are allowed (`[policy]\nworkspace_roots`, resolved), so the hub can refuse a dispatch no node can run\n(`unsatisfiable_requirements`, `workspace`). The node checks again on `start_job`.",
+          "description": "Directories under which directory workspaces are allowed (`[policy]\nworkspace_roots`, resolved), so the hub can refuse a dispatch no node can run\n(`unsatisfiable_requirements`, `workspace`). The node checks again on `start_job`.\nThe checkout of every repository in `repos` and `[node] worktree_root` are listed\nhere too: a directory workspace may lie in them, for example the worktree of an\nearlier job.",
           "type": "array",
           "items": {
             "type": "string"
@@ -1874,6 +1913,18 @@
       "description": "A snapshot of one quota window of an agent account, as seen on a node.",
       "type": "object",
       "properties": {
+        "credits": {
+          "description": "The account's credits beyond its plan, if the vendor reports them (protocol 1.2):\nwith credits an account can still run after a window reached 100 %.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditsSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "limit": {
           "description": "Units allowed in the window, if reported as a count.",
           "type": [
@@ -1886,6 +1937,14 @@
         "limitId": {
           "description": "The vendor's identifier of the limit (for example `primary`, `secondary`).",
           "type": "string"
+        },
+        "main": {
+          "description": "Whether this is a window of the account's main limit (`true`) or of a limit of its\nown, for example of a single model (`false`), if the node can tell (protocol 1.2).\nOnly the main limit decides whether the account can take work.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "observedAt": {
           "description": "When the node observed this snapshot (node clock).",
@@ -1912,6 +1971,14 @@
         "runtime": {
           "description": "The runtime whose account this is.",
           "$ref": "#/$defs/RuntimeId"
+        },
+        "spendLimitReached": {
+          "description": "Whether the account reached its spending limit, if the vendor says so (protocol\n1.2). Then credits no longer help.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "status": {
           "description": "Whether the vendor still allows requests in this window, if it says so (Claude\nCode's `rate_limit_event`; protocol 1.1).",
@@ -2013,13 +2080,32 @@
             "draining",
             "workspace_unavailable",
             "disk_full",
-            "invalid_request"
+            "invalid_request",
+            "repo_unavailable"
           ]
         },
         {
           "description": "A value defined by a later version; receivers treat it as unknown."
         }
       ]
+    },
+    "RepoInfo": {
+      "description": "A repository registered on a node (protocol 1.2).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its name in the node's `node.toml`. The same name on several nodes means the same\nrepository, wherever each keeps it.",
+          "$ref": "#/$defs/RepoName"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "RepoName": {
+      "description": "The name of a repository registered on nodes (`[repos.<name>]`): `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
     },
     "ResourceInfo": {
       "description": "An exclusive resource declared on a node.",

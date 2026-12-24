@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use colonyctl_protocol::api::{
-    AgentView, ApiError, BoardCounts, BoardEvent, BoardSnapshot, DispatchRequest, DispatchResponse,
-    ErrorDetail, HubPause, JobActionResponse, JobList, JobUntrusted, JobUsage, JobUsageSource,
-    JobView, ListJobsQuery, ListTasksQuery, MissingRequirement, NodeView, Rejection,
-    RequirementKind, ResourceView, RuntimeView, StepKindList, StepList, StepView, StepsQuery,
-    StopInfo, StopRequest, TaskCounts, TaskList, TaskView, WaitMode, WaitReason, WaitRequest,
+    AddNodeRequest, AddNodeResponse, AgentView, ApiError, BoardCounts, BoardEvent, BoardSnapshot,
+    DispatchRequest, DispatchResponse, ErrorDetail, ForgetNodeResponse, HubPause,
+    JobActionResponse, JobList, JobUntrusted, JobUsage, JobUsageSource, JobView, ListJobsQuery,
+    ListTasksQuery, MissingRequirement, NodeActionRequest, NodeActionResponse, NodeView,
+    QuotaState, QuotaView, Rejection, RequirementKind, ResourceView, RuntimeView, StepKindList,
+    StepList, StepView, StepsQuery, StopInfo, StopRequest, StorageWarning, StorageWarningKind,
+    TaskCounts, TaskList, TaskView, TunnelState, TunnelView, WaitMode, WaitReason, WaitRequest,
     WaitResponse, WaitingFor, mcp,
 };
 use colonyctl_protocol::config::McpCommandRule;
@@ -20,10 +22,10 @@ use colonyctl_protocol::domain::{
 };
 use colonyctl_protocol::ids::{
     AgentName, ArtifactName, AttemptNo, BootId, ClientRequestId, Generation, InstanceId, JobId,
-    Label, LeaseEpoch, NodeName, ResourceName, Seq, SessionId, StreamId, TaskId, TurnId,
+    Label, LeaseEpoch, NodeName, RepoName, ResourceName, Seq, SessionId, StreamId, TaskId, TurnId,
 };
 use colonyctl_protocol::node::auth::{
-    AccountHmac, AccountHmacKey, AuthProof, BlobToken, Nonce, TokenId,
+    AccountHmac, AccountHmacKey, AuthProof, BlobToken, NodeToken, Nonce, TokenId,
 };
 use colonyctl_protocol::node::blob::{
     BlobError, BlobErrorCode, BlobRef, BlobState, BlobStatus, BlobUploadQuery,
@@ -34,19 +36,19 @@ use colonyctl_protocol::node::{
     Hello, HubFrame, JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent,
     NodeFrame, NodeInfo, NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent, OtelRecord,
     OtelSignal, OutboxStats, PROTOCOL_VERSION, PauseReason, Probe, ProbeResult, ProcessEnd,
-    ProcessIdentity, ProtocolVersion, RateLimitEvent, RejectCode, RejectReason, Rejected,
-    ResourceInfo, ResourceState, ResourceStatus, RunningAttempt, RuntimeCapabilities, RuntimeInfo,
-    SessionInfoEvent, Software, StartJob, StepEvent, StopJob, StopReason, StreamPosition,
-    TurnEndedEvent, TurnStatus, UsageEvent, UsageSummaryEvent, UsageTotalsEvent, Welcome,
-    decode_frame, encode_frame, limits,
+    ProcessIdentity, ProtocolVersion, RateLimitEvent, RejectCode, RejectHandling, RejectReason,
+    Rejected, RepoInfo, ResourceInfo, ResourceState, ResourceStatus, RunningAttempt,
+    RuntimeCapabilities, RuntimeInfo, SessionInfoEvent, Software, StartJob, StepEvent, StopJob,
+    StopReason, StreamPosition, TurnEndedEvent, TurnStatus, UsageEvent, UsageSummaryEvent,
+    UsageTotalsEvent, Welcome, decode_frame, encode_frame, limits,
 };
 use colonyctl_protocol::steps::{
     FileChangeKind, PlanEntry, PlanEntryStatus, RawSpan, Step, StepKind, StepPayload, ToolKind,
     ToolStatus,
 };
 use colonyctl_protocol::usage::{
-    BillingMode, CumulativeUsage, RateLimitSnapshot, RateLimitStatus, TokenCounts, UsageRecord,
-    UsageSource,
+    BillingMode, CreditsSnapshot, CumulativeUsage, RateLimitSnapshot, RateLimitStatus, TokenCounts,
+    UsageRecord, UsageSource,
 };
 use colonyctl_protocol::{Sha256Digest, Timestamp};
 use serde::Serialize;
@@ -99,6 +101,12 @@ fn rate_limit() -> RateLimitSnapshot {
         resets_at: Some(ts("2026-12-22T21:40:00Z")),
         observed_at: ts("2026-12-22T15:00:00Z"),
         status: Some(RateLimitStatus::AllowedWarning),
+        credits: Some(CreditsSnapshot {
+            has_credits: true,
+            unlimited: false,
+        }),
+        spend_limit_reached: Some(false),
+        main: Some(true),
     }
 }
 
@@ -129,6 +137,7 @@ fn snapshot() -> AgentDefSnapshot {
             labels: vec![],
         },
         verdict: VerdictMode::Structured,
+        user_plugins: false,
     };
     AgentDefSnapshot::new(AgentName::new("android-tester"), false, definition)
         .unwrap_or_else(|e| panic!("{e}"))
@@ -204,7 +213,11 @@ fn node_info() -> NodeInfo {
         ],
         mcp_urls: vec!["https://mcp.example.com/".into()],
         mcp_secrets: vec!["MOBILE_TOKEN".into()],
-        workspace_roots: vec!["C:/work".into()],
+        workspace_roots: vec!["C:/work".into(), "C:/src/app".into()],
+        repos: vec![RepoInfo {
+            name: RepoName::new("app"),
+        }],
+        user_plugins: true,
     }
 }
 
@@ -308,6 +321,7 @@ fn every_known_event() -> Vec<KnownEvent> {
             transcript_path: Some("C:/Users/me/.codex/sessions/rollout-1.jsonl".into()),
             model: Some("gpt-6.2-sol".into()),
             quota_start: Some(vec![rate_limit()]),
+            commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
         }),
         KnownEvent::Step(StepEvent {
             job,
@@ -866,7 +880,7 @@ fn mcp_command_entries_match_commands_and_argument_prefixes() {
 
 #[test]
 fn version_gating() {
-    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 1));
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 2));
     let v1_0 = ProtocolVersion::new(1, 0);
     let v1_1 = ProtocolVersion::new(1, 1);
     for kind in ["session_info", "usage_summary", "otel"] {
@@ -1046,6 +1060,86 @@ fn snapshot_hash_test_vector() {
     );
 }
 
+/// `user_plugins` is left out of a snapshot when it is `false`, so definitions from before
+/// protocol 1.2 keep their hash; `true` is part of it.
+#[test]
+fn user_plugins_do_not_change_other_hashes() {
+    let mut definition = ResolvedAgentDef {
+        runtime: RuntimeId::Codex,
+        model: Some("gpt-6.2-sol".into()),
+        effort: None,
+        instructions: Some("Test the login.".into()),
+        skills: vec![],
+        mcp: BTreeMap::new(),
+        permissions: Permissions::ReadOnly,
+        requires: SnapshotRequirements {
+            resources: vec![ResourceName::new("phone")],
+            platform: None,
+            labels: vec![],
+        },
+        verdict: VerdictMode::Structured,
+        user_plugins: false,
+    };
+    let hash = |definition: &ResolvedAgentDef| {
+        AgentDefSnapshot::compute_hash(definition)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .to_hex()
+    };
+    let value = round_trip(&definition);
+    assert_eq!(value.get("userPlugins"), None);
+    assert_eq!(hash(&definition), SNAPSHOT_HASH_VECTOR);
+    definition.user_plugins = true;
+    assert_eq!(round_trip(&definition)["userPlugins"], true);
+    assert_eq!(hash(&definition), USER_PLUGINS_HASH_VECTOR);
+}
+
+/// The same definition with `"userPlugins":true`, computed independently.
+const USER_PLUGINS_HASH_VECTOR: &str =
+    "1605dc01a8cd9df39b2f0f3e45682837876c8cd3f8f901459f3f869260ae47d9";
+
+/// What 1.1 peers send: every field 1.2 added is missing.
+#[test]
+fn frames_of_1_1_are_read() {
+    let mut info = serde_json::to_value(node_info()).unwrap_or_default();
+    let mut limit = serde_json::to_value(rate_limit()).unwrap_or_default();
+    for (value, keys) in [
+        (&mut info, &["repos", "userPlugins"][..]),
+        (&mut limit, &["credits", "spendLimitReached", "main"][..]),
+    ] {
+        for key in keys {
+            let removed = value.as_object_mut().and_then(|o| o.remove(*key));
+            assert!(removed.is_some(), "{key}");
+        }
+    }
+    let info: NodeInfo = serde_json::from_value(info).unwrap_or_else(|e| panic!("{e}"));
+    assert!(info.repos.is_empty() && !info.user_plugins);
+    let limit: RateLimitSnapshot = serde_json::from_value(limit).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (limit.credits, limit.spend_limit_reached, limit.main),
+        (None, None, None)
+    );
+}
+
+/// `repo_unavailable` is temporary; a hub of 1.1 would read it as lasting, so it gets
+/// another temporary reason.
+#[test]
+fn repo_unavailable_stays_temporary_for_older_hubs() {
+    let reason = RejectReason::RepoUnavailable;
+    assert_eq!(
+        serde_json::to_value(reason).unwrap_or_default(),
+        "repo_unavailable"
+    );
+    assert_eq!(reason.handling(), RejectHandling::RetryLater);
+    assert_eq!(reason.narrowed(ProtocolVersion::new(1, 2)), reason);
+    let older = reason.narrowed(ProtocolVersion::new(1, 1));
+    assert_eq!(older, RejectReason::Capacity);
+    assert_eq!(older.handling(), RejectHandling::RetryLater);
+    assert_eq!(
+        RejectReason::DiskFull.narrowed(ProtocolVersion::new(1, 0)),
+        RejectReason::DiskFull
+    );
+}
+
 const SNAPSHOT_HASH_VECTOR: &str =
     "65d976dc1ced16d14a25c07d4f54ddf26066026e42e2084ba3e5595cbac6b14a";
 
@@ -1058,6 +1152,9 @@ fn job_view() -> JobView {
         runtime: RuntimeId::Codex,
         model: Some("gpt-6.2-sol".into()),
         node: Some(NodeName::new("win-desktop")),
+        target_node: Some(NodeName::new("win-desktop")),
+        working_directory: Some("C:/worktrees/app-1041-7".into()),
+        commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
         state: JobState::Finished,
         outcome: Some(Outcome::Completed),
         node_outcome: None,
@@ -1095,6 +1192,9 @@ fn queued_job_view() -> JobView {
         verdict: None,
         attempts: 0,
         node: None,
+        target_node: None,
+        working_directory: None,
+        commit: None,
         started_at: None,
         finished_at: None,
         waiting_for: Some(WaitingFor {
@@ -1102,6 +1202,7 @@ fn queued_job_view() -> JobView {
             resource: Some(ResourceName::new("phone")),
             node: Some(NodeName::new("win-laptop")),
             held_by: Some(JobId::new(1042)),
+            resets_at: None,
         }),
         last_rejection: Some(Rejection {
             node: NodeName::new("win-laptop"),
@@ -1155,6 +1256,12 @@ fn node_view() -> NodeView {
         running: 1,
         accepts_new_work: true,
         paused_reason: None,
+        draining: false,
+        tunnel: Some(TunnelView {
+            state: TunnelState::Up,
+            last_error: Some("connection reset".into()),
+            since: ts("2026-12-22T15:00:00Z"),
+        }),
         labels: vec![Label::new("android")],
         resources: vec![ResourceView {
             name: ResourceName::new("phone"),
@@ -1169,6 +1276,11 @@ fn node_view() -> NodeView {
             billing_mode: Some("subscription".into()),
         }],
         rate_limits: vec![rate_limit()],
+        quota: vec![QuotaView {
+            runtime: RuntimeId::Codex,
+            state: QuotaState::CreditsOnly,
+            resets_at: Some(ts("2026-12-22T21:40:00Z")),
+        }],
         last_seen_at: Some(ts("2026-12-22T15:12:40Z")),
     }
 }
@@ -1199,10 +1311,10 @@ fn api_types_round_trip() {
         },
         client_request_id: Some(ClientRequestId::new("req-1")),
         workspace: WorkspaceSpec::GitWorktree {
-            repo: "C:/work/app".into(),
-            git_ref: "main".into(),
-            branch: Some("fix/coupon".into()),
+            repo: RepoName::new("app"),
+            git_ref: Some("fix/coupon".into()),
         },
+        node: Some(NodeName::new("win-laptop")),
         requires: Requirements {
             resources: vec![ResourceName::new("phone")],
             platform: Some(Platform::Windows),
@@ -1214,7 +1326,8 @@ fn api_types_round_trip() {
     assert_eq!(value["clientRequestId"], "req-1");
     assert_eq!(value["dispatcher"]["kind"], "codex");
     assert_eq!(value["workspace"]["kind"], "git_worktree");
-    assert_eq!(value["workspace"]["ref"], "main");
+    assert_eq!(value["workspace"]["ref"], "fix/coupon");
+    assert_eq!(value["node"], "win-laptop");
 
     round_trip(&DispatchResponse {
         job: JobId::new(1043),
@@ -1299,6 +1412,23 @@ fn api_types_round_trip() {
         job: queued_job_view(),
         changed: true,
     });
+    round_trip(&AddNodeRequest {
+        name: NodeName::new("mac-mini"),
+    });
+    round_trip(&AddNodeResponse {
+        node: NodeName::new("mac-mini"),
+        token: NodeToken::generate().expose(),
+    });
+    round_trip(&NodeActionRequest::default());
+    round_trip(&NodeActionResponse {
+        node: node_view(),
+        changed: true,
+    });
+    round_trip(&ForgetNodeResponse {
+        node: NodeName::new("mac-mini"),
+        changed: false,
+    });
+    assert!(serde_json::from_value::<NodeActionRequest>(json!({ "wait": true })).is_err());
     let counts = BoardCounts {
         running: 1,
         quiet: 0,
@@ -1313,6 +1443,12 @@ fn api_types_round_trip() {
         jobs: vec![job_view(), queued_job_view()],
         nodes: vec![node_view()],
         hub_paused: None,
+        storage_warnings: vec![StorageWarning {
+            kind: StorageWarningKind::NodeLimit,
+            node: Some(NodeName::new("win-laptop")),
+            bytes: 68_719_476_736,
+            limit: 68_719_476_736,
+        }],
     };
     round_trip(&snapshot);
     let paused = BoardSnapshot {
@@ -1426,6 +1562,9 @@ fn api_errors_round_trip_and_tolerate_unknown_codes() {
         (RequirementKind::Skills, "skills"),
         (RequirementKind::McpUrl, "mcp_url"),
         (RequirementKind::McpSecret, "mcp_secret"),
+        (RequirementKind::Node, "node"),
+        (RequirementKind::Repo, "repo"),
+        (RequirementKind::UserPlugins, "user_plugins"),
     ] {
         assert_eq!(serde_json::to_value(kind).ok(), Some(json!(wire)));
     }
@@ -1450,6 +1589,85 @@ fn dispatch_request_refuses_misspelt_fields() {
     });
     assert!(serde_json::from_value::<DispatchRequest>(nested_typo).is_err());
 }
+
+/// A misspelt `ref` would run the job on the default branch, so requests refuse unknown
+/// fields in `workspace` too; `start_job` ignores them like every frame.
+#[test]
+fn requests_refuse_misspelt_workspace_fields() {
+    let request = |workspace: serde_json::Value| {
+        serde_json::from_value::<DispatchRequest>(json!({
+            "agent": "android-tester",
+            "prompt": "x",
+            "dispatcher": { "kind": "cli", "sessionId": null, "turnId": null },
+            "workspace": workspace
+        }))
+    };
+    let params = |workspace: serde_json::Value| {
+        serde_json::from_value::<mcp::DispatchJobParams>(json!({
+            "agent": "android-tester", "prompt": "x", "workspace": workspace
+        }))
+    };
+    for good in [
+        json!({ "kind": "directory", "path": "/work" }),
+        json!({ "kind": "git_worktree", "repo": "app" }),
+        json!({ "kind": "git_worktree", "repo": "app", "ref": null }),
+        json!({ "kind": "git_worktree", "repo": "app", "ref": "main" }),
+        json!({ "kind": "repository", "repo": "app" }),
+    ] {
+        assert!(request(good.clone()).is_ok(), "{good}");
+        assert!(params(good.clone()).is_ok(), "{good}");
+    }
+    for bad in [
+        json!({ "kind": "git_worktree", "repo": "app", "branch": "main" }),
+        json!({ "kind": "git_worktree", "repo": "../app" }),
+        json!({ "kind": "git_worktree", "repo": "https://example.com/app.git" }),
+        json!({ "kind": "repository", "repo": "app", "ref": "main" }),
+        json!({ "kind": "directory", "path": "/work", "repo": "app" }),
+    ] {
+        assert!(request(bad.clone()).is_err(), "{bad}");
+        assert!(params(bad.clone()).is_err(), "{bad}");
+    }
+    let typo = json!({ "kind": "git_worktree", "repo": "app", "reff": "main" });
+    let error = request(typo.clone()).map_or_else(|e| e.to_string(), |_| String::new());
+    assert!(error.contains("unknown field `reff`"), "{error}");
+    assert_eq!(
+        serde_json::from_value::<WorkspaceSpec>(typo).ok(),
+        Some(WorkspaceSpec::GitWorktree {
+            repo: RepoName::new("app"),
+            git_ref: None,
+        })
+    );
+}
+
+/// `node` came after the hashes of the first dispatches were stored: a request that does not
+/// name one keeps its hash, so a retry after an upgrade is still recognised.
+#[test]
+fn dispatch_idempotency_without_a_node_is_unchanged() {
+    let request: DispatchRequest = serde_json::from_value(json!({
+        "agent": "android-tester",
+        "prompt": "x",
+        "dispatcher": { "kind": "codex", "sessionId": "thread-1", "turnId": "turn-1" },
+        "clientRequestId": "6f1e",
+        "workspace": { "kind": "directory", "path": "/work" }
+    }))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let hash = |request: &DispatchRequest| {
+        request
+            .idempotency_hash()
+            .unwrap_or_else(|e| panic!("{e}"))
+            .to_hex()
+    };
+    // Computed independently over the canonical JSON of the request as M1b hashed it.
+    assert_eq!(hash(&request), DISPATCH_HASH_VECTOR);
+    let placed = DispatchRequest {
+        node: Some(NodeName::new("win-laptop")),
+        ..request
+    };
+    assert_ne!(hash(&placed), DISPATCH_HASH_VECTOR);
+}
+
+const DISPATCH_HASH_VECTOR: &str =
+    "0fcb184458176ed680041ff5f0e2ac835dd0113eb91efc1ca7b766d2c1c5b9bb";
 
 #[test]
 fn dispatch_idempotency_ignores_the_turn_only() {

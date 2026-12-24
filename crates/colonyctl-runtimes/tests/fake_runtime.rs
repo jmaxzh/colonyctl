@@ -235,6 +235,7 @@ fn start_job(working_dir: &str) -> StartJob {
         permissions: Permissions::WorkspaceWrite,
         requires: SnapshotRequirements::default(),
         verdict: VerdictMode::Structured,
+        user_plugins: false,
     };
     let agent = AgentDefSnapshot::new(AgentName::new("android-tester"), false, definition)
         .unwrap_or_else(|e| panic!("{e}"));

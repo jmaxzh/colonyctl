@@ -120,6 +120,11 @@
             "type": "string"
           }
         },
+        "user_plugins": {
+          "description": "Whether the agent runs with the plugins and MCP servers of the machine's own Codex\nconfiguration (for example its computer use), which other jobs run without. Only for\n`codex` with `full-access`; anything else is a configuration error. The node must\nallow it as well (`[policy] allow_user_plugins`). ChatGPT apps stay switched off.",
+          "type": "boolean",
+          "default": false
+        },
         "verdict": {
           "description": "Whether a structured verdict is requested.",
           "$ref": "#/$defs/VerdictMode",

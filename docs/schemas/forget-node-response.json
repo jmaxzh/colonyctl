@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ForgetNodeResponse",
+  "description": "The answer to `forget`: the node's token no longer works and it gets no more jobs. Its\nhistory stays.",
+  "type": "object",
+  "properties": {
+    "changed": {
+      "description": "Whether the request changed anything (`false` if the node was already forgotten).",
+      "type": "boolean"
+    },
+    "node": {
+      "description": "The node.",
+      "$ref": "#/$defs/NodeName"
+    }
+  },
+  "required": [
+    "node",
+    "changed"
+  ],
+  "$defs": {
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    }
+  }
+}

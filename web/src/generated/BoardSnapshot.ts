@@ -3,6 +3,7 @@ import type { BoardCounts } from "./BoardCounts";
 import type { HubPause } from "./HubPause";
 import type { JobView } from "./JobView";
 import type { NodeView } from "./NodeView";
+import type { StorageWarning } from "./StorageWarning";
 import type { TaskView } from "./TaskView";
 
 /**
@@ -44,4 +45,9 @@ nodes: Array<NodeView>,
  * with nodes that showed that it lost state (for example after a restore from a
  * backup); `null` otherwise.
  */
-hubPaused: HubPause | null, };
+hubPaused: HubPause | null, 
+/**
+ * Why the hub refuses files that nodes upload (raw output, transcripts, telemetry);
+ * empty while it takes them.
+ */
+storageWarnings: Array<StorageWarning>, };

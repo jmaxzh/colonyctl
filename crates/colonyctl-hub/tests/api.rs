@@ -182,6 +182,21 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
     // A used link says how to get a new one; the API token mints one, the cookie not.
     let used = client.get(&link).send().await?;
     assert!(used.text().await?.contains("colonyctl board"));
+    for path in [
+        "/api/v1/nodes",
+        "/api/v1/nodes/win-laptop/drain",
+        "/api/v1/nodes/win-laptop/resume",
+        "/api/v1/nodes/win-laptop/forget",
+    ] {
+        let managed = client
+            .post(hub.api.url(path))
+            .header("Cookie", &pair)
+            .header("Origin", &origin)
+            .json(&json!({}))
+            .send()
+            .await?;
+        assert_eq!(managed.status(), 403, "{path}: the cookie manages no nodes");
+    }
     let minted = client
         .post(hub.api.url("/api/v1/board/login-links"))
         .header("Cookie", &pair)
@@ -213,6 +228,25 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
         "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
     );
     assert_eq!(page.headers()["x-frame-options"], "DENY");
+    hub.shutdown().await
+}
+
+/// The routes that manage nodes exist and say that they do nothing yet.
+#[tokio::test]
+async fn managing_nodes_is_not_available_yet() -> TestResult {
+    let hub = TestHub::start().await?;
+    for path in [
+        "/api/v1/nodes",
+        "/api/v1/nodes/win-laptop/drain",
+        "/api/v1/nodes/win-laptop/resume",
+        "/api/v1/nodes/win-laptop/forget",
+    ] {
+        let (status, body) = hub.api.post(path, &json!({})).await?;
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(body["code"], "invalid_request");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.ends_with("is not available yet"), "{message}");
+    }
     hub.shutdown().await
 }
 
@@ -348,6 +382,24 @@ async fn dispatch_errors() -> TestResult {
         .await?;
     assert_eq!(status, 422);
     assert_eq!(body["missing"][0]["requirement"], "workspace");
+
+    // A field the hub cannot honour yet is refused, never ignored.
+    for (overrides, field) in [
+        (json!({"node": "win-laptop"}), "node"),
+        (
+            json!({"workspace": {"kind": "git_worktree", "repo": "app"}}),
+            "workspace",
+        ),
+        (
+            json!({"workspace": {"kind": "repository", "repo": "app"}}),
+            "workspace",
+        ),
+    ] {
+        let (status, body) = hub.api.dispatch("tester", "x", overrides).await?;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["code"], "invalid_request");
+        assert_eq!(body["field"], field);
+    }
 
     let (status, body) = hub.api.dispatch("nobody", "x", json!({})).await?;
     assert_eq!(status, 404);

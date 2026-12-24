@@ -431,7 +431,7 @@ impl Executor {
             job: ids.job,
             attempt: ids.attempt,
             lease_epoch: ids.epoch,
-            reason: rejection.reason,
+            reason: self.ctx.events.reason_for_hub(rejection.reason),
             detail: Some(detail),
             truncated,
         })
@@ -991,6 +991,7 @@ impl Executor {
                         transcript_path: transcript.as_deref().map(path),
                         model: model.clone(),
                         quota_start: self.ctx.rate_limits_of(&runtime),
+                        commit: None,
                     });
                     self.ctx.events.push(started.into()).await;
                     // After job_started, so the hub has the session when the account

@@ -213,6 +213,7 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         workspace: WorkspaceSpec::Directory {
             path: crate::client::local_workspace_form(path),
         },
+        node: None,
         requires: Requirements {
             resources: args.resources,
             platform: args.platform,

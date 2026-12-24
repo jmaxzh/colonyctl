@@ -494,7 +494,9 @@ impl Core {
 /// A frame as a node of the negotiated version `protocol` may receive it (protocol §5.1):
 /// `collect` keeps only the items that version defines and is dropped when none is left,
 /// and also when the majors differ (`None`: such a node gets no commands). Other frames
-/// are unchanged.
+/// are unchanged. A `start_job` can need no narrowing: the scheduler offers a job that
+/// needs a registered repository, the user's plugins or skills only to a node that reports
+/// them, which an older node never does.
 pub(crate) fn narrow_frame(frame: HubFrame, protocol: Option<ProtocolVersion>) -> Option<HubFrame> {
     match frame {
         HubFrame::Collect(mut collect) => {
@@ -552,6 +554,10 @@ mod tests {
         let all = collect(CollectItem::ALL.to_vec());
         assert_eq!(
             items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 1)))),
+            Some(CollectItem::ALL.to_vec())
+        );
+        assert_eq!(
+            items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 2)))),
             Some(CollectItem::ALL.to_vec())
         );
         assert_eq!(

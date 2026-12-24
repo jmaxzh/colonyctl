@@ -392,6 +392,21 @@
           "const": "mcp_secret"
         },
         {
+          "description": "The node the dispatch names (`node`).",
+          "type": "string",
+          "const": "node"
+        },
+        {
+          "description": "The registered repository the workspace names (`[repos.<name>]` of the nodes).",
+          "type": "string",
+          "const": "repo"
+        },
+        {
+          "description": "The definition's `user_plugins` (no node has `[policy] allow_user_plugins`).",
+          "type": "string",
+          "const": "user_plugins"
+        },
+        {
           "description": "A kind this version does not know. Read only; the hub never produces it.",
           "type": "string",
           "const": "other"

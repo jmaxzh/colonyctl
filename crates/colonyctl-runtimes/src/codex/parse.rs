@@ -687,6 +687,9 @@ pub(crate) fn rate_limit_windows(
                 .and_then(|ms| Timestamp::from_unix_millis(ms).ok()),
             observed_at,
             status: None,
+            credits: None,
+            spend_limit_reached: None,
+            main: None,
         });
     }
     Ok((s.plan_type, windows))

@@ -2,6 +2,7 @@
 import type { AgentName } from "./AgentName";
 import type { ClientRequestId } from "./ClientRequestId";
 import type { Dispatcher } from "./Dispatcher";
+import type { NodeName } from "./NodeName";
 import type { Requirements } from "./Requirements";
 import type { TaskId } from "./TaskId";
 import type { WorkspaceSpec } from "./WorkspaceSpec";
@@ -44,6 +45,11 @@ clientRequestId: ClientRequestId | null,
  * Where the job runs.
  */
 workspace: WorkspaceSpec, 
+/**
+ * Run the job on this node only; `None` lets the hub choose. While the node is offline,
+ * busy or draining the job waits for it.
+ */
+node: NodeName | null, 
 /**
  * Requirements added to the definition's (resources and labels are united;
  * platforms must agree).

@@ -728,6 +728,7 @@ mod tests {
             permissions,
             requires: SnapshotRequirements::default(),
             verdict: VerdictMode::Off,
+            user_plugins: false,
         }
     }
 

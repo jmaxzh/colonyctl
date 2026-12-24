@@ -796,6 +796,9 @@ impl Parser {
             resets_at,
             observed_at: Timestamp::now(),
             status,
+            credits: None,
+            spend_limit_reached: None,
+            main: None,
         };
         let mut out = Vec::new();
         if status == Some(RateLimitStatus::Rejected) {

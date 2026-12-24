@@ -158,6 +158,7 @@ describe('board state', () => {
     jobs,
     nodes: [],
     hubPaused: null,
+    storageWarnings: [],
   });
 
   it('replaces jobs, tasks and counts from events', () => {

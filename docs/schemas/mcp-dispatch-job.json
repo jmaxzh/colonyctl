@@ -116,6 +116,11 @@
         }
       ]
     },
+    "RepoName": {
+      "description": "The name of a repository registered on nodes (`[repos.<name>]`): `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
     "Requirements": {
       "description": "What a job needs from a node. Used in agent definitions (`requires = { ... }`), as\nadditive overrides in a dispatch and in API views. Unknown keys are refused, so a\nmisspelt requirement is an error rather than a job that runs without its phone.",
       "type": "object",
@@ -182,33 +187,47 @@
           ]
         },
         {
-          "description": "Create a git worktree under the node's `worktree_root` (not implemented in M1a).\n`repo` must be allowed like a directory workspace; `ref` and `branch` must pass\n`git check-ref-format`, and git is called with `--end-of-options`.",
+          "description": "Create a git worktree of a registered repository under the node's `worktree_root`\nand run in it (protocol 1.2). The node fetches the repository first and checks the\ncommit out detached, on no branch.",
           "type": "object",
           "properties": {
-            "branch": {
-              "description": "A new branch to create for the worktree; `None` checks out detached.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "kind": {
               "type": "string",
               "const": "git_worktree"
             },
             "ref": {
-              "description": "The commit, branch or tag to check out.",
-              "type": "string"
+              "description": "The branch of the remote, tag or commit to check out; `None` takes the remote's\ndefault branch.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
             },
             "repo": {
-              "description": "The repository: a path on the node or a remote URL.",
-              "type": "string"
+              "description": "The repository's name in the node's `node.toml` (`[repos.<name>]`); never a\npath or a URL. Only nodes that report the repository get the job.",
+              "$ref": "#/$defs/RepoName"
             }
           },
           "required": [
             "kind",
-            "repo",
-            "ref"
+            "repo"
+          ]
+        },
+        {
+          "description": "Run in the registered checkout of a repository itself, without a worktree\n(protocol 1.2). Jobs that do so are not isolated from each other or from the\nmachine's owner, and nothing is fetched.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "repository"
+            },
+            "repo": {
+              "description": "The repository's name in the node's `node.toml` (`[repos.<name>]`).",
+              "$ref": "#/$defs/RepoName"
+            }
+          },
+          "required": [
+            "kind",
+            "repo"
           ]
         }
       ]

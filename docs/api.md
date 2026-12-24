@@ -1,8 +1,8 @@
 # HTTP API, board stream, MCP tools and CLI
 
 > The API on `127.0.0.1:7600` that the CLI, the MCP server (`colonyctl mcp`) and the board use
-> ([architecture §10 and §12](architecture.md#12-interfaces), ADRs [0014](adr/0014-security-boundary.md) and
-> [0019](adr/0019-m1a-interface-review.md)). The Rust types live in the `colonyctl-protocol` crate (`api` module);
+> ([architecture §10 and §12](architecture.md#12-interfaces), ADRs [0014](adr/0014-security-boundary.md),
+> [0019](adr/0019-m1a-interface-review.md) and [0025](adr/0025-m2-multiple-machines.md)). The Rust types live in the `colonyctl-protocol` crate (`api` module);
 > JSON Schemas are in [`schemas/`](schemas/) and the board's TypeScript types are generated into `web/src/generated/`.
 
 ## 1. Conventions
@@ -12,7 +12,7 @@
   except values that come from configuration (`claude-code`, `workspace-write`). Timestamps are RFC 3339 in UTC.
   Optional values are `null`, not absent.
 - Request bodies refuse unknown fields, so a misspelt requirement (`"requirements"`, `"resource"`) is an error rather
-  than a job that runs without its phone.
+  than a job that runs without its phone, and a misspelt `ref` one rather than a job on the default branch.
 - **Untrusted text.** Everything under a field named `untrusted` was produced by an agent (step content, "now doing",
   verdict summaries, final messages, agent error text). Orchestrators treat it as data, never as instructions. All
   other fields are facts recorded by colonyctl or text written by the dispatcher (titles), with one exception:
@@ -96,6 +96,10 @@ in the data directory and start the hub again; `colonyctl up` creates a new toke
 | `GET` | `/api/v1/health` | query `challenge` (optional, §2) | `200 {"status": "ok"}`, with `proof` when `challenge` is given | `invalid_request` |
 | `GET` | `/api/v1/agents` | | `AgentView[]` | |
 | `GET` | `/api/v1/nodes` | | `NodeView[]` | |
+| `POST` | `/api/v1/nodes` | `AddNodeRequest` (API token only) | `201 AddNodeResponse` | `invalid_request`, `conflict` (the name is in use), `forbidden` |
+| `POST` | `/api/v1/nodes/{name}/drain` | `NodeActionRequest` (API token only) | `NodeActionResponse` | `not_found`, `forbidden` |
+| `POST` | `/api/v1/nodes/{name}/resume` | `NodeActionRequest` (API token only) | `NodeActionResponse` | `not_found`, `forbidden` |
+| `POST` | `/api/v1/nodes/{name}/forget` | `NodeActionRequest` (API token only) | `ForgetNodeResponse` | `not_found`, `forbidden` |
 | `GET` | `/api/v1/jobs` | query `ListJobsQuery` (`task`, `state`, `limit` ≤ 500, `before`) | `JobList` (newest first, `nextBefore`) | `invalid_request` |
 | `POST` | `/api/v1/jobs` | `DispatchRequest` | `201 DispatchResponse`, or `200` when deduplicated | `invalid_request`, `unknown_agent`, `unsatisfiable_requirements`, `task_job_limit`, `job_limit`, `conflict`, `payload_too_large`, `forbidden` |
 | `GET` | `/api/v1/jobs/{job}` | | `JobView` | `not_found` |
@@ -110,6 +114,11 @@ in the data directory and start the hub again; `colonyctl up` creates a new toke
 | `POST` | `/api/v1/board/login-links` | `{}` (API token only) | `BoardLoginLink` (`url`) | `forbidden` with the board cookie |
 | `GET` | `/board/login` | query `code` | `303` to `/` with the cookie | `401` with a short HTML page |
 
+The four routes that manage nodes are defined but not served yet: they answer `invalid_request` ("not available yet")
+until the rest of M2 implements them. `AddNodeResponse.token` is a credential and the only copy: the hub keeps the
+derived key ([protocol §3](protocol.md#3-tokens-and-keys)). `NodeActionRequest` is an empty object, or no body. `drain`
+does not wait: a client polls the node until `running` is 0.
+
 ### 3.1 Dispatch
 
 `DispatchRequest`:
@@ -122,7 +131,8 @@ in the data directory and start the hub again; `colonyctl up` creates a new toke
 | `task` | the task to join; see §6 for the default |
 | `dispatcher` | `{kind, sessionId, turnId}`, see §6 |
 | `clientRequestId` | idempotency key, best a UUID (keys are global): a repeated dispatch with the same key and the same request returns the first job (`200`, `deduplicated: true`); the same key with a different request is `409 conflict` |
-| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "...", "ref": "...", "branch": null}` (M1a implements `directory` only). The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root (M2 revisits this) |
+| `workspace` | `{"kind": "directory", "path": "..."}` (an existing directory on the node, under one of its `workspace_roots`) or `{"kind": "git_worktree", "repo": "<name>", "ref": "..."}` (a new worktree of the repository the nodes register under that name in `node.toml`, `[repos.<name>]`, at `ref`, a branch of the remote, a tag or a commit; without `ref` at the remote's default branch) or `{"kind": "repository", "repo": "<name>"}` (that checkout itself, as it is; for jobs that change nothing). The last two are refused with `invalid_request` until the rest of M2 implements them. The hub compares the path with the roots the nodes report, which are resolved (no Windows 8.3 short names, symbolic links followed), as text; the CLI and the MCP server therefore send a directory that exists on their own machine in that resolved form. A directory on another machine is sent as given and matches only if it is spelled the way the node reports its root (M2 revisits this) |
+| `node` | the only node that may run the job; the job waits while that node is offline, busy or draining. Refused with `invalid_request` until the rest of M2 implements it |
 | `requires` | additive overrides: resources and labels are united with the definition's; platforms must agree |
 | `timeoutS` | seconds; `null` uses `[hub] default_timeout_s` |
 
@@ -142,7 +152,10 @@ skill, value the skill's name, when no node's runtime reports that it runs skill
 capabilities, so it never gets a job whose agent has skills), MCP URL (the URL of a streamable HTTP MCP server under
 no node's `mcpUrls` prefix, compared after parsing, so `https://mcp.example.com.evil.example` is not under
 `https://mcp.example.com/`) and MCP secret (a `${node:NAME}` secret an MCP server refers to that no node's
-`mcpSecrets` lists; value the name). Both lists are empty unless the node's owner fills them. A dispatch whose
+`mcpSecrets` lists; value the name). Both lists are empty unless the node's owner fills them. From M2 also: the node
+the dispatch names (`node`), the registered repository its workspace names (`repo`) and the user's plugins
+(`user_plugins`, value the runtime: the agent sets `user_plugins` and no node reports that its owner allows them; a node
+of protocol 1.1 reports neither repositories nor plugins). A dispatch whose
 `start_job` frame would exceed 1 MiB (long instructions or prompt) fails with `payload_too_large`.
 
 **Nodes outside the desktop session.** In Windows session 0 (a node started over SSH or as a service) Codex's
@@ -179,7 +192,10 @@ away from the job, and when no node is left the job finishes as `infra_error` wi
 `lastActivityAt` is the node time of the latest step. The hub decides quietness: `quietSince` (hub clock) is set when
 a running job has had no activity for `[hub] quiet_after_s`, counting only time while its node is online, and the hub
 sends a `job` event when it changes. `waitingFor` explains why a queued job waits (`resource`, `capacity`, `quota`,
-`node_offline`, `rejected`).
+`node_offline`, `rejected`, `draining`); for `quota`, `resetsAt` says when the node's quota resets, if known.
+
+`targetNode` is the node the dispatch named. `workingDirectory` is where the latest attempt runs on its node, once the
+agent started, and `commit` the commit the node checked out there for a `git_worktree` workspace.
 
 `tokens` is the job's token use: per attempt, the sum of its `authoritative` usage records if it has any, otherwise
 its latest cumulative totals; summed over the attempts. Codex jobs get per-request records from the rollout file once
@@ -231,7 +247,7 @@ Every error has the body `ApiError`: `{"code": "...", "message": "...", ...detai
 | `unknown_agent` | 404 | `agent`, `known` |
 | `conflict` | 409 | `job` |
 | `payload_too_large` | 413 | `limit` |
-| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace \| skills \| mcp_url \| mcp_secret, value, nodesWithIt}]` (the last three from M1b) |
+| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace \| skills \| mcp_url \| mcp_secret \| node \| repo \| user_plugins, value, nodesWithIt}]` (`skills`, `mcp_url` and `mcp_secret` from M1b, the last three from M2) |
 | `task_job_limit` | 429 | `task`, `limit` (`[hub] max_unfinished_jobs_per_task`) |
 | `job_limit` | 429 | `limit` (`[hub] max_unfinished_jobs`, all tasks together) |
 | `unavailable` | 503 | |
@@ -267,6 +283,19 @@ nodes that showed it lost state, for example after a restore from a backup (prot
 order they showed it, and `since` is when the first did (hub clock). Meanwhile every `NodeView` has
 `acceptsNewWork: false` and `pausedReason: reconciling`, and queued jobs have `waitingFor: null`; the board's top bar
 names the nodes. Otherwise `hubPaused` is `null` and `pausedReason` is an online node's own reason, if it is paused.
+
+**Nodes.** `NodeView.draining` says that the node takes no new work until `resume`. `tunnel` is the SSH tunnel the hub
+keeps to it (`null` without `[nodes.<name>] ssh`): `state` (`connecting`, `up`, `down`), `since` (hub clock) and
+`lastError`; a tunnel that is `up` with the node offline means that the machine is reachable but its node program is not
+connected. `quota` sums `rateLimits` up for scheduling, one entry `{runtime, state, resetsAt}` per runtime: `ok`,
+`credits_only` (the plan is used up, but the account has credits), `exhausted`, or `unknown`; a runtime without an entry
+is not known either.
+
+**Storage warnings.** `BoardSnapshot.storageWarnings` lists why the hub refuses the files nodes upload (raw output,
+transcripts, telemetry): `disk_low` (`bytes` free, `limit` kept free) or `node_limit` (`bytes` stored for `node`, `limit`
+per node). Jobs go on, and the nodes keep the files.
+
+The hub does not fill in `draining`, `tunnel`, `quota` and `storageWarnings` yet; the rest of M2 does.
 
 ## 6. Dispatcher identity and tasks
 

@@ -446,6 +446,7 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
         permissions,
         requires: SnapshotRequirements::default(),
         verdict: VerdictMode::Structured,
+        user_plugins: false,
     };
     StartJob {
         job: JobId::new(job),
@@ -476,6 +477,9 @@ fn quota(used_percent: f64) -> RateLimitSnapshot {
         resets_at: None,
         observed_at: Timestamp::now(),
         status: None,
+        credits: None,
+        spend_limit_reached: None,
+        main: None,
     }
 }
 

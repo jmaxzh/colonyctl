@@ -100,6 +100,14 @@ pub(crate) async fn not_found(uri: Uri) -> ApiFail {
     )
 }
 
+/// A route whose types exist but that this hub does not serve yet (api §3).
+pub(crate) async fn not_available(uri: Uri) -> ApiFail {
+    ApiFail::new(
+        ErrorDetail::InvalidRequest { field: None },
+        format!("`{}` is not available yet", uri.path()),
+    )
+}
+
 /// The query of `GET /api/v1/health`.
 #[derive(Debug, serde::Deserialize)]
 struct HealthQuery {

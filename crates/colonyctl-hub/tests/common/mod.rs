@@ -273,6 +273,8 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
         mcp_urls: vec![],
         mcp_secrets: vec![],
         workspace_roots: vec![WORK_ROOT.into()],
+        repos: vec![],
+        user_plugins: false,
     }
 }
 

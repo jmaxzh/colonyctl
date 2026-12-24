@@ -48,6 +48,7 @@ fn started(start: &StartJob) -> KnownEvent {
         transcript_path: None,
         model: Some("gpt-6.2-sol".into()),
         quota_start: None,
+        commit: None,
     })
 }
 

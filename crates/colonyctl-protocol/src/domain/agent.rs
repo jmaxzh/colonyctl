@@ -332,6 +332,12 @@ pub struct AgentDef {
     /// Whether a structured verdict is requested.
     #[serde(default)]
     pub verdict: VerdictMode,
+    /// Whether the agent runs with the plugins and MCP servers of the machine's own Codex
+    /// configuration (for example its computer use), which other jobs run without. Only for
+    /// `codex` with `full-access`; anything else is a configuration error. The node must
+    /// allow it as well (`[policy] allow_user_plugins`). ChatGPT apps stay switched off.
+    #[serde(default)]
+    pub user_plugins: bool,
 }
 
 /// A skill bundle as carried in a snapshot: its name and the content hash of the bundle
@@ -376,6 +382,12 @@ pub struct ResolvedAgentDef {
     pub requires: SnapshotRequirements,
     /// Whether a structured verdict is requested.
     pub verdict: VerdictMode,
+    /// Whether the agent runs with the plugins and MCP servers of the node's own Codex
+    /// configuration (protocol 1.2; [`AgentDef::user_plugins`]). Left out when `false`, so
+    /// definitions that do not use it keep their hash. The hub gives such a job only to a
+    /// node that reports `userPlugins`: an older node would ignore this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_plugins: bool,
 }
 
 /// The immutable, content-hashed snapshot of the definition a job runs with. Stored by
@@ -426,6 +438,12 @@ pub enum DefinitionError {
         /// The missing server.
         server: String,
     },
+    /// `user_plugins` for an agent that cannot have it.
+    #[error(
+        "agent `{0}`: `user_plugins = true` needs `runtime = \"codex\"` and \
+         `permissions = \"full-access\"`"
+    )]
+    UserPlugins(String),
     /// The snapshot could not be serialised for hashing.
     #[error("cannot serialise the definition: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -457,6 +475,20 @@ impl McpServerDef {
                 key: key.clone(),
                 source,
             })?;
+        }
+        Ok(())
+    }
+}
+
+impl AgentDef {
+    /// Checks options that depend on each other: `user_plugins` needs Codex and
+    /// `full-access`, because Codex refuses plugin calls that need an approval at lower
+    /// levels.
+    pub fn validate(&self, name: &AgentName) -> Result<(), DefinitionError> {
+        if self.user_plugins
+            && !(self.runtime == RuntimeId::Codex && self.permissions == Permissions::FullAccess)
+        {
+            return Err(DefinitionError::UserPlugins(name.to_string()));
         }
         Ok(())
     }

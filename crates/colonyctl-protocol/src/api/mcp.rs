@@ -161,6 +161,7 @@ pub struct DispatchJobParams {
     pub client_request_id: Option<ClientRequestId>,
     /// The working directory on the node: `{"kind": "directory", "path": "..."}`. It must
     /// lie under one of the node's allowed workspace roots.
+    #[serde(deserialize_with = "WorkspaceSpec::deserialize_strict")]
     pub workspace: WorkspaceSpec,
     /// Extra requirements, for example `{"resources": ["phone"]}`.
     #[serde(default)]
@@ -182,6 +183,7 @@ impl DispatchJobParams {
             dispatcher,
             client_request_id: self.client_request_id,
             workspace: self.workspace,
+            node: None,
             requires: self.requires,
             timeout_s: self.timeout_s,
         }

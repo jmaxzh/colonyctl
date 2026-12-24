@@ -59,6 +59,7 @@ fn definition() -> ResolvedAgentDef {
         permissions: Permissions::WorkspaceWrite,
         requires: SnapshotRequirements::default(),
         verdict: VerdictMode::Structured,
+        user_plugins: false,
     }
 }
 

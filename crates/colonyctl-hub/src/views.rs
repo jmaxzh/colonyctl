@@ -30,7 +30,8 @@ const NOW_DOING_BYTES: usize = 200;
 const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.model, j.state, j.outcome, j.verdict,
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
-        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled
+        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled,
+        a.working_directory
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -58,6 +59,7 @@ struct JobRow {
     attempt: Option<u32>,
     skew_ms: Option<i64>,
     usage_reconciled: Option<bool>,
+    working_directory: Option<String>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -87,6 +89,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         attempt: row.get::<_, Option<i64>>(21)?.map(u32_of),
         skew_ms: row.get(22)?,
         usage_reconciled: row.get(23)?,
+        working_directory: row.get(24)?,
     })
 }
 
@@ -139,6 +142,9 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         } else {
             r.node.map(NodeName::new)
         },
+        target_node: None,
+        working_directory: r.working_directory,
+        commit: None,
         state: r.state,
         outcome: r.outcome,
         node_outcome: r.node_outcome.filter(|o| Some(*o) != r.outcome),
@@ -563,6 +569,8 @@ fn node_view(
         } else {
             None
         },
+        draining: false,
+        tunnel: None,
         labels: caps.labels,
         resources,
         runtimes: info
@@ -581,6 +589,7 @@ fn node_view(
             })
             .unwrap_or_default(),
         rate_limits,
+        quota: Vec::new(),
         last_seen_at: last_seen.map(ts),
     }))
 }
@@ -776,6 +785,7 @@ pub(crate) fn board(core: &Core, conn: &Connection) -> Result<BoardSnapshot, Fai
         jobs,
         nodes: nodes(core, conn)?,
         hub_paused: hub_pause(conn)?,
+        storage_warnings: Vec::new(),
     })
 }
 

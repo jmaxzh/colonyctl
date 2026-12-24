@@ -1,10 +1,10 @@
 use std::fmt;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use ts_rs::TS;
 
-use crate::ids::{SessionId, TaskId, TurnId};
+use crate::ids::{RepoName, SessionId, TaskId, TurnId};
 
 /// How a job ended, decided by the hub (architecture §2, ADR 0015).
 ///
@@ -113,18 +113,60 @@ pub enum WorkspaceSpec {
         /// Absolute path on the node.
         path: String,
     },
-    /// Create a git worktree under the node's `worktree_root` (not implemented in M1a).
-    /// `repo` must be allowed like a directory workspace; `ref` and `branch` must pass
-    /// `git check-ref-format`, and git is called with `--end-of-options`.
+    /// Create a git worktree of a registered repository under the node's `worktree_root`
+    /// and run in it (protocol 1.2). The node fetches the repository first and checks the
+    /// commit out detached, on no branch.
     GitWorktree {
-        /// The repository: a path on the node or a remote URL.
-        repo: String,
-        /// The commit, branch or tag to check out.
-        #[serde(rename = "ref")]
-        git_ref: String,
-        /// A new branch to create for the worktree; `None` checks out detached.
-        branch: Option<String>,
+        /// The repository's name in the node's `node.toml` (`[repos.<name>]`); never a
+        /// path or a URL. Only nodes that report the repository get the job.
+        repo: RepoName,
+        /// The branch of the remote, tag or commit to check out; `None` takes the remote's
+        /// default branch.
+        #[serde(rename = "ref", default)]
+        git_ref: Option<String>,
     },
+    /// Run in the registered checkout of a repository itself, without a worktree
+    /// (protocol 1.2). Jobs that do so are not isolated from each other or from the
+    /// machine's owner, and nothing is fetched.
+    Repository {
+        /// The repository's name in the node's `node.toml` (`[repos.<name>]`).
+        repo: RepoName,
+    },
+}
+
+impl WorkspaceSpec {
+    /// The registered repository the workspace needs, if it names one.
+    pub fn repo(&self) -> Option<&RepoName> {
+        match self {
+            Self::Directory { .. } => None,
+            Self::GitWorktree { repo, .. } | Self::Repository { repo } => Some(repo),
+        }
+    }
+
+    /// Reads a workspace in a request, where an unknown field is an error: a misspelt `ref`
+    /// must not run the job on the default branch. Frames read [`WorkspaceSpec`] itself,
+    /// which ignores unknown fields (`docs/protocol.md` §1).
+    pub(crate) fn deserialize_strict<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let given: Vec<String> = value
+            .as_object()
+            .map(|fields| fields.keys().cloned().collect())
+            .unwrap_or_default();
+        let spec: Self = serde_json::from_value(value).map_err(de::Error::custom)?;
+        let known: &[&str] = match &spec {
+            Self::Directory { .. } => &["kind", "path"],
+            Self::GitWorktree { .. } => &["kind", "repo", "ref"],
+            Self::Repository { .. } => &["kind", "repo"],
+        };
+        match given.iter().find(|key| !known.contains(&key.as_str())) {
+            Some(unknown) => Err(de::Error::custom(format!(
+                "unknown field `{unknown}` in `workspace`"
+            ))),
+            None => Ok(spec),
+        }
+    }
 }
 
 /// The kind of program that dispatched a job.

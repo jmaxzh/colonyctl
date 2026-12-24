@@ -46,6 +46,36 @@ pub struct BoardSnapshot {
     /// with nodes that showed that it lost state (for example after a restore from a
     /// backup); `null` otherwise.
     pub hub_paused: Option<HubPause>,
+    /// Why the hub refuses files that nodes upload (raw output, transcripts, telemetry);
+    /// empty while it takes them.
+    pub storage_warnings: Vec<StorageWarning>,
+}
+
+/// A limit that keeps the hub from storing files of nodes. Jobs run on and their steps, usage
+/// and results arrive; the nodes keep the files and the hub asks for them again once it has
+/// room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageWarning {
+    /// Which limit.
+    pub kind: StorageWarningKind,
+    /// The node whose files are refused, for `node_limit`.
+    pub node: Option<NodeName>,
+    /// For `disk_low` the free bytes, for `node_limit` the bytes stored for the node.
+    pub bytes: u64,
+    /// The limit `bytes` crossed.
+    pub limit: u64,
+}
+
+/// A storage limit of the hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StorageWarningKind {
+    /// The hub's disk has less free space than it keeps.
+    DiskLow,
+    /// The files stored for one node reached the limit per node.
+    NodeLimit,
 }
 
 /// Why the hub assigns no new work to any node: these nodes showed at their connection that

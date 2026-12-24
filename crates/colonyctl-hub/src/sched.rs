@@ -69,6 +69,8 @@ pub(crate) struct Needs {
     pub mcp_secrets: Vec<String>,
     /// The definition's skills, by name.
     pub skills: Vec<String>,
+    /// Whether the definition runs with the node's own Codex plugins.
+    pub user_plugins: bool,
     /// The directory of a directory workspace.
     pub directory: Option<String>,
 }
@@ -113,6 +115,7 @@ impl Needs {
             mcp_urls,
             mcp_secrets,
             skills: def.skills.iter().map(|skill| skill.name.clone()).collect(),
+            user_plugins: def.user_plugins,
             directory: match workspace {
                 WorkspaceSpec::Directory { path } => Some(path.clone()),
                 _ => None,
@@ -144,6 +147,9 @@ impl Needs {
         }
         for skill in &self.skills {
             all.push((RequirementKind::Skills, skill.clone()));
+        }
+        if self.user_plugins {
+            all.push((RequirementKind::UserPlugins, self.runtime.to_string()));
         }
         if let Some(directory) = &self.directory {
             all.push((RequirementKind::Workspace, directory.clone()));
@@ -185,6 +191,9 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
             .runtimes
             .iter()
             .any(|r| r.runtime == needs.runtime && r.capabilities.is_some_and(|c| c.skills)),
+        // A node of protocol 1.1 reports nothing: it would ignore the definition's
+        // `userPlugins` and run the job without them.
+        RequirementKind::UserPlugins => info.user_plugins,
         RequirementKind::Workspace => {
             let insensitive = matches!(info.os.platform, Some(Platform::Windows | Platform::Macos));
             info.workspace_roots
@@ -708,6 +717,7 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
                         resource: None,
                         node: Some(NodeName::new(node)),
                         held_by: None,
+                        resets_at: None,
                     },
                 );
                 continue;
@@ -757,6 +767,7 @@ fn waiting_for(blocks: &[(String, Block)]) -> WaitingFor {
         resource: resource.map(|r| ResourceName::new(r.clone())),
         node: node.map(|n| NodeName::new(n.clone())),
         held_by: held_by.map(JobId::new),
+        resets_at: None,
     };
     if let Some((node, Block::Resource(resource, held_by))) = blocks
         .iter()
@@ -1105,6 +1116,8 @@ mod tests {
             mcp_urls: vec![],
             mcp_secrets: vec![],
             workspace_roots: roots.iter().map(|r| (*r).to_owned()).collect(),
+            repos: vec![],
+            user_plugins: false,
         }
     }
 
@@ -1134,6 +1147,7 @@ mod tests {
             permissions: Permissions::WorkspaceWrite,
             requires: SnapshotRequirements::default(),
             verdict: VerdictMode::Off,
+            user_plugins: false,
         };
         let requires = Requirements {
             resources: resources.iter().map(|r| ResourceName::new(*r)).collect(),
@@ -1163,6 +1177,23 @@ mod tests {
             true
         ));
         assert!(!path_within("C:\\other", "\\\\?\\C:\\work", true));
+    }
+
+    /// Only a node that says so runs an agent with its own Codex plugins; an older node
+    /// reports nothing and would ignore the definition's `userPlugins`.
+    #[test]
+    fn user_plugins_need_a_node_that_allows_them() {
+        let mut needs = needs(&[], None, "C:/work/app");
+        let older = caps("older", info(Platform::Windows, &[], &["C:/work"]), 0);
+        assert!(failed_requirements(&older, &needs).is_empty());
+        needs.user_plugins = true;
+        assert_eq!(
+            failed_requirements(&older, &needs),
+            [(RequirementKind::UserPlugins, "codex".to_owned())]
+        );
+        let mut allowing = info(Platform::Windows, &[], &["C:/work"]);
+        allowing.user_plugins = true;
+        assert!(failed_requirements(&caps("new", allowing, 0), &needs).is_empty());
     }
 
     #[test]
@@ -1254,6 +1285,7 @@ mod tests {
                 permissions: Permissions::WorkspaceWrite,
                 requires: SnapshotRequirements::default(),
                 verdict: VerdictMode::Off,
+                user_plugins: false,
             };
             def.mcp.insert(
                 "issues".into(),
