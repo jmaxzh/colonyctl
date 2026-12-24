@@ -11,7 +11,7 @@ use crate::core::{Core, CoreParts, Effects, wait_shutdown};
 use crate::hub::{HubHandle, HubOptions};
 use crate::layout::{ACCOUNT_HMAC_KEY_FILE, API_TOKEN_FILE_NAME, NODE_KEYS_FILE, SECRETS_DIR_NAME};
 use crate::util::now_ms;
-use crate::{HubError, agents, api, blobs, db, keys, node, sched, store};
+use crate::{HubError, agents, api, blobs, db, keys, node, sched, store, tunnel};
 
 fn invalid(message: impl Into<String>) -> HubError {
     HubError::InvalidOptions(message.into())
@@ -31,6 +31,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
         api_addr,
         node_addr,
         after_restore,
+        ssh,
     } = options;
     if api_addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         return Err(invalid(format!(
@@ -171,6 +172,7 @@ pub(crate) async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
     tasks.push(tokio::spawn(async move {
         sched::run(scheduler_core).await;
     }));
+    tasks.extend(tunnel::start(&core, &ssh, node_addr.port()));
     Ok(HubHandle {
         core,
         api_addr,

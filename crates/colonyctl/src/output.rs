@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use colonyctl_protocol::api::{
     AgentView, DispatchResponse, JobActionResponse, JobView, NodeView, QuotaState, StepView,
-    TaskView,
+    TaskView, TunnelState,
 };
 use colonyctl_protocol::steps::StepPayload;
 use serde::Serialize;
@@ -306,9 +306,24 @@ pub fn nodes_table(nodes: &[NodeView]) -> String {
     out
 }
 
-/// Why a node gets no new jobs, or only the last ones: draining, its quota used up.
+/// What is wrong with a node's tunnel, and why it gets no new jobs, or only the last ones:
+/// draining, its quota used up.
 fn node_notes(node: &NodeView) -> String {
     let mut notes = Vec::new();
+    if let Some(tunnel) = &node.tunnel {
+        let error = tunnel
+            .last_error
+            .as_ref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        match tunnel.state {
+            TunnelState::Up if node.online => {}
+            TunnelState::Up => {
+                notes.push("tunnel up, but its node program is not connected".to_owned());
+            }
+            _ => notes.push(format!("tunnel {}{error}", wire(&tunnel.state))),
+        }
+    }
     if node.draining {
         notes.push("draining".to_owned());
     }

@@ -29,6 +29,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::keys::NodeKeys;
 use crate::quota::{self, Quota};
+use crate::tunnel::Tunnel;
 use crate::util::now_ms;
 
 /// How often nodes send heartbeats, in seconds (`welcome.heartbeatIntervalS`).
@@ -306,6 +307,8 @@ pub(crate) struct Core {
     pub node_keys: NodeKeys,
     /// Live node state by name.
     pub nodes: Mutex<HashMap<String, NodeLive>>,
+    /// The SSH tunnels the hub keeps, by node ([`crate::tunnel`]).
+    pub tunnels: Mutex<HashMap<String, Tunnel>>,
     /// Why queued jobs wait, as of the latest scheduler pass.
     pub waiting: Mutex<HashMap<u64, WaitingFor>>,
     /// The latest successfully built snapshot hash of every agent.
@@ -373,6 +376,7 @@ impl Core {
             account_hmac_key: parts.account_hmac_key,
             node_keys: parts.node_keys,
             nodes: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             agent_hashes: Mutex::new(parts.agent_hashes),
             changes,

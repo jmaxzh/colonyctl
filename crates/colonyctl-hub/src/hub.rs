@@ -53,6 +53,9 @@ pub struct HubOptions {
     /// are not run again (ADR 0025). Every start with it ends the jobs that are queued then,
     /// so it is not for ordinary starts.
     pub after_restore: bool,
+    /// The `ssh` the hub runs for the tunnels to nodes with `[nodes.<name>] ssh`: the
+    /// system's, found on `PATH`. Tests name a stand-in.
+    pub ssh: PathBuf,
 }
 
 impl HubOptions {
@@ -66,6 +69,7 @@ impl HubOptions {
             node_addr: SocketAddr::new(loopback, config.hub.node_port),
             config,
             after_restore: false,
+            ssh: PathBuf::from("ssh"),
         }
     }
 }
@@ -86,7 +90,8 @@ impl Hub {
     ///    (`api-token`) and the key files under `secrets/` if they are missing (existing
     ///    ones are kept, so clients keep working across restarts);
     /// 4. binds both listeners and starts serving the API, the board, the node protocol
-    ///    and the scheduler in background tasks on the current Tokio runtime.
+    ///    and the scheduler, and keeps the SSH tunnels to the nodes, in background tasks on
+    ///    the current Tokio runtime.
     ///
     /// Nothing is printed; the caller shows [`HubHandle::board_login_url`] if it wants to.
     pub async fn start(options: HubOptions) -> Result<HubHandle, HubError> {

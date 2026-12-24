@@ -24,6 +24,7 @@ use crate::core::{Core, Fail};
 use crate::quota;
 use crate::sched;
 use crate::store;
+use crate::tunnel;
 use crate::util::{cut, i64_of, now_ms, parse_enum, ts, u32_of, u64_of};
 
 const NOW_DOING_BYTES: usize = 200;
@@ -544,18 +545,19 @@ fn node_view(
         leased.insert(resource, u64_of(job));
     }
     let caps = sched::node_caps(core, name.to_owned(), local, info.clone());
-    let (online, live_resources, rate_limits, quota) = {
+    let (online_since, live_resources, rate_limits, quota) = {
         let live = core.live();
         match live.get(name) {
             Some(n) => (
-                n.online(),
+                n.conn.as_ref().map(|conn| conn.online_since_ms),
                 n.resources.clone(),
                 n.rate_limits.clone(),
                 quota::views(n.quota(now_ms())),
             ),
-            None => (false, Vec::new(), Vec::new(), Vec::new()),
+            None => (None, Vec::new(), Vec::new(), Vec::new()),
         }
     };
+    let online = online_since.is_some();
     let resources = info
         .as_ref()
         .map(|i| {
@@ -591,7 +593,7 @@ fn node_view(
             None
         },
         draining,
-        tunnel: None,
+        tunnel: tunnel::view(core, name, online_since),
         labels: caps.labels,
         resources,
         runtimes: info

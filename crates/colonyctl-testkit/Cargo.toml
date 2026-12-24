@@ -19,6 +19,10 @@ name = "fake-claude"
 path = "src/bin/fake-claude.rs"
 
 [[bin]]
+name = "fake-ssh"
+path = "src/bin/fake-ssh.rs"
+
+[[bin]]
 name = "fake-program"
 path = "src/bin/fake-program.rs"
 
