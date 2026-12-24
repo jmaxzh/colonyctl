@@ -267,7 +267,7 @@ fn give_up(
         sched::record_reported_attempts(core, tx, fx, pending, now)?;
     }
     for attempt in store::live_attempts(tx, node)? {
-        store::end_attempt_unreported(tx, fx, &attempt, store::Unreported::NodeUnreachable, now)?;
+        store::end_attempt_unreported(tx, fx, &attempt, store::Unreported::NodeForgotten, now)?;
     }
     store::remove_reconcile_pending(tx, fx, node, now)?;
     Ok(())

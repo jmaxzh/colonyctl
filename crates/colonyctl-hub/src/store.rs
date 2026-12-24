@@ -330,6 +330,8 @@ pub(crate) enum Unreported {
     /// The hub was restored from a backup and the node, connected with its backlog in, does
     /// not report the attempt: it may have run it, or rejected it, since the backup.
     HubRestored,
+    /// The node was forgotten: its token no longer works, so it can report nothing more.
+    NodeForgotten,
 }
 
 /// The error of a job that ended as `lost` because the hub was restored from a backup.
@@ -386,7 +388,14 @@ pub(crate) fn end_attempt_unreported(
         && job.state != JobState::Finished
     {
         let ending = Ending {
-            error: (why == Unreported::HubRestored).then(|| RESTORED_ERROR.to_owned()),
+            error: match why {
+                Unreported::HubRestored => Some(RESTORED_ERROR.to_owned()),
+                Unreported::NodeForgotten => Some(format!(
+                    "node `{}` was forgotten before it reported how the job ended",
+                    attempt.node
+                )),
+                Unreported::NodeReportedNothing | Unreported::NodeUnreachable => None,
+            },
             ..Ending::default()
         };
         finish_job(conn, fx, job.id, outcome, &ending, now)?;

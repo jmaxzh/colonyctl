@@ -250,7 +250,10 @@ async fn forgetting_a_node() -> TestResult {
     let keys = std::fs::read_to_string(hub.data_dir().join("secrets").join("node-keys"))?;
     assert_eq!(keys.lines().count(), 1, "node-b's key only");
 
-    assert_eq!(hub.api.job(running).await?["outcome"], "lost");
+    let view = hub.api.job(running).await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    let error = view["untrusted"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("`node-a` was forgotten"), "{view}");
     for (job, says) in [
         (named, "`node-a`, which was forgotten"),
         (phone, "no node can run"),
