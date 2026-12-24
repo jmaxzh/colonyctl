@@ -139,12 +139,10 @@ impl QuotaSnapshot {
 }
 
 fn window_used_percent(window: &RateLimitSnapshot) -> Option<f64> {
-    window
-        .used_percent
-        .or_else(|| match (window.used, window.limit) {
-            (Some(used), Some(limit)) if limit > 0 => Some(used as f64 * 100.0 / limit as f64),
-            _ => None,
-        })
+    window.used_percent.or(match (window.used, window.limit) {
+        (Some(used), Some(limit)) if limit > 0 => Some(used as f64 * 100.0 / limit as f64),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
