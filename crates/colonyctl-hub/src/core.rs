@@ -5,6 +5,8 @@
 //! database. Database work runs in short synchronous sections; everything that must
 //! happen after a commit (board events, frames to nodes, waking waiters and the
 //! scheduler) is collected in [`Effects`] and applied once the transaction committed.
+//! Frames are queued before the database is released, so nodes get commands in the order
+//! their transactions committed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -359,6 +361,11 @@ impl Core {
     }
 
     /// Runs `f` in an immediate transaction, commits, then applies the effects.
+    ///
+    /// The frames are queued while the database is still locked. A `stop_job` is
+    /// committed after the `start_job` of its attempt, and nodes ignore a stop for an
+    /// attempt they do not know: if it could overtake, the stop would be lost and the job
+    /// would run on.
     pub(crate) fn write<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>, &mut Effects) -> Result<T, Fail>,
@@ -369,6 +376,9 @@ impl Core {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let value = f(&tx, &mut fx)?;
             tx.commit()?;
+            for (node, frame) in std::mem::take(&mut fx.frames) {
+                self.send_frame(&node, frame);
+            }
             value
         };
         self.apply(fx);
@@ -384,7 +394,8 @@ impl Core {
         f(&conn)
     }
 
-    /// Applies effects collected during a committed transaction.
+    /// Applies effects that need no order between transactions; [`Self::write`] has
+    /// queued the frames already.
     pub(crate) fn apply(&self, fx: Effects) {
         for job in fx.jobs {
             self.publish(Change::Job(job));
@@ -398,9 +409,7 @@ impl Core {
         if fx.hub_paused {
             self.publish(Change::HubPaused);
         }
-        for (node, frame) in fx.frames {
-            self.send_frame(&node, frame);
-        }
+        debug_assert!(fx.frames.is_empty(), "frames are queued by `write`");
         if fx.finished {
             self.finished.send_modify(|n| *n += 1);
         }
@@ -557,6 +566,91 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Frames leave in the order their transactions committed: while a committed
+    /// transaction has not queued its frames yet, no other transaction starts. Otherwise a
+    /// `stop_job` could overtake the `start_job` of the same attempt, and the node, which
+    /// ignores a stop for an attempt it does not know, would then run the job to its end.
+    #[test]
+    fn frames_are_queued_in_commit_order() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, mpsc as std_mpsc};
+        use std::time::Duration;
+
+        use colonyctl_protocol::ids::{AttemptNo, LeaseEpoch};
+        use colonyctl_protocol::node::{Collect, CollectItem};
+
+        let dir = tempfile::tempdir()?;
+        let core = Arc::new(Core::new(CoreParts {
+            data_dir: dir.path().to_path_buf(),
+            config: HubConfig::default(),
+            api_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db: crate::db::open_in_memory()?,
+            api_token: String::new(),
+            account_hmac_key: AccountHmacKey::random(),
+            node_keys: NodeKeys::load(&dir.path().join("node-keys"))?,
+            first_change_id: 0,
+            agent_hashes: HashMap::new(),
+        }));
+        let (tx, mut queue) = mpsc::unbounded_channel();
+        core.live().entry("n".to_owned()).or_default().conn = Some(ConnInfo {
+            id: 1,
+            tx,
+            blob_token: BlobToken::random(),
+            compatible: true,
+            protocol: Some(ProtocolVersion::new(1, 1)),
+            ready: true,
+            online_since_ms: 0,
+            revoked_sent: HashSet::new(),
+            lost_state_sign: false,
+            highest_lease_epoch: 0,
+        });
+        let frame = |job: u64| {
+            HubFrame::Collect(Collect {
+                job: JobId::new(job),
+                attempt: AttemptNo::FIRST,
+                lease_epoch: LeaseEpoch::new(job),
+                items: vec![CollectItem::RawOutput],
+            })
+        };
+        // A transaction that says when it runs, then sends one frame.
+        let write = |job: u64| {
+            let core = Arc::clone(&core);
+            let (entered, running) = std_mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                core.write(|_, fx| {
+                    let _ = entered.send(());
+                    fx.send("n", frame(job));
+                    Ok(())
+                })
+                .is_ok()
+            });
+            (running, thread)
+        };
+
+        // Holding the node table stops the first transaction where it queues its frame.
+        let table = core.live();
+        let (first_running, first) = write(1);
+        first_running.recv_timeout(Duration::from_secs(10))?;
+        let (second_running, second) = write(2);
+        let overtaken = second_running
+            .recv_timeout(Duration::from_millis(300))
+            .is_ok();
+        drop(table);
+        assert!(first.join().unwrap_or(false));
+        assert!(second.join().unwrap_or(false));
+        assert!(
+            !overtaken,
+            "the second transaction ran before the first queued its frame"
+        );
+        let mut jobs = Vec::new();
+        while let Ok(Outgoing::Frame(frame)) = queue.try_recv() {
+            if let HubFrame::Collect(collect) = *frame {
+                jobs.push(collect.job.get());
+            }
+        }
+        assert_eq!(jobs, [1, 2]);
+        Ok(())
     }
 
     #[test]

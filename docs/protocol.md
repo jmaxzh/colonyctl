@@ -309,7 +309,8 @@ runs, resource occupancy, how it ended). **On disagreement, execution facts win*
 a job: once a job ended (for example `lost` because its node stayed offline beyond `[hub] lost_after_s`) and its
 waiters were woken, its outcome stays, and a later report from the node is recorded on the attempt only. Hub commands
 are never queued or replayed; on a new connection the hub re-sends what differs from its desired state. Within one
-connection the WebSocket delivers every command, so nothing is re-sent because of a heartbeat.
+connection the WebSocket delivers every command, in the order the hub committed them (a `stop_job` never overtakes the
+`start_job` of its attempt), so nothing is re-sent because of a heartbeat.
 
 ### 7.1 On every connection
 
@@ -580,7 +581,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Handshake step | 10 s |
 | Unauthenticated connections / handshakes per second | 16 / 10 |
 | Reconnect delay after `rejected` | at least 5 s |
-| Per job and per node | blob bytes limited by the hub (M1a: 16 GiB per job, 64 GiB per node, not configurable yet; the bytes stored count, and M1a has no purge, so these are lifetime limits until purge frees them); a new upload is also refused while it, plus what unfinished uploads still have to send, would leave less than 1 GiB free on the hub's disk; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
+| Per job and per node | blob bytes limited by the hub (M1a: 16 GiB per job, 64 GiB per node, not configurable yet; the bytes stored count, and nothing is removed yet, so these are lifetime limits until M2 removes old blobs by age); a new upload is also refused while it, plus what unfinished uploads still have to send, would leave less than 1 GiB free on the hub's disk; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
 | Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, colonyctl's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check; the agent then runs in, and `job_started.workingDirectory` reports, the plain form (on Windows without the `\\?\` prefix, which `cmd.exe` refuses); a directory whose plain form is longer than Windows programs accept without long path support (257 UTF-16 units) is refused as `workspace_unavailable` |
 
 ## 11. Conformance
