@@ -22,7 +22,9 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Attempts recorded as not ended.
 const OPEN: &str = "state IN ('launching', 'running', 'stopping')";
 
-fn open(node_dir: &Path) -> Result<Option<Connection>, DbError> {
+/// Opens the node's database for reading, also while the node program runs, without migrating
+/// it; `None` when there is none.
+pub(crate) fn open(node_dir: &Path) -> Result<Option<Connection>, DbError> {
     let path = node_dir.join(DB_FILE_NAME);
     if !path.exists() {
         return Ok(None);

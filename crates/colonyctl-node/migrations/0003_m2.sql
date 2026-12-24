@@ -60,5 +60,6 @@ ALTER TABLE job_dirs ADD COLUMN transcript_state TEXT NOT NULL DEFAULT 'pending'
 ALTER TABLE job_dirs ADD COLUMN otel_state TEXT NOT NULL DEFAULT 'pending'
     CHECK (otel_state IN ('pending', 'uploaded', 'nothing'));
 
--- The raw archive's digest is recorded once it was uploaded.
+-- Until this version the raw archive's digest was recorded once it was uploaded. From now on `raw_output_state` says so;
+-- `raw_archive_bytes` and `raw_archive_sha256` stay but are not written any more.
 UPDATE job_dirs SET raw_output_state = 'uploaded' WHERE raw_archive_sha256 IS NOT NULL;

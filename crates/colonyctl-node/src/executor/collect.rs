@@ -429,8 +429,7 @@ impl Executor {
         }
     }
 
-    /// Reports an uploaded file with an `artifact` event; for the raw archive, also
-    /// records its size and digest.
+    /// Reports an uploaded file with an `artifact` event.
     async fn report_artifact(
         &self,
         ids: AttemptIds,
@@ -440,19 +439,6 @@ impl Executor {
         sha256: Sha256Digest,
         size: u64,
     ) {
-        if kind == ArtifactKind::RawOutput {
-            let _ = self.ctx.store.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE job_dirs SET raw_archive_bytes = ?1, raw_archive_sha256 = ?2
-                      WHERE lease_epoch = ?3",
-                    params![
-                        i64::try_from(size).unwrap_or(i64::MAX),
-                        sha256.to_hex(),
-                        epoch_i64(ids.epoch)
-                    ],
-                )
-            });
-        }
         let event = KnownEvent::Artifact(ArtifactEvent {
             job: ids.job,
             attempt: ids.attempt,

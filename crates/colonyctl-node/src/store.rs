@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use colonyctl_platform::AttemptMarker;
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::ids::{BootId, Generation, InstanceId, JobId, LeaseEpoch, Seq, StreamId};
 use colonyctl_protocol::node::limits::{MAX_EVENT_BYTES, MAX_EVENTS_PER_BATCH, MAX_FRAME_BYTES};
@@ -207,12 +208,18 @@ impl std::fmt::Debug for Store {
     }
 }
 
-fn now_ms() -> i64 {
+/// The node's clock, in milliseconds since the Unix epoch.
+pub(crate) fn now_ms() -> i64 {
     i64::try_from(Timestamp::now().unix_millis()).unwrap_or(i64::MAX)
 }
 
 fn corrupt(what: impl std::fmt::Display) -> DbError {
     DbError::Corrupt(what.to_string())
+}
+
+/// A lease epoch as the database keeps it.
+pub(crate) fn epoch_i64(epoch: LeaseEpoch) -> i64 {
+    to_i64(epoch.get())
 }
 
 fn to_i64(value: u64) -> i64 {
@@ -337,6 +344,11 @@ impl Store {
     /// The node's installation instance.
     pub fn instance_id(&self) -> InstanceId {
         self.instance_id
+    }
+
+    /// The marker the processes of the attempt with lease epoch `epoch` carry.
+    pub fn marker(&self, epoch: LeaseEpoch) -> AttemptMarker {
+        AttemptMarker::new(&self.instance_id.to_string(), epoch.get())
     }
 
     /// The machine's boot during this run.

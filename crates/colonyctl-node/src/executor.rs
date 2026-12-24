@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use colonyctl_platform::{AttemptMarker, PlatformError, RecordedLaunch, RecordedTree};
+use colonyctl_platform::{PlatformError, RecordedLaunch, RecordedTree};
 use colonyctl_protocol::domain::{
     AgentDefSnapshot, Outcome, RuntimeId, VerdictReport, WorkspaceSpec,
 };
@@ -77,7 +77,7 @@ use crate::fprint;
 use crate::otlp::{self, Registration, SessionLink};
 use crate::policy::{self, Rejection};
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
-use crate::store::{LaunchRow, NewEvent};
+use crate::store::{LaunchRow, NewEvent, epoch_i64, now_ms};
 use crate::worktree;
 
 mod collect;
@@ -109,11 +109,12 @@ struct StopRequest {
     grace: Duration,
 }
 
+/// Which attempt: its job, number and lease epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AttemptIds {
-    job: JobId,
-    attempt: AttemptNo,
-    epoch: LeaseEpoch,
+pub(crate) struct AttemptIds {
+    pub job: JobId,
+    pub attempt: AttemptNo,
+    pub epoch: LeaseEpoch,
 }
 
 #[derive(Debug)]
@@ -295,14 +296,6 @@ fn wire_name<T: serde::Serialize>(value: &T) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
-fn now_ms() -> i64 {
-    i64::try_from(Timestamp::now().unix_millis()).unwrap_or(i64::MAX)
-}
-
-fn epoch_i64(epoch: LeaseEpoch) -> i64 {
-    i64::try_from(epoch.get()).unwrap_or(i64::MAX)
-}
-
 /// Waits until a stop is requested (never returns if the sender is gone without one).
 async fn stop_requested(stop: &mut watch::Receiver<Option<StopRequest>>) -> StopRequest {
     loop {
@@ -435,22 +428,6 @@ impl Executor {
             })
     }
 
-    /// A notice about an attempt.
-    pub fn job_notice(
-        &self,
-        level: NoticeLevel,
-        code: &str,
-        message: &str,
-        (job, attempt, epoch): (JobId, AttemptNo, LeaseEpoch),
-    ) -> NewEvent {
-        let ids = AttemptIds {
-            job,
-            attempt,
-            epoch,
-        };
-        self.notice(level, code, message, Some(ids))
-    }
-
     /// Removes what preparing left of an attempt that was never accepted or whose agent
     /// never started; everything else stays.
     async fn discard_unstarted(&self, epoch: LeaseEpoch) {
@@ -518,7 +495,8 @@ impl Executor {
         }
     }
 
-    fn notice(
+    /// A notice, about an attempt if it names one.
+    pub fn notice(
         &self,
         level: NoticeLevel,
         code: &str,
@@ -1345,10 +1323,7 @@ impl Executor {
                         start_time: p.start_time,
                     }),
                     boot_id: self.ctx.store.boot_id().as_str().to_owned(),
-                    marker: AttemptMarker::new(
-                        &self.ctx.store.instance_id().to_string(),
-                        ids.epoch.get(),
-                    ),
+                    marker: self.ctx.store.marker(ids.epoch),
                 };
                 self.lingering().insert(
                     ids.epoch.get(),

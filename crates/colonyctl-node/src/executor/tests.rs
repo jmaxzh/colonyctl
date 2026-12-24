@@ -1178,7 +1178,7 @@ async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
     let recorded = RecordedLaunch {
         root: Some(tree.identity()),
         boot_id: "boot-1".into(),
-        marker: AttemptMarker::new("node", 7),
+        marker: colonyctl_platform::AttemptMarker::new("node", 7),
     };
     h.executor.lingering().insert(
         7,
