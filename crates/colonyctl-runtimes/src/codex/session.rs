@@ -35,6 +35,7 @@ use crate::io::{
 };
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, SessionRef};
+use crate::stderr::Stderr;
 use colonyctl_protocol::Timestamp;
 use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::steps::RawSpan;
@@ -140,7 +141,7 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
         }
     };
     let (client, incoming) = RpcClient::start(stdout, stdin, Some(io.archive.clone()));
-    let stderr_reader = client.read_stderr(stderr);
+    let mut stderr = Stderr::read(stderr, io.archive.clone());
     let tree: SharedTree = Arc::new(tokio::sync::Mutex::new(Some(tree)));
 
     let established = async {
@@ -184,8 +185,9 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
             if let Some(mut tree) = tree.lock().await.take() {
                 let _ = tree.kill_tree(KILL_TIMEOUT).await;
             }
-            let _ = tokio::time::timeout(EXIT_STATUS_WAIT, stderr_reader).await;
-            return Err(explain(e, &client, &io));
+            // Whatever the error is: then everything is in the archive too.
+            let said = stderr.last_lines().await;
+            return Err(explain(e, &said, &io));
         }
     };
 
@@ -196,6 +198,7 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
         io: io.clone(),
         state: Arc::clone(&state),
         tree: Arc::clone(&tree),
+        stderr,
         parser: Parser::new(
             session_id.clone(),
             settings.cwd.clone(),
@@ -228,11 +231,10 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
 }
 
 /// A start error with what Codex wrote to stderr when it exited.
-fn explain(error: RuntimeError, client: &RpcClient, io: &SessionIo) -> RuntimeError {
+fn explain(error: RuntimeError, stderr: &str, io: &SessionIo) -> RuntimeError {
     match error {
         RuntimeError::SessionEnded => {
-            let tail = client.stderr_tail();
-            let tail = io.redactor.redact_str(&tail);
+            let tail = io.redactor.redact_str(stderr);
             if tail.is_empty() {
                 RuntimeError::Agent("Codex exited while the session was being started".to_owned())
             } else {
@@ -736,6 +738,7 @@ struct Pump {
     io: SessionIo,
     state: Arc<Mutex<State>>,
     tree: SharedTree,
+    stderr: Stderr,
     parser: Parser,
 }
 
@@ -923,7 +926,7 @@ impl Pump {
 
     /// Codex's output ended while the node was not disposing the session: it exited on
     /// its own (a crash, or a configuration error).
-    async fn report_exit(&self) -> Result<(), RuntimeError> {
+    async fn report_exit(&mut self) -> Result<(), RuntimeError> {
         let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
         let status = loop {
             let polled = match self.tree.lock().await.as_mut() {
@@ -951,7 +954,7 @@ impl Pump {
         if during_turn.is_some() {
             text.push_str(" during a turn");
         }
-        let stderr = self.client.stderr_tail();
+        let stderr = self.stderr.last_lines().await;
         if !stderr.is_empty() {
             text.push_str(": ");
             text.push_str(&self.io.redactor.redact_str(&stderr));

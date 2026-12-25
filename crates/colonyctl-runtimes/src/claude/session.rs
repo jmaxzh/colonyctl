@@ -21,7 +21,6 @@
 //!   Code exits when its input ends, after flushing its telemetry), waits for the grace
 //!   period and ends the whole tree, so a turn ends even when the interrupt does not work.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -36,7 +35,7 @@ use colonyctl_protocol::steps::{RawSpan, StepPayload, lifecycle};
 use colonyctl_protocol::usage::RateLimitSnapshot;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -52,6 +51,7 @@ use crate::io::{
 use crate::lines::read_line;
 use crate::plan::LaunchPlan;
 use crate::runtime::{AgentSession, SessionRef};
+use crate::stderr::Stderr;
 
 /// How long one write to Claude Code's stdin may take; an agent that stopped reading is
 /// treated as gone, so that nothing waits on it, least of all a stop.
@@ -72,8 +72,6 @@ const OUTPUT_AFTER_EXIT: Duration = Duration::from_secs(2);
 /// How many lines from Claude Code may wait for the pump; when full, the reader stops
 /// reading, which holds Claude Code back through its output pipe.
 const LINE_CAPACITY: usize = 1024;
-/// How many stderr lines are kept for error messages.
-const STDERR_TAIL_LINES: usize = 20;
 
 type SharedTree = Arc<tokio::sync::Mutex<Option<ProcessTree>>>;
 type Latest = Arc<Mutex<std::collections::BTreeMap<String, RateLimitSnapshot>>>;
@@ -259,8 +257,7 @@ pub(crate) async fn start(
         next_request: AtomicU64::new(1),
     });
     let state = Arc::new(Mutex::new(State::default()));
-    let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
-    read_stderr(stderr, io.archive.clone(), Arc::clone(&stderr_tail));
+    let stderr = Stderr::read(stderr, io.archive.clone());
     let (lines, incoming) = mpsc::channel(LINE_CAPACITY);
     let reader = Arc::new(Mutex::new(Some(tokio::spawn(read_stdout(
         stdout,
@@ -280,7 +277,7 @@ pub(crate) async fn start(
             settings.verdict,
         ),
         settings: settings.clone(),
-        stderr_tail,
+        stderr,
         latest,
     };
     let pump = tokio::spawn(pump.run(incoming));
@@ -322,25 +319,6 @@ async fn read_stdout(stdout: ChildStdout, archive: RawArchive, lines: mpsc::Send
             return;
         }
     }
-}
-
-/// Archives stderr line by line and keeps the last lines.
-fn read_stderr(stderr: ChildStderr, archive: RawArchive, tail: Arc<Mutex<VecDeque<String>>>) {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        while let Ok(Some(line)) = read_line(&mut reader).await {
-            let _ = archive.append(Direction::Stderr, &line);
-            let text = String::from_utf8_lossy(&line).trim_end().to_owned();
-            if text.is_empty() {
-                continue;
-            }
-            let mut tail = lock(&tail);
-            if tail.len() == STDERR_TAIL_LINES {
-                tail.pop_front();
-            }
-            tail.push_back(text);
-        }
-    });
 }
 
 #[async_trait]
@@ -531,7 +509,7 @@ struct Pump {
     reader: Arc<Mutex<Option<JoinHandle<()>>>>,
     parser: Parser,
     settings: SessionPlan,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr: Stderr,
     latest: Latest,
 }
 
@@ -801,7 +779,7 @@ impl Pump {
 
     /// Claude Code's output ended while the node was not disposing the session: it exited
     /// on its own (a crash, a configuration error, or a turn that ended without a result).
-    async fn report_exit(&self) -> Result<(), RuntimeError> {
+    async fn report_exit(&mut self) -> Result<(), RuntimeError> {
         let deadline = tokio::time::Instant::now() + EXIT_STATUS_WAIT;
         let status = loop {
             let polled = match self.tree.lock().await.as_mut() {
@@ -829,11 +807,7 @@ impl Pump {
         if during_turn {
             text.push_str(" during a turn, without a result");
         }
-        let stderr = lock(&self.stderr_tail)
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+        let stderr = self.stderr.last_lines().await;
         if !stderr.is_empty() {
             text.push_str(": ");
             text.push_str(&self.io.redactor.redact_str(&stderr));
