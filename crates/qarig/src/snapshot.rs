@@ -7,6 +7,7 @@
 //! is updated instead of the index. Ignored files stay out. The same content on the same commit
 //! always gives the same commit, so that results of several machines are of one version.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -41,11 +42,16 @@ const REPOSITORY_VARS: [&str; 9] = [
 ];
 
 /// Settings that keep git from starting anything or writing into the repository.
-const SETTINGS: [&str; 10] = [
+const SETTINGS: [&str; 13] = [
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
     "core.untrackedCache=false",
     "core.splitIndex=false",
+    // Otherwise git passes over changed files outside the sparse checkout.
+    "core.sparseCheckout=false",
+    // Every sign that a file changed counts.
+    "core.checkStat=default",
+    "core.trustctime=true",
     "core.longpaths=true",
     "core.safecrlf=false",
     "i18n.commitEncoding=UTF-8",
@@ -80,12 +86,23 @@ struct Git<'a> {
 }
 
 impl Git<'_> {
+    /// The standard output of a command that must succeed; the error is what git said.
     fn output<S: AsRef<OsStr>>(
         &self,
         args: &[S],
         env: &[(&str, &str)],
         input: Option<&[u8]>,
     ) -> Result<Vec<u8>, String> {
+        self.outputs(args, env, input).map(|(output, _)| output)
+    }
+
+    /// Like [`Git::output`], with what git said although it succeeded.
+    fn outputs<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        env: &[(&str, &str)],
+        input: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, String), String> {
         let mut command = Command::new("git");
         for setting in SETTINGS {
             command.args(["-c", setting]);
@@ -125,11 +142,11 @@ impl Git<'_> {
             child.wait_with_output()
         })
         .map_err(|e| format!("git: {e}"))?;
+        let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if output.status.success() {
-            return Ok(output.stdout);
+            return Ok((output.stdout, said));
         }
-        let error = String::from_utf8_lossy(&output.stderr);
-        Err(error.trim().to_owned())
+        Err(said)
     }
 
     /// Runs a command that must succeed; returns its output without the line end.
@@ -253,8 +270,19 @@ pub fn take(dir: &Path, temp: &Path) -> Result<Snapshot, Failure> {
             changes,
         });
     }
+    let listed = unpushed(&commit, &["--boundary"])?;
+    // The history of a shallow clone ends there: another repository cannot take the commit.
+    let cut = std::fs::read_to_string(&shallow).unwrap_or_default();
+    let cut: HashSet<&str> = cut.lines().map(str::trim).collect();
+    if listed.lines().any(|line| cut.contains(line)) {
+        return Err(invalid(format!(
+            "{} is a shallow clone, and commits that are not pushed start where its history ends: run \
+             `git fetch --unshallow` there",
+            top.display()
+        )));
+    }
     // The commits at the edge of what the remote has: what the bundle builds on.
-    let requires: Vec<String> = unpushed(&commit, &["--boundary"])?
+    let requires: Vec<String> = listed
         .lines()
         .filter_map(|line| line.strip_prefix('-'))
         .map(str::to_owned)
@@ -324,6 +352,16 @@ fn commit_of_everything(git: &Git<'_>, top: &Path, base: &str) -> Result<String,
             top.display()
         )));
     }
+    refuse_lfs(
+        git,
+        &list(&[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])?,
+    )?;
     // Files git was told not to look at are taken as they are, too. One with an `S` that is not
     // there was left out by a sparse checkout.
     let mut hidden = Vec::new();
@@ -347,39 +385,38 @@ fn commit_of_everything(git: &Git<'_>, top: &Path, base: &str) -> Result<String,
                 .map_err(|e| git.failed(&e))?;
         }
     }
-    git.run(&["add", "--all", "--", "."])?;
+    let (_, said) = git
+        .outputs(&["add", "--all", "--", "."], &[], None)
+        .map_err(|e| git.failed(&e))?;
+    // git goes on without a directory it cannot read.
+    if let Some(warning) = said
+        .lines()
+        .find(|line| line.contains("could not open directory"))
+    {
+        return Err(git.failed(warning));
+    }
     let staged = list(&["ls-files", "--stage", "-z"])?;
     let mut names = Vec::new();
     for entry in parts(&staged) {
         let tab = entry.iter().position(|b| *b == b'\t').unwrap_or(0);
-        let name = entry.get(tab + 1..).unwrap_or_default();
+        let name = String::from_utf8_lossy(entry.get(tab + 1..).unwrap_or_default());
         if entry.starts_with(b"160000 ") {
             return Err(invalid(format!(
-                "`{}` in {} is a repository of its own (a submodule, perhaps), which does not go \
+                "`{name}` in {} is a repository of its own (a submodule, perhaps), which does not go \
                  along: push the code and use a ref, or let git ignore it",
-                String::from_utf8_lossy(name),
                 top.display()
             )));
         }
-        names.extend_from_slice(name);
-        names.push(0);
+        names.push(name.into_owned());
     }
-    let filters = git
-        .output(
-            &["check-attr", "-z", "--stdin", "filter"],
-            &[],
-            Some(&names),
-        )
-        .map_err(|e| git.failed(&e))?;
-    // Name, attribute, value.
-    let filters: Vec<&[u8]> = filters.split(|b| *b == 0).collect();
-    if let Some([name, ..]) = filters
-        .chunks_exact(3)
-        .find(|fact| fact.get(2) == Some(&b"lfs".as_slice()))
+    let ignores_case = git.run(&["config", "--type=bool", "--get", "core.ignorecase"]);
+    if ignores_case.is_ok_and(|value| value == "true")
+        && let Some((known, here)) = renamed_by_case(top, &names)
     {
         return Err(invalid(format!(
-            "`{}` is kept with Git LFS, whose files do not go along: push the code and use a ref",
-            String::from_utf8_lossy(name)
+            "git knows `{known}`, which is `{here}` in {}: other machines tell the two apart. Rename it \
+             with `git mv`",
+            top.display()
         )));
     }
     let tree = git.run(&["write-tree"])?;
@@ -404,6 +441,57 @@ fn commit_of_everything(git: &Git<'_>, top: &Path, base: &str) -> Result<String,
         )
         .map_err(|e| git.failed(&e))?;
     Ok(String::from_utf8_lossy(&commit).trim().to_owned())
+}
+
+/// Refuses files kept with Git LFS, before anything runs its filter, which would write into the
+/// repository. Other filters run as for a commit: what is tested is what a push would give.
+fn refuse_lfs(git: &Git<'_>, names: &[u8]) -> Result<(), Failure> {
+    let filters = git
+        .output(&["check-attr", "-z", "--stdin", "filter"], &[], Some(names))
+        .map_err(|e| git.failed(&e))?;
+    // Name, attribute, value.
+    let filters: Vec<&[u8]> = filters.split(|b| *b == 0).collect();
+    let (facts, _) = filters.as_chunks::<3>();
+    match facts.iter().find(|[_, _, value]| *value == b"lfs") {
+        Some([name, ..]) => Err(invalid(format!(
+            "`{}` is kept with Git LFS, whose files do not go along: push the code and use a ref",
+            String::from_utf8_lossy(name)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A file or directory whose name differs only in case from the one git knows, which git does
+/// not notice where the file system ignores case: git's name and the one here.
+fn renamed_by_case(top: &Path, names: &[String]) -> Option<(String, String)> {
+    let mut listed: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for name in names {
+        let ends = name.match_indices('/').map(|(at, _)| at);
+        for end in ends.chain([name.len()]) {
+            let path = &name[..end];
+            if !seen.insert(path) {
+                continue;
+            }
+            let (parent, last) = path.rsplit_once('/').unwrap_or(("", path));
+            let here = listed.entry(parent).or_insert_with(|| {
+                std::fs::read_dir(top.join(parent))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            });
+            if here.contains(last) {
+                continue;
+            }
+            let wanted = last.to_lowercase();
+            if let Some(other) = here.iter().find(|name| name.to_lowercase() == wanted) {
+                return Some((path.to_owned(), other.clone()));
+            }
+        }
+    }
+    None
 }
 
 /// The files that differ between two commits: the first ones, and how many there are.
@@ -619,6 +707,70 @@ mod tests {
         Ok(())
     }
 
+    /// A sparse checkout leaves files out, which stay as they are; changed ones outside it go
+    /// along.
+    #[test]
+    fn a_sparse_checkout_loses_nothing() -> TestResult {
+        for more in [&["--no-sparse-index"][..], &["--sparse-index"]] {
+            let repo = Repo::new();
+            for name in ["in/x.txt", "out2/y.txt", "out2/z.txt"] {
+                repo.write(name, "1\n");
+            }
+            repo.commit("directories");
+            let mut set = vec!["sparse-checkout", "set", "--cone"];
+            set.extend(more);
+            set.push("in");
+            git(&repo.work, &set);
+            assert!(!repo.work.join("out2").exists());
+            repo.write("out2/y.txt", "changed\n");
+            repo.write("out2/new.txt", "new\n");
+            let before = repo.everything();
+            let (snapshot, _temp) = repo.take()?;
+            assert_eq!(repo.everything(), before);
+            let changed = ["out2/new.txt", "out2/y.txt"];
+            assert_eq!(snapshot.changes.changed_files, changed, "{more:?}");
+        }
+        Ok(())
+    }
+
+    /// The history of a shallow clone may end in a commit the remote's branch left behind.
+    #[test]
+    fn a_history_that_was_cut_off_is_refused() -> TestResult {
+        let repo = Repo::new();
+        repo.write("a.txt", "2\n");
+        repo.commit("second");
+        git(&repo.work, &["push", "-q", "origin", "HEAD:main"]);
+        let url = repo.dir.path().join("o.git");
+        let url = format!("file://{}", url.to_string_lossy().replace('\\', "/"));
+        let clone = ["clone", "-q", "--depth", "1", "-b", "main", &url, "shallow"];
+        git(repo.dir.path(), &clone);
+        let shallow = repo.dir.path().join("shallow");
+        std::fs::write(shallow.join("a.txt"), "mine\n")?;
+        let taken = |temp: &Path| take(&shallow, temp).map_err(|f| f.error.message);
+        assert!(taken(tempfile::tempdir()?.path())?.bundle.is_some());
+        repo.write("a.txt", "3\n");
+        repo.commit("third");
+        git(&repo.work, &["push", "-q", "origin", "HEAD:main"]);
+        git(&shallow, &["fetch", "-q", "--depth", "1"]);
+        let error = taken(tempfile::tempdir()?.path()).err().unwrap_or_default();
+        assert!(error.contains("--unshallow"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_that_differs_in_case_only_is_found() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("Docs"))?;
+        std::fs::write(dir.path().join("Docs").join("a.txt"), "x")?;
+        std::fs::write(dir.path().join("B.txt"), "x")?;
+        let found = |name: &str| renamed_by_case(dir.path(), &[name.to_owned()]);
+        assert_eq!(found("Docs/a.txt"), None);
+        assert_eq!(found("Docs/gone.txt"), None);
+        assert_eq!(found("b.txt"), Some(("b.txt".into(), "B.txt".into())));
+        assert_eq!(found("docs/a.txt"), Some(("docs".into(), "Docs".into())));
+        Ok(())
+    }
+
     #[test]
     fn what_would_not_arrive_is_refused() -> TestResult {
         let message = |repo: &Repo| match repo.take() {
@@ -628,7 +780,10 @@ mod tests {
         let repo = Repo::new();
         repo.write(".gitattributes", "*.bin filter=lfs\n");
         repo.write("x.bin", "x");
+        let filter = "echo ran > .git/ran; cat";
+        git(&repo.work, &["config", "filter.lfs.clean", filter]);
         assert!(message(&repo).contains("Git LFS"));
+        assert!(!repo.work.join(".git").join("ran").exists());
 
         let repo = Repo::new();
         git(&repo.work, &["init", "-q", "inner"]);

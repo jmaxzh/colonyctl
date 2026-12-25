@@ -870,7 +870,10 @@ pub(crate) async fn receive(
                     }
                     for (limit, why) in sender.limits() {
                         if exceeds(core, tx, &limit, size)? {
-                            refuse(core, limit, size, now_ms());
+                            // Only nodes are asked for their files again.
+                            if matches!(sender, Sender::Node(..)) {
+                                refuse(core, limit, size, now_ms());
+                            }
                             return Ok(Err(Refusal::new(
                                 StatusCode::PAYLOAD_TOO_LARGE,
                                 BlobErrorCode::TooLarge,

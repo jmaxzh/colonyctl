@@ -23,8 +23,10 @@ installers and test scripts to the other machine by hand, and afterwards nobody 
 - It travels as a git bundle with only what `origin` does not have, by the remote-tracking branches of the dispatching checkout. The node
   gets the commits it builds on from its own remote, by their ids. When they are gone there, the job fails and says what to do.
 - The result says which commit was checked out, how many commits were not pushed and which files were not committed.
-- **What would not arrive as it is here is refused**: submodules and other repositories in the directory, Git LFS, unresolved conflicts. Ignored
-  files stay out; files git was told not to look at (`--assume-unchanged`, `--skip-worktree`) go along when they are changed.
+- **What would not arrive as it is here is refused**: submodules and other repositories in the directory, Git LFS, unresolved conflicts, names
+  that git knows in another case, history a shallow clone does not have. Ignored files stay out; files git was told not to look at
+  (`--assume-unchanged`, `--skip-worktree`, outside a sparse checkout) go along when they are changed.
+- Line endings and the repository's own filters are applied as for a commit: what is tested is what a push would have given.
 - The node keeps the commit under `refs/qarig/local/<worktree>/<lease epoch>/` in the registered repository, where no branch list, `git fetch`
   or `git push` meets it, as long as the worktree is there. Cleaning up takes those commits for safe, since the dispatching machine has them.
   Commits an agent made on top of them still keep the worktree.

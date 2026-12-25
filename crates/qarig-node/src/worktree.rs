@@ -187,9 +187,13 @@ pub(crate) fn of_epoch(store: &Store, epoch: LeaseEpoch) -> Result<Option<Worktr
 /// Deletes the refs that keep the local code checked out in a worktree that is gone, then its
 /// record, which stays when the refs do: they are found by it.
 pub(crate) async fn forget(ctx: &Context, worktree: &Worktree) -> Result<(), String> {
-    if let Some(repo) = ctx.config.repos.get(&worktree.repo)
-        && repo.path.is_dir()
-    {
+    if let Some(repo) = ctx.config.repos.get(&worktree.repo) {
+        if !repo.path.is_dir() {
+            return Err(format!(
+                "its repository `{}` is not there: its disk may not be mounted",
+                repo.path.display()
+            ));
+        }
         let refs = repos::local_refs(&worktree.path, worktree.epoch);
         repos::forget_local(&ctx.worktrees.git, &repo.path, &refs)
             .await

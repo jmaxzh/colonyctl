@@ -188,7 +188,12 @@ pub(crate) async fn bring(
     }
     let refuse = |detail: String| Rejection::new(RejectReason::InvalidRequest, detail);
     for file in &command.files {
-        if let Some(why) = portable_name_problem(&file.name) {
+        let problem = if file.name.eq_ignore_ascii_case(".git") {
+            Some("names a repository")
+        } else {
+            portable_name_problem(&file.name)
+        };
+        if let Some(why) = problem {
             return Err(refuse(format!(
                 "`{}` is not a usable file name: it {why}",
                 file.name.escape_debug()

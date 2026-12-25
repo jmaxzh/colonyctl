@@ -106,6 +106,16 @@ fn collect(
     content: Content,
     files: &mut Vec<String>,
 ) -> Result<(), String> {
+    // Like `.git`, but there may be a reason to send one, so it is not left out silently.
+    if content == Content::Files
+        && dir.join("HEAD").is_file()
+        && ["objects", "refs"].iter().all(|d| dir.join(d).is_dir())
+    {
+        return Err(format!(
+            "{} is a bare git repository: pack it into an archive",
+            dir.display()
+        ));
+    }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;

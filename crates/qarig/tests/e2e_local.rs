@@ -303,6 +303,13 @@ async fn code_that_is_not_pushed_is_tested_and_tested_again() -> TestResult {
     );
     assert!(files.join("setup ü.bin").is_file());
 
+    // Going on without new code: still that version, and said so.
+    let earlier = second["id"].to_string();
+    let go_on = ["continue", &earlier, "--prompt", "Once more."];
+    let third = f.finished(&f.cli(&go_on)??).await?;
+    assert_eq!(third["commit"], second["commit"], "{third}");
+    assert_eq!(third["local"], second["local"], "{third}");
+
     // The owner's checkout has the refs that keep the code, and nothing else new.
     assert!(f.local_refs()? > 0);
     assert_eq!(

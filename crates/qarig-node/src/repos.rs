@@ -774,6 +774,8 @@ pub(crate) async fn fetch(
     }
     let hint = if wanted.starts_with("origin/") || wanted.starts_with("refs/") {
         " (name a branch as the remote does, without `origin/` or `refs/heads/`)"
+    } else if object_id(wanted).is_some() {
+        " (any more; if it came from your checkout, run `git fetch --prune` there and dispatch again)"
     } else {
         ""
     };
@@ -852,7 +854,14 @@ pub(crate) async fn fetch_local(
     .arg(format!("+{SNAPSHOT_REF}:{kept}"))
     .setting("protocol.file.allow=always")
     .for_attempt(owner);
-    git.run(fetch).await.map_err(|e| failed(&e))?;
+    git.run(fetch).await.map_err(|e| match &e {
+        // The bundle is here and what it builds on too: trying again does not help, unless
+        // another git was at work or the disk was full.
+        GitError::Failed(why) if ![".lock", "No space"].iter().any(|s| why.contains(s)) => lasting(
+            format!("repository `{name}`: cannot take over the code sent along: {why}"),
+        ),
+        _ => failed(&e),
+    })?;
     let commit = commit_of(git, repo, &kept).await;
     if commit.is_none() || commit != object_id(&spec.commit) {
         return Err(Rejection::new(
@@ -871,11 +880,8 @@ pub(crate) async fn forget_local(git: &Git, repo: &Path, refs: &str) -> Result<(
     let list = GitCommand::new(repo, ["for-each-ref", "--format=%(refname)"]).arg(refs);
     let list = match git.run(list).await {
         Ok(list) => list,
-        // No repository any more, so no refs.
-        Err(GitError::Failed(why)) => {
-            tracing::warn!(repo = %repo.display(), %why, "cannot look for the refs of local code");
-            return Ok(());
-        }
+        // Something else is there now, which has no refs of the node.
+        Err(GitError::Failed(why)) if why.contains("not a git repository") => return Ok(()),
         Err(e) => return Err(e),
     };
     for name in list.lines() {

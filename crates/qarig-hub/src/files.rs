@@ -59,6 +59,9 @@ pub(crate) fn check(
     for file in files {
         let shown = file.name.escape_debug();
         let refuse = |why: String| Err(Fail::invalid(Some("files"), why));
+        if file.name.eq_ignore_ascii_case(".git") {
+            return refuse("a repository does not go along as a file".to_owned());
+        }
         if let Some(why) = qarig_platform::paths::portable_name_problem(&file.name) {
             return refuse(format!("`{shown}` is not a usable file name: it {why}"));
         }
@@ -209,9 +212,33 @@ fn local(conn: &Connection, job: u64) -> Result<Option<LocalCode>, Fail> {
     Ok(json.map(|json| serde_json::from_str(&json)).transpose()?)
 }
 
-/// How the code a job was dispatched with differs from what was pushed.
-pub(crate) fn changes(conn: &Connection, job: u64) -> Result<Option<LocalChanges>, Fail> {
-    Ok(local(conn, job)?.map(|local| local.changes))
+/// How the code a job tests differs from what was pushed. One that went on from an earlier job
+/// without a version of its own tests that job's code, if `commit` is still what it checked out.
+pub(crate) fn changes(
+    conn: &Connection,
+    job: u64,
+    commit: Option<&str>,
+) -> Result<Option<LocalChanges>, Fail> {
+    let mut at = job;
+    loop {
+        if let Some(local) = local(conn, at)? {
+            let same = commit.is_some_and(|commit| commit.eq_ignore_ascii_case(&local.commit));
+            return Ok((at == job || same).then_some(local.changes));
+        }
+        let earlier: Option<i64> = conn
+            .query_row(
+                "SELECT continues_job FROM jobs WHERE id = ?1 AND continues_ref IS NULL",
+                [i64_of(at)],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        // A job only goes on from one with a smaller number, so this ends.
+        match earlier.map(u64_of).filter(|earlier| *earlier < at) {
+            Some(earlier) => at = earlier,
+            None => return Ok(None),
+        }
+    }
 }
 
 /// The code a job's node checks out.

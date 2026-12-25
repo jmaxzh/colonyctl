@@ -87,6 +87,9 @@ pub async fn files(client: &ApiClient, paths: &[PathBuf]) -> Result<Vec<JobFile>
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             return refuse(format!("{shown} has no name that can be sent"));
         };
+        if name.eq_ignore_ascii_case(".git") {
+            return refuse(format!("{shown} is a repository: use --local for its code"));
+        }
         if let Some(why) = portable_name_problem(name) {
             return refuse(format!("{shown}: the name {why}"));
         }
