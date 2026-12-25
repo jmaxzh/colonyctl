@@ -2,7 +2,7 @@
 //!
 //! It answers `--version` and speaks the subset of the `app-server` JSON-RPC protocol the
 //! Codex runtime uses (`initialize`, `skills/extraRoots/set`, `thread/start`,
-//! `mcpServerStatus/list`, `turn/start`, `turn/interrupt`, `account/read`,
+//! `thread/fork`, `mcpServerStatus/list`, `turn/start`, `turn/steer`, `turn/interrupt`, `account/read`,
 //! `account/rateLimits/read`), with message shapes taken from the app-server JSON Schema of
 //! Codex 0.179.0.
 //!
@@ -12,6 +12,11 @@
 //! environment). It logs its command line, selected environment variables and every line
 //! it receives to `FAKE_CODEX_LOG`, or `log` in `fake-codex.json`, or `fake-codex.log` in
 //! `CODEX_HOME`, one JSON object per line.
+//!
+//! The `script` scenario plays the `turns` of `fake-codex.json` (`qarig_testkit::script`): it
+//! calls the tools of the job's MCP servers over HTTP and reads messages `turn/steer` brings.
+//! `thread/fork` gives a new thread with the old one's totals; `turn/steer` fails as Codex
+//! 0.180 does when no turn runs or another one does.
 //!
 //! The `success` scenario reports the account's quota (`account/rateLimits/updated`)
 //! after its last response, as Codex does. `rateLimits` in `fake-codex.json` replaces what
@@ -63,6 +68,7 @@ use prost::Message as _;
 use qarig_testkit::{
     FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, FAKE_CODEX_LOG_FILE_NAME,
     FAKE_CODEX_SCENARIO_FILE_NAME, FAKE_CODEX_VERSION,
+    script::{self, Action, McpClient},
 };
 use serde_json::{Value, json};
 
@@ -76,7 +82,7 @@ const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
 const RELEASE_FILE: &str = "release";
 /// The length of the `long-message` scenario's final message.
 const LONG_MESSAGE_CHARS: usize = 10_000;
-/// The thread id fake-codex reports.
+/// The thread id fake-codex reports for a thread it starts; a fork gets one of its own.
 const THREAD_ID: &str = "thr_fake";
 /// How many output tokens the `rollout-mismatch` scenario's last rollout record leaves out.
 const ROLLOUT_MISMATCH_OUTPUT: u64 = 7;
@@ -116,6 +122,9 @@ enum Scenario {
     /// [`ROLLOUT_MISMATCH_OUTPUT`] fewer output tokens than the response had, so the
     /// rollout does not add up to the protocol totals.
     RolloutMismatch,
+    /// Plays the `turns` of fake-codex.json ([`script`]): calls the tools of the job's MCP
+    /// servers, writes files, waits for `turn/steer`.
+    Script,
 }
 
 impl Scenario {
@@ -134,6 +143,7 @@ impl Scenario {
             "long-message" => Self::LongMessage,
             "hang" => Self::Hang,
             "rollout-mismatch" => Self::RolloutMismatch,
+            "script" => Self::Script,
             _ => return None,
         })
     }
@@ -236,6 +246,10 @@ fn app_server(args: &[String]) -> ExitCode {
             .cloned(),
         rollout: None,
         records: 0,
+        thread: THREAD_ID.to_owned(),
+        active_turn: None,
+        steered: Vec::new(),
+        settings,
     };
     fake.log_start(args);
     if scenario == Scenario::ConfigError {
@@ -269,7 +283,8 @@ fn app_server(args: &[String]) -> ExitCode {
     // `"grandchild": true` in fake-codex.json leaves a grandchild in any scenario; only
     // a job's Codex gets one, not the short-lived app-servers qarig asks questions.
     let in_job = std::env::var_os("QARIG_JOB_ID").is_some();
-    if in_job && (scenario == Scenario::IgnoreStdin || settings["grandchild"] == Value::Bool(true))
+    if in_job
+        && (scenario == Scenario::IgnoreStdin || fake.settings["grandchild"] == Value::Bool(true))
     {
         fake.spawn_grandchild();
     }
@@ -506,6 +521,14 @@ struct Fake {
     rollout: Option<PathBuf>,
     /// How many `token_usage_record` lines the rollout has.
     records: u32,
+    /// The thread's id.
+    thread: String,
+    /// The turn that can be steered.
+    active_turn: Option<String>,
+    /// Messages that arrived by `turn/steer` and were not read yet: client id and text.
+    steered: Vec<(Option<String>, String)>,
+    /// fake-codex.json.
+    settings: Value,
 }
 
 /// An id unique to this process: its start time in nanoseconds and its pid.
@@ -659,7 +682,9 @@ impl Fake {
             ),
             "skills/extraRoots/set" => self.respond(&id, json!({})),
             "thread/start" => self.thread_start(&id, params),
-            "mcpServerStatus/list" => self.mcp_status(&id),
+            "thread/fork" => self.thread_fork(&id, params),
+            "turn/steer" => self.turn_steer(&id, params),
+            "mcpServerStatus/list" => self.mcp_status(&id, params),
             "config/read" => {
                 let cwd = params["cwd"]
                     .as_str()
@@ -696,6 +721,82 @@ impl Fake {
         None
     }
 
+    fn fail(&self, id: &Value, message: &str) {
+        self.send(
+            &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32600, "message": message } }),
+        );
+    }
+
+    /// `turn/steer`, with the errors Codex 0.180 gives. The message is read by the turn at
+    /// its next pause.
+    fn turn_steer(&mut self, id: &Value, params: &Value) {
+        let Some(active) = self.active_turn.clone() else {
+            return self.fail(id, "no active turn to steer");
+        };
+        let expected = params["expectedTurnId"].as_str().unwrap_or_default();
+        if expected != active {
+            return self.fail(
+                id,
+                &format!("expected active turn id `{expected}` but found `{active}`"),
+            );
+        }
+        let text = params["input"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let client = params["clientUserMessageId"].as_str().map(str::to_owned);
+        self.steered.push((client, text));
+        self.respond(id, json!({ "turnId": active }));
+    }
+
+    /// The rollout files of a thread, newest last.
+    fn rollouts_of(&self, thread: &str) -> Vec<PathBuf> {
+        let sessions = self
+            .home
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("22");
+        let prefix = format!("rollout-2026-12-22T00-00-00-{thread}-");
+        let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(sessions)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// `thread/fork` as Codex 0.180 does it: a new thread that knows the old one's turns, with
+    /// its totals as the starting point, reported before the first turn. The old rollout stays
+    /// as it is; the new one holds the new thread's records only.
+    fn thread_fork(&mut self, id: &Value, params: &Value) {
+        let from = params["threadId"].as_str().unwrap_or_default().to_owned();
+        let Some(source) = self.rollouts_of(&from).pop() else {
+            return self.fail(id, &format!("no rollout found for thread id {from}"));
+        };
+        let last = std::fs::read_to_string(&source)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .rfind(|line| line["type"] == "token_usage_record")
+            .map(|line| line["payload"]["thread_token_usage"].clone())
+            .unwrap_or(Value::Null);
+        let count = |key: &str| last[key].as_u64().unwrap_or(0);
+        self.totals = Tokens {
+            input: count("input_tokens"),
+            cached: count("cached_input_tokens"),
+            output: count("output_tokens"),
+            reasoning: count("reasoning_output_tokens"),
+        };
+        self.thread = format!("thr_fork_{}", self.run_id);
+        self.thread_start(id, params);
+        self.append_log(&json!({ "forked": { "from": from, "to": self.thread } }));
+        self.report_totals("turn_0");
+    }
+
     fn thread_start(&mut self, id: &Value, params: &Value) {
         let cwd = params["cwd"].as_str().unwrap_or(".").to_owned();
         let sessions = self
@@ -705,20 +806,20 @@ impl Fake {
             .join("12")
             .join("22");
         let rollout = sessions.join(format!(
-            "rollout-2026-12-22T00-00-00-{THREAD_ID}-{}.jsonl",
-            self.run_id
+            "rollout-2026-12-22T00-00-00-{}-{}.jsonl",
+            self.thread, self.run_id
         ));
         let _ = std::fs::create_dir_all(&sessions);
         let meta = json!({
             "timestamp": "2026-12-22T00:00:00.000Z",
             "type": "session_meta",
-            "payload": { "id": THREAD_ID, "session_id": THREAD_ID, "cwd": cwd, "cli_version": FAKE_CODEX_VERSION }
+            "payload": { "id": self.thread, "session_id": self.thread, "cwd": cwd, "cli_version": FAKE_CODEX_VERSION }
         });
         let _ = std::fs::write(&rollout, format!("{meta}\n"));
         self.rollout = Some(rollout.clone());
         let thread = json!({
-            "id": THREAD_ID,
-            "sessionId": THREAD_ID,
+            "id": self.thread,
+            "sessionId": self.thread,
             "cliVersion": FAKE_CODEX_VERSION,
             "createdAt": 1_798_000_000,
             "updatedAt": 1_798_000_000,
@@ -849,7 +950,9 @@ impl Fake {
     /// thread: the job's own (from `-c`), the configuration files' and, in the
     /// `extra-mcp` scenario, an active `github` server, in `chatgpt-apps` the one of ChatGPT
     /// apps.
-    fn mcp_status(&self, id: &Value) {
+    /// With a `threadId`, a job's server at a loopback URL says whether it answers and
+    /// which tools it has, as Codex 0.180 does.
+    fn mcp_status(&self, id: &Value, params: &Value) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut config = self.effective_config(&cwd);
         self.apply_mcp_overrides(&mut config);
@@ -866,24 +969,167 @@ impl Fake {
         }
         let data: Vec<Value> = servers
             .iter()
+            .filter(|name| params["serverName"].as_str().is_none_or(|only| only == *name))
             .map(|name| {
-                json!({ "name": name, "runtimeStatus": null, "authStatus": "unsupported", "tools": {}, "resources": [], "resourceTemplates": [] })
+                let mut status = Value::Null;
+                let mut tools = json!({});
+                let url = self.job_servers().into_iter().find(|(n, _)| n == name);
+                if let (true, Some((_, url))) = (params["threadId"].is_string(), url) {
+                    match McpClient::connect(&url).and_then(|mut c| c.tools()) {
+                        Ok(listed) => {
+                            status = json!("connected");
+                            for tool in listed {
+                                let name = tool["name"].as_str().unwrap_or_default().to_owned();
+                                tools[name] = tool;
+                            }
+                        }
+                        Err(_) => status = json!("starting"),
+                    }
+                }
+                json!({ "name": name, "runtimeStatus": status, "authStatus": "unsupported", "tools": tools, "resources": [], "resourceTemplates": [] })
             })
             .collect();
         self.respond(id, json!({ "data": data, "nextCursor": null }));
+    }
+
+    /// The job's MCP servers at loopback URLs: name and URL.
+    fn job_servers(&self) -> Vec<(String, String)> {
+        self.overrides
+            .iter()
+            .filter_map(|(key, value)| {
+                let name = key.strip_prefix("mcp_servers.")?.strip_suffix(".url")?;
+                let url = value.trim_matches('"');
+                url.starts_with("http://127.0.0.1:")
+                    .then(|| (name.to_owned(), url.to_owned()))
+            })
+            .collect()
+    }
+
+    /// Reads the messages `turn/steer` brought: each becomes a `userMessage` item with the
+    /// client's id, as in Codex. Returns whether there were any.
+    fn read_steered(&mut self, turn: &str) -> bool {
+        let steered = std::mem::take(&mut self.steered);
+        for (n, (client, text)) in steered.iter().enumerate() {
+            self.notify(
+                "item/completed",
+                json!({ "threadId": self.thread, "turnId": turn, "completedAtMs": 1_798_000_000_000_i64,
+                        "item": { "type": "userMessage", "id": format!("um_{turn}_{n}"), "clientId": client,
+                                  "content": [{ "type": "text", "text": text }] } }),
+            );
+        }
+        !steered.is_empty()
+    }
+
+    /// The `script` scenario's turn.
+    fn play(&mut self, turn: &str, verdict_requested: bool) -> Option<ExitCode> {
+        let cwd = PathBuf::from(self.cwd());
+        let actions = match script::actions(&self.settings, self.turns as usize - 1) {
+            Ok(actions) => actions,
+            Err(e) => {
+                eprintln!("fake-codex: {e}");
+                return Some(ExitCode::from(2));
+            }
+        };
+        let thread = self.thread.clone();
+        let item = |method: &str, item: Value| {
+            let at = if method == "item/started" {
+                "startedAtMs"
+            } else {
+                "completedAtMs"
+            };
+            json!({ "threadId": thread, "turnId": turn, at: 1_798_000_000_000_i64, "item": item })
+        };
+        self.active_turn = Some(turn.to_owned());
+        for (n, action) in actions.into_iter().enumerate() {
+            let deadline = match &action {
+                Action::Sleep(time) => Some(std::time::Instant::now() + *time),
+                _ => None,
+            };
+            // Messages are read before every action, and while one waits.
+            loop {
+                let waiting = match &action {
+                    Action::WaitMessage => self.steered.is_empty(),
+                    Action::WaitFile(name) => !self.home.join(name).exists(),
+                    Action::Sleep(_) => deadline.is_some_and(|d| std::time::Instant::now() < d),
+                    _ => false,
+                };
+                let pause = Duration::from_millis(if waiting { 50 } else { 0 });
+                match self.next_within(pause) {
+                    Next::Closed => return Some(self.input_closed()),
+                    Next::Message(message) if message["method"] == "turn/interrupt" => {
+                        self.active_turn = None;
+                        self.respond(&message["id"], json!({}));
+                        self.complete(turn, "interrupted", None);
+                        return None;
+                    }
+                    Next::Message(message) => {
+                        if let Some(code) = self.handle(&message) {
+                            return Some(code);
+                        }
+                    }
+                    Next::Idle if !waiting => break,
+                    Next::Idle => {}
+                }
+            }
+            self.read_steered(turn);
+            match action {
+                Action::Tool { tool, args } => {
+                    let args = script::with_cwd(&args, &cwd);
+                    let call = format!("mcp_{turn}_{n}");
+                    let servers = self.job_servers();
+                    let started = json!({ "type": "mcpToolCall", "id": call, "server": servers.first().map(|(n, _)| n), "tool": tool, "arguments": args, "status": "inProgress" });
+                    self.notify("item/started", item("item/started", started));
+                    let (server, result) = script::call_tool(&servers, &tool, &args);
+                    self.append_log(&json!({ "tool": tool, "args": args, "result": result }));
+                    let failed = result["isError"] == Value::Bool(true);
+                    let done = json!({ "type": "mcpToolCall", "id": call, "server": server, "tool": tool, "arguments": args,
+                                       "status": if failed { "failed" } else { "completed" },
+                                       "result": { "content": result["content"] }, "durationMs": 5 });
+                    self.notify("item/completed", item("item/completed", done));
+                }
+                Action::Say(text) => self.notify(
+                    "item/completed",
+                    item("item/completed", json!({ "type": "agentMessage", "id": format!("msg_{turn}_{n}"), "text": text, "phase": "commentary" })),
+                ),
+                Action::Write { path, bytes } => {
+                    if let Err(e) = script::write_file(&path, &bytes, &cwd) {
+                        self.append_log(&json!({ "write": path, "error": e.to_string() }));
+                    }
+                }
+                Action::Sleep(_) | Action::WaitMessage | Action::WaitFile(_) => {}
+                Action::Crash => return Some(ExitCode::from(3)),
+                Action::Final { text, verdict } => {
+                    let text = if verdict_requested {
+                        json!({ "verdict": verdict, "summary": text }).to_string()
+                    } else {
+                        text
+                    };
+                    let totals = self.totals;
+                    self.usage(turn, totals.input + 1000, totals.cached + 200, totals.output + 50, totals.reasoning + 10);
+                    self.notify(
+                        "item/completed",
+                        item("item/completed", json!({ "type": "agentMessage", "id": format!("msg_{turn}_{n}"), "text": text, "phase": "final_answer" })),
+                    );
+                    self.active_turn = None;
+                    self.complete(turn, "completed", None);
+                }
+            }
+        }
+        None
     }
 
     fn turn_start(&mut self, id: &Value, params: &Value) -> Option<ExitCode> {
         self.turns += 1;
         let turn = format!("turn_{}", self.turns);
         let cwd = self.cwd();
+        let thread = self.thread.clone();
         self.respond(
             id,
             json!({ "turn": { "id": turn, "items": [], "status": "inProgress" } }),
         );
         self.notify(
             "turn/started",
-            json!({ "threadId": THREAD_ID, "turn": { "id": turn, "items": [], "status": "inProgress" } }),
+            json!({ "threadId": self.thread, "turn": { "id": turn, "items": [], "status": "inProgress" } }),
         );
         let item = |method: &str, item: Value| {
             let at = if method == "item/started" {
@@ -891,7 +1137,7 @@ impl Fake {
             } else {
                 "completedAtMs"
             };
-            json!({ "threadId": THREAD_ID, "turnId": turn, at: 1_798_000_000_000_i64, "item": item })
+            json!({ "threadId": thread, "turnId": turn, at: 1_798_000_000_000_i64, "item": item })
         };
         let verdict_requested = params.get("outputSchema").is_some_and(|s| !s.is_null());
         let final_message = |fake: &Fake, verdict: &str, summary: &str| {
@@ -919,7 +1165,7 @@ impl Fake {
                 self.notify("item/started", item("item/started", command));
                 self.notify(
                     "item/commandExecution/outputDelta",
-                    json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "call_1", "delta": "hello\n" }),
+                    json!({ "threadId": self.thread, "turnId": turn, "itemId": "call_1", "delta": "hello\n" }),
                 );
                 self.notify(
                     "item/completed",
@@ -939,7 +1185,7 @@ impl Fake {
                 self.usage(&turn, 1000, 200, 50, 10);
                 self.notify(
                     "thread/someFutureNotification",
-                    json!({ "threadId": THREAD_ID, "extra": [1, 2, 3] }),
+                    json!({ "threadId": self.thread, "extra": [1, 2, 3] }),
                 );
                 self.send_raw("this line is not JSON");
                 self.usage(&turn, 2000, 500, 80, 20);
@@ -968,19 +1214,19 @@ impl Fake {
                 let requests = [
                     (
                         "item/commandExecution/requestApproval",
-                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "call_2", "startedAtMs": 1, "command": "curl https://example.test", "cwd": cwd, "reason": "needs network" }),
+                        json!({ "threadId": self.thread, "turnId": turn, "itemId": "call_2", "startedAtMs": 1, "command": "curl https://example.test", "cwd": cwd, "reason": "needs network" }),
                     ),
                     (
                         "item/fileChange/requestApproval",
-                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "fc_2", "startedAtMs": 1 }),
+                        json!({ "threadId": self.thread, "turnId": turn, "itemId": "fc_2", "startedAtMs": 1 }),
                     ),
                     (
                         "item/fileChange/requestApproval",
-                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "fc_3", "startedAtMs": 1, "grantRoot": "/" }),
+                        json!({ "threadId": self.thread, "turnId": turn, "itemId": "fc_3", "startedAtMs": 1, "grantRoot": "/" }),
                     ),
                     (
                         "item/tool/requestUserInput",
-                        json!({ "threadId": THREAD_ID, "turnId": turn, "itemId": "q_1", "questions": [{ "id": "device", "header": "Device", "question": "Which device?" }] }),
+                        json!({ "threadId": self.thread, "turnId": turn, "itemId": "q_1", "questions": [{ "id": "device", "header": "Device", "question": "Which device?" }] }),
                     ),
                     ("attestation/generate", json!({})),
                 ];
@@ -1105,6 +1351,7 @@ impl Fake {
                 final_message(self, "passed", "long message sent");
                 self.complete(&turn, "completed", None);
             }
+            Scenario::Script => return self.play(&turn, verdict_requested),
             Scenario::ConfigError => {}
         }
         None
@@ -1161,16 +1408,21 @@ impl Fake {
         self.responses.push(response);
         self.totals = totals;
         self.record_usage(turn, response);
+        self.report_totals(turn);
+    }
+
+    /// Reports the thread's totals (`thread/tokenUsage/updated`).
+    fn report_totals(&self, turn: &str) {
         let total = json!({
-            "inputTokens": input,
-            "cachedInputTokens": cached,
-            "outputTokens": output,
-            "reasoningOutputTokens": reasoning,
-            "totalTokens": input + output
+            "inputTokens": self.totals.input,
+            "cachedInputTokens": self.totals.cached,
+            "outputTokens": self.totals.output,
+            "reasoningOutputTokens": self.totals.reasoning,
+            "totalTokens": self.totals.input + self.totals.output
         });
         self.notify(
             "thread/tokenUsage/updated",
-            json!({ "threadId": THREAD_ID, "turnId": turn, "tokenUsage": { "last": total, "total": total, "modelContextWindow": 272000 } }),
+            json!({ "threadId": self.thread, "turnId": turn, "tokenUsage": { "last": total, "total": total, "modelContextWindow": 272000 } }),
         );
     }
 
@@ -1208,9 +1460,9 @@ impl Fake {
             "timestamp": "2026-12-22T00:00:01.000Z",
             "type": "token_usage_record",
             "payload": {
-                "thread_id": THREAD_ID,
+                "thread_id": self.thread,
                 "turn_id": turn,
-                "session_id": THREAD_ID,
+                "session_id": self.thread,
                 "root_turn_id": turn,
                 "response_id": format!("resp_{}_{}", self.run_id, self.records),
                 "model": "gpt-fake",
@@ -1229,7 +1481,7 @@ impl Fake {
     fn common_attributes(&self, event: &str) -> Vec<KeyValue> {
         vec![
             text_kv("event.name", event),
-            text_kv("conversation.id", THREAD_ID),
+            text_kv("conversation.id", &self.thread),
             text_kv("app.version", FAKE_CODEX_VERSION),
             text_kv("auth_mode", "Chatgpt"),
             text_kv("user.account_id", FAKE_CODEX_ACCOUNT_ID),
@@ -1357,7 +1609,7 @@ impl Fake {
         self.send_turn_logs();
         self.notify(
             "turn/completed",
-            json!({ "threadId": THREAD_ID, "turn": { "id": turn, "items": [], "status": status, "error": error } }),
+            json!({ "threadId": self.thread, "turn": { "id": turn, "items": [], "status": status, "error": error } }),
         );
     }
 

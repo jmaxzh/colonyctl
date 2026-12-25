@@ -71,6 +71,7 @@ use tempfile::TempDir;
 mod api;
 mod process;
 mod proxy;
+pub mod script;
 
 pub use api::Api;
 pub use process::{HubProcess, NodeProcess, grandchild_process, logged_process, running_process};
@@ -182,6 +183,28 @@ pub fn write_fake_codex_scenario(codex_home: &Path, scenario: &str) -> TestResul
     std::fs::create_dir_all(codex_home)?;
     let text = serde_json::json!({ "scenario": scenario }).to_string();
     std::fs::write(codex_home.join(FAKE_CODEX_SCENARIO_FILE_NAME), text)?;
+    Ok(())
+}
+
+/// Makes `fake-codex` play a script: one list of actions per turn ([`script`]).
+pub fn write_fake_codex_script(codex_home: &Path, turns: serde_json::Value) -> TestResult {
+    std::fs::create_dir_all(codex_home)?;
+    let text = serde_json::json!({ "scenario": script::SCRIPT_SCENARIO, "turns": turns });
+    std::fs::write(
+        codex_home.join(FAKE_CODEX_SCENARIO_FILE_NAME),
+        text.to_string(),
+    )?;
+    Ok(())
+}
+
+/// Makes `fake-claude` play a script: one list of actions per turn ([`script`]).
+pub fn write_fake_claude_script(config_dir: &Path, turns: serde_json::Value) -> TestResult {
+    std::fs::create_dir_all(config_dir)?;
+    let text = serde_json::json!({ "scenario": script::SCRIPT_SCENARIO, "turns": turns });
+    std::fs::write(
+        config_dir.join(FAKE_CLAUDE_SCENARIO_FILE_NAME),
+        text.to_string(),
+    )?;
     Ok(())
 }
 

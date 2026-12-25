@@ -29,12 +29,13 @@ use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use qarig_testkit::{
     FAKE_CLAUDE_ACCOUNT_UUID, FAKE_CLAUDE_EMAIL, FAKE_CLAUDE_LOG_FILE_NAME,
     FAKE_CLAUDE_SCENARIO_FILE_NAME, FAKE_CLAUDE_VERSION,
+    script::{self, Action, McpClient},
 };
 use serde_json::{Map, Value, json};
 
@@ -218,6 +219,9 @@ enum Scenario {
     OtelMissing,
     /// Like `success`, with telemetry whose token counts do not add up to `modelUsage`.
     OtelMismatch,
+    /// Plays the `turns` of fake-claude.json ([`script`]): calls the tools of the job's MCP
+    /// servers, writes files, waits for messages.
+    Script,
 }
 
 impl Scenario {
@@ -239,6 +243,7 @@ impl Scenario {
             "rate-limited" => Self::RateLimited,
             "otel-missing" => Self::OtelMissing,
             "otel-mismatch" => Self::OtelMismatch,
+            "script" => Self::Script,
             _ => return None,
         })
     }
@@ -251,6 +256,8 @@ struct Settings {
     init_after_prompt: bool,
     home: PathBuf,
     log: PathBuf,
+    /// fake-claude.json.
+    file: Value,
 }
 
 fn settings() -> Result<Settings, String> {
@@ -278,6 +285,7 @@ fn settings() -> Result<Settings, String> {
             || file["initAfterPrompt"] == Value::Bool(true),
         home,
         log,
+        file,
     })
 }
 
@@ -476,6 +484,37 @@ struct Run {
     sequence: u64,
     /// The `env` of the settings files, merged by key ([`settings_env`]).
     settings_env: Map<String, Value>,
+    /// The job's MCP servers at loopback URLs: name and URL.
+    servers: Vec<(String, String)>,
+    /// How many turns were played.
+    turns: usize,
+    /// The uuids of the user messages the turn has read and not named yet.
+    read: Vec<Value>,
+    /// What the forked session had cost.
+    earlier_cost: f64,
+}
+
+/// The transcript of a session, wherever its project directory is.
+fn transcript_of(home: &Path, session: &str) -> Option<PathBuf> {
+    std::fs::read_dir(home.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(format!("{session}.jsonl")))
+        .find(|path| path.is_file())
+}
+
+/// A new session id: the time and the process in the shape of a UUID.
+fn new_session_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!(
+        "{:08x}-{:04x}-4000-8000-{:012x}",
+        (nanos >> 20) as u32,
+        nanos as u16,
+        std::process::id()
+    )
 }
 
 /// The `env` tables of the settings layers fake-claude reads, merged by key the way Claude
@@ -563,8 +602,23 @@ impl Run {
                     .to_owned(),
             );
         }
-        let session_id = one("--session-id")
-            .unwrap_or_else(|| "00000000-0000-4000-8000-000000000000".to_owned());
+        // `--resume <id> --fork-session`: a new session that knows the old one. The CLI
+        // reference does not say that `--session-id` may name it, so fake-claude refuses that.
+        let forked = one("--resume");
+        if forked.is_some() && !parsed.contains_key("--fork-session") {
+            return Err("fake-claude: qarig never goes on in an old session itself".to_owned());
+        }
+        if forked.is_some() && parsed.contains_key("--session-id") {
+            return Err("fake-claude: --session-id with --resume is not documented".to_owned());
+        }
+        let source = match &forked {
+            Some(id) => Some(
+                transcript_of(&settings.home, id)
+                    .ok_or_else(|| format!("No conversation found with session ID: {id}"))?,
+            ),
+            None => None,
+        };
+        let session_id = one("--session-id").unwrap_or_else(new_session_id);
         if !is_uuid(&session_id) {
             return Err(format!(
                 "Error: --session-id must be a valid UUID: {session_id}"
@@ -605,6 +659,7 @@ impl Run {
             None => None,
         };
         let mut mcp_servers = Vec::new();
+        let mut urls = Vec::new();
         let mut resolved = Map::new();
         for config in parsed.get("--mcp-config").into_iter().flatten() {
             let config =
@@ -613,6 +668,11 @@ impl Run {
                 .as_object()
                 .ok_or("Error: an MCP configuration needs `mcpServers`")?;
             for (name, server) in servers {
+                if let Some(url) = server["url"].as_str()
+                    && url.starts_with("http://127.0.0.1:")
+                {
+                    urls.push((name.clone(), url.to_owned()));
+                }
                 mcp_servers.push(name.clone());
                 resolved.insert(
                     name.clone(),
@@ -705,8 +765,27 @@ impl Run {
             transcript,
             sequence: 0,
             settings_env,
+            servers: urls,
+            turns: 0,
+            read: Vec::new(),
+            earlier_cost: 0.0,
         };
+        let mut run = run;
         run.record(&json!({ "fake": "transcript", "sessionId": run.session_id }));
+        // The fork starts with a copy of the conversation.
+        if let Some(source) = source {
+            for line in std::fs::read_to_string(source).unwrap_or_default().lines() {
+                let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if let Some(cost) = entry["totalCost"].as_f64() {
+                    run.earlier_cost = cost;
+                }
+                if entry["fake"] != "transcript" {
+                    run.record(&entry);
+                }
+            }
+        }
         Ok(run)
     }
 
@@ -739,7 +818,11 @@ impl Run {
         let mut servers: Vec<Value> = self
             .mcp_servers
             .iter()
-            .map(|name| json!({ "name": name, "status": "connected" }))
+            .map(|name| {
+                let url = self.servers.iter().find(|(n, _)| n == name);
+                let up = url.is_none_or(|(_, url)| McpClient::connect(url).is_ok());
+                json!({ "name": name, "status": if up { "connected" } else { "failed" } })
+            })
             .collect();
         if self.settings.scenario == Scenario::ExtraMcp {
             servers.push(json!({ "name": "github", "status": "connected" }));
@@ -786,6 +869,10 @@ impl Run {
             },
             "parent_tool_use_id": parent,
         });
+        let mut body = body;
+        if parent.is_none() && !self.read.is_empty() {
+            body["user_message_uuids"] = Value::Array(std::mem::take(&mut self.read));
+        }
         self.emit(body);
     }
 
@@ -864,7 +951,7 @@ impl Run {
             "duration_api_ms": 1200,
             "num_turns": 1,
             "stop_reason": if is_error { Value::Null } else { json!("end_turn") },
-            "total_cost_usd": 0.03,
+            "total_cost_usd": self.earlier_cost + 0.03 * (self.turns.max(1) as f64),
             "usage": {
                 "input_tokens": main["inputTokens"], "output_tokens": main["outputTokens"],
                 "cache_read_input_tokens": main["cacheReadInputTokens"],
@@ -881,7 +968,119 @@ impl Run {
                 body[key] = value.clone();
             }
         }
+        self.record(&json!({ "fake": "result", "totalCost": body["total_cost_usd"] }));
         self.emit(body);
+    }
+
+    /// The next message if one arrives within `timeout`, logged: `Ok(None)` when none does,
+    /// an error when stdin closed.
+    fn next_within(&mut self, timeout: Duration) -> Result<Option<Value>, ()> {
+        match self.input.recv_timeout(timeout) {
+            Ok(Some(line)) => {
+                let message = serde_json::from_str::<Value>(&line).unwrap_or(Value::String(line));
+                append_log(&self.settings.log, &json!({ "recv": message }));
+                Ok(Some(message))
+            }
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => Err(()),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+        }
+    }
+
+    /// The `script` scenario's turn. Messages that arrive while it runs are read between two
+    /// actions; the next assistant message names them (`user_message_uuids`).
+    fn play(&mut self) -> Option<ExitCode> {
+        let actions = match script::actions(&self.settings.file, self.turns - 1) {
+            Ok(actions) => actions,
+            Err(e) => {
+                eprintln!("fake-claude: {e}");
+                return Some(ExitCode::from(2));
+            }
+        };
+        let cwd = self.cwd.clone();
+        for (n, action) in actions.into_iter().enumerate() {
+            let deadline = match &action {
+                Action::Sleep(time) => Some(std::time::Instant::now() + *time),
+                _ => None,
+            };
+            let mut arrived = 0;
+            loop {
+                let waiting = match &action {
+                    Action::WaitMessage => arrived == 0,
+                    Action::WaitFile(name) => !self.settings.home.join(name).exists(),
+                    Action::Sleep(_) => deadline.is_some_and(|d| std::time::Instant::now() < d),
+                    _ => false,
+                };
+                let pause = Duration::from_millis(if waiting { 50 } else { 0 });
+                match self.next_within(pause) {
+                    Err(()) => return Some(self.input_closed()),
+                    Ok(Some(message)) if message["type"] == "control_request" => {
+                        let id = message["request_id"].clone();
+                        self.send(&json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": { "still_queued": [] } } }));
+                        self.result(
+                            "error_during_execution",
+                            true,
+                            None,
+                            json!({ "errors": ["Request was aborted."] }),
+                        );
+                        return None;
+                    }
+                    Ok(Some(message)) if message["type"] == "user" => {
+                        arrived += 1;
+                        self.record(&json!({ "fake": "prompt", "text": message["message"]["content"][0]["text"] }));
+                        self.read.push(message["uuid"].clone());
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) if !waiting => break,
+                    Ok(None) => {}
+                }
+            }
+            match action {
+                Action::Tool { tool, args } => {
+                    let args = script::with_cwd(&args, &cwd);
+                    let id = format!("toolu_{}_{n}", self.turns);
+                    let server = self
+                        .servers
+                        .first()
+                        .map(|(n, _)| n.clone())
+                        .unwrap_or_default();
+                    self.assistant(
+                        json!([{ "type": "tool_use", "id": id, "name": format!("mcp__{server}__{tool}"), "input": args }]),
+                        None,
+                    );
+                    let (_, result) = script::call_tool(&self.servers, &tool, &args);
+                    append_log(
+                        &self.settings.log,
+                        &json!({ "tool": tool, "args": args, "result": result }),
+                    );
+                    let failed = result["isError"] == Value::Bool(true);
+                    self.tool_result(&id, result["content"].clone(), failed, None);
+                }
+                Action::Say(text) => {
+                    self.assistant(json!([{ "type": "text", "text": text }]), None);
+                }
+                Action::Write { path, bytes } => {
+                    if let Err(e) = script::write_file(&path, &bytes, &cwd) {
+                        append_log(
+                            &self.settings.log,
+                            &json!({ "write": path, "error": e.to_string() }),
+                        );
+                    }
+                }
+                Action::Sleep(_) | Action::WaitMessage | Action::WaitFile(_) => {}
+                Action::Crash => return Some(ExitCode::from(3)),
+                Action::Final { text, verdict } => {
+                    self.assistant(json!([{ "type": "text", "text": text }]), None);
+                    self.export_telemetry();
+                    let extra = if self.verdict {
+                        json!({ "structured_output": { "verdict": verdict, "summary": text } })
+                    } else {
+                        json!({})
+                    };
+                    self.result("success", false, Some(&text), extra);
+                }
+            }
+        }
+        None
     }
 
     /// The next line from qarig, logged; `None` when stdin closed.
@@ -926,6 +1125,10 @@ impl Run {
                         .unwrap_or_default()
                         .to_owned();
                     self.record(&json!({ "fake": "prompt", "text": prompt }));
+                    self.turns += 1;
+                    if let Some(uuid) = message.get("uuid").filter(|u| u.is_string()) {
+                        self.read.push(uuid.clone());
+                    }
                     if let Some(code) = self.turn() {
                         return code;
                     }
@@ -973,6 +1176,7 @@ impl Run {
                 self.result("success", false, Some("all good"), extra);
             }
             Scenario::Tools => self.tools(),
+            Scenario::Script => return self.play(),
             Scenario::IsError => {
                 let body = json!({
                     "type": "assistant",
