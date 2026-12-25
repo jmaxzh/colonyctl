@@ -45,20 +45,20 @@ the same client_request_id, which never creates a second job.";
 
 /// The MCP server.
 #[derive(Clone)]
-pub struct ColonyMcp {
+pub struct QarigMcp {
     clients: ClientSource,
     env: Environment,
 }
 
-impl std::fmt::Debug for ColonyMcp {
+impl std::fmt::Debug for QarigMcp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ColonyMcp")
+        f.debug_struct("QarigMcp")
             .field("env", &self.env)
             .finish_non_exhaustive()
     }
 }
 
-impl ColonyMcp {
+impl QarigMcp {
     /// A server that reaches the API through `clients` and identifies callers with `env`.
     pub fn new(clients: ClientSource, env: Environment) -> Self {
         Self { clients, env }
@@ -240,7 +240,7 @@ pub fn tool_list() -> Vec<Tool> {
     ]
 }
 
-impl ServerHandler for ColonyMcp {
+impl ServerHandler for QarigMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("qarig", env!("CARGO_PKG_VERSION")))
@@ -456,7 +456,7 @@ mod tests {
         let api = fake::start(|_, _| Some(fake::json(200, r#"{"status":"ok"}"#))).await;
         let url = api.url.clone();
         let clients: ClientSource = Arc::new(move || ApiClient::new(url.clone(), fake::TOKEN));
-        let server = ColonyMcp::new(
+        let server = QarigMcp::new(
             clients,
             Environment {
                 claude_code_session: None,

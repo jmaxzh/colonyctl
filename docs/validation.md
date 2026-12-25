@@ -1,5 +1,8 @@
 # Validation log
 
+> The project was called colonyctl until 2026-12-24 ([ADR 0026](adr/0026-qarig-real-device-acceptance.md)). Entries from
+> before then were made with programs of that name; this log uses the new one throughout.
+
 Spikes that test the design's load-bearing assumptions on real machines before milestone code is written. Each entry
 records what was tested, on what, and what changed in the design as a result.
 
@@ -237,4 +240,4 @@ on another node.
 | S6 tunnels | partly passed | sshd keep-alives on nodes |
 
 Still open: the logon trigger (S3) and silent drops (S6) are re-tested when nodes are installed in M2, and an ACP spike
-(S7) runs before M3. The questions that had to be answered before writing M1 code are answered.
+(S7) runs before the ACP runtime is written. The questions that had to be answered before writing M1 code are answered.

@@ -1,45 +1,46 @@
 # qarig
 
-**Let your coding agent run Codex, Claude Code and other agents on all your machines — real devices are leased, never
-shared, and every step and token is recorded.**
+**Your coding agent changes the code here. Codex or Claude Code tries it on your real Windows and Mac machines.** Two
+jobs never get the same screen or phone, and you use the subscriptions you already have.
 
 [简体中文](README.zh-CN.md)
 
 > **Status: pre-release (M2).** Codex and Claude Code, on one or several machines. The quickstart was checked by hand
 > with a real Codex on Windows and macOS for M1a; what several machines need (installation, tunnels, worktrees) is only
 > tested with test doubles so far; Claude Code support is tested without the real CLI
-> ([how](#claude-code-support-and-how-it-is-tested)). The architecture is written down in
-> [docs/architecture.md](docs/architecture.md) and the [decision records](docs/adr/); see the roadmap below.
+> ([how](#claude-code-support-and-how-it-is-tested)). What is planned but not there yet is under [Roadmap](#roadmap).
+> The project was called colonyctl until 2026-12-24 ([ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)).
 
-![Board design mock with fictional data](docs/assets/board-design-mock.png)
+![The board with fictional data](docs/assets/board-design-mock.png)
 
-*Board design mock (fictional data). The board only shows and stops; orchestrator agents do the dispatching.*
+*The board, with fictional data. It only shows and stops jobs; your agent does the dispatching.*
 
 ## Who it is for
 
-- You have several machines — Windows, macOS, Linux — and want one agent to hand out work across them.
-- You run acceptance tests on real devices or real screens and cannot afford two jobs grabbing the same phone.
-- You want to compare agents, models and prompts on cost, time and results with data you can query.
+- You build something that has to work on real Windows and Mac desktops, and unit tests do not tell you whether it
+  does.
+- You have the machines (a test PC, a Mac mini, a phone on a cable) and want your agent to use them, not a cloud's.
+- Several agents work for you at once, and two of them must not fight over one screen.
 
 **When not to use it:** if you have one machine and just want a few agents in parallel, Orca, agent-orchestrator or your
-agent's built-in sub-agents are simpler. If you need a hosted service or multi-user permissions, qarig is not that
-(yet).
+agent's built-in sub-agents are simpler. If you need a hosted service or multi-user permissions, qarig is not that.
 
-## What it does
+## What it does today
 
-- **Agents as definitions.** Name an agent once — which CLI (Codex, Claude Code, or any
-  [ACP](https://agentclientprotocol.com) agent), model, effort, instructions, MCP servers, skills, permissions — and
-  dispatch work to it by name, with per-job extras.
-- **Scheduling that respects real devices.** Jobs declare what they need (`phone`, `screen`, `platform = "macos"`).
-  The node that owns a device decides whether it is free; two jobs never share it, and machines in use by their owner
-  are left alone.
-- **No lost events, no double runs.** Nodes persist events before sending them and the hub acknowledges only after it
-  has committed them. Each execution is attempted at most once; after a crash you see `lost`, never a silent rerun.
-- **Data for analysis.** Per job: the raw output of the agent CLI, every step, one usage row per API request, quotas,
-  the agent's own OpenTelemetry and its native transcript, the exact definition and environment it ran with — plus
-  experiments with recorded assignments. Query it all with DuckDB, pandas or Polars.
-- **Driven by agents, watched by people.** Orchestrators use the CLI or the MCP server. People get a quiet board: what
-  is running, for how long, what is quiet, what the verdict was — and a stop button.
+- **Runs where the change has to work.** A small program on each machine starts Codex or Claude Code in the desktop
+  session of the logged-in user, so the agent can operate real windows with the tools you allow it: Playwright, an MCP
+  server, Codex's computer use.
+- **Tests the branch you name.** `--repo my-app --ref feature/login` fetches the branch on the other machine and gives
+  the job a git worktree of its own. Your checkout there stays as it is.
+- **Never two jobs on one screen.** Jobs say what they need (`screen`, `phone`, `platform = "macos"`), and qarig queues
+  them until it is free. A command of yours can tell the node that a device is in use by you
+  ([how](#screens-and-phones)).
+- **Answers with a verdict.** An agent can be asked for `passed`, `failed` or `blocked` with a summary, and the agent
+  that dispatched the job is woken when it is there.
+- **No lost events, no double runs.** Nodes store events before they send them, and the hub acknowledges only what it
+  has committed. Each execution is attempted at most once; after a crash you see `lost`, never a silent rerun.
+- **Keeps the record.** For every job: the agent's raw output, every step, usage per API request, its own telemetry
+  and transcript, and the exact definition it ran with. It stays on your machine, in files and a SQLite database.
 
 ## What it is not
 
@@ -206,6 +207,39 @@ permissions = "workspace-write"
 that would make the node refuse a job ([above](#claude-code-support-and-how-it-is-tested)). If `ANTHROPIC_API_KEY` is set, Claude Code bills jobs to that key rather than to your
 subscription.
 
+### Screens and phones
+
+A machine offers a device by naming it in its `node.toml`; one job at a time gets it:
+
+```toml
+# node.toml
+[resources.screen]
+description = "The desktop"
+
+[resources.phone]
+description = "Android test phone"
+probe = ["adb", "get-state"]
+```
+
+`probe` is a command of yours that says whether the device can be used now: exit code 0 means yes, 1 means it is in use
+by someone else, anything else that it is missing. Without a `probe` the node takes the device for free. An agent asks
+for what it needs in its definition:
+
+```toml
+# qarig.toml
+[agents.accept-gui]
+runtime = "codex"
+permissions = "full-access"          # the node must allow it: [policy] max_permissions
+requires = { resources = ["screen"] }
+verdict = "structured"
+```
+
+```powershell
+qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature/login --prompt-file accept.md
+```
+
+An agent with `full-access` can do on that machine what you can. Offer it only on machines you would let it use.
+
 ### Skills and MCP servers
 
 Put a skill in `skills/<name>/` in the data directory (with its `SKILL.md`) and name it in the agent's `skills`. A
@@ -316,10 +350,10 @@ again, and its old token works again.
 │ scheduling · device leases · agent definitions · SQLite · board · MCP     │
 └────────────────────────────────▲─────────────────────────────────────────┘
                                  │ node protocol (separate port, mutual auth,
-                                 │ SSH reverse tunnel or LAN)
+                                 │ SSH reverse tunnel)
 ┌────────────────────────────────┴─────────────────────────────────────────┐
 │ node program — one per machine, in the logged-in user's session           │
-│ Codex (app-server) · Claude Code (stream-json) · ACP agents               │
+│ Codex (app-server) · Claude Code (stream-json)                            │
 │ raw output archive · OpenTelemetry receiver · transcripts · local outbox  │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
@@ -329,26 +363,29 @@ it. Details: [docs/architecture.md](docs/architecture.md).
 
 ## How it compares
 
-Checked on 2026-12-22 against each project's documentation.
+From each project's documentation on 2026-12-24; we have not run them.
 
-| | qarig | [Orca](https://github.com/stablyai/orca) | [agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | Self-hosted CI runners |
-|---|---|---|---|---|
-| Who drives it | an orchestrator agent; people watch | people in a desktop app; an experimental coordinator agent can dispatch workers | people and agents (MCP-first) | pipelines written by people |
-| What runs on each machine | a node program | the desktop app or Orca's server | the desktop app | a runner |
-| Unattended on Windows | yes, autostart in the user's desktop session | server mode "not available on Windows yet"; works while the desktop app is open | desktop app yes; remote hosts not on Windows | yes, but in a service session |
-| Exclusive devices across machines | yes | no | per-session emulator/device leases on the local machine | labels, not device occupancy |
-| Data for analysis | raw output, per-request usage, OTel, transcripts, experiments | usage view | logs | logs |
+| Project | What it does | The difference |
+|---|---|---|
+| [Devin Outposts](https://docs.devin.ai/cloud/outposts/overview), [Cursor on your own machines](https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/computer-use) | operate the desktop of your own Windows and Mac machines | their agent runs in their cloud and sends commands to your machine; qarig runs the Codex or Claude Code you installed there and keeps the records with you |
+| [Orca](https://github.com/stablyai/orca), [agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | many agents in parallel, with an app to watch and steer them | made for writing code side by side; qarig is made for trying the result on other machines, and has no chat interface |
+| [lobehub/acceptance](https://github.com/lobehub/acceptance) | skills that turn requirements into checks and a report | works on the machine the agent runs on; no other machines, no queue for devices |
+| [agent-device](https://github.com/callstack/agent-device) | lets an agent operate phones, simulators, web pages and desktop apps | a tool for the agent, not a dispatcher; a job in qarig can use it |
+| [Simlock](https://github.com/callstackincubator/simlock) | leases phones and simulators across machines | no desktop screens and no agent jobs |
+| Self-hosted CI runners | run scripts on your machines | you write the script; on Windows they usually run as a service, without a desktop |
 
 ## Roadmap
 
-| Milestone | Scope |
-|---|---|
-| Spikes | Validate the riskiest assumptions first (Codex per-job MCP and skills, slow-disk throughput, Windows autostart, telemetry egress, Claude flags, tunnels) |
-| M1a | One machine, Codex: hub, node, reliable delivery, CLI, MCP, live board |
-| M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills; stricter rules for taking back running jobs after a hub restore, clients that verify the hub before sending the token ([ADR 0024](docs/adr/0024-m1b-hub-hardening.md)) |
-| M2 | Multiple machines: autostart on Windows and macOS, SSH tunnels, repositories by name with a git worktree per job, choosing the node, quotas, draining and upgrades, removing old files ([ADR 0025](docs/adr/0025-m2-multiple-machines.md)) |
-| M3 | ACP agents, experiments, evaluations, metrics catalogue |
-| v0.1.0 | Docs site, release pipeline, quickstart verified on Windows, macOS and Linux |
+Done: one machine (M1a, M1b) and several machines (M2). Next, in this order:
+
+1. **A complete acceptance run.** One result per check, with the screenshots on your machine; the agent can ask instead
+   of giving up, take a message while it works, and go on where the last round ended; changes you have not pushed.
+2. **Fewer blocked runs.** Another agent when the first is out of quota; dispatching from any of your machines; preparing
+   the environment; noticing that you are using the screen.
+3. **For more people.** More agents through [ACP](https://agentclientprotocol.com), phones by model, prebuilt binaries,
+   a docs site and v0.1.0.
+
+Not planned for now: a team version, several hubs, a tool of our own to operate user interfaces.
 
 ## Contributing and security
 

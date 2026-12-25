@@ -2,7 +2,7 @@
 
 > Schema version 4. The hub's SQLite database is a **public contract** ([ADR 0016](adr/0016-data-model.md),
 > [architecture §9](architecture.md#9-data)): analysts query it directly with DuckDB, pandas or Polars, and
-> `qarig reprocess` (planned for M3) rebuilds the derived tables from the raw archive. The schema is defined in
+> `qarig reprocess` (planned) rebuilds the derived tables from the raw archive. The schema is defined in
 > [`crates/qarig-hub/migrations/`](../crates/qarig-hub/migrations/); this document explains it.
 
 ## 1. Where it is and how it changes
@@ -19,7 +19,7 @@
   copy the rows, drop the old one, rename the new one, and create its indexes and triggers again. The hub does not
   enforce foreign keys while a migration runs, so dropping the old table deletes no referencing rows, and it rolls a
   migration back that adds references to missing rows.
-- Purging (`qarig purge`, planned for M3) deletes rows; there are no soft deletes.
+- Purging (`qarig purge`, planned) deletes rows; there are no soft deletes.
 - The data directory is created readable only by the user, and only one hub uses it at a time (`hub.lock`).
 - The database holds no credentials, so it can be copied and shared for analysis. The keys live next to it in
   user-only files: `secrets/node-keys` (the derived node keys `K`, [protocol §3](protocol.md#3-tokens-and-keys)) and
@@ -130,7 +130,7 @@ record that arrives twice (resent events, `reprocess`) is stored once.
 | `otel`, Claude Code | the `request_id` of a `claude_code.api_request` event; without one, an id the node derives from the session and the record's position (`<session id>:<n>`, `requestIdDerived`); `model_served` is the event's `model`, `raw_usage_json` its allow-listed attributes | authoritative ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)); `auxiliary` when the id was derived. The cumulative total they must add up to is the `result` message's `modelUsage`, summed over models (subagents included) |
 | `otel`, Codex | Codex telemetry has no request id; the node derives one from the conversation id and the record's position (`<conversation id>:<n>`) | `cross_check` once reconciliation matched it to a rollout record by conversation, order and token values (`matches` names that row; for latency and checking); `auxiliary` otherwise, for example spike S4's 2-token background request, and until both sources are complete |
 | `claude_stream`, `claude_transcript` | the API `request_id` / `requestId` | defined, not written: Claude Code's transcripts are collected as artifacts, not parsed (ADR 0023) |
-| `acp` | as reported by the agent | ACP agents (M3); ACP itself reports only context use, so per-request usage comes from the agent's own telemetry or transcripts where it has them |
+| `acp` | as reported by the agent | ACP agents (planned); ACP itself reports only context use, so per-request usage comes from the agent's own telemetry or transcripts where it has them |
 
 Token classes are normalised so that vendors' different definitions of "input" add up the same way:
 

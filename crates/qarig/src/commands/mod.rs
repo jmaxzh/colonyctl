@@ -17,7 +17,7 @@ use crate::cli::{Cli, Command, InstallArgs, NodeCommand};
 use crate::failure::Failure;
 use crate::home::Home;
 use crate::identity::Environment;
-use crate::mcp::{ClientSource, ColonyMcp};
+use crate::mcp::{ClientSource, QarigMcp};
 use crate::output::Output;
 
 /// Runs the command `cli` names.
@@ -76,11 +76,11 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
         Command::Down(args) => {
             install::uninstall(&Home::locate()?, BackgroundProgram::Hub, args.force, out).await
         }
-        Command::Label(_) => Err(not_yet("label", "M3")),
-        Command::Exp(_) => Err(not_yet("exp", "M3")),
-        Command::Reprocess(_) => Err(not_yet("reprocess", "M3")),
-        Command::Purge(_) => Err(not_yet("purge", "M3")),
-        Command::SelfUpdate(_) => Err(not_yet("self-update", "v0.1.0")),
+        Command::Label(_) => Err(not_yet("label", "planned")),
+        Command::Exp(_) => Err(not_yet("exp", "planned")),
+        Command::Reprocess(_) => Err(not_yet("reprocess", "planned")),
+        Command::Purge(_) => Err(not_yet("purge", "planned")),
+        Command::SelfUpdate(_) => Err(not_yet("self-update", "planned for v0.1.0")),
     }
 }
 
@@ -95,7 +95,7 @@ pub fn not_yet(command: &str, when: &str) -> Failure {
 /// `qarig mcp`: serves the tools on stdin and stdout until the client disconnects.
 async fn serve_mcp(env: Environment) -> Result<u8, Failure> {
     let clients: ClientSource = Arc::new(|| Home::locate()?.api_client());
-    let server = ColonyMcp::new(clients, env);
+    let server = QarigMcp::new(clients, env);
     let service = server
         .serve(rmcp::transport::stdio())
         .await

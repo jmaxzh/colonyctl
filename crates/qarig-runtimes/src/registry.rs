@@ -76,7 +76,7 @@ impl RuntimeRegistry {
 /// (`[policy] allowed_runtimes` in `node.toml`) allows and this build implements, with
 /// default options: Codex and Claude Code detected as the user runs them, or the
 /// executables set in `[runtimes.codex] executable` and `[runtimes.claude-code]
-/// executable`. Allowed runtimes this build does not implement yet (ACP agents until M3)
+/// executable`. Allowed runtimes this build does not implement yet (ACP agents)
 /// are left out, so the node does not report them.
 ///
 /// Tests and the binary may build a [`RuntimeRegistry`] themselves instead, for example

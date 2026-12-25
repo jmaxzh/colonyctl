@@ -1,36 +1,31 @@
 # qarig
 
-**让你的编码 agent 把活派给你所有机器上的 Codex、Claude Code 等 agent。手机、屏幕这类真实设备按租约独占，不会被两个任务同时占用；每一步、每个 token 都有记录。**
+**你的编码 agent 在这里改代码，Codex 或 Claude Code 到你另一台真实的 Windows 或 Mac 上像用户一样试一遍。** 两个任务不会抢同一块屏幕、同一台手机，用的是你已有的订阅。
 
 [English](README.md)
 
-> **状态：预发布（M2）。** 支持 Codex 和 Claude Code，可以用一台或多台机器。M1a 时在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手；多台机器要用到的安装、隧道和 worktree，目前只用替身程序测过；Claude Code 的支持没有用真命令行测过（[怎么测的](#claude-code-的支持和测试方式)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
+> **状态：预发布（M2）。** 支持 Codex 和 Claude Code，可以用一台或多台机器。M1a 时在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手；多台机器要用到的安装、隧道和 worktree，目前只用替身程序测过；Claude Code 的支持没有用真命令行测过（[怎么测的](#claude-code-的支持和测试方式)）。打算做、但还没有的，写在[路线图](#路线图)里。项目在 2026-12-24 之前叫 colonyctl（[ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)）。
 
-![看板设计稿（虚构数据）](docs/assets/board-design-mock.png)
+![看板（虚构数据）](docs/assets/board-design-mock.png)
 
-*看板设计稿，数据是虚构的。看板只用来查看和停止任务，派任务由编排 agent 负责。*
+*看板，数据是虚构的。它只用来查看和停止任务，派任务由你的 agent 负责。*
 
 ## 适合谁
 
-- 有多台机器（Windows、macOS、Linux），想让一个 agent 统筹分派任务。
-- 要在真机、真屏幕上跑验收，不能让两个任务同时抢同一台手机。
-- 想用能直接查询的数据，比较不同 agent、模型、提示词在花费、用时和结果上的差别。
+- 你做的东西要在真实的 Windows 和 Mac 桌面上能用，单元测试说明不了这一点。
+- 机器你都有（测试电脑、Mac mini、插着线的手机），想让 agent 用它们，而不是用云上的。
+- 同时有好几个 agent 在替你干活，不能让两个去抢同一块屏幕。
 
-**什么时候别用：** 只有一台机器、只想并行跑几个 agent，用 Orca、agent-orchestrator 或 agent 自带的子代理更省事。需要托管服务或多人权限管理的，qarig 目前也做不到。
+**什么时候别用：** 只有一台机器、只想并行跑几个 agent，用 Orca、agent-orchestrator 或 agent 自带的子代理更省事。需要托管服务或多人权限管理的，qarig 也不适合。
 
-## 它做什么
+## 现在能做什么
 
-- **agent 是一份定义**：起个名字，写清用哪个命令行（Codex、Claude Code，或任何支持 [ACP](https://agentclientprotocol.com) 的 agent）、模型、推理强度、提示词、MCP、技能、权限。派任务时按名字指定，还可以给单个任务临时追加配置。
-- **调度时照顾真实设备**：任务写明需要什么（`phone`、`screen`、`platform = "macos"`）。设备空不空闲，由接着这台设备的节点判断。两个任务不会共用同一台设备，主人正在用的机器也不会被打扰。
+- **在真正要用的地方试**：每台机器上有一个小程序，在已登录用户的桌面会话里启动 Codex 或 Claude Code，所以 agent 能操作真实的窗口。用什么操作由你放行：Playwright、某个 MCP、Codex 的 computer use。
+- **测你指定的分支**：`--repo my-app --ref feature/login` 会在那台机器上拉取分支，给任务单独建一个 git worktree，不动你在那台机器上的代码目录。
+- **一块屏幕同时只给一个任务**：任务写明需要什么（`screen`、`phone`、`platform = "macos"`），设备没空就排队。你自己在用某个设备时，可以用一条自己的检查命令告诉节点（[怎么配](#屏幕和手机)）。
+- **给出结论**：可以要求 agent 回答通过、失败还是受阻，并附一段说明。结论一出来，派活的 agent 就会被叫醒。
 - **不丢事件，不重复执行**：节点先把事件存到本地再发送，调度端写进数据库后才回确认。每次执行最多跑一次，崩溃后你会看到"丢失"，不会被悄悄重跑。
-- **数据可以拿来分析**：每个任务都会记下：
-  - agent 命令行的原始输出和每一步操作；
-  - 每次 API 请求的用量、额度；
-  - agent 自带的 OpenTelemetry 遥测和原生会话记录；
-  - 运行时的具体定义和环境。
-  
-  做实验时，每个任务被分到哪一组也会记录。这些数据可以直接用 DuckDB、pandas、Polars 查询。
-- **agent 来派，人来看**：编排 agent 用命令行或 MCP 派任务。人看的是一个安静的看板：哪些在跑、跑了多久、哪些安静太久可能卡住了、结论是什么，外加一个停止按钮。
+- **记录都在**：每个任务的原始输出、每一步操作、每次 API 请求的用量、agent 自带的遥测和会话记录，以及运行时的具体定义，都以文件和 SQLite 数据库的形式存在你自己的机器上。
 
 ## 它不是什么
 
@@ -189,19 +184,62 @@ permissions = "workspace-write"
 
 **移除节点**：在那台机器上运行 `qarig node uninstall`（数据保留），在调度端运行 `qarig node forget mac-mini`。
 
+### 屏幕和手机
+
+机器在自己的 `node.toml` 里写明有哪些设备，同一时间只给一个任务用：
+
+```toml
+# node.toml
+[resources.screen]
+description = "桌面"
+
+[resources.phone]
+description = "安卓测试机"
+probe = ["adb", "get-state"]
+```
+
+`probe` 是你自己的一条命令，用来回答"现在能不能用"：退出码 0 表示能用，1 表示别人正在用，其他表示设备不在。不写 `probe`，节点就当它一直空着。agent 需要什么，写在它的定义里：
+
+```toml
+# qarig.toml
+[agents.accept-gui]
+runtime = "codex"
+permissions = "full-access"          # 节点也要放行：[policy] max_permissions
+requires = { resources = ["screen"] }
+verdict = "structured"
+```
+
+```powershell
+qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature/login --prompt-file accept.md
+```
+
+`full-access` 的 agent 在那台机器上能做你能做的一切，只在你愿意交给它用的机器上放行。
+
 ### 技能和 MCP
 
 把技能放进数据目录的 `skills/<名字>/`（里面要有 `SKILL.md`），再写进 agent 的 `skills`。任务只加载它的 agent 点名的 MCP，不会加载你自己的。哪些 MCP 可以用，由节点主人在 `node.toml` 里决定：`mcp_commands`（一个命令，或者命令加上参数必须以什么开头）、`mcp_urls`、`mcp_secrets`。三项默认都是空的，也就是都不允许；`qarig doctor` 会指出每个 MCP 需要加哪一项（见 [docs/development.md §4](docs/development.md#4-data-directory)）。
 
+## 和其他项目比
+
+根据各项目 2026-12-24 的文档整理，没有实际运行过它们。
+
+| 项目 | 做什么 | 差别 |
+|---|---|---|
+| [Devin Outposts](https://docs.devin.ai/cloud/outposts/overview)、[Cursor 自有机器](https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/computer-use) | 操作你自己的 Windows、Mac 桌面 | 它们的 agent 跑在自己的云上，向你的机器发命令；qarig 运行的是你装在那台机器上的 Codex 或 Claude Code，记录留在你这里 |
+| [Orca](https://github.com/stablyai/orca)、[agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | 并行跑很多 agent，有界面可以查看和指挥 | 它们适合并行写代码；qarig 适合把结果拿到别的机器上试，没有聊天界面 |
+| [lobehub/acceptance](https://github.com/lobehub/acceptance) | 一套技能，把需求变成检查项和报告 | 只在 agent 所在的机器上跑，不管别的机器，也不给设备排队 |
+| [agent-device](https://github.com/callstack/agent-device) | 让 agent 操作手机、模拟器、网页和桌面应用 | 是给 agent 用的操作工具，不派任务；qarig 的任务里可以用它 |
+| [Simlock](https://github.com/callstackincubator/simlock) | 跨机器出租手机和模拟器 | 不管电脑屏幕，也不派 agent 任务 |
+| 自己架的 CI runner | 在你的机器上跑脚本 | 脚本要自己写；在 Windows 上一般以服务方式运行，没有桌面 |
+
 ## 路线图
 
-| 阶段 | 内容 |
-|---|---|
-| 小验证 | 先验证风险最大的几个前提：Codex 能否按任务加载 MCP 和技能、慢盘吞吐、Windows 自启、遥测会不会外发、Claude 的命令行参数、隧道 |
-| M1a | 在一台机器上跑通 Codex：调度端、节点程序、可靠投递、命令行、MCP、实时看板 |
-| M1b | 接入 Claude Code（用手写样例和替身程序测试，不调用真命令行）；收集遥测和会话记录；三个来源的用量对账；按任务加载 MCP 和技能；收紧调度端从备份恢复后接回任务的规则，命令行和 MCP 服务先确认对方是调度端再发令牌（[ADR 0024](docs/adr/0024-m1b-hub-hardening.md)） |
-| M2 | 多台机器：Windows 和 macOS 登录后自动启动、SSH 隧道、按名字指定代码仓库并为每个任务建 git worktree、指定机器、额度、停接新任务和升级、清理旧文件（[ADR 0025](docs/adr/0025-m2-multiple-machines.md)） |
-| M3 | 接入 ACP agent；实验、评估、指标目录 |
-| v0.1.0 | 文档站、发布流程，以及在 Windows、macOS、Linux 上验证快速上手步骤 |
+已完成：一台机器（M1a、M1b）、多台机器（M2）。接下来按这个顺序做：
+
+1. **把一次验收做完整**：逐项给结论，截图回到你的机器；agent 卡住时先问你，不直接放弃；任务在跑时可以补一句话；改完能接着上一轮验；没推送的改动也能带过去测。
+2. **少卡住**：额度用完换另一个 agent；在你的任何一台机器上都能派活；先准备好环境；能看出你正在用屏幕。
+3. **给更多人用**：通过 [ACP](https://agentclientprotocol.com) 接入更多 agent、按型号选手机、免编译安装、文档站和 v0.1.0。
+
+暂不打算做：团队版、多个调度端、自己做操作界面的工具。
 
 参与贡献、安全问题报告、致谢和许可证，见 [README.md](README.md)。许可证：[MIT](LICENSE)。

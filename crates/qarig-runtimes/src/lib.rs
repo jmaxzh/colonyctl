@@ -1,6 +1,6 @@
 //! Runtimes that drive coding agents: Codex through `codex app-server` (M1a), Claude
 //! Code through the user's own `claude` CLI in stream-json mode (M1b), and ACP agents
-//! (M3). See `docs/architecture.md` §8 and ADRs 0012 and 0018.
+//! (planned). See `docs/architecture.md` §8 and ADRs 0012 and 0018.
 //!
 //! This crate defines the interface every runtime implements ([`Runtime`],
 //! [`AgentSession`]) and the types around it:

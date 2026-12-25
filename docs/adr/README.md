@@ -30,3 +30,4 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0023](0023-m1b-claude-code-telemetry-and-usage.md) | M1b: Claude Code runtime, telemetry receiver and usage of record | Accepted |
 | [0024](0024-m1b-hub-hardening.md) | M1b hub hardening: adoption preconditions, pausing every node, a proof for API clients | Amended by 0025 |
 | [0025](0025-m2-multiple-machines.md) | M2: several machines — installing nodes, tunnels, repositories, quotas, restores, cleaning up | Accepted |
+| [0026](0026-qarig-real-device-acceptance.md) | The project is called qarig and is made for acceptance on real machines | Accepted |

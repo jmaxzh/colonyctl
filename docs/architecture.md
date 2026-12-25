@@ -11,10 +11,11 @@
 
 **Goals**
 
-- One orchestrator agent dispatches work to many agents on many machines, waits for results and stops jobs.
+- An agent on one machine has other agents try its changes on real Windows and Mac machines, waits for their verdicts
+  and stops jobs ([ADR 0026](adr/0026-qarig-real-device-acceptance.md)). The core stays general: any work can be dispatched.
 - Each job can use a different agent configuration: CLI, model, effort, instructions, MCP servers, skills, permissions.
-- Exclusive devices (an attached phone, a screen used for GUI automation) are never used by two jobs at once; machines
-  busy with their owner's own work are left alone.
+- Exclusive devices (an attached phone, a screen used for GUI automation) are never used by two jobs at once; a node's
+  owner can have a command report that a device is in use.
 - A person sees at a glance what every job did, how long it took, whether it is quiet (possibly stuck) and the verdict.
 - Enough data, consistently keyed, for session analysis, cost analysis and A/B experiments.
 - No data loss and no double execution when the hub, a node or the network fails or restarts.
@@ -174,7 +175,8 @@ How a definition is applied per job (items marked *spike* are verified before im
   (`session_info`, §8) and checks it whenever it arrives: a permission mode other than the one asked for (managed
   settings can force one), or an active MCP server that is not the job's, interrupts the turn and ends the attempt as
   `infra_error`.
-- The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before M3.
+- The ACP column follows the specification (checked 2026-12-22); spike S7 exercises it with a real agent before
+  the runtime is written.
 - Every dispatch stores an immutable snapshot (full prompt, definition, content hashes of skills and MCP config) and an
   environment fingerprint (§9.6).
 - Unattended approval requests are answered automatically from the definition; anything beyond it is denied and recorded
@@ -452,7 +454,7 @@ concurrent jobs on the same account), `agent_defs` (append-only), `sessions` (CL
 `otel_events` (allow-listed attributes), `evaluations` (append-only: human / script / LLM judge, versioned rubric),
 `cases`, `experiments`, `assignments`, `price_book` (valid-from/valid-to), `node_snapshots`, plus operational tables.
 The schema is versioned and documented in `docs/data-model.md` as a public contract. `qarig reprocess`, which
-rebuilds derived tables from the raw archive, is planned for M3.
+rebuilds derived tables from the raw archive, is planned for later.
 
 ### 9.4 Experiments
 
@@ -503,7 +505,7 @@ Claude, and records that it did.
   per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Files
   are removed by age: the hub's copies of raw output, transcripts and telemetry after `[hub] keep_files_days` (30), job
   directories on the nodes after `[node] keep_job_dirs_days` (7) once the hub has their files, or after two weeks
-  without, with a notice on the job. Database rows stay until `qarig purge` (M3) deletes them by age or job.
+  without, with a notice on the job. Database rows stay until `qarig purge` (planned) deletes them by age or job.
 - **Worktrees** are removed `[node] keep_worktrees_days` (7) after the last job in them ended, and only when nothing in
   them would be lost:
   - no file is untracked, apart from those the `.gitignore` files in it ignore, such as build output, which go with it;
@@ -665,14 +667,16 @@ Six spikes run before milestone code (results in [validation.md](validation.md))
 outbox throughput on a slow Windows disk (S2); autostart in the interactive session on Windows Home, Job Object
 containment, in-place upgrade (S3); telemetry egress and three-source token deltas (S4); Claude Code flags
 (S5, stopped short of the real CLI by decision, see [ADR 0018](adr/0018-claude-code-without-real-cli.md)); tunnel
-coexistence and recovery (S6). An ACP spike (S7) runs before M3.
+coexistence and recovery (S6). An ACP spike (S7) runs before the ACP runtime is written.
 
 | Milestone | Scope |
 |---|---|
 | M1a | One machine, Codex only: hub, node, outbox, execution semantics, raw archive, CLI and MCP, read-only live board |
 | M1b | Claude Code (tested with fixtures and a test double), telemetry and transcripts, three-source usage reconciliation, per-job MCP and skills, fingerprints; before more machines: preconditions for adopting unknown attempts, lost state pauses every node, API clients check the hub ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
 | M2 | Several machines ([ADR 0025](adr/0025-m2-multiple-machines.md)): start at login on Windows and macOS, SSH tunnels, repositories by name and a git worktree per job, choosing the node, the user's own Codex plugins where both sides allow them, quotas, draining and upgrades, no second run after a restore, removing old files from nodes and the hub |
-| M3 | ACP runtime (after spike S7), experiments, evaluations, metrics catalogue, analysis guide, `label`, `exp`, `reprocess`, `purge` |
+| M3 | A complete acceptance run: a result per check with its evidence, questions from and messages to a running job, continuing a finished job, code and files that are not pushed |
+| M4 | Fewer blocked runs: another agent when the quota is used up, dispatching from other machines, preparing the environment and keeping services running, noticing the owner at the screen |
+| Later | ACP runtime (after spike S7), phones by model, pushing a job's commits to a branch, attempts that survive a restart of the node, `purge`; experiments, evaluations, metrics catalogue, analysis guide, `label`, `exp`, `reprocess` |
 | v0.1.0 | `self-update`, docs site, third-party notices, release pipeline, quickstart verified on Windows, macOS and Linux |
 
 ## 16. Risks

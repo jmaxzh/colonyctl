@@ -305,7 +305,7 @@ const job1042 = job({
   tokens: tokens(1_486_200, 1_204_800, 48_900, 21_300),
   steps: [
     { kind: 'lifecycle', at: at('15:15:02'), text: 'Started on win-laptop · lock acquired: phone' },
-    { kind: 'lifecycle', at: at('15:15:04'), text: 'Worktree ready at C:\\colony\\wt\\shop-app\\job-1042 (2.8.0-rc1)' },
+    { kind: 'lifecycle', at: at('15:15:04'), text: 'Worktree ready at C:\\qarig\\wt\\shop-app\\job-1042 (2.8.0-rc1)' },
     {
       kind: 'thinking',
       at: at('15:15:20'),
@@ -560,7 +560,7 @@ All 12 smoke scenarios pass on both engines after one flaky assertion in the new
 - Safari runs separately in #1037.`,
   steps: [
     { kind: 'lifecycle', at: at('14:22:01'), text: 'Started on win-desktop' },
-    { kind: 'lifecycle', at: at('14:22:03'), text: 'Worktree ready at C:\\colony\\wt\\shop-web\\job-1036 (release/2.8)' },
+    { kind: 'lifecycle', at: at('14:22:03'), text: 'Worktree ready at C:\\qarig\\wt\\shop-web\\job-1036 (release/2.8)' },
     {
       kind: 'thinking',
       at: at('14:22:15'),
@@ -702,7 +702,7 @@ dist/assets/index-9be07d.js    412.31 kB │ gzip: 128.40 kB
       command: 'git commit -am "test(e2e): add 2.8 checkout smoke suite"',
       exitCode: 0,
       durationMs: 1_100,
-      output: `[colony/job-1036 7e21c90] test(e2e): add 2.8 checkout smoke suite
+      output: `[qarig/job-1036 7e21c90] test(e2e): add 2.8 checkout smoke suite
  1 file changed, 65 insertions(+)`,
     },
     {
