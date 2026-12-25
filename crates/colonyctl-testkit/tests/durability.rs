@@ -189,10 +189,12 @@ async fn hub_kills_and_a_dropped_connection_lose_and_repeat_nothing() -> TestRes
         vec![&stream],
         "one stream"
     );
-    assert_eq!(
-        per_stream[&stream],
-        (last_seq, last_seq, last_seq),
-        "every seq from 1 to {last_seq} stored exactly once"
+    // The end of the job's telemetry may add events after the node's position was read.
+    let (stored, distinct, highest) = per_stream[&stream];
+    assert!(
+        stored == highest && distinct == highest && highest >= last_seq,
+        "not every seq from 1 to at least {last_seq} is stored exactly once: \
+         {stored} rows, {distinct} different, up to {highest}"
     );
     let gaps: i64 = hub.query_row("SELECT count(*) FROM node_stream_gaps", [], |r| r.get(0))?;
     assert_eq!(gaps, 0);

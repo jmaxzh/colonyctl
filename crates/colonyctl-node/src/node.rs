@@ -31,6 +31,11 @@ use crate::store::{OutboxLimits, Store};
 use crate::worktree;
 use crate::writer::EventQueue;
 
+/// How long [`NodeHandle::shutdown`] waits for its tasks to let go of `node.db`.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often it looks.
+const CLOSE_POLL: Duration = Duration::from_millis(5);
+
 /// What [`Node::start`] needs.
 ///
 /// The options are authoritative: `[node] hub_url`, `token_file` and `data_dir` in
@@ -243,7 +248,8 @@ impl NodeHandle {
 
     /// Stops the node program: closes the hub connection, ends the process trees of
     /// running attempts (which are then reported like after a crash, on the next start),
-    /// stops the telemetry receiver, commits the outbox and releases the lock.
+    /// stops the telemetry receiver, commits the outbox, closes `node.db` and releases the
+    /// lock.
     pub async fn shutdown(mut self) -> Result<(), NodeError> {
         self.shutdown.send_replace(true);
         if let Some(connection) = self.connection.take() {
@@ -252,19 +258,38 @@ impl NodeHandle {
         if let Some(executor) = self.executor.take() {
             executor.shutdown();
         }
+        let mut store = None;
         if let Some(ctx) = self.ctx.take() {
             if let Some(telemetry) = &ctx.telemetry {
                 telemetry.shutdown();
             }
             ctx.events.flush().await;
+            store = Some(ctx.store.clone());
         }
         // The writer ends once the last queue clone is gone (attempt tasks were aborted).
         if let Some(writer) = self.writer.take() {
             writer.abort();
             let _ = writer.await;
         }
+        if let Some(store) = store {
+            close(store).await;
+        }
         self.lock.take();
         Ok(())
+    }
+}
+
+/// Closes `node.db`. Aborted tasks are dropped a little later, on other threads: the last of
+/// them would close the database after the node stopped and gave up its lock. So this waits
+/// until nothing else uses it, and closes it here.
+async fn close(store: Arc<Store>) {
+    let deadline = tokio::time::Instant::now() + CLOSE_TIMEOUT;
+    while Arc::strong_count(&store) > 1 {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("a task of the node did not end in time; its database stays open");
+            break;
+        }
+        tokio::time::sleep(CLOSE_POLL).await;
     }
 }
 
@@ -289,6 +314,48 @@ impl Drop for NodeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Something a task holds that takes a while to be dropped.
+    struct SlowToDrop {
+        _ctx: Arc<Context>,
+    }
+
+    impl Drop for SlowToDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// The next program may open the database as soon as the lock is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_node_has_closed_its_database() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let mut config = NodeConfig::default();
+        config.policy.workspace_roots = vec![dir.path().to_path_buf()];
+        let options = NodeOptions::new(
+            dir.path().join("node"),
+            "ws://127.0.0.1:9/v1/node",
+            NodeToken::generate(),
+            config,
+            RuntimeRegistry::new(),
+        );
+        let node = Node::start(options).await.unwrap_or_else(|e| panic!("{e}"));
+        let (Some(ctx), Some(executor)) = (node.ctx.clone(), node.executor.clone()) else {
+            panic!("the node does not run");
+        };
+        let store = Arc::downgrade(&ctx.store);
+        let (started, running) = tokio::sync::oneshot::channel();
+        executor.spawn(async move {
+            let _held = SlowToDrop { _ctx: ctx };
+            let _ = started.send(());
+            std::future::pending::<()>().await;
+        });
+        drop(executor);
+        running.await.unwrap_or_else(|e| panic!("{e}"));
+
+        node.shutdown().await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(store.strong_count(), 0, "node.db is still open");
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 
