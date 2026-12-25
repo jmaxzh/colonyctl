@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use qarig_protocol::Sha256Digest;
 use qarig_protocol::api::{ApiError, ErrorDetail, WaitingFor};
@@ -178,13 +179,41 @@ pub(crate) struct ConnInfo {
     pub highest_lease_epoch: u64,
 }
 
+/// The longest time between two readings of an [`AwakeClock`] that counts. The scheduler reads
+/// it every second.
+const LONGEST_GAP: Duration = Duration::from_secs(10);
+
+/// Counts the time since the hub started in which it ran: not the time its machine slept, and
+/// not the jumps of the system clock. A node cannot come back while the hub sleeps, so that
+/// time must not cost it its jobs.
+#[derive(Debug)]
+pub(crate) struct AwakeClock(Mutex<(Instant, Duration)>);
+
+impl AwakeClock {
+    /// A clock that starts at `at`.
+    pub(crate) fn new(at: Instant) -> Self {
+        Self(Mutex::new((at, Duration::ZERO)))
+    }
+
+    /// The time counted until `at`.
+    pub(crate) fn reading(&self, at: Instant) -> Duration {
+        let mut clock = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (last, counted) = *clock;
+        let counted = counted + at.saturating_duration_since(last).min(LONGEST_GAP);
+        *clock = (last.max(at), counted);
+        counted
+    }
+}
+
 /// What the hub knows about a node beyond the database.
 #[derive(Debug, Default)]
 pub(crate) struct NodeLive {
     /// The connection, when online.
     pub conn: Option<ConnInfo>,
-    /// Since when the node is offline (hub clock); counts towards `lost_after_s`.
+    /// Since when the node is offline (hub clock), for people and for who waits.
     pub offline_since_ms: i64,
+    /// The same on the hub's [`AwakeClock`]; counts towards `lost_after_s`.
+    pub offline_since_awake: Duration,
     /// When the latest heartbeat or probe result arrived (hub clock).
     pub last_heartbeat_ms: i64,
     /// When the attempts the node reports were last reconciled with the hub's (hub
@@ -295,6 +324,8 @@ pub(crate) struct Core {
     pub api_addr: SocketAddr,
     /// When this hub process started (hub clock).
     pub started_ms: i64,
+    /// How long it has been running since.
+    pub awake: AwakeClock,
     /// The highest job id in use when this hub process started, before `--after-restore`
     /// skipped ahead: the restore cutoff if a node shows that the database was restored.
     pub job_at_start: u64,
@@ -372,6 +403,7 @@ impl Core {
             config: parts.config,
             api_addr: parts.api_addr,
             started_ms: now_ms(),
+            awake: AwakeClock::new(Instant::now()),
             job_at_start: parts.job_at_start,
             db: Mutex::new(parts.db),
             api_token: parts.api_token,

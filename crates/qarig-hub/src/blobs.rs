@@ -1154,7 +1154,7 @@ fn cleanup(core: &Core) -> Result<(), Fail> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1170,7 +1170,7 @@ mod tests {
 
     /// A hub with the node `n` and the ended jobs 1 to 9; job `j` ended `j * 10` days
     /// before [`NOW`].
-    fn core() -> Result<(Core, tempfile::TempDir), Box<dyn std::error::Error>> {
+    pub(crate) fn core() -> Result<(Core, tempfile::TempDir), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         std::fs::create_dir_all(blobs_dir(dir.path()))?;
         let core = Core::new(crate::core::CoreParts {

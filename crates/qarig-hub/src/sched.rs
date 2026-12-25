@@ -6,6 +6,7 @@
 //! [`availability`]) so it can be tested without a database.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use qarig_protocol::api::{
     MissingRequirement, QuotaState, RequirementKind, WaitReason, WaitingFor,
@@ -1046,16 +1047,18 @@ pub(crate) fn record_reported_attempts(
 
 /// The periodic checks: attempts on nodes offline beyond `lost_after_s` become `lost`
 /// (and such a node no longer holds up new work if the hub waited to reconcile with it),
-/// running jobs become quiet, and jobs past their timeout are stopped.
-pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
+/// running jobs become quiet, and jobs past their timeout are stopped. Time the hub's machine
+/// slept does not count towards `lost_after_s` ([`crate::core::AwakeClock`]).
+pub(crate) fn tick(core: &Core, at: Instant) -> Result<(), Fail> {
     let now = now_ms();
-    let lost_after_ms = i64_of(core.config.hub.lost_after_s.saturating_mul(1000));
+    let awake = core.awake.reading(at);
+    let lost_after = Duration::from_secs(core.config.hub.lost_after_s);
     let offline: Vec<String> = {
         let live = core.live();
         let mut names: Vec<String> = live
             .iter()
             .filter(|(_, n)| {
-                !n.online() && now - n.offline_since_ms.max(core.started_ms) >= lost_after_ms
+                !n.online() && awake.saturating_sub(n.offline_since_awake) >= lost_after
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -1067,7 +1070,7 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
         // Nodes that never connected since the hub started count from the hub's start.
         let gone = |node: &str| {
             offline.iter().any(|n| n == node)
-                || (!known_live.contains(node) && now - core.started_ms >= lost_after_ms)
+                || (!known_live.contains(node) && awake >= lost_after)
         };
         // A node that showed the hub lost state and then stayed offline beyond
         // `lost_after_s`, before the hub reconciled with it, may still run the attempts it
@@ -1257,9 +1260,9 @@ fn timeouts(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<
 
 /// Runs the scheduler until shutdown: an assignment pass whenever something changed, and
 /// the periodic checks every second.
-pub(crate) async fn run(core: std::sync::Arc<Core>, files_interval: std::time::Duration) {
+pub(crate) async fn run(core: std::sync::Arc<Core>, files_interval: Duration) {
     let mut shutdown = core.shutdown_rx();
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut files = crate::blobs::Housekeeping::new(files_interval);
     loop {
@@ -1269,10 +1272,11 @@ pub(crate) async fn run(core: std::sync::Arc<Core>, files_interval: std::time::D
             _ = interval.tick() => true,
         };
         if periodic {
-            if let Err(e) = tick(&core) {
+            let at = Instant::now();
+            if let Err(e) = tick(&core, at) {
                 tracing::warn!(error = %e, "periodic checks failed");
             }
-            files.tick(&core, std::time::Instant::now(), now_ms());
+            files.tick(&core, at, now_ms());
         }
         if let Err(e) = assign(&core) {
             tracing::warn!(error = %e, "scheduling pass failed");
@@ -1331,6 +1335,48 @@ mod tests {
             continues: true,
             files: true,
         }
+    }
+
+    /// A node that is offline while the hub's machine sleeps cannot come back: its jobs are
+    /// lost only after the hub was awake for `lost_after_s` without it.
+    #[test]
+    fn a_hub_that_slept_does_not_give_up_its_nodes() -> Result<(), Box<dyn std::error::Error>> {
+        let (core, _dir) = crate::blobs::tests::core()?;
+        assert_eq!(core.config.hub.lost_after_s, 900);
+        core.write(|tx, _| {
+            tx.execute_batch(
+                "UPDATE jobs SET state = 'running', outcome = NULL, finished_at_ms = NULL
+                  WHERE id = 1;
+                 UPDATE attempts SET phase = 'running', outcome = NULL, ended_at_ms = NULL
+                  WHERE job = 1;",
+            )?;
+            Ok(())
+        })?;
+        let phase = || -> Result<String, Fail> {
+            core.read(|conn| {
+                Ok(conn.query_row("SELECT phase FROM attempts WHERE job = 1", [], |r| r.get(0))?)
+            })
+        };
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        core.live()
+            .entry("n".into())
+            .or_default()
+            .offline_since_awake = core.awake.reading(start);
+        tick(&core, start + second)?;
+        // It slept for an hour.
+        let woke = start + Duration::from_secs(3600);
+        tick(&core, woke)?;
+        assert_eq!(phase()?, "running");
+        for i in 1..880 {
+            tick(&core, woke + second * i)?;
+        }
+        assert_eq!(phase()?, "running");
+        for i in 880..901 {
+            tick(&core, woke + second * i)?;
+        }
+        assert_eq!(phase()?, "lost");
+        Ok(())
     }
 
     fn caps(name: &str, info: NodeInfo, priority: i32) -> NodeCaps {
