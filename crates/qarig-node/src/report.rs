@@ -66,8 +66,8 @@ pub(crate) const WORKTREE_DIR_NAME: &str = ".qarig";
 /// The largest request body.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-/// Text files up to this size are searched for secrets; larger ones are taken for data.
-const MAX_MASKED_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+/// How much of a file is copied at a time.
+const COPY_CHUNK: u64 = 1024 * 1024;
 
 /// The protocol versions of MCP the server speaks; the first is offered to a client that
 /// asks for another.
@@ -232,6 +232,11 @@ impl Registration {
         let mut connected = self.session.connected.subscribe();
         // The session holds the sender, so this cannot fail before the result.
         let _ = connected.wait_for(|connected| *connected).await;
+    }
+
+    /// Whether the agent has asked for the tools.
+    pub fn is_connected(&self) -> bool {
+        *self.session.connected.borrow()
     }
 
     /// The checks without a result.
@@ -645,16 +650,27 @@ impl Session {
         }
         let ctx = &self.setup.ctx;
         let path = self.setup.working_dir.join(shown);
+        // Not even looked at: the node would log in to the other machine with its user's account.
+        if !self.setup.anywhere && names_another_machine(&path) {
+            return Err(refused("must lie in the working directory"));
+        }
         // Links are followed first, so none leads to a file that is kept from agents.
-        let path = match std::fs::canonicalize(&path) {
-            Ok(path) => qarig_platform::paths::resolve(&path)
-                .map_err(|e| refused(&format!("cannot be read: {e}")))?,
+        let resolved = tokio::task::spawn_blocking(move || {
+            let path = std::fs::canonicalize(&path)?;
+            let path = qarig_platform::paths::resolve(&path)?;
+            let is_file = path.is_file();
+            Ok::<_, std::io::Error>((path, is_file))
+        })
+        .await
+        .map_err(|e| refused(&format!("cannot be read: {e}")))?;
+        let (path, is_file) = match resolved {
+            Ok(found) => found,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(refused("does not exist"));
             }
             Err(e) => return Err(refused(&format!("cannot be read: {e}"))),
         };
-        if !path.is_file() {
+        if !is_file {
             return Err(refused("is not a file"));
         }
         if policy::is_protected(&ctx.data_dir, &ctx.worktrees.root, &path) {
@@ -723,14 +739,29 @@ fn media_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Copies `source` to `copies/<sha256>`; a text file with the known secrets masked.
+/// Whether a path leads to a network share or a device (Windows).
+fn names_another_machine(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+/// Copies `source` to `copies/<sha256>` with the known secrets masked, whatever kind of file it
+/// is: a log need not be valid UTF-8, and Windows writes some as UTF-16.
 fn copy(source: &Path, copies: &Path, room: u64, redactor: &Redactor) -> std::io::Result<Copied> {
     let too_large = |limit: u64, what: &str| {
         std::io::Error::other(format!("is too large: {what} may have {} MiB", limit >> 20))
     };
     std::fs::create_dir_all(copies)?;
-    let mut input = std::fs::File::open(source)?;
-    let size = input.metadata()?.len();
+    let input = std::fs::File::open(source)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("is not a file"));
+    }
+    let size = meta.len();
     if size > MAX_EVIDENCE_BYTES {
         return Err(too_large(MAX_EVIDENCE_BYTES, "one file"));
     }
@@ -743,38 +774,27 @@ fn copy(source: &Path, copies: &Path, room: u64, redactor: &Redactor) -> std::io
     let mut hash = Sha256::new();
     let mut written = 0u64;
     let mut temporary = tempfile_in(copies)?;
-    let text = if size <= MAX_MASKED_TEXT_BYTES {
-        let mut bytes = Vec::new();
-        (&input)
-            .take(MAX_MASKED_TEXT_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        Some(bytes)
-    } else {
-        None
-    };
-    let mut put = |bytes: &[u8]| {
-        hash.update(bytes);
-        written += bytes.len() as u64;
-        temporary.1.write_all(bytes)
-    };
-    match text {
-        Some(bytes) if std::str::from_utf8(&bytes).is_ok() => put(&redactor.redact(&bytes))?,
-        Some(bytes) => put(&bytes)?,
-        None => {
-            let mut buffer = vec![0u8; 1024 * 1024];
-            // Not more than was allowed, should the file grow meanwhile.
-            let mut left = size;
-            while left > 0 {
-                let limit = usize::try_from(left)
-                    .unwrap_or(buffer.len())
-                    .min(buffer.len());
-                let n = input.read(&mut buffer[..limit])?;
-                if n == 0 {
-                    break;
-                }
-                put(&buffer[..n])?;
-                left -= n as u64;
-            }
+    // A secret may lie across two reads: the end of each is looked at again with the next.
+    let overlap = redactor.longest().saturating_sub(1);
+    let mut pending: Vec<u8> = Vec::new();
+    // Not more than was allowed, should the file grow meanwhile.
+    let mut input = input.take(size);
+    loop {
+        let n = (&mut input).take(COPY_CHUNK).read_to_end(&mut pending)?;
+        if let std::borrow::Cow::Owned(masked) = redactor.redact(&pending) {
+            pending = masked;
+        }
+        let done = if n == 0 {
+            pending.len()
+        } else {
+            pending.len().saturating_sub(overlap)
+        };
+        hash.update(&pending[..done]);
+        written += done as u64;
+        temporary.1.write_all(&pending[..done])?;
+        pending.drain(..done);
+        if n == 0 {
+            break;
         }
     }
     temporary.1.sync_all()?;

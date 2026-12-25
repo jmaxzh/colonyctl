@@ -278,7 +278,7 @@ export default function JobDrawer({
   const checks = job?.checks ?? null;
   const report = useLoaded(
     job === null ? null : String(job.id),
-    job === null || checks === null ? null : `${job.id} ${job.state} ${checks.revision}`,
+    !visible || job === null || checks === null ? null : `${job.id} ${job.state} ${checks.revision}`,
     () => api.getJobReport(job?.id ?? 0),
   );
   const items = useMemo(() => buildLog(steps.steps), [steps.steps]);

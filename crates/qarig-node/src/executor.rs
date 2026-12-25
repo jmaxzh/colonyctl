@@ -969,7 +969,7 @@ impl Executor {
             let dir = dir.clone();
             self.spawn(async move {
                 while files.recv().await.is_some() {
-                    let state = this.upload_evidence(ids, &dir).await;
+                    let state = this.upload_evidence(ids, &dir, false).await;
                     this.note_files(ids, CollectItem::Files, state);
                 }
             });
@@ -1019,6 +1019,11 @@ impl Executor {
                                 }
                                 let completed = status == TurnStatus::Completed;
                                 turn = Some((status, error));
+                                if completed && reports.as_ref().is_some_and(|r| !r.is_connected()) {
+                                    errors.push(NO_REPORTS.to_owned());
+                                    unreachable = true;
+                                    break;
+                                }
                                 let missing = match &reports {
                                     Some(reports) if completed && stopped.is_none() => {
                                         reports.missing().await

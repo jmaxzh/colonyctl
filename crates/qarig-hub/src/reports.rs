@@ -140,16 +140,33 @@ struct Row {
     /// The latest report: its number and result.
     latest: Option<(u32, CheckStatus, Option<Baseline>)>,
     reports: u32,
+    /// Where the node says the check stood at the end, when the hub does not have that report;
+    /// then `latest` is empty.
+    lost: Option<(CheckStatus, Option<Baseline>)>,
     review: Option<CheckReview>,
 }
 
 impl Row {
-    /// Where the check stands, with a changed result if there is one.
+    fn new(id: CheckId, title: String, added: bool) -> Self {
+        Self {
+            id,
+            title,
+            added,
+            latest: None,
+            reports: 0,
+            lost: None,
+            review: None,
+        }
+    }
+
+    /// Where the check stands, with a changed result if there is one. What the agent said of the
+    /// version before the change goes with its own result only.
     fn outcome(&self) -> Option<CheckOutcome> {
-        let (status, baseline) = match (&self.review, self.latest) {
-            (Some(review), latest) => (review.status, latest.and_then(|(_, _, b)| b)),
-            (None, Some((_, status, baseline))) => (status, baseline),
-            (None, None) => return None,
+        let (status, baseline) = match (&self.review, self.latest, self.lost) {
+            (Some(review), ..) => (review.status, None),
+            (None, Some((_, status, baseline)), _) => (status, baseline),
+            (None, None, Some((status, baseline))) => (status, baseline),
+            (None, None, None) => return None,
         };
         Some(CheckOutcome {
             id: self.id.clone(),
@@ -163,14 +180,7 @@ impl Row {
 fn rows(conn: &Connection, job: u64, attempt: u32) -> Result<Vec<Row>, Fail> {
     let mut rows: Vec<Row> = specs(conn, job)?
         .into_iter()
-        .map(|spec| Row {
-            id: spec.id,
-            title: spec.title,
-            added: false,
-            latest: None,
-            reports: 0,
-            review: None,
-        })
+        .map(|spec| Row::new(spec.id, spec.title, false))
         .collect();
     let mut index: HashMap<String, usize> = rows
         .iter()
@@ -196,18 +206,40 @@ fn rows(conn: &Connection, job: u64, attempt: u32) -> Result<Vec<Row>, Fail> {
             continue;
         };
         let at = *index.entry(id.clone()).or_insert_with(|| {
-            rows.push(Row {
-                id: CheckId::new(id.clone()),
-                title: title.unwrap_or(id),
-                added: true,
-                latest: None,
-                reports: 0,
-                review: None,
-            });
+            let title = title.unwrap_or_else(|| id.clone());
+            rows.push(Row::new(CheckId::new(id), title, true));
             rows.len() - 1
         });
         rows[at].latest = Some((number, status, baseline.and_then(|b| parse_enum(&b))));
         rows[at].reports += 1;
+    }
+    let at_end: Option<String> = conn
+        .prepare_cached("SELECT checks_json FROM attempts WHERE job = ?1 AND attempt = ?2")?
+        .query_row(params![i64_of(job), attempt], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let at_end: Vec<CheckOutcome> = at_end
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    for outcome in at_end {
+        let id = outcome.id.to_string();
+        let known = index.get(&id).copied();
+        let latest = known.and_then(|at| rows[at].latest.map(|(_, s, b)| (s, b)));
+        let same = match latest {
+            Some(latest) => latest == (outcome.status, outcome.baseline),
+            // Nothing was reported for a check that was asked for.
+            None => known.is_some() && outcome.status == CheckStatus::NotTested,
+        };
+        if same {
+            continue;
+        }
+        let at = known.unwrap_or_else(|| {
+            rows.push(Row::new(outcome.id, id.clone(), true));
+            rows.len() - 1
+        });
+        index.insert(id, at);
+        rows[at].latest = None;
+        rows[at].lost = Some((outcome.status, outcome.baseline));
     }
     let mut stmt = conn.prepare_cached(
         "SELECT check_id, status, reason, by_whom, at_ms FROM check_reviews WHERE job = ?1 ORDER BY id",
@@ -305,12 +337,11 @@ pub(crate) fn job_report(conn: &Connection, job: u64, now: i64) -> Result<JobRep
         node: Option<String>,
         commit: Option<String>,
         ended_at: Option<i64>,
-        checks_json: Option<String>,
     }
     let facts = conn
         .query_row(
             "SELECT j.task, j.title, j.state, j.outcome, coalesce(j.reviewed_verdict, j.verdict), j.attempts, a.node,
-                    a.git_commit, a.ended_at_ms, a.checks_json
+                    a.git_commit, a.ended_at_ms
                FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts WHERE j.id = ?1",
             [i64_of(job)],
             |r| {
@@ -325,7 +356,6 @@ pub(crate) fn job_report(conn: &Connection, job: u64, now: i64) -> Result<JobRep
                     node: text(6)?,
                     commit: text(7)?,
                     ended_at: r.get(8)?,
-                    checks_json: text(9)?,
                 })
             },
         )
@@ -344,21 +374,13 @@ pub(crate) fn job_report(conn: &Connection, job: u64, now: i64) -> Result<JobRep
         },
     )?
     .unwrap_or_default();
-    // Results the node named at the end without the hub having them.
-    let at_end: HashMap<CheckId, CheckOutcome> = facts
-        .checks_json
-        .and_then(|json| serde_json::from_str::<Vec<CheckOutcome>>(&json).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|o| (o.id.clone(), o))
-        .collect();
     // Files are asked for that long after the end.
     let arriving = facts
         .ended_at
         .is_none_or(|ended| now.saturating_sub(ended) < store::COLLECT_WINDOW_MS);
     let checks = rows
         .into_iter()
-        .map(|row| check_view(conn, job, facts.attempt, row, &at_end, arriving))
+        .map(|row| check_view(conn, job, facts.attempt, row, arriving))
         .collect::<Result<_, _>>()?;
     Ok(JobReport {
         job: JobId::new(job),
@@ -378,24 +400,20 @@ fn check_view(
     job: u64,
     attempt: u32,
     row: Row,
-    at_end: &HashMap<CheckId, CheckOutcome>,
     arriving: bool,
 ) -> Result<CheckView, Fail> {
-    let named = at_end.get(&row.id);
-    let details_missing =
-        row.latest.is_none() && named.is_some_and(|o| o.status != CheckStatus::NotTested);
     let mut view = CheckView {
         id: row.id,
         title: row.title,
         added: row.added,
-        status: named.filter(|_| details_missing).map(|o| o.status),
-        baseline: named.filter(|_| details_missing).and_then(|o| o.baseline),
+        status: row.lost.map(|(status, _)| status),
+        baseline: row.lost.and_then(|(_, baseline)| baseline),
         reported_at: None,
         reports: row.reports,
         changed_files: None,
         review: row.review,
         evidence: Vec::new(),
-        details_missing,
+        details_missing: row.lost.is_some(),
         untrusted_observation: None,
     };
     let Some((report, status, baseline)) = row.latest else {
@@ -663,6 +681,49 @@ pub(crate) fn no_file(sha: &str) -> Fail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hub restored from a backup may lack reports: what the node named at the end counts.
+    #[test]
+    fn results_the_hub_lost_still_count() -> Result<(), Fail> {
+        let conn = crate::db::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
+        conn.execute_batch(&format!(
+            "INSERT INTO nodes (name, created_at_ms) VALUES ('n', 1);
+             INSERT INTO tasks (id, created_at_ms) VALUES ('t', 1);
+             INSERT INTO agent_defs (hash, runtime, permissions, verdict_mode, definition_json, first_used_at_ms)
+             VALUES ('{def}', 'codex', 'read-only', 'none', '{{}}', 1);
+             INSERT INTO jobs (id, task, title, agent, agent_def, runtime, prompt, workspace_json, requires_json,
+                               state, outcome, verdict, attempts, queued_at_ms, finished_at_ms)
+             VALUES (1, 't', 'x', 'a', '{def}', 'codex', 'x', '{{}}', '{{}}', 'finished', 'completed', 'passed', 1, 1, 2);
+             INSERT INTO attempts (job, attempt, node, lease_epoch, phase, assigned_at_ms, ended_at_ms, outcome,
+                                   node_outcome, process_end, checks_json)
+             VALUES (1, 1, 'n', 1, 'ended', 1, 2, 'completed', 'completed', 'exited',
+                     '[{{\"id\":\"A1\",\"status\":\"passed\"}},{{\"id\":\"A2\",\"status\":\"passed\"}},
+                       {{\"id\":\"A3\",\"status\":\"not_tested\"}},{{\"id\":\"X1\",\"status\":\"passed\"}}]');
+             INSERT INTO job_checks VALUES (1, 0, 'A1', 'one'), (1, 1, 'A2', 'two'), (1, 2, 'A3', 'three');
+             INSERT INTO check_results (job, attempt, report, check_id, status, observation, node_at_ms, received_at_ms)
+             VALUES (1, 1, 1, 'A1', 'passed', 'seen', 1, 1), (1, 1, 2, 'A2', 'blocked', 'at first', 1, 1);",
+            def = "0".repeat(64)
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let report = job_report(&conn, 1, 3)?;
+        let got: Vec<_> = report
+            .checks
+            .iter()
+            .map(|c| (c.id.as_str(), c.status, c.details_missing))
+            .collect();
+        let passed = Some(CheckStatus::Passed);
+        assert_eq!(
+            got,
+            [
+                ("A1", passed, false),
+                ("A2", passed, true),
+                ("A3", None, false),
+                ("X1", passed, true)
+            ]
+        );
+        assert_eq!((report.counts.passed, report.counts.not_tested), (3, 1));
+        Ok(())
+    }
 
     #[test]
     fn only_images_and_text_are_shown() {

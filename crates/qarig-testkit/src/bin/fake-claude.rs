@@ -256,7 +256,7 @@ struct Settings {
     init_after_prompt: bool,
     home: PathBuf,
     log: PathBuf,
-    /// fake-claude.json.
+    /// fake-claude.json. `"connect": false` there keeps it from its MCP servers.
     file: Value,
 }
 
@@ -820,7 +820,8 @@ impl Run {
             .iter()
             .map(|name| {
                 let url = self.servers.iter().find(|(n, _)| n == name);
-                let up = url.is_none_or(|(_, url)| McpClient::connect(url).is_ok());
+                let up = self.settings.file["connect"] != Value::Bool(false)
+                    && url.is_none_or(|(_, url)| McpClient::connect(url).is_ok());
                 json!({ "name": name, "status": if up { "connected" } else { "failed" } })
             })
             .collect();

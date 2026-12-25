@@ -99,11 +99,17 @@ impl Executor {
             FileState::Uploaded => "uploaded",
             FileState::Nothing => "nothing",
         };
+        // A file may have been reported since the upload looked for them.
+        let more = if item == CollectItem::Files {
+            " AND NOT EXISTS (SELECT 1 FROM evidence WHERE lease_epoch = ?2 AND uploaded = 0)"
+        } else {
+            ""
+        };
         let noted = self.ctx.store.with_conn(|conn| {
             conn.execute(
                 &format!(
                     "UPDATE job_dirs SET {column} = ?1
-                      WHERE lease_epoch = ?2 AND {column} <> 'uploaded'"
+                      WHERE lease_epoch = ?2 AND {column} <> 'uploaded'{more}"
                 ),
                 params![state, epoch_i64(ids.epoch)],
             )
@@ -153,7 +159,7 @@ impl Executor {
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
                 CollectItem::Otel => self.collect_telemetry(ids, &dir).await,
-                CollectItem::Files => self.upload_evidence(ids, &dir).await,
+                CollectItem::Files => self.upload_evidence(ids, &dir, true).await,
                 // An item of a later version: the others are still uploaded.
                 _ => {
                     tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped");
@@ -166,16 +172,23 @@ impl Executor {
 
     /// Uploads the evidence of an attempt that the hub does not have, also while the attempt
     /// runs, and reports each file with an `artifact` event. One at a time: `collect` can ask
-    /// for them while the attempt's own upload is still going on.
-    pub(super) async fn upload_evidence(&self, ids: AttemptIds, dir: &JobDir) -> FileState {
+    /// for them while the attempt's own upload is still going on. `again` sends those too that
+    /// were uploaded before: the hub, which asks for them, may have lost them or never got the
+    /// event.
+    pub(super) async fn upload_evidence(
+        &self,
+        ids: AttemptIds,
+        dir: &JobDir,
+        again: bool,
+    ) -> FileState {
         let _alone = self.uploading_evidence.lock().await;
         type Row = (String, String, Option<String>);
         let rows = self.ctx.store.with_conn(|conn| {
             conn.prepare(
                 "SELECT sha256, name, media_type FROM evidence
-                  WHERE lease_epoch = ?1 AND uploaded = 0 ORDER BY name, sha256",
+                  WHERE lease_epoch = ?1 AND (uploaded = 0 OR ?2) ORDER BY name, sha256",
             )?
-            .query_map([epoch_i64(ids.epoch)], |row| {
+            .query_map(params![epoch_i64(ids.epoch), again], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<Vec<Row>, _>>()

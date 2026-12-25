@@ -406,6 +406,29 @@ async fn claude_code_reports_too() -> TestResult {
     cluster.shutdown().await
 }
 
+/// An agent that ends its turn without ever having had the tools did not test nothing: its job
+/// could not report.
+#[tokio::test]
+async fn an_agent_without_the_tools_is_an_infrastructure_error() -> TestResult {
+    let cluster = TestCluster::start_with_claude(&fake_codex!(), &fake_claude!()).await?;
+    std::fs::create_dir_all(cluster.claude_config_dir())?;
+    std::fs::write(
+        cluster
+            .claude_config_dir()
+            .join(qarig_testkit::FAKE_CLAUDE_SCENARIO_FILE_NAME),
+        json!({ "scenario": "script", "connect": false, "turns": [[{ "final": "all fine" }]] })
+            .to_string(),
+    )?;
+    let job = dispatch(&cluster, qarig_testkit::CLAUDE_AGENT, checks(&["A1"])).await?;
+    let view = cluster.api()?.finished(job).await?;
+    assert_eq!(
+        (&view["outcome"], &view["verdict"]),
+        (&json!("infra_error"), &Value::Null),
+        "{view}"
+    );
+    cluster.shutdown().await
+}
+
 /// A job may only show what it could read anyway.
 #[tokio::test]
 async fn evidence_from_elsewhere_needs_full_access() -> TestResult {

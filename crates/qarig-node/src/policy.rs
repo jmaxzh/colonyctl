@@ -137,8 +137,10 @@ fn protected_dirs(node_dir: &Path) -> Vec<PathBuf> {
         dirs.push(home.join(".codex"));
         dirs.push(home.join(".claude"));
     }
-    if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
-        dirs.push(PathBuf::from(codex_home));
+    for variable in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        if let Some(dir) = std::env::var_os(variable).filter(|dir| !dir.is_empty()) {
+            dirs.push(PathBuf::from(dir));
+        }
     }
     dirs
 }

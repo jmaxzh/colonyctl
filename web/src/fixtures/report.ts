@@ -129,7 +129,7 @@ export function demoCounts(id: JobId, finished: boolean): CheckCounts | null {
     if (status === 'passed') counts.passed += 1;
     else if (status === 'blocked') counts.blocked += 1;
     else if (status === 'not_tested') counts.notTested += 1;
-    else if (check.baseline === 'failed') counts.failedBefore += 1;
+    else if (check.review === undefined && check.baseline === 'failed') counts.failedBefore += 1;
     else counts.failed += 1;
   }
   if (finished) counts.verdict = counts.failed > 0 ? 'failed' : counts.passed + counts.failedBefore < counts.total ? 'blocked' : 'passed';

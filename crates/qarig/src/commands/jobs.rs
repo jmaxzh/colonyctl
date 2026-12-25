@@ -289,7 +289,8 @@ pub async fn report(client: &ApiClient, args: ReportArgs, out: Output) -> Result
         });
     };
     let checks = report.jobs.iter().flat_map(|job| &job.checks);
-    let (fetched, _) = reports::fetch(client, checks, &dir.join("evidence"), u64::MAX).await?;
+    let (fetched, missing) =
+        reports::fetch(client, checks, &dir.join("evidence"), u64::MAX).await?;
     let files = fetched
         .iter()
         .filter_map(|(sha256, path)| {
@@ -309,9 +310,12 @@ pub async fn report(client: &ApiClient, args: ReportArgs, out: Output) -> Result
     std::fs::write(&path, text)
         .map_err(|e| Failure::internal(format!("cannot write {}: {e}", path.display())))?;
     if out.json {
-        out.print_json(&json!({ "report": path, "files": fetched.len() }));
+        out.print_json(&json!({ "report": path, "files": fetched.len(), "filesMissing": missing }));
     } else {
         println!("{} ({} files)", path.display(), fetched.len());
+        if missing > 0 {
+            eprintln!("{missing} files could not be fetched");
+        }
     }
     Ok(0)
 }

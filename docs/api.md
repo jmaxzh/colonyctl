@@ -379,7 +379,7 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `timeout_s` (≤ 280) | `WaitResponse` |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
-| `get_report` | `job` or `task`, `files?` (default true), `not_passed?` | `JobReport` or `TaskReport`; each fetched file has a `localPath` on this machine (`downloads/` in the data directory, kept for a week; at most 256 MiB per call, `filesLeftOut` counts the rest) |
+| `get_report` | `job` or `task`, `files?` (default true), `not_passed?` | `JobReport` or `TaskReport`; each fetched file has a `localPath` on this machine (`downloads/` in the data directory, kept for a week; at most 256 MiB per call; `filesLeftOut` counts those over that and those the hub did not send) |
 | `review_check` | `job`, `check`, `status`, `reason` | `JobReport` |
 
 - A failed call returns a tool result with `isError: true` whose text is the `ApiError` JSON (§4), including the

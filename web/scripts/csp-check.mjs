@@ -35,6 +35,10 @@ const FAKE_CODEX = join(dirname(QARIG), `fake-codex${EXE}`);
 /** The task the first two jobs share, so the board shows a task with several jobs. */
 const TASK = 'csp-check';
 const CSP_TEXT = /content[- ]security[- ]policy/i;
+/** An image of 1 by 1 pixel. */
+const PNG =
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8ffffff7f00' +
+  '09fb03fd2a86e38a0000000049454e44ae426082';
 const WIDE = { width: 1440, height: 900 };
 const NARROW = { width: 400, height: 860 };
 
@@ -156,8 +160,8 @@ async function configure(dirs, env) {
 /** Jobs for every row style and drawer: completed, crashed, running and queued. */
 async function dispatchJobs(dirs, env) {
   const scenario = (name) => writeFile(join(dirs.codex, 'fake-codex.json'), JSON.stringify({ scenario: name }));
-  const dispatch = async (prompt, task) => {
-    const extra = task === undefined ? [] : ['--task', task, '--task-title', 'CSP check'];
+  const dispatch = async (prompt, task, more = []) => {
+    const extra = [...(task === undefined ? [] : ['--task', task, '--task-title', 'CSP check']), ...more];
     const args = ['dispatch', '--agent', 'coder', '--prompt', prompt, '--workspace', dirs.repo, ...extra];
     return (await cli(env, args)).job;
   };
@@ -180,13 +184,26 @@ async function dispatchJobs(dirs, env) {
   await scenario('crash');
   const crashed = await dispatch('Build it.', TASK);
   await finished(crashed);
+  // Reports checks, one with an image as evidence.
+  const report = (id, args) => ({ tool: 'report_check', args: { id, observation: `<b>${id}</b>`, ...args } });
+  const evidence = [{ path: 'shot.png', description: 'The page' }, { path: 'client.log', description: 'The log' }];
+  const turn = [
+    { write: 'shot.png', hex: PNG },
+    { write: 'client.log', text: 'a line' },
+    report('A1', { status: 'passed' }),
+    report('A2', { status: 'failed', baseline: 'passed', evidence }),
+    { final: 'Done.' },
+  ];
+  await writeFile(join(dirs.codex, 'fake-codex.json'), JSON.stringify({ scenario: 'script', turns: [turn] }));
+  const checked = await dispatch('Accept it.', TASK, ['--check', 'A1=It opens', '--check', 'A2=It closes']);
+  await finished(checked);
   // Reports a thinking step every 100 ms until stopped.
   await scenario('until-released');
   const running = await dispatch('Keep working.');
   await reach(running, 'running');
   // The node runs one job at a time (`max_parallel = 1`), so this one waits.
   const queued = await dispatch('Wait your turn.');
-  return { completed, crashed, running, queued, status, finished };
+  return { completed, crashed, checked, running, queued, status, finished };
 }
 
 const rowSelector = (job) => `tr[data-row-key="${job}"]:not(.semi-table-row-section)`;
@@ -291,6 +308,27 @@ async function checkBoard(browser, loginUrl, jobs, results) {
       await clickAll(drawer.getByRole('button', { name: 'more', exact: true }));
       await clickAll(drawer.getByRole('button', { name: /^Show all \d+ lines$/ }));
       await drawer.getByRole('button', { name: 'Jump to latest' }).click();
+      await closeDrawer();
+    });
+    await visit('job drawer: checks and evidence', async () => {
+      await page.locator(rowSelector(jobs.checked)).getByText('1/2 passed').waitFor();
+      await page.locator(rowSelector(jobs.checked)).locator('a').first().click();
+      await openDrawer();
+      await drawer.getByText('<b>A2</b>').waitFor();
+      const image = drawer.locator('[data-check="A2"] img');
+      await until('the evidence to be shown', () => image.evaluate((img) => img.complete && img.naturalWidth === 1));
+      await image.click();
+      await page.locator('.semi-image-preview').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('.semi-image-preview').waitFor({ state: 'hidden' });
+      const log = await drawer.getByRole('link', { name: /client\.log/ }).getAttribute('href');
+      const answer = await page.request.get(new URL(log, base).href);
+      if (!answer.ok() || (await answer.text()) !== 'a line') throw new Error(`the log is not served: ${answer.status()}`);
+      if (await drawer.isVisible()) await closeDrawer();
+    });
+    await visit('all rounds of a task', async () => {
+      await page.getByRole('button', { name: 'All rounds' }).click();
+      await drawer.getByRole('row', { name: /A2 It closes/ }).getByText('failed').waitFor();
       await closeDrawer();
     });
     await visit('job drawer: crashed job, deep link', async () => {

@@ -113,7 +113,7 @@ impl ApiClient {
             .await
             .map_err(|e| self.transport_error(&e))?;
         if status.is_success() {
-            return Ok(body.to_vec());
+            return Ok(Vec::from(body));
         }
         Err(error_from_response(status.as_u16(), &body))
     }

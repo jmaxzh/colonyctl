@@ -28,11 +28,15 @@ pub type Fetched = BTreeMap<Sha256Digest, PathBuf>;
 
 /// The result of a check as it counts now.
 pub fn result_of(check: &CheckView) -> Option<CheckOutcome> {
-    let status = check.review.as_ref().map(|r| r.status).or(check.status)?;
+    let (status, baseline) = match &check.review {
+        // What the agent said of the old version goes with its own result only.
+        Some(review) => (review.status, None),
+        None => (check.status?, check.baseline),
+    };
     Some(CheckOutcome {
         id: check.id.clone(),
         status,
-        baseline: check.baseline.filter(|_| status == CheckStatus::Failed),
+        baseline,
     })
 }
 
@@ -60,7 +64,8 @@ fn extension(file: &EvidenceView) -> &'static str {
 
 /// Fetches the evidence of `checks` that the hub has into `dir`, as `<sha256>.<extension>`,
 /// at most `limit` bytes. Files that are there already are not fetched again. Returns where
-/// each lies, and how many were left out for the limit.
+/// each lies, and how many are missing: over the limit, or the hub did not send them. The
+/// report is worth having without them.
 pub async fn fetch(
     client: &ApiClient,
     checks: impl Iterator<Item = &CheckView>,
@@ -86,13 +91,13 @@ pub async fn fetch(
             }
             let content = client
                 .get_bytes(&["api", "v1", "files", &file.sha256.to_hex()])
-                .await?;
-            if Sha256Digest::from_bytes(Sha256::digest(&content).into()) != file.sha256 {
-                return Err(Failure::internal(format!(
-                    "the hub sent other content for file {}",
-                    file.sha256.to_hex()
-                )));
-            }
+                .await
+                .ok()
+                .filter(|c| Sha256Digest::from_bytes(Sha256::digest(c).into()) == file.sha256);
+            let Some(content) = content else {
+                left_out += 1;
+                continue;
+            };
             bytes += file.size;
             std::fs::write(&path, &content).map_err(|e| failed(&path, e))?;
         }
@@ -195,7 +200,12 @@ pub fn text(report: &JobReport) -> String {
 
 /// Text an agent wrote, as a Markdown quote that cannot leave it.
 fn quote(text: &str) -> String {
-    let escaped = text.replace('\\', "\\\\").replace('<', "&lt;");
+    // A lone carriage return ends a line in Markdown, not for `lines`.
+    let escaped = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\\', "\\\\")
+        .replace('<', "&lt;");
     escaped
         .lines()
         .map(|line| {
@@ -322,6 +332,7 @@ mod tests {
             quote("<img src=x>\n# [a](http://x)"),
             "> &lt;img src=x>\n> \\# \\[a\\](http://x)\n"
         );
+        assert_eq!(quote("a\r~~~\r\nb"), "> a\n> ~~~\n> b\n");
         assert_eq!(inline("a | b\n`c`"), "a \\| b \\`c\\`");
     }
 }

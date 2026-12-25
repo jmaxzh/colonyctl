@@ -19,6 +19,7 @@ describe('checks', () => {
     expect(stateOf({ ...failed, baseline: 'failed' })).toBe('failed_before');
     const review = { status: 'passed' as const, reason: 'r', by: 'cli', at: '' };
     expect(stateOf({ ...failed, review })).toBe('passed');
+    expect(stateOf({ ...failed, baseline: 'failed', review: { ...review, status: 'failed' } })).toBe('failed');
     expect(stateOf(check('A1', 'x', { status: null }))).toBe('none');
   });
 

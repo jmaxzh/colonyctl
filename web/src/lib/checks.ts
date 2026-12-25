@@ -3,8 +3,9 @@ import type { CheckStatus, CheckView, JobReport, TaskReport } from '../api/types
 /** Where a check stands: a changed result before the agent's own; `null` without one. */
 export const statusOf = (check: CheckView): CheckStatus | null => check.review?.status ?? check.status;
 
-/** Failed, but the old version fails too: listed, not held against the change. */
-export const failedBefore = (check: CheckView): boolean => statusOf(check) === 'failed' && check.baseline === 'failed';
+/** Failed, but the old version fails too: listed, not held against the change. Only the agent's own result says so. */
+export const failedBefore = (check: CheckView): boolean =>
+  check.review === null && check.status === 'failed' && check.baseline === 'failed';
 
 export type CheckState = CheckStatus | 'failed_before' | 'none';
 
