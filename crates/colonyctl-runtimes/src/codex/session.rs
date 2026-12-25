@@ -163,13 +163,14 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
                 .await?;
         }
         let listed = mcp_server_status(&client).await?;
-        check_isolation(&client, &listed, &settings.mcp_servers, &settings.cwd).await?;
+        let user_servers = check_isolation(&client, &listed, &settings).await?;
         let billing = account_billing(&client).await;
         io.events
             .emit(SessionEvent::SessionInfo(session_details(
                 &established,
                 &settings,
                 &listed,
+                &user_servers,
                 billing,
             )))
             .await?;
@@ -380,7 +381,13 @@ fn is_disabled(server: &Value) -> bool {
     server["runtimeStatus"] == "disabled"
 }
 
-/// Refuses the job when an MCP server other than the job's own is active.
+/// The name of the MCP server through which Codex offers ChatGPT apps
+/// (`CODEX_APPS_MCP_SERVER_NAME` in Codex's source).
+const APPS_SERVER: &str = "codex_apps";
+
+/// Refuses the job when an MCP server other than the job's own is active. With
+/// `user_plugins` the user's own servers and those of their plugins may be, and are
+/// returned; the ChatGPT apps server may not.
 ///
 /// `mcpServerStatus/list` also lists servers that are switched off: Codex 0.180 lists
 /// every configured server, with a `runtimeStatus` of `disabled` for a thread's switched
@@ -392,26 +399,30 @@ fn is_disabled(server: &Value) -> bool {
 async fn check_isolation(
     client: &RpcClient,
     listed: &[Value],
-    expected: &[String],
-    cwd: &Path,
-) -> Result<(), RuntimeError> {
+    settings: &SessionPlan,
+) -> Result<Vec<String>, RuntimeError> {
     let mut extra: Vec<String> = listed
         .iter()
         .filter(|server| !is_disabled(server))
         .filter_map(|server| server["name"].as_str())
-        .filter(|name| !expected.iter().any(|e| e == name))
+        .filter(|name| !settings.mcp_servers.iter().any(|own| own == name))
         .map(str::to_owned)
         .collect();
     if !extra.is_empty() {
-        let switched_off = switched_off_servers(client, cwd).await;
+        let switched_off = switched_off_servers(client, &settings.cwd).await;
         extra.retain(|name| !switched_off.contains(name));
     }
     extra.sort();
     extra.dedup();
-    if extra.is_empty() {
-        Ok(())
+    let refused: Vec<String> = extra
+        .iter()
+        .filter(|name| !settings.user_plugins || *name == APPS_SERVER)
+        .cloned()
+        .collect();
+    if refused.is_empty() {
+        Ok(extra)
     } else {
-        Err(RuntimeError::IsolationFailed { active: extra })
+        Err(RuntimeError::IsolationFailed { active: refused })
     }
 }
 
@@ -439,8 +450,8 @@ const MAX_REPORTED_TOOLS: usize = 256;
 
 /// What the session reports once it is established and isolated: the CLI version and
 /// the model `thread/start` reported, the billing mode, the active MCP servers (the
-/// job's own; every other listed server is switched off once the isolation check
-/// passed), and the report for the environment fingerprint: every server
+/// job's own and, for an agent with `user_plugins`, `user_servers`; every other listed
+/// server is switched off once the isolation check passed), and the report for the environment fingerprint: every server
 /// `mcpServerStatus/list` lists with its status and tool names, and the digest of the
 /// user's effective configuration the plan was made from (`config/read` while preparing,
 /// secrets masked). Codex reports no account id here; it comes with its telemetry.
@@ -448,6 +459,7 @@ fn session_details(
     established: &Established,
     settings: &SessionPlan,
     listed: &[Value],
+    user_servers: &[String],
     billing: Option<BillingMode>,
 ) -> SessionDetails {
     let text = |value: &Value| value.as_str().map(str::to_owned);
@@ -478,7 +490,8 @@ fn session_details(
             settings
                 .mcp_servers
                 .iter()
-                .any(|own| own == name)
+                .chain(user_servers)
+                .any(|active| active == name)
                 .then(|| ActiveMcpServer {
                     name: name.to_owned(),
                     status: text(&server["runtimeStatus"]).unwrap_or_else(|| "listed".to_owned()),

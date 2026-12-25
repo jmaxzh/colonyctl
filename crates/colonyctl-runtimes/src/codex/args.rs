@@ -15,6 +15,8 @@
 //!   which stops Codex from starting. Keys are written bare: Codex splits `-c` keys at
 //!   dots and does not unquote them, so a quoted name would create a new, invalid entry.
 //! - ChatGPT apps, plugins and computer use are switched off, and so are analytics.
+//! - An agent with `user_plugins` (ADR 0025) keeps the user's MCP servers and plugins, and
+//!   plugins and computer use are switched on. ChatGPT apps stay off.
 //! - Telemetry: with an endpoint ([`JobSpec::telemetry`]), Codex's log and metric exporters
 //!   send OTLP/HTTP protobuf to `<endpoint>/v1/logs` and `<endpoint>/v1/metrics`
 //!   (`otel.exporter={otlp-http={endpoint=...,protocol="binary"}}`, the shape spike S1
@@ -89,9 +91,12 @@ pub(crate) struct SessionPlan {
     /// `skills/extraRoots/set` `extraRoots`.
     #[serde(default)]
     pub skill_roots: Vec<PathBuf>,
-    /// The job's MCP servers: the only ones that may be active.
+    /// The job's MCP servers: the only ones that may be active, unless `user_plugins`.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+    /// Whether the user's own servers and plugins may be active as well.
+    #[serde(default)]
+    pub user_plugins: bool,
     /// The digest of the user's effective configuration the plan was made from
     /// ([`UserConfig::effective_digest`]), hex; reported for the environment fingerprint.
     #[serde(default)]
@@ -376,7 +381,7 @@ pub(crate) fn build_plan(
     for name in user
         .mcp_servers
         .iter()
-        .filter(|n| !definition.mcp.contains_key(*n))
+        .filter(|n| !definition.user_plugins && !definition.mcp.contains_key(*n))
     {
         if !is_bare_key(name) {
             return Err(unsupported(
@@ -393,7 +398,10 @@ pub(crate) fn build_plan(
             "false".to_owned(),
         );
     }
-    args.extend(job_isolation_args(job.telemetry.as_ref()));
+    args.extend(job_isolation_args(
+        job.telemetry.as_ref(),
+        definition.user_plugins,
+    ));
     // Codex's commands get the job id and the attempt marker whatever the user's
     // `shell_environment_policy` keeps (`inherit = "core"`, `include_only`): the node
     // finds a command's processes by the marker (on Unix they leave Codex's process
@@ -440,6 +448,7 @@ pub(crate) fn build_plan(
         skills,
         skill_roots,
         mcp_servers: definition.mcp.keys().cloned().collect(),
+        user_plugins: definition.user_plugins,
         effective_config_sha256: user.effective_digest.map(|d| d.to_hex()),
     };
     let plan = LaunchPlan {
@@ -534,12 +543,14 @@ fn job_server_args(
 /// that writes only the working directory, without network access, whatever the
 /// user's or a project's `sandbox_workspace_write` says.
 pub(crate) fn isolation_args() -> Vec<String> {
-    job_isolation_args(None)
+    job_isolation_args(None, false)
 }
 
 /// [`isolation_args`] for a job: with a telemetry endpoint, the log and metric exporters
-/// send OTLP/HTTP protobuf to it and prompts are not logged; traces stay off.
-fn job_isolation_args(telemetry: Option<&TelemetryEndpoint>) -> Vec<String> {
+/// send OTLP/HTTP protobuf to it and prompts are not logged; traces stay off. With
+/// `user_plugins`, plugins and computer use are on, and which plugins load is the user's
+/// configuration; ChatGPT apps, which include payments, are off in every case.
+fn job_isolation_args(telemetry: Option<&TelemetryEndpoint>, user_plugins: bool) -> Vec<String> {
     let exporter = |signal: &str| match telemetry {
         Some(endpoint) => format!(
             "{{otlp-http={{endpoint={},protocol=\"binary\"}}}}",
@@ -548,12 +559,14 @@ fn job_isolation_args(telemetry: Option<&TelemetryEndpoint>) -> Vec<String> {
         None => toml_str("none"),
     };
     let mut args = Vec::new();
+    push(&mut args, "features.apps", "false".to_owned());
+    push(&mut args, "features.plugins", user_plugins.to_string());
+    push(&mut args, "features.computer_use", user_plugins.to_string());
+    push(&mut args, "apps._default.enabled", "false".to_owned());
+    if !user_plugins {
+        push(&mut args, "plugins._default.enabled", "false".to_owned());
+    }
     for (key, value) in [
-        ("features.apps", "false".to_owned()),
-        ("features.plugins", "false".to_owned()),
-        ("features.computer_use", "false".to_owned()),
-        ("apps._default.enabled", "false".to_owned()),
-        ("plugins._default.enabled", "false".to_owned()),
         ("analytics.enabled", "false".to_owned()),
         ("otel.exporter", exporter("logs")),
         ("otel.metrics_exporter", exporter("metrics")),
@@ -702,6 +715,7 @@ mod tests {
             permissions: Permissions::WorkspaceWrite,
             requires: SnapshotRequirements::default(),
             verdict: VerdictMode::Off,
+            user_plugins: false,
         }
     }
 
@@ -778,6 +792,77 @@ mod tests {
         assert_eq!(plan.cwd, PathBuf::from(r"C:\work\app"));
         let session = SessionPlan::from_plan(&plan).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(session.thread_start_params()["cwd"], r"C:\work\app");
+    }
+
+    /// An agent with `user_plugins`: the user's servers are not switched off, plugins and
+    /// computer use are on, ChatGPT apps stay off. The job's own servers are added as always.
+    #[test]
+    fn golden_args_with_the_users_plugins() {
+        let mut definition = definition();
+        definition.permissions = Permissions::FullAccess;
+        definition.mcp.insert(
+            "mobile".into(),
+            SnapshotMcpServer {
+                command: Some("mobile-mcp".into()),
+                ..SnapshotMcpServer::default()
+            },
+        );
+        let mut user = UserConfig::default();
+        // A name that cannot be switched off matters only when it has to be.
+        user.add(
+            "[mcp_servers.node_repl]\ncommand = \"node\"\n[mcp_servers.\"a b\"]\ncommand = \"x\"\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let plan = |definition: &ResolvedAgentDef| {
+            build_plan(
+                &job(definition.clone()),
+                &JobDir::new("/data/jobs/12-1-57"),
+                Path::new("/bin/codex"),
+                None,
+                &user,
+                &[],
+            )
+        };
+        assert!(plan(&definition).is_err(), "`a b` cannot be switched off");
+        definition.user_plugins = true;
+        let with_plugins = plan(&definition).unwrap_or_else(|e| panic!("{e}"));
+        let mut expected: Vec<&str> = vec![
+            "-c",
+            r#"mcp_servers.mobile.command="mobile-mcp""#,
+            "-c",
+            r#"mcp_servers.mobile.env_vars=["COLONYCTL_JOB_ID","COLONYCTL_ATTEMPT"]"#,
+            "-c",
+            r#"mcp_servers.mobile.default_tools_approval_mode="approve""#,
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.plugins=true",
+            "-c",
+            "features.computer_use=true",
+            "-c",
+            "apps._default.enabled=false",
+        ];
+        expected.extend(&ISOLATION[10..]);
+        expected.extend(JOB_MARKERS);
+        expected.push("app-server");
+        assert_eq!(args_of(&with_plugins), expected);
+        let session = SessionPlan::from_plan(&with_plugins).unwrap_or_else(|e| panic!("{e}"));
+        assert!(session.user_plugins);
+        assert_eq!(session.mcp_servers, ["mobile"]);
+        // A server of the same name would be merged with the user's.
+        user.add("[mcp_servers.mobile]\ncommand = \"mine\"\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            build_plan(
+                &job(definition),
+                &JobDir::new("/data/jobs/12-1-57"),
+                Path::new("/bin/codex"),
+                None,
+                &user,
+                &[],
+            )
+            .is_err()
+        );
     }
 
     #[test]

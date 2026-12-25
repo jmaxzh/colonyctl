@@ -202,6 +202,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "storageWarnings": {
+          "description": "Why the hub refuses files that nodes upload (raw output, transcripts, telemetry);\nempty while it takes them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/StorageWarning"
+          }
+        },
         "tasks": {
           "description": "The tasks described above.",
           "type": "array",
@@ -216,7 +223,26 @@
         "counts",
         "tasks",
         "jobs",
-        "nodes"
+        "nodes",
+        "storageWarnings"
+      ]
+    },
+    "CreditsSnapshot": {
+      "description": "Credits an agent account can use beyond its plan (protocol 1.2).",
+      "type": "object",
+      "properties": {
+        "hasCredits": {
+          "description": "Whether the account has credits left.",
+          "type": "boolean"
+        },
+        "unlimited": {
+          "description": "Whether its credits are unlimited.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hasCredits",
+        "unlimited"
       ]
     },
     "Dispatcher": {
@@ -456,6 +482,13 @@
           "format": "uint32",
           "minimum": 0
         },
+        "commit": {
+          "description": "The commit checked out for the latest attempt of a `git_worktree` workspace, once the\nagent started.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "durationMs": {
           "description": "How long the latest attempt's process ran, or has run so far, in milliseconds\n(node clock).",
           "type": [
@@ -587,6 +620,17 @@
             }
           ]
         },
+        "targetNode": {
+          "description": "The node the dispatch named, if it named one: the job runs there or waits for it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "task": {
           "description": "Its task.",
           "$ref": "#/$defs/TaskId"
@@ -635,6 +679,13 @@
               "type": "null"
             }
           ]
+        },
+        "workingDirectory": {
+          "description": "The latest attempt's working directory on its node, once the agent started. For a\n`git_worktree` workspace, the worktree.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -665,6 +716,10 @@
       "properties": {
         "acceptsNewWork": {
           "description": "Whether it takes new work.",
+          "type": "boolean"
+        },
+        "draining": {
+          "description": "Whether it is draining (`colonyctl node drain`), online or not: it takes no new work\nuntil `node resume`. Jobs that run on it go on; `running` counts them.",
           "type": "boolean"
         },
         "labels": {
@@ -737,6 +792,13 @@
           "type": "integer",
           "format": "int32"
         },
+        "quota": {
+          "description": "What `rateLimits` mean for new work, per runtime. A runtime without an entry has no\nknown quota, like one that is `unknown`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaView"
+          }
+        },
         "rateLimits": {
           "description": "Its agent accounts' quotas.",
           "type": "array",
@@ -763,6 +825,17 @@
           "items": {
             "$ref": "#/$defs/RuntimeView"
           }
+        },
+        "tunnel": {
+          "description": "The SSH tunnel the hub keeps to it (`[nodes.<name>] ssh`); `null` when none is\nconfigured.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TunnelView"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -773,10 +846,12 @@
         "maxParallel",
         "running",
         "acceptsNewWork",
+        "draining",
         "labels",
         "resources",
         "runtimes",
-        "rateLimits"
+        "rateLimits",
+        "quota"
       ]
     },
     "Outcome": {
@@ -894,10 +969,76 @@
         }
       ]
     },
+    "QuotaState": {
+      "description": "Whether an agent account has quota left.",
+      "oneOf": [
+        {
+          "description": "It has.",
+          "type": "string",
+          "const": "ok"
+        },
+        {
+          "description": "The plan's quota is used up, but the account has credits: it still runs jobs, and\nother nodes are preferred.",
+          "type": "string",
+          "const": "credits_only"
+        },
+        {
+          "description": "It has none: the node gets no job of this runtime until the quota resets.",
+          "type": "string",
+          "const": "exhausted"
+        },
+        {
+          "description": "Not known, or the report is too old. The node gets jobs as if it had quota.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "QuotaView": {
+      "description": "Whether a runtime's account on a node has quota left, decided from its main limit.",
+      "type": "object",
+      "properties": {
+        "resetsAt": {
+          "description": "When the used-up window resets, for `credits_only` and `exhausted`, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runtime": {
+          "description": "The runtime.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "state": {
+          "description": "Whether it has quota.",
+          "$ref": "#/$defs/QuotaState"
+        }
+      },
+      "required": [
+        "runtime",
+        "state"
+      ]
+    },
     "RateLimitSnapshot": {
       "description": "A snapshot of one quota window of an agent account, as seen on a node.",
       "type": "object",
       "properties": {
+        "credits": {
+          "description": "The account's credits beyond its plan, if the vendor reports them (protocol 1.2):\nwith credits an account can still run after a window reached 100 %.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditsSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "limit": {
           "description": "Units allowed in the window, if reported as a count.",
           "type": [
@@ -910,6 +1051,14 @@
         "limitId": {
           "description": "The vendor's identifier of the limit (for example `primary`, `secondary`).",
           "type": "string"
+        },
+        "main": {
+          "description": "Whether this is a window of the account's main limit (`true`) or of a limit of its\nown, for example of a single model (`false`), if the node can tell (protocol 1.2).\nOnly the main limit decides whether the account can take work.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "observedAt": {
           "description": "When the node observed this snapshot (node clock).",
@@ -936,6 +1085,14 @@
         "runtime": {
           "description": "The runtime whose account this is.",
           "$ref": "#/$defs/RuntimeId"
+        },
+        "spendLimitReached": {
+          "description": "Whether the account reached its spending limit, if the vendor says so (protocol\n1.2). Then credits no longer help.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "status": {
           "description": "Whether the vendor still allows requests in this window, if it says so (Claude\nCode's `rate_limit_event`; protocol 1.1).",
@@ -1015,7 +1172,8 @@
             "draining",
             "workspace_unavailable",
             "disk_full",
-            "invalid_request"
+            "invalid_request",
+            "repo_unavailable"
           ]
         },
         {
@@ -1509,6 +1667,59 @@
         "requestedBy"
       ]
     },
+    "StorageWarning": {
+      "description": "A limit that keeps the hub from storing files of nodes. Jobs run on and their steps, usage\nand results arrive; the nodes keep the files and the hub asks for them again once it has\nroom.",
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "description": "For `disk_low` the free bytes, for `node_limit` the bytes stored for the node.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kind": {
+          "description": "Which limit.",
+          "$ref": "#/$defs/StorageWarningKind"
+        },
+        "limit": {
+          "description": "The limit `bytes` crossed.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "node": {
+          "description": "The node whose files are refused, for `node_limit`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "bytes",
+        "limit"
+      ]
+    },
+    "StorageWarningKind": {
+      "description": "A storage limit of the hub.",
+      "oneOf": [
+        {
+          "description": "The hub's disk has less free space than it keeps.",
+          "type": "string",
+          "const": "disk_low"
+        },
+        {
+          "description": "The files stored for one node reached the limit per node.",
+          "type": "string",
+          "const": "node_limit"
+        }
+      ]
+    },
     "TaskCounts": {
       "description": "Job counts of a task, over all of its jobs.",
       "type": "object",
@@ -1733,6 +1944,51 @@
         }
       ]
     },
+    "TunnelState": {
+      "description": "The state of an SSH tunnel.",
+      "oneOf": [
+        {
+          "description": "`ssh` runs, but the port is not forwarded yet.",
+          "type": "string",
+          "const": "connecting"
+        },
+        {
+          "description": "The node port is forwarded.",
+          "type": "string",
+          "const": "up"
+        },
+        {
+          "description": "`ssh` ended; the hub starts it again after a wait.",
+          "type": "string",
+          "const": "down"
+        }
+      ]
+    },
+    "TunnelView": {
+      "description": "The SSH tunnel to a node.",
+      "type": "object",
+      "properties": {
+        "lastError": {
+          "description": "The latest error, also after the tunnel recovered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "description": "Since when it is in this state (hub clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+          "description": "Its state. `up` with the node offline means that the machine is reachable but its\nnode program is not connected.",
+          "$ref": "#/$defs/TunnelState"
+        }
+      },
+      "required": [
+        "state",
+        "since"
+      ]
+    },
     "TurnId": {
       "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",
       "type": "string"
@@ -1784,6 +2040,11 @@
           "description": "The eligible nodes rejected it for a temporary reason (see `lastRejection`); it is\noffered to such a node again when the node reports a change, and from the second\nsuch rejection by the same node in a row only after a wait as well (15 s, doubling\nwith each further one, at most 10 minutes).",
           "type": "string",
           "const": "rejected"
+        },
+        {
+          "description": "Every eligible node is draining (`colonyctl node drain`).",
+          "type": "string",
+          "const": "draining"
         }
       ]
     },
@@ -1816,6 +2077,17 @@
         "reason": {
           "description": "The reason.",
           "$ref": "#/$defs/WaitReason"
+        },
+        "resetsAt": {
+          "description": "When the node's quota resets, for `quota`, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "resource": {
           "description": "The resource, for `resource`.",

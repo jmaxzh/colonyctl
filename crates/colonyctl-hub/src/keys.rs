@@ -97,12 +97,11 @@ impl NodeKeys {
             .and_then(|keys| keys.get(token_id).copied())
     }
 
-    /// Removes `revoked` token ids, adds `(token_id, key)` and rewrites the file.
+    /// Removes `revoked` token ids, adds `(token_id, key)` if given and rewrites the file.
     pub(crate) fn replace(
         &self,
         revoked: &[String],
-        token_id: &str,
-        key: NodeAuthKey,
+        added: Option<(&str, NodeAuthKey)>,
     ) -> Result<(), HubError> {
         let mut keys = self
             .keys
@@ -111,7 +110,9 @@ impl NodeKeys {
         for id in revoked {
             keys.remove(id);
         }
-        keys.insert(token_id.to_owned(), key);
+        if let Some((token_id, key)) = added {
+            keys.insert(token_id.to_owned(), key);
+        }
         let mut text = String::new();
         for (id, key) in keys.iter() {
             text.push_str(id);
@@ -147,16 +148,19 @@ mod tests {
         let keys = NodeKeys::load(&path).unwrap_or_else(|e| panic!("{e}"));
         let old = NodeToken::generate();
         let new = NodeToken::generate();
-        keys.replace(&[], old.id().as_str(), old.auth_key())
+        keys.replace(&[], Some((old.id().as_str(), old.auth_key())))
             .unwrap_or_else(|e| panic!("{e}"));
         keys.replace(
             &[old.id().as_str().to_owned()],
-            new.id().as_str(),
-            new.auth_key(),
+            Some((new.id().as_str(), new.auth_key())),
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let reloaded = NodeKeys::load(&path).unwrap_or_else(|e| panic!("{e}"));
         assert!(reloaded.get(old.id().as_str()).is_none());
         assert_eq!(reloaded.get(new.id().as_str()), Some(new.auth_key()));
+        reloaded
+            .replace(&[new.id().as_str().to_owned()], None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(reloaded.get(new.id().as_str()).is_none());
     }
 }

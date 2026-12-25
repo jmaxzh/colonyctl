@@ -48,6 +48,18 @@ pub struct HubOptions {
     /// (nodes reach it through SSH reverse tunnels); port 0 picks a free port, which
     /// [`HubHandle::node_addr`] reports.
     pub node_addr: SocketAddr,
+    /// Set for the first start after the data directory was restored from a backup
+    /// (`colonyctl up --after-restore`): jobs from before the backup that may have run since
+    /// are not run again (ADR 0025). Every start with it ends the jobs that are queued then,
+    /// so it is not for ordinary starts.
+    pub after_restore: bool,
+    /// The `ssh` the hub runs for the tunnels to nodes with `[nodes.<name>] ssh`: the
+    /// system's, found on `PATH`. Tests name a stand-in.
+    pub ssh: PathBuf,
+    /// How often the hub removes expired files and asks nodes for missing ones; an hour. A
+    /// file is removed when two looks this far apart both find it expired. Shorter only in
+    /// tests.
+    pub files_interval: std::time::Duration,
 }
 
 impl HubOptions {
@@ -60,6 +72,9 @@ impl HubOptions {
             api_addr: SocketAddr::new(loopback, config.hub.api_port),
             node_addr: SocketAddr::new(loopback, config.hub.node_port),
             config,
+            after_restore: false,
+            ssh: PathBuf::from("ssh"),
+            files_interval: crate::blobs::HOUSEKEEPING,
         }
     }
 }
@@ -80,7 +95,8 @@ impl Hub {
     ///    (`api-token`) and the key files under `secrets/` if they are missing (existing
     ///    ones are kept, so clients keep working across restarts);
     /// 4. binds both listeners and starts serving the API, the board, the node protocol
-    ///    and the scheduler in background tasks on the current Tokio runtime.
+    ///    and the scheduler, and keeps the SSH tunnels to the nodes, in background tasks on
+    ///    the current Tokio runtime.
     ///
     /// Nothing is printed; the caller shows [`HubHandle::board_login_url`] if it wants to.
     pub async fn start(options: HubOptions) -> Result<HubHandle, HubError> {
@@ -156,7 +172,7 @@ impl HubHandle {
         if self.core.shutting_down() {
             return Err(HubError::ShutDown);
         }
-        crate::startup::provision(&self.core, name)
+        crate::nodes::provision(&self.core, name)
     }
 
     /// Stops the hub: stops accepting connections, sends `rejected hub_shutting_down` to

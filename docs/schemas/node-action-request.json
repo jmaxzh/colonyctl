@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NodeActionRequest",
+  "description": "The body of `POST /api/v1/nodes/{name}/drain`, `/resume` and `/forget`: an empty object,\nor no body.",
+  "type": "object",
+  "additionalProperties": false
+}

@@ -165,6 +165,9 @@ mod tests {
             resets_at: None,
             observed_at: Timestamp::now(),
             status: None,
+            credits: None,
+            spend_limit_reached: None,
+            main: None,
         }
     }
 

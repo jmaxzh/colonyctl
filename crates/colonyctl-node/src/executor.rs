@@ -24,16 +24,23 @@
 //! `job_started` is queued. `job_started.quotaStart` and `job_finished.quotaEnd` carry the
 //! latest quota snapshots the node holds for the runtime.
 //!
+//! For a `git_worktree` workspace preparing also creates the worktree ([`crate::worktree`]).
+//! What an attempt that never started left, its worktree included, is removed once its end
+//! is reported, outside the preparation, which a stop drops wherever it is.
+//!
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use colonyctl_platform::{AttemptMarker, PlatformError, RecordedLaunch, RecordedTree};
-use colonyctl_protocol::domain::{AgentDefSnapshot, Outcome, RuntimeId, VerdictReport};
+use colonyctl_platform::{PlatformError, RecordedLaunch, RecordedTree};
+use colonyctl_protocol::domain::{
+    AgentDefSnapshot, Outcome, RuntimeId, VerdictReport, WorkspaceSpec,
+};
 use colonyctl_protocol::ids::{
     ArtifactName, AttemptNo, JobId, LeaseEpoch, ResourceName, SessionId,
 };
@@ -42,7 +49,7 @@ use colonyctl_protocol::node::blob::BlobRef;
 use colonyctl_protocol::node::limits::MAX_PATH_BYTES;
 use colonyctl_protocol::node::{
     ArtifactEvent, ArtifactKind, AttemptPhase, Collect, CollectItem, ExitInfo, JobAccepted,
-    JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
+    JobFinished, JobKey, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
     ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, SessionInfoEvent,
     StartJob, StepEvent, StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus,
     UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
@@ -64,12 +71,20 @@ use tokio::time::Instant;
 
 use crate::blob::{UploadOwner, digest_file};
 use crate::bundle;
+use crate::cleanup;
 use crate::context::Context;
 use crate::fprint;
 use crate::otlp::{self, Registration, SessionLink};
 use crate::policy::{self, Rejection};
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
-use crate::store::{LaunchRow, NewEvent};
+use crate::store::{LaunchRow, NewEvent, epoch_i64, now_ms};
+use crate::worktree;
+
+mod collect;
+mod prepare;
+mod recover;
+
+use prepare::{PrepareEnd, Prepared};
 
 /// How long an agent may take to exit after its session is closed, before its tree is
 /// ended.
@@ -78,9 +93,6 @@ const DISPOSE_GRACE: Duration = Duration::from_secs(10);
 /// How long an agent gets after an interrupt when the stop names no grace period (the
 /// node's own timeout).
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(10);
-
-/// How long the node waits for a recorded process tree to end after a restart.
-const RECOVERY_KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the node waits for a session's last events after it was disposed.
 const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,21 +109,26 @@ struct StopRequest {
     grace: Duration,
 }
 
+/// Which attempt: its job, number and lease epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AttemptIds {
-    job: JobId,
-    attempt: AttemptNo,
-    epoch: LeaseEpoch,
+pub(crate) struct AttemptIds {
+    pub job: JobId,
+    pub attempt: AttemptNo,
+    pub epoch: LeaseEpoch,
 }
 
 #[derive(Debug)]
 struct Attempt {
     ids: AttemptIds,
+    /// Its job's key, reported with it.
+    job_key: Option<JobKey>,
     phase: AttemptPhase,
     process: Option<ProcessIdentity>,
     session_id: Option<SessionId>,
     stop: watch::Sender<Option<StopRequest>>,
     resources: Vec<ResourceName>,
+    /// Where the agent works or will work, once that is decided.
+    working_dir: Option<PathBuf>,
     finished_seq: Option<u64>,
     pending_collect: Vec<Collect>,
 }
@@ -131,11 +148,16 @@ impl Attempt {
 pub(crate) struct Executor {
     ctx: Arc<Context>,
     attempts: Mutex<BTreeMap<u64, Attempt>>,
+    /// No new attempts: the program is about to stop. Changed and, before an attempt is
+    /// taken, read under the lock of `attempts`.
+    closed: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Lease epochs whose `collect` is being carried out; a repeated `collect` for one of
     /// them (the hub asks again on every new connection until the artifact arrives) is
     /// ignored rather than uploading the same file twice at once.
     collecting: Mutex<HashSet<u64>>,
+    /// Notices about collecting files sent during this run, by lease epoch.
+    noticed: Mutex<HashSet<(u64, String)>>,
     /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
     /// epoch: their resources stay busy until the remaining processes are gone.
     lingering: Mutex<BTreeMap<u64, Lingering>>,
@@ -149,20 +171,22 @@ struct Lingering {
     recorded: RecordedLaunch,
 }
 
-/// What preparing an attempt produced.
-struct Prepared {
-    runtime: Arc<dyn Runtime>,
-    spec: JobSpec,
-    dir: JobDir,
-    plan: LaunchPlan,
-    /// The attempt's telemetry endpoint; dropping it closes the endpoint.
-    telemetry: Option<Registration>,
+/// While it exists, the files of an attempt are not collected again and its job directory
+/// is not removed.
+#[derive(Debug)]
+pub(crate) struct Collecting<'a> {
+    executor: &'a Executor,
+    epoch: u64,
 }
 
-enum PrepareEnd {
-    Ready(Box<Prepared>),
-    Rejected(Rejection),
-    Stopped,
+impl Drop for Collecting<'_> {
+    fn drop(&mut self) {
+        self.executor
+            .collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.epoch);
+    }
 }
 
 /// What the driver learns from the session's events.
@@ -172,16 +196,6 @@ enum Signal {
         error: Option<String>,
     },
     Exited(ExitInfo),
-}
-
-/// How an upload through the blob endpoint ended.
-enum Upload {
-    /// The hub has the file: its digest and size.
-    Done(Sha256Digest, u64),
-    /// The file could not be read, or the hub refused it; a notice says why.
-    Failed,
-    /// The node is shutting down before the file was uploaded.
-    Abandoned,
 }
 
 /// What the event pump collected.
@@ -228,6 +242,8 @@ struct PumpSetup {
     runtime: RuntimeId,
     working_dir: PathBuf,
     model: Option<String>,
+    /// The commit checked out for a `git_worktree` workspace.
+    commit: Option<String>,
     /// The fingerprint's parts that do not depend on the agent, being gathered.
     fingerprint: JoinHandle<Map<String, Value>>,
     /// Tells the attempt's telemetry endpoint the session id.
@@ -280,14 +296,6 @@ fn wire_name<T: serde::Serialize>(value: &T) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_owned))
 }
 
-fn now_ms() -> i64 {
-    i64::try_from(Timestamp::now().unix_millis()).unwrap_or(i64::MAX)
-}
-
-fn epoch_i64(epoch: LeaseEpoch) -> i64 {
-    i64::try_from(epoch.get()).unwrap_or(i64::MAX)
-}
-
 /// Waits until a stop is requested (never returns if the sender is gone without one).
 async fn stop_requested(stop: &mut watch::Receiver<Option<StopRequest>>) -> StopRequest {
     loop {
@@ -307,16 +315,6 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
-/// The `job_rejected` reason for a runtime error while preparing.
-fn runtime_rejection(error: &RuntimeError) -> Rejection {
-    let reason = error.reject_reason().unwrap_or(match error {
-        RuntimeError::NotImplemented(_) => RejectReason::RuntimeUnavailable,
-        RuntimeError::Io { .. } => RejectReason::WorkspaceUnavailable,
-        _ => RejectReason::InvalidRequest,
-    });
-    Rejection::new(reason, error.to_string())
-}
-
 fn wire_turn_status(status: TurnStatus) -> WireTurnStatus {
     match status {
         TurnStatus::Completed => WireTurnStatus::Completed,
@@ -331,8 +329,10 @@ impl Executor {
         Arc::new(Self {
             ctx,
             attempts: Mutex::new(BTreeMap::new()),
+            closed: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             collecting: Mutex::new(HashSet::new()),
+            noticed: Mutex::new(HashSet::new()),
             lingering: Mutex::new(BTreeMap::new()),
         })
     }
@@ -378,7 +378,64 @@ impl Executor {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    /// Takes no new attempts from now on, provided that none is being prepared or runs;
+    /// otherwise changes nothing and returns how many are. In one step: no attempt comes in
+    /// between.
+    pub fn close_if_idle(&self) -> Result<(), usize> {
+        let attempts = self.attempts();
+        match attempts.values().filter(|a| a.is_active()).count() {
+            0 => {
+                self.closed.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            active => Err(active),
+        }
+    }
+
+    /// Whether [`Executor::close_if_idle`] closed it.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the attempt with this lease epoch is being prepared or runs.
+    pub fn is_active(&self, epoch: LeaseEpoch) -> bool {
+        self.attempts()
+            .get(&epoch.get())
+            .is_some_and(Attempt::is_active)
+    }
+
+    /// Whether an attempt that is being prepared or runs works in `dir`, below it or above
+    /// it.
+    pub fn uses(&self, dir: &std::path::Path) -> bool {
+        self.attempts().values().any(|attempt| {
+            attempt.is_active()
+                && attempt
+                    .working_dir
+                    .as_ref()
+                    .is_some_and(|used| colonyctl_platform::paths::overlaps(used, dir))
+        })
+    }
+
+    /// Keeps others from collecting the attempt's files; `None` while someone does.
+    pub fn begin_collect(&self, epoch: LeaseEpoch) -> Option<Collecting<'_>> {
+        self.collecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(epoch.get())
+            .then(|| Collecting {
+                executor: self,
+                epoch: epoch.get(),
+            })
+    }
+
+    /// Removes what preparing left of an attempt that was never accepted or whose agent
+    /// never started; everything else stays.
+    async fn discard_unstarted(&self, epoch: LeaseEpoch) {
+        worktree::discard_unused(&self.ctx, epoch).await;
+        cleanup::discard_job_dir(&self.ctx, self, epoch).await;
+    }
+
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
         tasks.retain(|t| !t.is_finished());
         tasks.push(tokio::spawn(task));
@@ -438,7 +495,8 @@ impl Executor {
         }
     }
 
-    fn notice(
+    /// A notice, about an attempt if it names one.
+    pub fn notice(
         &self,
         level: NoticeLevel,
         code: &str,
@@ -464,7 +522,7 @@ impl Executor {
             job: ids.job,
             attempt: ids.attempt,
             lease_epoch: ids.epoch,
-            reason: rejection.reason,
+            reason: self.ctx.events.reason_for_hub(rejection.reason),
             detail: Some(detail),
             truncated,
         })
@@ -541,7 +599,11 @@ impl Executor {
         }
         match self.ctx.store.launch(ids.epoch) {
             Ok(Some(row)) => {
-                if row.job != ids.job.get() || row.attempt != ids.attempt.get() {
+                let other_job = row
+                    .job_key
+                    .zip(command.job_key)
+                    .is_some_and(|(known, sent)| known != sent);
+                if row.job != ids.job.get() || row.attempt != ids.attempt.get() || other_job {
                     let notice = self.notice(
                         NoticeLevel::Warning,
                         "epoch_reused",
@@ -589,44 +651,37 @@ impl Executor {
             return;
         }
         let (stop, stop_rx) = watch::channel(None);
-        self.attempts().insert(
-            ids.epoch.get(),
-            Attempt {
-                ids,
-                phase: AttemptPhase::Preparing,
-                process: None,
-                session_id: None,
-                stop,
-                resources: command.resources.clone(),
-                finished_seq: None,
-                pending_collect: Vec::new(),
-            },
-        );
+        let attempt = Attempt {
+            ids,
+            job_key: command.job_key,
+            phase: AttemptPhase::Preparing,
+            process: None,
+            session_id: None,
+            stop,
+            resources: command.resources.clone(),
+            working_dir: None,
+            finished_seq: None,
+            pending_collect: Vec::new(),
+        };
+        if !self.take(attempt) {
+            let rejection =
+                Rejection::new(RejectReason::Draining, "the node program is about to stop");
+            let event = self.rejected(ids, &rejection);
+            self.commit_now(vec![event]).await;
+            return;
+        }
         let this = Arc::clone(self);
         self.spawn(async move { this.run_attempt(command, stop_rx).await });
     }
 
-    /// Capacity and disk checks before preparing.
-    fn admission(&self) -> Option<Rejection> {
-        let active = self.attempts().values().filter(|a| a.is_active()).count();
-        let max = usize::try_from(self.ctx.config.node.max_parallel).unwrap_or(usize::MAX);
-        if active >= max {
-            return Some(Rejection::new(
-                RejectReason::Capacity,
-                format!("this node runs {active} of {max} attempts already"),
-            ));
+    /// Records a new attempt, unless the program takes none any more.
+    fn take(&self, attempt: Attempt) -> bool {
+        let mut attempts = self.attempts();
+        if self.is_closed() {
+            return false;
         }
-        let min_free = self.ctx.config.node.min_free_disk_bytes;
-        if min_free > 0
-            && colonyctl_platform::free_disk_bytes(&self.ctx.data_dir)
-                .is_ok_and(|free| free < min_free)
-        {
-            return Some(Rejection::new(
-                RejectReason::DiskFull,
-                "the data directory's disk is below its free-space watermark",
-            ));
-        }
-        None
+        attempts.insert(attempt.ids.epoch.get(), attempt);
+        true
     }
 
     /// Sends an ended attempt's `job_finished` again, with a new sequence number.
@@ -693,10 +748,12 @@ impl Executor {
                 let event = self.rejected(ids, &rejection);
                 self.commit_now(vec![event]).await;
                 self.attempts().remove(&ids.epoch.get());
+                self.discard_unstarted(ids.epoch).await;
                 return;
             }
             PrepareEnd::Stopped => {
                 self.end_unaccepted(&command).await;
+                self.discard_unstarted(ids.epoch).await;
                 return;
             }
             PrepareEnd::Ready(prepared) => prepared,
@@ -705,11 +762,24 @@ impl Executor {
         // if the attempt is not accepted.
         let telemetry = prepared.telemetry.take();
         if !self.accept(&command, &prepared).await {
+            drop(telemetry);
+            self.discard_unstarted(ids.epoch).await;
             return;
         }
         let link = telemetry.as_ref().map(Registration::session_link);
         let end = self.run_launched(ids, *prepared, link, stop).await;
+        let started = end
+            .exit
+            .as_ref()
+            .is_none_or(|exit| exit.end != ProcessEnd::NotStarted);
         self.finish(ids, end).await;
+        self.ctx.attempt_ended.notify_one();
+        if !started {
+            // Nothing ran, so the hub asks for no files.
+            drop(telemetry);
+            self.discard_unstarted(ids.epoch).await;
+            return;
+        }
         if let Some(telemetry) = telemetry {
             self.spawn(telemetry.retire_after(otlp::RETIRE_DELAY));
         }
@@ -721,229 +791,6 @@ impl Executor {
         for collect in pending {
             self.collect_now(collect).await;
         }
-    }
-
-    /// Preparation: nothing runs, every failure is a rejection.
-    async fn prepare(&self, command: &StartJob) -> Result<Prepared, Rejection> {
-        let config = &self.ctx.config;
-        policy::check_definition(config, &command.agent)?;
-        let runtime_id = &command.agent.definition.runtime;
-        let runtime = self.ctx.runtimes.get(runtime_id).ok_or_else(|| {
-            Rejection::new(
-                RejectReason::RuntimeUnavailable,
-                format!("runtime `{runtime_id}` is not available on this node"),
-            )
-        })?;
-        let info = runtime.detect().await;
-        if !info.installed {
-            return Err(Rejection::new(
-                RejectReason::RuntimeUnavailable,
-                format!(
-                    "runtime `{runtime_id}` is not installed{}",
-                    info.warnings
-                        .first()
-                        .map(|w| format!(": {w}"))
-                        .unwrap_or_default()
-                ),
-            ));
-        }
-        if info.login == LoginState::LoggedOut {
-            return Err(Rejection::new(
-                RejectReason::RuntimeNotLoggedIn,
-                format!("runtime `{runtime_id}` is not logged in"),
-            ));
-        }
-        let skills = &command.agent.definition.skills;
-        if !skills.is_empty() && !runtime.capabilities().skills {
-            // The hub offers such jobs only to nodes that report skills for the runtime.
-            let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
-            return Err(Rejection::new(
-                RejectReason::UnsupportedOption,
-                format!(
-                    "runtime `{runtime_id}` does not run skills on this node; the agent uses: {}",
-                    names.join(", ")
-                ),
-            ));
-        }
-        let working_dir =
-            policy::resolve_workspace(config, &self.ctx.data_dir, &command.workspace)?;
-        let held = self.held_resources(Some(command.lease_epoch));
-        policy::take_resources(config, &command.resources, &held).await?;
-
-        let dir = JobDir::for_attempt(
-            &self.ctx.data_dir,
-            command.job,
-            command.attempt,
-            command.lease_epoch,
-        );
-        dir.create().map_err(|e| runtime_rejection(&e))?;
-        let dir_path = dir.path().to_string_lossy().into_owned();
-        let recorded = self.ctx.store.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO job_dirs (path, lease_epoch, job, attempt, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    dir_path,
-                    epoch_i64(command.lease_epoch),
-                    i64::try_from(command.job.get()).unwrap_or(i64::MAX),
-                    command.attempt.get(),
-                    now_ms()
-                ],
-            )
-        });
-        if let Err(e) = recorded {
-            return Err(Rejection::new(
-                RejectReason::WorkspaceUnavailable,
-                format!("cannot record the job directory: {e}"),
-            ));
-        }
-        // Into `skills/<name>/`, where the runtime finds them.
-        bundle::install(&self.ctx, command, &dir).await?;
-        let marker = AttemptMarker::new(
-            &self.ctx.store.instance_id().to_string(),
-            command.lease_epoch.get(),
-        );
-        let telemetry = self.ctx.telemetry.as_ref().map(|receiver| {
-            let owner = otlp::Owner {
-                job: command.job,
-                attempt: command.attempt,
-                epoch: command.lease_epoch,
-            };
-            receiver.register(owner, &dir, runtime.telemetry())
-        });
-        let endpoint = telemetry.as_ref().map(Registration::endpoint);
-        let spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
-        let plan = runtime
-            .prepare(&spec, &dir)
-            .await
-            .map_err(|e| runtime_rejection(&e))?;
-        dir.write_plan(&plan).map_err(|e| runtime_rejection(&e))?;
-        let secrets_path = self.ctx.data_dir.join(SECRETS_FILE_NAME);
-        let secrets = FileSecrets::load(&secrets_path)
-            .map_err(|e| Rejection::new(RejectReason::InvalidRequest, e.to_string()))?;
-        for name in secrets.names() {
-            if let Some(value) = colonyctl_runtimes::SecretSource::secret(&secrets, name) {
-                self.ctx.redactor().add(&value);
-            }
-        }
-        let plan = plan
-            .resolve_secrets(&secrets, self.ctx.redactor())
-            .map_err(|e| runtime_rejection(&e))?;
-        Ok(Prepared {
-            runtime,
-            spec,
-            dir,
-            plan,
-            telemetry,
-        })
-    }
-
-    /// Commits `launching` with `job_accepted`, unless a stop arrived first. Returns
-    /// whether the attempt was accepted.
-    async fn accept(&self, command: &StartJob, prepared: &Prepared) -> bool {
-        let ids = AttemptIds {
-            job: command.job,
-            attempt: command.attempt,
-            epoch: command.lease_epoch,
-        };
-        self.ctx.events.flush().await;
-        let resources = serde_json::to_string(&command.resources).unwrap_or_else(|_| "[]".into());
-        let working_dir = prepared.spec.working_dir.to_string_lossy().into_owned();
-        let runtime = command.agent.definition.runtime.to_string();
-        let marker = prepared.spec.marker.value().to_owned();
-        // The phase is decided under the attempts lock; the commit runs outside it, so
-        // heartbeats and stop_job never wait for the database. A stop that arrives in
-        // between is seen by the run like any later stop.
-        let launching = {
-            let mut attempts = self.attempts();
-            let Some(attempt) = attempts.get_mut(&ids.epoch.get()) else {
-                return false;
-            };
-            if attempt.stop_requested() {
-                false
-            } else {
-                attempt.phase = AttemptPhase::Launching;
-                true
-            }
-        };
-        let result = if !launching {
-            None
-        } else {
-            {
-                let event = KnownEvent::JobAccepted(JobAccepted {
-                    job: ids.job,
-                    attempt: ids.attempt,
-                    lease_epoch: ids.epoch,
-                });
-                Some(self.ctx.store.commit(vec![event.into()], |tx, _| {
-                    tx.execute(
-                        "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state,
-                                               resources_json, working_dir, boot_id, marker,
-                                               timeout_s, accepted_at_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'launching', ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            epoch_i64(ids.epoch),
-                            i64::try_from(ids.job.get()).unwrap_or(i64::MAX),
-                            ids.attempt.get(),
-                            command.task.as_str(),
-                            runtime,
-                            resources,
-                            working_dir,
-                            self.ctx.store.boot_id().as_str(),
-                            marker,
-                            command
-                                .timeout_s
-                                .filter(|t| *t > 0)
-                                .map(|t| i64::try_from(t).unwrap_or(i64::MAX)),
-                            now_ms()
-                        ],
-                    )
-                }))
-            }
-        };
-        match result {
-            Some(Ok(_)) => true,
-            None => {
-                self.end_unaccepted(command).await;
-                false
-            }
-            Some(Err(e)) => {
-                tracing::error!(error = %e, "cannot commit launching");
-                let rejection = Rejection::new(
-                    RejectReason::Capacity,
-                    format!("the node could not record the launch: {e}"),
-                );
-                let event = self.rejected(ids, &rejection);
-                self.commit_now(vec![event]).await;
-                self.attempts().remove(&ids.epoch.get());
-                false
-            }
-        }
-    }
-
-    /// Ends an attempt stopped while it was being prepared: `stopped`, never started.
-    async fn end_unaccepted(&self, command: &StartJob) {
-        let ids = AttemptIds {
-            job: command.job,
-            attempt: command.attempt,
-            epoch: command.lease_epoch,
-        };
-        let marker = AttemptMarker::new(
-            &self.ctx.store.instance_id().to_string(),
-            command.lease_epoch.get(),
-        );
-        let row = UnacceptedRow {
-            task: command.task.as_str().to_owned(),
-            runtime: command.agent.definition.runtime.to_string(),
-            marker: marker.value().to_owned(),
-            stop_reason: self
-                .attempts()
-                .get(&ids.epoch.get())
-                .and_then(|a| *a.stop.borrow())
-                .and_then(|s| wire_name(&s.reason)),
-        };
-        let end = End::not_started(Outcome::Stopped, true, None);
-        self.commit_finished(ids, end, Some(row), "ended").await;
     }
 
     async fn run_launched(
@@ -958,6 +805,7 @@ impl Executor {
             spec,
             dir,
             plan,
+            commit,
             telemetry: _,
         } = prepared;
         let stop_requested_now =
@@ -995,6 +843,7 @@ impl Executor {
             runtime: runtime_id.clone(),
             working_dir: spec.working_dir.clone(),
             model: spec.definition().model.clone(),
+            commit,
             fingerprint,
             telemetry,
         };
@@ -1225,6 +1074,7 @@ impl Executor {
             runtime,
             working_dir,
             model,
+            commit,
             fingerprint,
             telemetry,
         } = setup;
@@ -1270,6 +1120,7 @@ impl Executor {
                         transcript_path: transcript.as_deref().map(path),
                         model: model.clone(),
                         quota_start: self.ctx.rate_limits_of(&runtime),
+                        commit: commit.clone(),
                     });
                     self.ctx.events.push(started.into()).await;
                     // After job_started, so the hub has the session when the account
@@ -1335,7 +1186,7 @@ impl Executor {
                     })
                 }
                 SessionEvent::RateLimit(snapshot) => {
-                    self.ctx.note_rate_limit(snapshot.clone());
+                    let snapshot = self.ctx.note_rate_limit(snapshot);
                     KnownEvent::RateLimit(RateLimitEvent {
                         job: Some(ids.job),
                         attempt: Some(ids.attempt),
@@ -1472,10 +1323,7 @@ impl Executor {
                         start_time: p.start_time,
                     }),
                     boot_id: self.ctx.store.boot_id().as_str().to_owned(),
-                    marker: AttemptMarker::new(
-                        &self.ctx.store.instance_id().to_string(),
-                        ids.epoch.get(),
-                    ),
+                    marker: self.ctx.store.marker(ids.epoch),
                 };
                 self.lingering().insert(
                     ids.epoch.get(),
@@ -1549,8 +1397,8 @@ impl Executor {
                     "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state, boot_id,
                                            marker, stop_requested, stop_reason, ended_at_ms,
                                            outcome, process_end, tree_gone, finished_seq,
-                                           finished_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'ended', ?6, ?7, 1, ?8, ?9, ?10, ?11, 1, ?12, ?13)",
+                                           finished_json, job_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'ended', ?6, ?7, 1, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14)",
                     params![
                         epoch,
                         i64::try_from(ids.job.get()).unwrap_or(i64::MAX),
@@ -1564,7 +1412,8 @@ impl Executor {
                         outcome,
                         process_end,
                         seq,
-                        finished_json
+                        finished_json,
+                        row.job_key.map(|key| key.to_hex())
                     ],
                 ),
                 None => tx.execute(
@@ -1645,382 +1494,6 @@ impl Executor {
         });
     }
 
-    /// Handles `collect`: uploads the attempt's files once it has ended. Ignored for
-    /// attempts the node does not know and for another epoch.
-    pub async fn collect(self: &Arc<Self>, command: Collect) {
-        {
-            let mut attempts = self.attempts();
-            if let Some(attempt) = attempts.get_mut(&command.lease_epoch.get()) {
-                if attempt.ids.job != command.job || attempt.ids.attempt != command.attempt {
-                    return;
-                }
-                if attempt.is_active() {
-                    attempt.pending_collect.push(command);
-                    return;
-                }
-            }
-        }
-        match self.ctx.store.launch(command.lease_epoch) {
-            Ok(Some(row))
-                if row.job == command.job.get() && row.attempt == command.attempt.get() => {}
-            _ => return,
-        }
-        let this = Arc::clone(self);
-        self.spawn(async move { this.collect_now(command).await });
-    }
-
-    async fn collect_now(&self, command: Collect) {
-        let epoch = command.lease_epoch.get();
-        if !self
-            .collecting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(epoch)
-        {
-            return;
-        }
-        self.collect_items(command).await;
-        self.collecting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&epoch);
-    }
-
-    async fn collect_items(&self, command: Collect) {
-        let ids = AttemptIds {
-            job: command.job,
-            attempt: command.attempt,
-            epoch: command.lease_epoch,
-        };
-        let dir = JobDir::for_attempt(&self.ctx.data_dir, ids.job, ids.attempt, ids.epoch);
-        // `otel` last: it waits until the attempt's telemetry endpoint is closed, which
-        // must not hold back the other items.
-        let mut items = command.items;
-        items.sort_by_key(|item| *item == CollectItem::Otel);
-        for item in items {
-            match item {
-                CollectItem::RawOutput => {
-                    let name = ArtifactName::new(JobDir::RAW_ARCHIVE_FILE_NAME);
-                    self.upload_artifact(
-                        ids,
-                        &dir.raw_archive(),
-                        ArtifactKind::RawOutput,
-                        name,
-                        Some("application/x-ndjson".to_owned()),
-                    )
-                    .await;
-                }
-                CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
-                CollectItem::Otel => self.collect_telemetry(ids, &dir).await,
-                // An item of a later version: the others are still uploaded.
-                _ => tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped"),
-            }
-        }
-    }
-
-    /// Uploads the files the runtime returns for the attempt's session, as masked copies,
-    /// and sends the usage the runtime reads from them ([`Runtime::transcript_usage`]):
-    /// the `usage` events, then one `usage_summary` per source, then the `artifact`
-    /// events. The summaries go before the artifacts because the hub asks for a
-    /// transcript again, on every new connection, until its artifact arrived: should the
-    /// node stop in between, the usage is read and sent again (the hub deduplicates it).
-    async fn collect_transcripts(&self, ids: AttemptIds, dir: &JobDir) {
-        let session: Option<SessionRef> = std::fs::read(dir.session_file())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let Some(session) = session else {
-            let notice = self.notice(
-                NoticeLevel::Info,
-                "no_transcript",
-                "the attempt has no recorded session",
-                Some(ids),
-            );
-            self.ctx.events.push(notice).await;
-            return;
-        };
-        let runtime = self.ctx.runtimes.get(&session.runtime);
-        let artifacts = match &runtime {
-            Some(runtime) => runtime.collect(&session).await,
-            None => Err(RuntimeError::UnknownRuntime(session.runtime.clone())),
-        };
-        let artifacts = match artifacts {
-            Ok(artifacts) => artifacts,
-            Err(e) => {
-                let notice = self.notice(
-                    NoticeLevel::Info,
-                    "collect_unsupported",
-                    &format!("transcripts cannot be collected: {e}"),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
-                return;
-            }
-        };
-        let mut uploaded = Vec::new();
-        let mut usage: Vec<TranscriptUsage> = Vec::new();
-        for artifact in artifacts {
-            // Masked copy in the job directory; the upload is of the copy.
-            let copy = dir.artifacts_dir().join(artifact.name.as_str());
-            let masked = std::fs::read(&artifact.path)
-                .map(|bytes| self.ctx.redactor().redact(&bytes).into_owned())
-                .and_then(|bytes| std::fs::write(&copy, &bytes).map(|()| bytes));
-            let masked = match masked {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let notice = self.notice(
-                        NoticeLevel::Warning,
-                        "collect_failed",
-                        &format!("cannot read `{}`: {e}", artifact.name.as_str()),
-                        Some(ids),
-                    );
-                    self.ctx.events.push(notice).await;
-                    continue;
-                }
-            };
-            let blob = match self
-                .upload_blob(ids, &copy, artifact.kind, &artifact.name)
-                .await
-            {
-                // The node is shutting down: the hub asks again on the next connection.
-                Upload::Abandoned => return,
-                Upload::Failed => None,
-                Upload::Done(sha256, size) => Some((sha256, size)),
-            };
-            // Read also when the hub refused the file: the usage stands on its own.
-            if let Some(read) = runtime
-                .as_ref()
-                .and_then(|runtime| runtime.transcript_usage(&session, &artifact, &masked))
-            {
-                if read.unreadable > 0 {
-                    let notice = self.notice(
-                        NoticeLevel::Warning,
-                        "transcript_unreadable",
-                        &format!(
-                            "{} line(s) of `{}` could not be read for usage; the first: {}",
-                            read.unreadable,
-                            artifact.name.as_str(),
-                            read.problem.as_deref().unwrap_or("unknown")
-                        ),
-                        Some(ids),
-                    );
-                    self.ctx.events.push(notice).await;
-                }
-                match usage.iter_mut().find(|u| u.source == read.source) {
-                    Some(same) => same.records.extend(read.records),
-                    None => usage.push(read),
-                }
-            }
-            if let Some((sha256, size)) = blob {
-                uploaded.push((artifact, sha256, size));
-            }
-        }
-        for read in usage {
-            self.send_transcript_usage(ids, read).await;
-        }
-        for (artifact, sha256, size) in uploaded {
-            self.report_artifact(
-                ids,
-                artifact.kind,
-                artifact.name,
-                artifact.media_type,
-                sha256,
-                size,
-            )
-            .await;
-        }
-    }
-
-    /// Sends the usage read from an attempt's transcripts: one `usage` event per record
-    /// (a request id once), then `usage_summary` with how many were sent and how many
-    /// the outbox had to drop meanwhile.
-    async fn send_transcript_usage(&self, ids: AttemptIds, read: TranscriptUsage) {
-        let mut seen = HashSet::new();
-        let mut sent = 0u64;
-        for mut record in read.records {
-            if !seen.insert(record.request_id.clone()) {
-                continue;
-            }
-            record.raw_usage_json = limit_raw_usage(record.raw_usage_json, self.ctx.redactor());
-            let event = KnownEvent::Usage(UsageEvent {
-                job: ids.job,
-                attempt: ids.attempt,
-                lease_epoch: ids.epoch,
-                record,
-            });
-            self.ctx.events.push(event.into()).await;
-            sent += 1;
-        }
-        let dropped = self.ctx.store.take_dropped_usage(ids.epoch, read.source);
-        let summary = KnownEvent::UsageSummary(UsageSummaryEvent {
-            job: ids.job,
-            attempt: ids.attempt,
-            lease_epoch: ids.epoch,
-            source: read.source,
-            records: sent.saturating_sub(dropped),
-            dropped,
-        });
-        self.ctx.events.push(summary.into()).await;
-    }
-
-    /// Uploads the attempt's telemetry archive once its endpoint is closed, as a masked
-    /// copy (secrets registered since the requests arrived are masked too). Nothing when
-    /// the agent sent nothing; not a notice, since the hub asks again on every connection
-    /// for a week until an artifact arrives.
-    async fn collect_telemetry(&self, ids: AttemptIds, dir: &JobDir) {
-        if let Some(receiver) = &self.ctx.telemetry {
-            receiver.wait_closed(ids.epoch).await;
-        }
-        let archive = dir.telemetry_dir().join(otlp::ARCHIVE_FILE_NAME);
-        let bytes = match std::fs::read(&archive) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            Ok(_) => {
-                tracing::debug!(job = %ids.job, "no telemetry to collect");
-                return;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!(job = %ids.job, "no telemetry to collect");
-                return;
-            }
-            Err(e) => {
-                let notice = self.notice(
-                    NoticeLevel::Warning,
-                    "collect_failed",
-                    &format!("cannot read `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
-                return;
-            }
-        };
-        let copy = dir.artifacts_dir().join(otlp::ARCHIVE_FILE_NAME);
-        if let Err(e) = std::fs::write(&copy, self.ctx.redactor().redact(&bytes)) {
-            let notice = self.notice(
-                NoticeLevel::Warning,
-                "collect_failed",
-                &format!("cannot copy `{}`: {e}", otlp::ARCHIVE_FILE_NAME),
-                Some(ids),
-            );
-            self.ctx.events.push(notice).await;
-            return;
-        }
-        self.upload_artifact(
-            ids,
-            &copy,
-            ArtifactKind::Otel,
-            ArtifactName::new(otlp::ARCHIVE_FILE_NAME),
-            Some(otlp::ARCHIVE_MEDIA_TYPE.to_owned()),
-        )
-        .await;
-    }
-
-    /// Uploads a file through the blob endpoint and reports it with an `artifact` event
-    /// ([`Executor::upload_blob`], [`Executor::report_artifact`]).
-    async fn upload_artifact(
-        &self,
-        ids: AttemptIds,
-        path: &std::path::Path,
-        kind: ArtifactKind,
-        name: ArtifactName,
-        media_type: Option<String>,
-    ) {
-        if let Upload::Done(sha256, size) = self.upload_blob(ids, path, kind, &name).await {
-            self.report_artifact(ids, kind, name, media_type, sha256, size)
-                .await;
-        }
-    }
-
-    /// Uploads a file through the blob endpoint, resuming and retrying on every new
-    /// connection until it succeeds or the hub refuses it (a notice says so).
-    async fn upload_blob(
-        &self,
-        ids: AttemptIds,
-        path: &std::path::Path,
-        kind: ArtifactKind,
-        name: &ArtifactName,
-    ) -> Upload {
-        let (sha256, size) = match digest_file(path).await {
-            Ok(digest) => digest,
-            Err(e) => {
-                let notice = self.notice(
-                    NoticeLevel::Warning,
-                    "collect_failed",
-                    &format!("cannot read `{}`: {e}", name.as_str()),
-                    Some(ids),
-                );
-                self.ctx.events.push(notice).await;
-                return Upload::Failed;
-            }
-        };
-        let owner = UploadOwner {
-            job: ids.job,
-            attempt: ids.attempt,
-            lease_epoch: ids.epoch,
-            kind,
-        };
-        let mut connections = self.ctx.blobs.connections();
-        loop {
-            connections.borrow_and_update();
-            match self.ctx.blobs.upload(path, &sha256, size, owner).await {
-                Ok(()) => return Upload::Done(sha256, size),
-                Err(e) if e.is_retryable() => {
-                    tracing::info!(error = %e, "upload deferred to the next connection");
-                    if connections.changed().await.is_err() {
-                        return Upload::Abandoned;
-                    }
-                }
-                Err(e) => {
-                    let notice = self.notice(
-                        NoticeLevel::Warning,
-                        "upload_failed",
-                        &format!("uploading `{}` failed: {e}", name.as_str()),
-                        Some(ids),
-                    );
-                    self.ctx.events.push(notice).await;
-                    return Upload::Failed;
-                }
-            }
-        }
-    }
-
-    /// Reports an uploaded file with an `artifact` event; for the raw archive, also
-    /// records its size and digest.
-    async fn report_artifact(
-        &self,
-        ids: AttemptIds,
-        kind: ArtifactKind,
-        name: ArtifactName,
-        media_type: Option<String>,
-        sha256: Sha256Digest,
-        size: u64,
-    ) {
-        if kind == ArtifactKind::RawOutput {
-            let _ = self.ctx.store.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE job_dirs SET raw_archive_bytes = ?1, raw_archive_sha256 = ?2
-                      WHERE lease_epoch = ?3",
-                    params![
-                        i64::try_from(size).unwrap_or(i64::MAX),
-                        sha256.to_hex(),
-                        epoch_i64(ids.epoch)
-                    ],
-                )
-            });
-        }
-        let event = KnownEvent::Artifact(ArtifactEvent {
-            job: ids.job,
-            attempt: ids.attempt,
-            lease_epoch: ids.epoch,
-            artifact_kind: kind,
-            name,
-            blob: BlobRef {
-                sha256,
-                size,
-                media_type,
-            },
-        });
-        self.ctx.events.push(event.into()).await;
-    }
-
     /// Attempts to report in `authenticate` and heartbeats: those being prepared or run,
     /// and ended ones whose `job_finished` the hub has not acknowledged.
     pub fn running(&self) -> Vec<RunningAttempt> {
@@ -2031,6 +1504,7 @@ impl Executor {
                 job: a.ids.job,
                 attempt: a.ids.attempt,
                 lease_epoch: a.ids.epoch,
+                job_key: a.job_key,
                 phase: a.phase,
                 process: a.process,
                 session_id: a.session_id.clone(),
@@ -2049,6 +1523,7 @@ impl Executor {
                     job: JobId::new(row.job),
                     attempt: AttemptNo::new(row.attempt),
                     lease_epoch: LeaseEpoch::new(row.lease_epoch),
+                    job_key: row.job_key,
                     phase: AttemptPhase::Ended,
                     process: row
                         .pid
@@ -2095,76 +1570,6 @@ impl Executor {
             .map(|a| a.ids.job)
             .or_else(|| self.lingering_holder_of(resource))
     }
-
-    /// Startup recovery: every attempt left in `launching`, `running` or `stopping` by an
-    /// earlier run is ended (its recorded process tree killed, or found by its marker) and
-    /// reported `lost`. Nothing is started again.
-    pub async fn recover(&self) {
-        let rows = match self.ctx.store.open_launches() {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::error!(error = %e, "cannot read launch records");
-                return;
-            }
-        };
-        let instance = self.ctx.store.instance_id().to_string();
-        let boot = self.ctx.store.boot_id().as_str().to_owned();
-        for row in rows {
-            let recorded = RecordedLaunch {
-                root: row
-                    .pid
-                    .filter(|pid| *pid != 0)
-                    .zip(row.process_start_time)
-                    .map(|(pid, start_time)| colonyctl_platform::ProcessIdentity {
-                        pid,
-                        start_time,
-                    }),
-                boot_id: row.boot_id.clone(),
-                marker: AttemptMarker::new(&instance, row.lease_epoch),
-            };
-            let tree =
-                colonyctl_platform::kill_recorded_tree(&recorded, &boot, RECOVERY_KILL_TIMEOUT)
-                    .await;
-            let tree_gone = matches!(tree, Ok(RecordedTree::Gone | RecordedTree::Killed));
-            if let Err(e) = &tree {
-                tracing::warn!(error = %e, epoch = row.lease_epoch, "a recorded process tree may still run");
-            }
-            if !tree_gone {
-                self.lingering().insert(
-                    row.lease_epoch,
-                    Lingering {
-                        job: JobId::new(row.job),
-                        resources: row.resources.iter().map(ResourceName::new).collect(),
-                        recorded: recorded.clone(),
-                    },
-                );
-            }
-            let ids = AttemptIds {
-                job: JobId::new(row.job),
-                attempt: AttemptNo::new(row.attempt),
-                epoch: LeaseEpoch::new(row.lease_epoch),
-            };
-            let end = End {
-                outcome: Outcome::Lost,
-                verdict: None,
-                exit: Some(ExitInfo {
-                    code: None,
-                    signal: None,
-                    end: ProcessEnd::Unknown,
-                }),
-                stop_requested: row.stop_requested,
-                duration_ms: None,
-                error: Some(
-                    "the node program stopped while the attempt was running; it is not run again"
-                        .to_owned(),
-                ),
-                tree_gone,
-                // Recovered after a restart: the node holds no quota of that time.
-                quota_end: None,
-            };
-            self.commit_finished(ids, end, None, "lost").await;
-        }
-    }
 }
 
 /// What an attempt that was never accepted needs in its launch record.
@@ -2172,6 +1577,7 @@ struct UnacceptedRow {
     task: String,
     runtime: String,
     marker: String,
+    job_key: Option<JobKey>,
     stop_reason: Option<String>,
 }
 

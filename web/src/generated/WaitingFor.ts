@@ -23,4 +23,8 @@ node: NodeName | null,
 /**
  * The job holding the resource, if known.
  */
-heldBy: JobId | null, };
+heldBy: JobId | null, 
+/**
+ * When the node's quota resets, for `quota`, if known.
+ */
+resetsAt: string | null, };

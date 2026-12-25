@@ -5,6 +5,7 @@
 mod ingest;
 pub(crate) mod reconcile;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -316,6 +317,13 @@ async fn handshake(
     let negotiated = ProtocolVersion::negotiate(PROTOCOL_VERSION, hello.protocol);
     let conn_id = core.next_conn_id();
     let blob_token = BlobToken::random();
+    let token_revoked = || {
+        End::Reject(
+            RejectCode::AuthFailed,
+            "the node's token was revoked".into(),
+            None,
+        )
+    };
     let outcome = authenticated(core, &node, &hello, &auth, negotiated.is_some()).map_err(|e| {
         tracing::warn!(node = %node, error = %e, "cannot record the node's connection");
         End::Reject(
@@ -325,6 +333,7 @@ async fn handshake(
         )
     })?;
     let welcome_state = match outcome {
+        AuthOutcome::Reject(RejectCode::AuthFailed, _) => return Err(token_revoked()),
         AuthOutcome::Reject(code, message) => {
             return Err(End::Reject(
                 code,
@@ -357,6 +366,13 @@ async fn handshake(
             lost_state_sign: welcome_state.lost_state || welcome_state.instance_changed,
             highest_lease_epoch: auth.highest_lease_epoch.map_or(0, |e| e.get()),
         });
+    }
+    // A token revoked since `authenticated` looked (`node forget`) found no connection to
+    // close then: it is this one.
+    if !matches!(core.read(|conn| token_node(conn, hello.token_id.as_str())), Ok(Some(n)) if n == node)
+    {
+        disconnected(core, &node, conn_id);
+        return Err(token_revoked());
     }
     let welcome = HubFrame::Welcome(Welcome {
         node: colonyctl_protocol::ids::NodeName::new(node.clone()),
@@ -405,11 +421,7 @@ fn token_node(conn: &Connection, token_id: &str) -> Result<Option<String>, Fail>
 
 /// The hub's instance id (`hub_meta.instance_id`).
 pub(crate) fn hub_instance(conn: &Connection) -> Result<InstanceId, Fail> {
-    let text: String = conn.query_row(
-        "SELECT value FROM hub_meta WHERE key = 'instance_id'",
-        [],
-        |r| r.get(0),
-    )?;
+    let text = store::meta(conn, "instance_id")?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     text.parse()
         .map_err(|_| Fail::Other("hub_meta.instance_id is not a UUID".to_owned()))
 }
@@ -445,6 +457,9 @@ fn authenticated(
             || auth
                 .highest_job_id
                 .is_some_and(|j| j.get() > store::MAX_COUNTER)
+            || auth
+                .foreign_lease_epoch
+                .is_some_and(|e| e.get() > store::MAX_COUNTER)
             || auth.running.iter().any(|r| {
                 r.job.get() > store::MAX_COUNTER || r.lease_epoch.get() > store::MAX_COUNTER
             });
@@ -467,6 +482,13 @@ fn authenticated(
             return Ok(AuthOutcome::Reject(
                 RejectCode::NodeDisabled,
                 "the node is disabled on the hub".into(),
+            ));
+        }
+        // Revoked during the handshake, perhaps for a new registration of the same name.
+        if token_node(tx, hello.token_id.as_str())?.as_deref() != Some(node) {
+            return Ok(AuthOutcome::Reject(
+                RejectCode::AuthFailed,
+                "the node's token was revoked".into(),
             ));
         }
         let stream = hello.stream_id.to_string();
@@ -527,6 +549,11 @@ fn authenticated(
         }
         let highest_epoch = auth.highest_lease_epoch.map_or(0, |e| e.get());
         let highest_job = auth.highest_job_id.map_or(0, |j| j.get());
+        // Epochs of another registration name attempts in the node's records: they must not be
+        // given out to it, but this hub never knew them, so they show no loss.
+        if let Some(foreign) = auth.foreign_lease_epoch {
+            store::raise_counter(tx, "lease_epoch", foreign.get())?;
+        }
         if highest_epoch > store::counter_highest(tx, "lease_epoch")?
             || highest_job > store::counter_highest(tx, "job")?
         {
@@ -538,26 +565,35 @@ fn authenticated(
         if lost_state {
             store::raise_counter(tx, "lease_epoch", highest_epoch)?;
             store::raise_counter(tx, "job", highest_job)?;
-            tx.execute(
-                "INSERT INTO hub_meta (key, value) VALUES ('instance_id', ?1)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                [InstanceId::new_random().to_string()],
-            )?;
-            tx.execute(
-                "INSERT INTO hub_meta (key, value) VALUES ('state_lost_at_ms', ?1)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                [now.to_string()],
-            )?;
-            // No new work for any node until the hub has reconciled with this one: it may
-            // still run jobs that are queued in the hub's records (protocol §7.1). What it
+            // No new work for any node until the hub has reconciled with this one and with
+            // every other it has not reconciled with since it started: they may run, or have
+            // run, jobs that are queued in the hub's records (protocol §7.1). What this one
             // reports running is kept, in case it goes away before the reconciliation.
-            fx.hub_paused |=
+            // A node the hub already waits for shows the loss that is recorded: the jobs
+            // dispatched since stay apart from those of before, also when the hub was
+            // restarted in between.
+            let added =
                 store::add_reconcile_pending(tx, node, now, &auth.running, highest_epoch)?;
+            if added || store::restore_cutoff(tx)?.is_none() {
+                let reconciled: HashSet<String> = core
+                    .live()
+                    .iter()
+                    .filter(|(_, n)| n.reconciled_at_ms > 0)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                store::record_lost_state(tx, core.job_at_start, |n| reconciled.contains(n), now)?;
+            }
+            store::note_may_have_run(tx, node)?;
+            fx.hub_paused = true;
             tracing::warn!(
                 node,
                 "a node reported more than the hub knows: the hub lost state and assigns no \
-                 new work until it has reconciled with this node"
+                 new work until it has reconciled with its nodes"
             );
+        }
+        if instance_changed && !store::reconcile_pending(tx)?.is_empty() {
+            // A new data directory: what the node ran with the old one it cannot show.
+            store::note_may_have_run(tx, node)?;
         }
         let paused = if !compatible {
             Some(PauseReason::IncompatibleVersion)
@@ -781,9 +817,8 @@ fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
         }
         // The hub has reconciled with a node that showed it lost state: new work may go
         // to every node again once no other such node is pending (protocol §7.1).
-        if store::remove_reconcile_pending(tx, &node)? {
-            tracing::info!(node = %node, "reconciled with a node that showed lost state");
-            fx.hub_paused = true;
+        if store::remove_reconcile_pending(core, tx, fx, &node, now_ms())? {
+            tracing::info!(node = %node, "reconciled with a node after the hub lost state");
         }
         Ok(())
     });
@@ -807,24 +842,26 @@ fn settle(core: &Arc<Core>, session: &mut Session, running: &[RunningAttempt]) {
 
 fn on_heartbeat(core: &Arc<Core>, session: &mut Session, heartbeat: Heartbeat) {
     let now = now_ms();
-    let resources_changed = {
+    let skew = ms_of(&heartbeat.node_time) - now;
+    let changed = {
         let mut live = core.live();
         let entry = live.entry(session.node.clone()).or_default();
         let changed = entry.take_heartbeat_resources(&heartbeat.resources)
-            || entry.draining != heartbeat.draining;
+            || entry.draining != heartbeat.draining
+            || entry.rate_limits != heartbeat.rate_limits;
         entry.rate_limits = heartbeat.rate_limits.clone();
         entry.draining = heartbeat.draining;
+        entry.clock_skew_ms = skew;
         entry.last_heartbeat_ms = now;
         changed
     };
-    let skew = ms_of(&heartbeat.node_time) - now;
     let node = session.node.clone();
     let _ = core.write(|tx, fx| {
         tx.execute(
             "UPDATE nodes SET last_seen_at_ms = ?2, clock_skew_ms = ?3 WHERE name = ?1",
             params![node, now, skew],
         )?;
-        if resources_changed {
+        if changed {
             fx.nodes.insert(node.clone());
         }
         fx.kick = true;

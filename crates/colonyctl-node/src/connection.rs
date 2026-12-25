@@ -30,6 +30,7 @@ use url::Url;
 use crate::context::Context;
 use crate::executor::Executor;
 use crate::info;
+use crate::quota;
 use crate::store::{AckOutcome, SendCursor};
 
 /// The first reconnect delay; it doubles up to [`MAX_BACKOFF`].
@@ -115,12 +116,24 @@ impl Connector {
     /// Connects and reconnects until `shutdown` turns true.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         self.ctx.detect_runtimes().await;
+        // The hub gives an account that is used up no job, if it knows.
+        if !quota::refresh_unless_stopped(&self.ctx, &mut shutdown).await {
+            return;
+        }
+        let mut stop = shutdown.clone();
+        tokio::join!(
+            self.keep_connected(&mut shutdown),
+            quota::keep_fresh(&self.ctx, &self.executor, &mut stop),
+        );
+    }
+
+    async fn keep_connected(&self, shutdown: &mut watch::Receiver<bool>) {
         let mut backoff = Backoff::new();
         loop {
             if *shutdown.borrow() {
                 return;
             }
-            let closed = self.connect_once(&mut shutdown).await;
+            let closed = self.connect_once(shutdown).await;
             self.ctx.blobs.set_token(None);
             let delay = match closed {
                 Closed::Shutdown => return,
@@ -134,7 +147,7 @@ impl Connector {
                     None => {
                         tracing::error!(code = ?rejected.code, message = %rejected.message,
                             "the hub rejected this node and asked it not to retry");
-                        stopped(&mut shutdown).await;
+                        stopped(shutdown).await;
                         return;
                     }
                 },
@@ -142,7 +155,7 @@ impl Connector {
             tracing::debug!(?delay, "reconnecting after a delay");
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
-                () = stopped(&mut shutdown) => return,
+                () = stopped(shutdown) => return,
             }
         }
     }
@@ -261,12 +274,19 @@ impl Connector {
         // The hub negotiates the same way; `node_info` must be readable for its version
         // before `welcome` confirms it (protocol §5.1).
         let expected = ProtocolVersion::negotiate(challenge.protocol, hello.protocol);
+        let mut highest_lease_epoch = position.highest_lease_epoch;
+        if expected.is_some_and(|v| v < ProtocolVersion::new(1, 2)) {
+            // An older hub ignores `foreignLeaseEpoch`. Told this way it also reconciles
+            // needlessly, but it does not use an epoch again that this node knows.
+            highest_lease_epoch = highest_lease_epoch.max(position.foreign_lease_epoch);
+        }
         let authenticate = Authenticate {
             node_proof,
             highest_seq: position.highest_seq,
             acked_seq: position.acked_seq,
-            highest_lease_epoch: position.highest_lease_epoch,
+            highest_lease_epoch,
             highest_job_id: position.highest_job_id,
+            foreign_lease_epoch: position.foreign_lease_epoch,
             info: info::node_info(&self.ctx, expected),
             running: self.executor.running(),
         };
@@ -340,6 +360,12 @@ impl Connector {
                 }
                 () = store.committed().notified() => {
                     if self.send_batches(&mut sink, &mut cursor).await.is_err() {
+                        return Closed::Established;
+                    }
+                }
+                () = self.ctx.heartbeat_due.notified() => {
+                    let frame = NodeFrame::Heartbeat(info::heartbeat(&self.ctx, &self.executor));
+                    if send(&mut sink, &frame).await.is_err() {
                         return Closed::Established;
                     }
                 }
@@ -455,7 +481,7 @@ impl Connector {
 }
 
 /// Returns once `shutdown` turns true (never if its sender is gone without that).
-async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|stop| *stop).await.is_err() {
         std::future::pending::<()>().await;
     }

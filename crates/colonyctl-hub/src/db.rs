@@ -23,6 +23,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_m1b.sql"),
     include_str!("../migrations/0003_indexes.sql"),
+    include_str!("../migrations/0004_m2.sql"),
 ];
 
 /// The schema version this build writes and reads.
@@ -259,7 +260,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         let status: Option<String> = conn
             .query_row("SELECT status FROM rate_limits", [], |row| row.get(0))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -275,6 +276,104 @@ mod tests {
         assert!(conn.execute(source, params![1, "telemetry"]).is_err());
         // Only attempts that exist.
         assert!(conn.execute(source, params![2, "codex_rollout"]).is_err());
+    }
+
+    /// A database of schema 3 (M1b) keeps every attempt and what refers to it, although
+    /// migration 4 rebuilds `attempts`; the new columns are empty.
+    #[test]
+    fn migrates_a_schema_3_database() {
+        let mut conn = Connection::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
+        configure(&conn).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(apply(&mut conn, &MIGRATIONS[..3]).ok(), Some(3));
+        seed(&conn);
+        conn.execute_batch(
+            "UPDATE attempts SET phase = 'ended', outcome = 'completed', session_id = 's', pid = 4, process_start_time = 5,
+                                 working_directory = '/work', duration_ms = 6, usage_reconciled = 1,
+                                 quota_end_json = '[]', concurrent_jobs = 2;
+             INSERT INTO attempts (job, attempt, node, lease_epoch, phase, reject_reason, assigned_at_ms)
+                 VALUES (1, 2, 'win-laptop', 2, 'rejected', 'disk_full', 3);
+             INSERT INTO leases (node, resource, job, attempt, lease_epoch, acquired_at_ms)
+                 VALUES ('win-laptop', 'phone', 1, 1, 1, 3);
+             INSERT INTO steps (job, attempt, seq, kind, node_time_ms, received_at_ms, parser_version, payload_json)
+                 VALUES (1, 1, 1, 'message', 1, 1, 'test/1', '{}');
+             INSERT INTO blobs (sha256, size, node, job, attempt, created_at_ms)
+                 VALUES (printf('%064d', 2), 10, 'win-laptop', 1, 1, 4);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // Every column of every row, by name, as text.
+        let rows = |conn: &Connection| -> Vec<Vec<(String, String)>> {
+            let mut stmt = conn
+                .prepare("SELECT * FROM attempts ORDER BY attempt")
+                .unwrap_or_else(|e| panic!("{e}"));
+            let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+            stmt.query_map([], |row| {
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| Ok((name.clone(), format!("{:?}", row.get_ref(i)?))))
+                    .collect()
+            })
+            .and_then(Iterator::collect)
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        let before = rows(&conn);
+        assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
+        // Jobs from before get a key as well.
+        let key: String = conn
+            .query_row("SELECT job_key FROM jobs WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            key.parse::<colonyctl_protocol::node::JobKey>().is_ok(),
+            "{key}"
+        );
+        let mut after = rows(&conn);
+        for row in &mut after {
+            assert_eq!(
+                row.pop(),
+                Some(("git_commit".to_owned(), "Null".to_owned()))
+            );
+        }
+        assert_eq!(after, before);
+        let kept: (i64, i64, i64, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM steps), (SELECT count(*) FROM leases),
+                        (SELECT draining FROM nodes), (SELECT removed_at_ms FROM blobs),
+                        (SELECT target_node FROM jobs)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kept, (1, 1, 0, None, None));
+        assert!(
+            exec(
+                &conn,
+                "UPDATE attempts SET reject_reason = 'repo_unavailable' WHERE attempt = 2"
+            )
+            .is_ok()
+        );
+        assert!(
+            exec(
+                &conn,
+                "UPDATE attempts SET reject_reason = 'bored' WHERE attempt = 2"
+            )
+            .is_err()
+        );
+        // Only nodes the hub knows can be named.
+        assert!(exec(&conn, "UPDATE jobs SET target_node = 'win-laptop'").is_ok());
+        assert!(exec(&conn, "UPDATE jobs SET target_node = 'nobody'").is_err());
+        // The budget of an upload reads an index, not every blob.
+        for column in ["node", "job"] {
+            let plan: String = conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN SELECT sum(size) FROM blobs WHERE {column} = ?1"),
+                    [1],
+                    |r| r.get(3),
+                )
+                .unwrap_or_default();
+            assert!(plan.contains(&format!("blobs_{column}")), "{plan}");
+        }
     }
 
     /// `attempts` with one more phase, rebuilt the way SQLite documents it (create, copy,
@@ -296,7 +395,8 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{e}"));
         let new = table
-            .replacen("CREATE TABLE attempts", "CREATE TABLE attempts_new", 1)
+            // Quoted since migration 4 renamed it.
+            .replacen("CREATE TABLE \"attempts\"", "CREATE TABLE attempts_new", 1)
             .replacen("'assigned',", "'assigned', 'paused',", 1);
         assert!(new.contains("attempts_new") && new.contains("'paused'"));
         format!(

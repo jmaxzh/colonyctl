@@ -4,7 +4,7 @@
 
 [English](README.md)
 
-> **状态：预发布（M1b）。** 只支持一台机器，支持 Codex 和 Claude Code。M1a 时在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手；Claude Code 的支持没有用真命令行测过（[怎么测的](#claude-code-的支持和测试方式)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
+> **状态：预发布（M2）。** 支持 Codex 和 Claude Code，可以用一台或多台机器。M1a 时在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手；多台机器要用到的安装、隧道和 worktree，目前只用替身程序测过；Claude Code 的支持没有用真命令行测过（[怎么测的](#claude-code-的支持和测试方式)）。架构写在 [docs/architecture.md](docs/architecture.md) 和[决策记录](docs/adr/)里，进度见下方路线图。
 
 ![看板设计稿（虚构数据）](docs/assets/board-design-mock.png)
 
@@ -50,9 +50,9 @@ colonyctl 启动的是你自己装好、登录好的 `claude` 命令行（无界
 
 colonyctl 的测试从不运行真的 `claude` 命令行（[ADR 0018](docs/adr/0018-claude-code-without-real-cli.md)）。运行时照 Claude Code 的官方文档和 Agent SDK 公开的 TypeScript 类型来写，核对的版本和日期见 [docs/validation.md](docs/validation.md#claude-code-documentation-check-2026-12-23) 和 `colonyctl doctor`。测试用手写的 stream-json 样例，加一个只接受官方文档所列参数的替身程序 `fake-claude`。除了早期一次小验证（S5）确认过几个参数，项目没有用真命令行检查过。任务表现不对时，可以看它的原始输出存档，里面是 Claude Code 实际发来的内容。
 
-## 快速上手（M1b，预发布）
+## 快速上手（预发布）
 
-> **M1b 是预发布版本。** 它在一台机器上运行 Codex 和 Claude Code 任务。端到端测试驱动的是真实的调度端、节点程序和运行时，但 agent 本身换成了替身程序：讲 Codex `app-server` 协议的 `fake-codex`，和 `fake-claude`。M1a 时用真的 Codex 手工验证过快速上手的步骤（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复。M1b 给 Codex 新加的部分（技能、遥测、每次请求的用量）用同一个版本验证过：macOS 上用真的模型，Windows 上模型接口换成了替身（[验证记录](docs/validation.md)）。Linux 上还没有用真的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
+> **colonyctl 还是预发布版本。** 先在一台机器上跑起来，再[添加别的机器](#添加另一台机器)。端到端测试驱动的是真实的调度端、节点程序和运行时，但 agent 本身换成了替身程序：讲 Codex `app-server` 协议的 `fake-codex`，和 `fake-claude`。M1a 时用真的 Codex 手工验证过快速上手的步骤（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复。M1b 给 Codex 新加的部分（技能、遥测、每次请求的用量）用同一个版本验证过：macOS 上用真的模型，Windows 上模型接口换成了替身（[验证记录](docs/validation.md)）。Linux 上还没有用真的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
 
 需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)；要跑 Claude Code 任务，还需要装好并已登录的 [Claude Code](https://code.claude.com/docs)（见[下文](#运行-claude-code-任务)）。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
 
@@ -143,6 +143,52 @@ permissions = "workspace-write"
 
 `colonyctl doctor` 会显示用的是哪个 `claude`、登录了没有、怎么计费，以及你的哪些设置会让节点拒绝任务（见[上文](#claude-code-的支持和测试方式)）。设置了 `ANTHROPIC_API_KEY` 时，Claude Code 会把任务记在这个 key 的账上，而不走你的订阅。
 
+### 登录后自动启动
+
+`colonyctl up` 随终端一起结束。在 Windows 和 macOS 上运行 `colonyctl up --install`，它会把 colonyctl 拷到数据目录，在后台运行调度端和本机节点（不弹窗口），以后每次登录自动启动。看板登录链接用 `colonyctl board` 打印，运行状态用 `colonyctl doctor` 查看，日志在数据目录的 `logs/` 里。`colonyctl down` 停止运行并取消自动启动。Windows 上还需要 `colonyctl.exe` 旁边有 `colonyctl-background.exe`：`cargo install --path crates/colonyctl-background --locked`。Linux 上请自己用 systemd 用户服务运行 `colonyctl up`。
+
+### 添加另一台机器
+
+前提：调度端所在的机器能用密钥 SSH 登录那台机器（不用输密码），并且那台机器上的账号已登录桌面，agent 就在那个桌面会话里运行。
+
+1. 在调度端登记节点，并在 `colonyctl.toml` 里写明怎么连过去，然后重启调度端：
+
+   ```powershell
+   colonyctl node add mac-mini --token-file mac-mini.token
+   ```
+
+   ```toml
+   # colonyctl.toml
+   [nodes.mac-mini]
+   ssh = "me@mac-mini"       # 和 ssh 命令后面写的一样
+   ```
+
+   先手工连一次（`ssh me@mac-mini`），让本机记住对方的主机密钥。之后调度端会一直维护一条 SSH 隧道，节点从隧道连回来，两边都不用向网络开放端口。如果你的 `~/.ssh/config` 给这个目标还配了别的端口转发（`LocalForward` 等），调度端会拒绝建隧道：请为它单独写一个 `Host`。要经过跳板机（`ProxyJump`）时，在配置里给跳板机加上 `BatchMode yes`，免得它的 `ssh` 一直等人输入。
+
+2. 把 colonyctl（Windows 上还有 `colonyctl-background.exe`）和令牌文件拷到那台机器。程序可以在那台机器上编译，也可以从 CI 的产物里下载（macOS 上要 `chmod +x colonyctl`）。
+
+3. 在那台机器上写配置，按快速上手第 3 步修改，再安装节点：
+
+   ```sh
+   ./colonyctl init --workspace-root ~/src
+   ./colonyctl node install --token-file mac-mini.token
+   ```
+
+   装好后删掉两边的令牌文件。以后每次登录，节点自动启动。想换数据目录，就在运行这两条命令时设置 `COLONYCTL_HOME`，装好的节点会一直用它。
+
+4. 在那台机器的 sshd 配置（`/etc/ssh/sshd_config`，Windows 上是 `C:\ProgramData\ssh\sshd_config`）里，第一个 `Match` 行的上面加两行，然后重启 sshd。不加的话，突然断网可能让隧道几个小时连不回来。colonyctl 不会改这个文件；在那台机器上运行 `colonyctl doctor` 会检查它。
+
+   ```text
+   ClientAliveInterval 15
+   ClientAliveCountMax 3
+   ```
+
+`colonyctl status --nodes` 和看板会显示每个节点的状态，以及隧道出了什么问题。
+
+**升级节点**：把新版本的文件拷过去，在调度端运行 `colonyctl node drain mac-mini --wait`，在那台机器上运行 `./colonyctl node install`，再回调度端运行 `colonyctl node resume mac-mini`。新版本启动不了时，会自动换回旧程序和旧数据库，并说明原因。如果安装命令自己被打断（比如 SSH 连接断了），再运行一次即可，它会先换回旧版本。macOS 的屏幕录制等权限只授予某个版本的程序，升级后可能要重新授权。调度端用 `colonyctl up --install` 升级，做法相同。
+
+**移除节点**：在那台机器上运行 `colonyctl node uninstall`（数据保留），在调度端运行 `colonyctl node forget mac-mini`。
+
 ### 技能和 MCP
 
 把技能放进数据目录的 `skills/<名字>/`（里面要有 `SKILL.md`），再写进 agent 的 `skills`。任务只加载它的 agent 点名的 MCP，不会加载你自己的。哪些 MCP 可以用，由节点主人在 `node.toml` 里决定：`mcp_commands`（一个命令，或者命令加上参数必须以什么开头）、`mcp_urls`、`mcp_secrets`。三项默认都是空的，也就是都不允许；`colonyctl doctor` 会指出每个 MCP 需要加哪一项（见 [docs/development.md §4](docs/development.md#4-data-directory)）。
@@ -154,7 +200,7 @@ permissions = "workspace-write"
 | 小验证 | 先验证风险最大的几个前提：Codex 能否按任务加载 MCP 和技能、慢盘吞吐、Windows 自启、遥测会不会外发、Claude 的命令行参数、隧道 |
 | M1a | 在一台机器上跑通 Codex：调度端、节点程序、可靠投递、命令行、MCP、实时看板 |
 | M1b | 接入 Claude Code（用手写样例和替身程序测试，不调用真命令行）；收集遥测和会话记录；三个来源的用量对账；按任务加载 MCP 和技能；收紧调度端从备份恢复后接回任务的规则，命令行和 MCP 服务先确认对方是调度端再发令牌（[ADR 0024](docs/adr/0024-m1b-hub-hardening.md)） |
-| M2 | 多台机器：Windows/macOS/Linux 开机自启、设备租约、空闲探测、额度、升级 |
+| M2 | 多台机器：Windows 和 macOS 登录后自动启动、SSH 隧道、按名字指定代码仓库并为每个任务建 git worktree、指定机器、额度、停接新任务和升级、清理旧文件（[ADR 0025](docs/adr/0025-m2-multiple-machines.md)） |
 | M3 | 接入 ACP agent；实验、评估、指标目录 |
 | v0.1.0 | 文档站、发布流程，以及在 Windows、macOS、Linux 上验证快速上手步骤 |
 

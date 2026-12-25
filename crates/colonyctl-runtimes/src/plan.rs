@@ -3,7 +3,7 @@
 //!
 //! Between the two, while it prepares the attempt, the node writes the plan's files and
 //! `launch.json` into the job directory and resolves `${node:NAME}` secret references
-//! from the OS credential store; then it commits `launching(job, attempt, lease_epoch)`.
+//! from its user-only secrets file; then it commits `launching(job, attempt, lease_epoch)`.
 //! Secrets therefore never reach disk, the hub or a command line.
 //!
 //! Secrets are for MCP servers only, so they live in [`LaunchPlan::mcp_env`], apart from
@@ -152,8 +152,7 @@ pub struct PlannedCopy {
     pub to: PathBuf,
 }
 
-/// Where the node gets secret values from (the OS credential store, or a user-only file
-/// as a fallback).
+/// Where the node gets secret values from (a file only its user can read).
 pub trait SecretSource {
     /// The value of the secret `name`, if known.
     fn secret(&self, name: &str) -> Option<String>;

@@ -46,7 +46,8 @@ pub struct NodeProcess {
 }
 
 impl NodeProcess {
-    /// Starts `test-node` and waits until it reports that the node started.
+    /// Starts `test-node` with `env` added to its environment and waits until it reports
+    /// that the node started.
     pub fn spawn(
         test_node: &Path,
         node_dir: &Path,
@@ -54,6 +55,7 @@ impl NodeProcess {
         fake_codex: &Path,
         codex_home: &Path,
         workspace_root: &Path,
+        env: &[(&str, &Path)],
     ) -> TestResult<Self> {
         let mut command = Command::new(test_node);
         command
@@ -61,7 +63,8 @@ impl NodeProcess {
             .arg(hub_url)
             .arg(fake_codex)
             .arg(codex_home)
-            .arg(workspace_root);
+            .arg(workspace_root)
+            .envs(env.iter().copied());
         let (program, line) = Program::spawn("test-node", &mut command)?;
         if line != "ready" {
             return Err(format!("test-node did not start: `{line}`").into());

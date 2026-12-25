@@ -12,7 +12,8 @@ use crate::Timestamp;
 use crate::config::McpCommandRule;
 use crate::domain::{Permissions, Platform, RuntimeId};
 use crate::ids::{
-    BootId, Generation, InstanceId, JobId, Label, LeaseEpoch, NodeName, ResourceName, Seq, StreamId,
+    BootId, Generation, InstanceId, JobId, Label, LeaseEpoch, NodeName, RepoName, ResourceName,
+    Seq, StreamId,
 };
 
 /// The name and version of a program speaking the protocol.
@@ -87,6 +88,12 @@ pub struct Authenticate {
     pub highest_lease_epoch: Option<LeaseEpoch>,
     /// The highest job id the node has seen in any `start_job`, if any.
     pub highest_job_id: Option<JobId>,
+    /// The highest lease epoch in the node's records from another registration (another hub,
+    /// or another name on this one), if any (protocol 1.2). The hub gives out only higher
+    /// ones, so that an epoch still names one attempt on the node; it is no sign that the hub
+    /// lost state, as `highest_lease_epoch` can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_lease_epoch: Option<LeaseEpoch>,
     /// What the node offers.
     pub info: NodeInfo,
     /// Attempts the node is executing or has not finished reporting.
@@ -357,5 +364,27 @@ pub struct NodeInfo {
     /// Directories under which directory workspaces are allowed (`[policy]
     /// workspace_roots`, resolved), so the hub can refuse a dispatch no node can run
     /// (`unsatisfiable_requirements`, `workspace`). The node checks again on `start_job`.
+    /// The checkout of every repository in `repos` and `[node] worktree_root` are listed
+    /// here too: a directory workspace may lie in them, for example the worktree of an
+    /// earlier job.
     pub workspace_roots: Vec<String>,
+    /// The repositories registered on the node (`[repos.<name>]`, protocol 1.2), which
+    /// `git_worktree` and `repository` workspaces name. Empty for an older node, which gets
+    /// no such job.
+    #[serde(default)]
+    pub repos: Vec<RepoInfo>,
+    /// Whether the node runs agents with its own Codex plugins and MCP servers (`[policy]
+    /// allow_user_plugins`, protocol 1.2). `false` for an older node, which gets no job
+    /// whose definition sets `userPlugins`.
+    #[serde(default)]
+    pub user_plugins: bool,
+}
+
+/// A repository registered on a node (protocol 1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoInfo {
+    /// Its name in the node's `node.toml`. The same name on several nodes means the same
+    /// repository, wherever each keeps it.
+    pub name: RepoName,
 }

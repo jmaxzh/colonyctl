@@ -8,6 +8,10 @@
       "description": "Whether it takes new work.",
       "type": "boolean"
     },
+    "draining": {
+      "description": "Whether it is draining (`colonyctl node drain`), online or not: it takes no new work\nuntil `node resume`. Jobs that run on it go on; `running` counts them.",
+      "type": "boolean"
+    },
     "labels": {
       "description": "Its labels.",
       "type": "array",
@@ -78,6 +82,13 @@
       "type": "integer",
       "format": "int32"
     },
+    "quota": {
+      "description": "What `rateLimits` mean for new work, per runtime. A runtime without an entry has no\nknown quota, like one that is `unknown`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/QuotaView"
+      }
+    },
     "rateLimits": {
       "description": "Its agent accounts' quotas.",
       "type": "array",
@@ -104,6 +115,17 @@
       "items": {
         "$ref": "#/$defs/RuntimeView"
       }
+    },
+    "tunnel": {
+      "description": "The SSH tunnel the hub keeps to it (`[nodes.<name>] ssh`); `null` when none is\nconfigured.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TunnelView"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -114,12 +136,32 @@
     "maxParallel",
     "running",
     "acceptsNewWork",
+    "draining",
     "labels",
     "resources",
     "runtimes",
-    "rateLimits"
+    "rateLimits",
+    "quota"
   ],
   "$defs": {
+    "CreditsSnapshot": {
+      "description": "Credits an agent account can use beyond its plan (protocol 1.2).",
+      "type": "object",
+      "properties": {
+        "hasCredits": {
+          "description": "Whether the account has credits left.",
+          "type": "boolean"
+        },
+        "unlimited": {
+          "description": "Whether its credits are unlimited.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "hasCredits",
+        "unlimited"
+      ]
+    },
     "JobId": {
       "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
       "type": "integer",
@@ -172,10 +214,76 @@
         }
       ]
     },
+    "QuotaState": {
+      "description": "Whether an agent account has quota left.",
+      "oneOf": [
+        {
+          "description": "It has.",
+          "type": "string",
+          "const": "ok"
+        },
+        {
+          "description": "The plan's quota is used up, but the account has credits: it still runs jobs, and\nother nodes are preferred.",
+          "type": "string",
+          "const": "credits_only"
+        },
+        {
+          "description": "It has none: the node gets no job of this runtime until the quota resets.",
+          "type": "string",
+          "const": "exhausted"
+        },
+        {
+          "description": "Not known, or the report is too old. The node gets jobs as if it had quota.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "QuotaView": {
+      "description": "Whether a runtime's account on a node has quota left, decided from its main limit.",
+      "type": "object",
+      "properties": {
+        "resetsAt": {
+          "description": "When the used-up window resets, for `credits_only` and `exhausted`, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runtime": {
+          "description": "The runtime.",
+          "$ref": "#/$defs/RuntimeId"
+        },
+        "state": {
+          "description": "Whether it has quota.",
+          "$ref": "#/$defs/QuotaState"
+        }
+      },
+      "required": [
+        "runtime",
+        "state"
+      ]
+    },
     "RateLimitSnapshot": {
       "description": "A snapshot of one quota window of an agent account, as seen on a node.",
       "type": "object",
       "properties": {
+        "credits": {
+          "description": "The account's credits beyond its plan, if the vendor reports them (protocol 1.2):\nwith credits an account can still run after a window reached 100 %.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditsSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "limit": {
           "description": "Units allowed in the window, if reported as a count.",
           "type": [
@@ -188,6 +296,14 @@
         "limitId": {
           "description": "The vendor's identifier of the limit (for example `primary`, `secondary`).",
           "type": "string"
+        },
+        "main": {
+          "description": "Whether this is a window of the account's main limit (`true`) or of a limit of its\nown, for example of a single model (`false`), if the node can tell (protocol 1.2).\nOnly the main limit decides whether the account can take work.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "observedAt": {
           "description": "When the node observed this snapshot (node clock).",
@@ -214,6 +330,14 @@
         "runtime": {
           "description": "The runtime whose account this is.",
           "$ref": "#/$defs/RuntimeId"
+        },
+        "spendLimitReached": {
+          "description": "Whether the account reached its spending limit, if the vendor says so (protocol\n1.2). Then credits no longer help.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
         },
         "status": {
           "description": "Whether the vendor still allows requests in this window, if it says so (Claude\nCode's `rate_limit_event`; protocol 1.1).",
@@ -388,6 +512,51 @@
       "description": "An RFC 3339 timestamp in UTC.",
       "type": "string",
       "format": "date-time"
+    },
+    "TunnelState": {
+      "description": "The state of an SSH tunnel.",
+      "oneOf": [
+        {
+          "description": "`ssh` runs, but the port is not forwarded yet.",
+          "type": "string",
+          "const": "connecting"
+        },
+        {
+          "description": "The node port is forwarded.",
+          "type": "string",
+          "const": "up"
+        },
+        {
+          "description": "`ssh` ended; the hub starts it again after a wait.",
+          "type": "string",
+          "const": "down"
+        }
+      ]
+    },
+    "TunnelView": {
+      "description": "The SSH tunnel to a node.",
+      "type": "object",
+      "properties": {
+        "lastError": {
+          "description": "The latest error, also after the tunnel recovered.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "description": "Since when it is in this state (hub clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+          "description": "Its state. `up` with the node offline means that the machine is reachable but its\nnode program is not connected.",
+          "$ref": "#/$defs/TunnelState"
+        }
+      },
+      "required": [
+        "state",
+        "since"
+      ]
     }
   }
 }

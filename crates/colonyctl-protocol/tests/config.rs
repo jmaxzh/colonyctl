@@ -8,7 +8,7 @@ use colonyctl_protocol::config::{
 use colonyctl_protocol::domain::{
     Permissions, RuntimeId, SnapshotMcpServer, VerdictMode, node_secret_refs,
 };
-use colonyctl_protocol::ids::{AgentName, NodeName, ResourceName};
+use colonyctl_protocol::ids::{AgentName, NodeName, RepoName, ResourceName};
 
 /// The example from `docs/architecture.md` §4, verbatim.
 const ARCHITECTURE_EXAMPLE: &str = r#"
@@ -26,7 +26,7 @@ verdict = "structured"                     # the agent must report its verdict i
 [mcp.mobile]
 command = "npx"
 args = ["-y", "some-mobile-mcp"]
-env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from the OS credential store
+env = { TOKEN = "${node:MOBILE_TOKEN}" }   # resolved on the node from its secrets.toml
 "#;
 
 #[test]
@@ -91,6 +91,54 @@ priority = 0
     );
 }
 
+/// The user's own plugins are for Codex with `full-access` only: Codex refuses plugin calls
+/// that need an approval at lower levels.
+#[test]
+fn user_plugins_need_codex_with_full_access() {
+    let agent = |runtime: &str, permissions: &str| {
+        HubConfig::from_toml_str(&format!(
+            "[agents.gui]\nruntime = \"{runtime}\"\npermissions = \"{permissions}\"\nuser_plugins = true\n"
+        ))
+    };
+    let config = agent("codex", "full-access").unwrap_or_else(|e| panic!("{e}"));
+    assert!(config.agents[&AgentName::new("gui")].user_plugins);
+    for (runtime, permissions) in [
+        ("codex", "workspace-write"),
+        ("codex", "read-only"),
+        ("claude-code", "full-access"),
+        ("acp:gemini", "full-access"),
+    ] {
+        let error = agent(runtime, permissions).err();
+        assert!(
+            matches!(error, Some(ConfigError::Definition(_))),
+            "{runtime} {permissions}: {error:?}"
+        );
+    }
+    let default = HubConfig::from_toml_str("[agents.a]\nruntime = \"codex\"\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!default.agents[&AgentName::new("a")].user_plugins);
+}
+
+/// `ssh` becomes an argument of the ssh program, so it may be no option.
+#[test]
+fn ssh_destinations_are_checked() {
+    let ssh =
+        |value: &str| HubConfig::from_toml_str(&format!("[nodes.mac-mini]\nssh = \"{value}\"\n"));
+    for good in ["mac-mini", "me@mac-mini", "ssh://me@mac-mini:2222"] {
+        let config = ssh(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        assert_eq!(
+            config.nodes[&NodeName::new("mac-mini")].ssh.as_deref(),
+            Some(good)
+        );
+    }
+    for bad in ["", "-oProxyCommand=calc", "me@mac-mini -v", "mac\\nmini"] {
+        assert!(
+            matches!(ssh(bad), Err(ConfigError::Invalid(_))),
+            "{bad:?} accepted"
+        );
+    }
+}
+
 #[test]
 fn refuses_misspelt_keys() {
     for text in [
@@ -132,6 +180,7 @@ fn refuses_invalid_definitions() {
     assert!(HubConfig::from_toml_str(bad_label).is_err());
     let default = HubConfig::from_toml_str("").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(default.hub.max_unfinished_jobs, 100);
+    assert_eq!(default.hub.keep_files_days, 30);
 }
 
 #[test]
@@ -145,13 +194,24 @@ fn parses_node_config_with_restrictive_defaults() {
     assert!(empty.node.max_outbox_bytes > 0);
     assert!(empty.node.min_free_disk_bytes > 0);
     assert!(empty.node.telemetry);
+    assert_eq!(
+        (
+            empty.node.keep_job_dirs_days,
+            empty.node.keep_worktrees_days
+        ),
+        (7, 7)
+    );
+    assert!(!empty.policy.allow_user_plugins);
+    assert!(empty.repos.is_empty());
 
     let root = if cfg!(windows) { "C:/work" } else { "/work" };
     let text = format!(
         r#"
 [node]
 max_parallel = 2
-worktree_root = "D:/worktrees"
+worktree_root = "{root}/worktrees"
+keep_job_dirs_days = 14
+keep_worktrees_days = 0
 labels = ["android"]
 telemetry = false
 
@@ -160,6 +220,10 @@ allowed_runtimes = ["codex", "claude-code"]
 max_permissions = "workspace-write"
 workspace_roots = ["{root}"]
 mcp_commands = ["{root}/tools/mobile-mcp"]
+allow_user_plugins = true
+
+[repos.my-app]
+path = "{root}/my-app"
 
 [resources.phone]
 description = "Android test phone"
@@ -177,6 +241,22 @@ executable = "{root}/tools/claude/claude"
     assert!(config.policy.allows_directory_workspaces());
     assert_eq!(config.node.max_parallel, 2);
     assert!(!config.node.telemetry);
+    assert_eq!(
+        config.node.worktree_root,
+        Some(std::path::PathBuf::from(format!("{root}/worktrees")))
+    );
+    assert_eq!(
+        (
+            config.node.keep_job_dirs_days,
+            config.node.keep_worktrees_days
+        ),
+        (14, 0)
+    );
+    assert!(config.policy.allow_user_plugins);
+    assert_eq!(
+        config.repos[&RepoName::new("my-app")].path,
+        std::path::PathBuf::from(format!("{root}/my-app"))
+    );
     assert!(config.policy.allows_runtime(&RuntimeId::ClaudeCode));
     assert!(
         !config
@@ -223,6 +303,17 @@ executable = "{root}/tools/claude/claude"
         NodeConfig::from_toml_str("[runtimes.claude-code]\nexecutable = \"claude\"\n").is_err()
     );
     assert!(NodeConfig::from_toml_str("[runtimes.claude_code]\nexecutable = \"/x\"\n").is_err());
+    for bad in [
+        "[node]\nworktree_root = \"wt\"\n".to_owned(),
+        "[node]\nkeep_worktrees_days = -1\n".to_owned(),
+        "[repos.app]\npath = \"app\"\n".to_owned(),
+        "[repos.app]\n".to_owned(),
+        format!("[repos.app]\npath = \"{root}/app\"\nworktree_root = \"{root}/wt\"\n"),
+        format!("[repos.App]\npath = \"{root}/app\"\n"),
+        format!("[repos.\"../app\"]\npath = \"{root}/app\"\n"),
+    ] {
+        assert!(NodeConfig::from_toml_str(&bad).is_err(), "{bad}");
+    }
 }
 
 /// `mcp_commands` entries are a command (any arguments, as in M1a) or a command with a

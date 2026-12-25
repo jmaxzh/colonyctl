@@ -3,4 +3,4 @@
 /**
  * Why a node refused an attempt.
  */
-export type RejectReason = "resource_busy" | "resource_missing" | "runtime_unavailable" | "runtime_not_logged_in" | "policy_denied" | "unsupported_option" | "stale_epoch" | "capacity" | "draining" | "workspace_unavailable" | "disk_full" | "invalid_request" | "unknown";
+export type RejectReason = "resource_busy" | "resource_missing" | "runtime_unavailable" | "runtime_not_logged_in" | "policy_denied" | "unsupported_option" | "stale_epoch" | "capacity" | "draining" | "workspace_unavailable" | "disk_full" | "invalid_request" | "repo_unavailable" | "unknown";

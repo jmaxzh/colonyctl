@@ -1,6 +1,7 @@
 # 0014. Security boundary: separate ports, API tokens, mutual authentication, node policy
 
-- Status: Accepted, amended by [0019](0019-m1a-interface-review.md)
+- Status: Accepted, amended by [0019](0019-m1a-interface-review.md) and [0025](0025-m2-multiple-machines.md) (secrets
+  stay in user-only files, not in the OS credential store)
 - Date: 2026-12-22
 
 ## Context

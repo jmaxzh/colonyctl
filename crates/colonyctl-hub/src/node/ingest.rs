@@ -7,10 +7,12 @@ use std::collections::BTreeSet;
 
 use colonyctl_protocol::domain::{JobState, Outcome, RuntimeId};
 use colonyctl_protocol::ids::StreamId;
+use colonyctl_protocol::node::limits::MAX_PATH_BYTES;
 use colonyctl_protocol::node::{
     CollectItem, EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo,
     ProcessEnd, SessionInfoEvent, StopReason,
 };
+use colonyctl_protocol::steps::truncate_text;
 use colonyctl_protocol::usage::{BillingMode, RateLimitStatus, UsageSource};
 use colonyctl_protocol::{Sha256Digest, canonical_json};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -380,6 +382,12 @@ fn owned(
     Ok(store::attempt_by_epoch(tx, node, epoch)?.filter(|a| a.job == job && a.attempt == attempt))
 }
 
+/// Whether `text` is a full git object id (SHA-1 or SHA-256): the board shows it and people
+/// paste it into commands.
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Applies a known event. Returns whether it changed state.
 fn apply(
     core: &Core,
@@ -501,7 +509,7 @@ fn apply(
                 "UPDATE attempts SET session_id = ?3, pid = ?4, process_start_time = ?5, runtime_version = ?6,
                         working_directory = ?7, node_started_at_ms = ?8,
                         accepted_at_ms = coalesce(accepted_at_ms, ?9),
-                        quota_start_json = coalesce(?10, quota_start_json),
+                        quota_start_json = coalesce(?10, quota_start_json), git_commit = ?11,
                         phase = CASE WHEN phase IN ('assigned', 'launching') THEN 'running' ELSE phase END
                  WHERE job = ?1 AND attempt = ?2",
                 params![
@@ -511,10 +519,11 @@ fn apply(
                     e.process.pid,
                     i64_of(e.process.start_time),
                     e.runtime_version,
-                    e.working_directory,
+                    truncate_text(&e.working_directory, MAX_PATH_BYTES).0,
                     node_time,
                     now,
-                    quota_start
+                    quota_start,
+                    e.commit.as_deref().filter(|id| is_object_id(id))
                 ],
             )?;
             let job = store::job(tx, a.job)?;
@@ -683,8 +692,8 @@ fn apply(
             tx.execute(
                 "INSERT INTO rate_limits (node, runtime, limit_id, plan, window_minutes, used, limit_units,
                                           used_percent, resets_at_ms, node_observed_at_ms, received_at_ms, job, attempt,
-                                          status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                          status, has_credits, unlimited_credits, spend_limit_reached, main_limit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     node,
                     s.runtime.to_string(),
@@ -702,9 +711,23 @@ fn apply(
                     // A status of a later version is not stored (the column's CHECK).
                     s.status
                         .filter(|status| *status != RateLimitStatus::Unknown)
-                        .map(|status| enum_str(&status))
+                        .map(|status| enum_str(&status)),
+                    s.credits.map(|c| c.has_credits),
+                    s.credits.map(|c| c.unlimited),
+                    s.spend_limit_reached,
+                    s.main
                 ],
             )?;
+            // Before the next heartbeat says so: the job this comes with may have used the
+            // quota up, and its end lets the next one start.
+            if core
+                .live()
+                .get_mut(node)
+                .is_some_and(|live| live.take_rate_limit(s))
+            {
+                fx.nodes.insert(node.to_owned());
+                fx.kick = true;
+            }
             Ok(true)
         }
         KnownEvent::Otel(e) => {

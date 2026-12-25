@@ -13,6 +13,7 @@
 //! | `secrets/node-keys` | the derived node keys `K`, user-only ([`NODE_KEYS_FILE`]) |
 //! | `secrets/account-hmac-key` | the key of account HMACs, user-only ([`ACCOUNT_HMAC_KEY_FILE`]) |
 //! | `blobs/` | content-addressed blobs and partial uploads ([`BLOBS_DIR_NAME`]); its inner layout is the hub's own |
+//! | `tunnels.json` | the `ssh` processes of the tunnels, while they run ([`TUNNELS_FILE_NAME`]) |
 //! | `node/` | the data directory of the machine's node program, also of the built-in local node of `colonyctl up` (`colonyctl_node::layout`); the hub never writes into it |
 
 pub use colonyctl_platform::lock::HUB_LOCK_FILE_NAME;
@@ -32,3 +33,6 @@ pub const ACCOUNT_HMAC_KEY_FILE: &str = "secrets/account-hmac-key";
 
 /// The directory of content-addressed blobs (protocol §9).
 pub const BLOBS_DIR_NAME: &str = "blobs";
+
+/// The `ssh` processes of the tunnels, to end those a killed hub left behind.
+pub const TUNNELS_FILE_NAME: &str = "tunnels.json";

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use colonyctl_platform::{
     AttemptMarker, ProcessIdentity, ProcessTree, RecordedLaunch, RecordedTree, kill_recorded_tree,
-    process_identity,
+    process_identity, recorded_tree_alive,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -140,7 +140,7 @@ fn run_tests() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tests: [(&str, TestFn); 10] = [
+    let tests: [(&str, TestFn); 12] = [
         ("kill_tree_ends_child_and_grandchild", || {
             Box::pin(kill_tree_ends_child_and_grandchild())
         }),
@@ -165,6 +165,12 @@ fn run_tests() -> ExitCode {
         ("another_boot_is_gone", || Box::pin(another_boot_is_gone())),
         ("a_grandchild_outside_the_group_is_ended", || {
             Box::pin(a_grandchild_outside_the_group_is_ended())
+        }),
+        ("a_root_outside_its_group_is_alive_and_ended", || {
+            Box::pin(a_root_outside_its_group_is_alive_and_ended())
+        }),
+        ("a_marked_descendant_keeps_a_tree_alive", || {
+            Box::pin(a_marked_descendant_keeps_a_tree_alive())
         }),
         ("the_tree_has_a_console_of_its_own", || {
             Box::pin(the_tree_has_a_console_of_its_own())
@@ -304,6 +310,67 @@ async fn a_grandchild_outside_the_group_is_ended() -> TestResult {
         .await
         .map_err(|e| e.to_string())?;
     assert_gone(&[child, grandchild]).await
+}
+
+/// A recorded root that leads no process group (Unix) still counts as running, and is ended.
+async fn a_root_outside_its_group_is_alive_and_ended() -> TestResult {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // In this process's group: started without `ProcessTree`.
+    let mut child = Command::new(exe)
+        .env(ROLE_ENV, "grandchild")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id().ok_or("no pid")?;
+    let root = process_identity(pid)
+        .map_err(|e| e.to_string())?
+        .ok_or("the child is not running")?;
+    let launch = recorded(Some(root), 11);
+    if !recorded_tree_alive(&launch, BOOT).map_err(|e| e.to_string())? {
+        return Err("a running root counts as gone".to_owned());
+    }
+    let ended = kill_recorded_tree(&launch, BOOT, GONE_WITHIN);
+    // Reaped meanwhile, as init does for the children of a node that is gone.
+    let (outcome, _) = tokio::join!(ended, child.wait());
+    if outcome.map_err(|e| e.to_string())? != RecordedTree::Killed {
+        return Err("the root was not ended".to_owned());
+    }
+    assert_gone(&[root]).await?;
+    match recorded_tree_alive(&launch, BOOT) {
+        Ok(false) => Ok(()),
+        other => Err(format!("expected gone, got {other:?}")),
+    }
+}
+
+/// The root has ended, and a descendant in a group of its own still runs: found by its
+/// marker (Unix) or its parent's pid (Windows).
+async fn a_marked_descendant_keeps_a_tree_alive() -> TestResult {
+    let marker = marker(12);
+    let (mut tree, grandchild) = spawn_tree_with(&marker, true).await?;
+    let root = tree.identity();
+    if cfg!(windows) {
+        // Its Job Object ends the descendants with the root here.
+        drop(tree);
+        return assert_gone(&[root, grandchild]).await;
+    }
+    // Only the root's group: the tree does not know the marker.
+    tree.kill_tree(GONE_WITHIN)
+        .await
+        .map_err(|e| e.to_string())?;
+    let launch = recorded(Some(root), 12);
+    if root.is_running() || !grandchild.is_running() {
+        return Err("the grandchild was to outlive the root".to_owned());
+    }
+    if !recorded_tree_alive(&launch, BOOT).map_err(|e| e.to_string())? {
+        return Err("a tree with a running descendant counts as gone".to_owned());
+    }
+    kill_recorded_tree(&launch, BOOT, GONE_WITHIN)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_gone(&[grandchild]).await
 }
 
 async fn dropping_the_tree_ends_it() -> TestResult {

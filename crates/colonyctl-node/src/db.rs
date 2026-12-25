@@ -1,4 +1,5 @@
-//! The node's SQLite database: identity, outbox, launch records and job directories.
+//! The node's SQLite database: identity, outbox, launch records, job directories and
+//! worktrees.
 //!
 //! The version is `PRAGMA user_version`; migrations are numbered SQL files in
 //! `migrations/`, each applied in its own transaction together with the version bump.
@@ -20,6 +21,7 @@ pub const DB_FILE_NAME: &str = "node.db";
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_finished_event.sql"),
+    include_str!("../migrations/0003_m2.sql"),
 ];
 
 /// The schema version this build writes and reads.
@@ -148,7 +150,13 @@ mod tests {
     fn applies_every_table_and_is_idempotent() {
         let mut conn = db();
         assert_eq!(schema_version(&conn).ok(), Some(SCHEMA_VERSION));
-        for table in ["node_identity", "outbox", "launches", "job_dirs"] {
+        for table in [
+            "node_identity",
+            "outbox",
+            "launches",
+            "job_dirs",
+            "worktrees",
+        ] {
             let strict: Option<i64> = conn
                 .query_row(
                     "SELECT strict FROM pragma_table_list WHERE name = ?1",
@@ -159,6 +167,81 @@ mod tests {
             assert_eq!(strict, Some(1), "table {table} missing or not STRICT");
         }
         assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
+    }
+
+    /// A database of schema 2 (M1b) keeps its job directories; what was uploaded before is
+    /// known for the raw archive only.
+    #[test]
+    fn migrates_a_schema_2_database() {
+        let mut conn = Connection::open_in_memory().unwrap_or_else(|e| panic!("{e}"));
+        configure(&conn).unwrap_or_else(|e| panic!("{e}"));
+        for sql in &MIGRATIONS[..2] {
+            conn.execute_batch(sql).unwrap_or_else(|e| panic!("{e}"));
+        }
+        conn.pragma_update(None, "user_version", 2)
+            .unwrap_or_else(|e| panic!("{e}"));
+        conn.execute_batch(
+            "INSERT INTO job_dirs (path, lease_epoch, job, attempt, created_at_ms, raw_archive_bytes,
+                                   raw_archive_sha256)
+                 VALUES ('jobs/1-1-1', 1, 1, 1, 1, 5, printf('%064d', 1)),
+                        ('jobs/2-1-2', 2, 2, 1, 1, NULL, NULL);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
+        assert_eq!(SCHEMA_VERSION, 3);
+        let states: Vec<[String; 3]> = conn
+            .prepare(
+                "SELECT raw_output_state, transcript_state, otel_state FROM job_dirs ORDER BY job",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?]))?
+                    .collect()
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            states,
+            [
+                ["uploaded", "pending", "pending"],
+                ["pending", "pending", "pending"]
+            ]
+        );
+        assert!(
+            conn.execute("UPDATE job_dirs SET otel_state = 'nothing'", [])
+                .is_ok()
+        );
+        assert!(
+            conn.execute("UPDATE job_dirs SET otel_state = 'gone'", [])
+                .is_err()
+        );
+    }
+
+    /// A worktree is recorded before it exists, with the git process that creates it, and
+    /// is `ready` only with its commit.
+    #[test]
+    fn worktrees_are_recorded_through_their_states() {
+        let conn = db();
+        let exec = |sql: &str| conn.execute(sql, []);
+        let create = "INSERT INTO worktrees (path, repo, lease_epoch, state, created_at_ms)
+                      VALUES ('/wt/app-7-3', 'app', 3, 'creating', 1)";
+        assert!(exec(create).is_ok());
+        assert!(exec(create).is_err(), "the directory is another attempt's");
+        assert!(
+            exec("UPDATE worktrees SET git_pid = 42").is_err(),
+            "a pid alone does not name a process"
+        );
+        assert!(
+            exec("UPDATE worktrees SET git_pid = 42, git_start_time = 9, boot_id = 'b'").is_ok()
+        );
+        assert!(exec("UPDATE worktrees SET state = 'ready'").is_err());
+        assert!(
+            exec(
+                "UPDATE worktrees SET state = 'ready', git_commit = 'c0ffee', ready_at_ms = 2,
+                        git_pid = NULL, git_start_time = NULL"
+            )
+            .is_ok()
+        );
+        assert!(exec("UPDATE worktrees SET state = 'removing'").is_err());
+        assert!(exec("UPDATE worktrees SET state = 'removing', removing_at_ms = 3").is_ok());
     }
 
     #[test]

@@ -14,16 +14,26 @@ pub fn interactive_session() -> Option<bool> {
     imp::interactive_session()
 }
 
+/// The Windows session this process runs in (0: services and SSH logins); `None` on other
+/// platforms or if it cannot be queried.
+pub fn session_id() -> Option<u32> {
+    imp::session_id()
+}
+
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
     pub(super) fn interactive_session() -> Option<bool> {
+        session_id().map(|session| session != 0)
+    }
+
+    pub(super) fn session_id() -> Option<u32> {
         let mut session = 0u32;
         // SAFETY: `session` is a valid, writable u32 for the duration of the call.
         let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
-        (ok != 0).then_some(session != 0)
+        (ok != 0).then_some(session)
     }
 }
 
@@ -31,6 +41,10 @@ mod imp {
 mod imp {
     pub(super) fn interactive_session() -> Option<bool> {
         Some(true)
+    }
+
+    pub(super) fn session_id() -> Option<u32> {
+        None
     }
 }
 

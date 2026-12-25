@@ -3,9 +3,11 @@ import type { Label } from "./Label";
 import type { NodeName } from "./NodeName";
 import type { PauseReason } from "./PauseReason";
 import type { Platform } from "./Platform";
+import type { QuotaView } from "./QuotaView";
 import type { RateLimitSnapshot } from "./RateLimitSnapshot";
 import type { ResourceView } from "./ResourceView";
 import type { RuntimeView } from "./RuntimeView";
+import type { TunnelView } from "./TunnelView";
 
 /**
  * A node.
@@ -55,6 +57,16 @@ acceptsNewWork: boolean,
  */
 pausedReason: PauseReason | null, 
 /**
+ * Whether it is draining (`colonyctl node drain`), online or not: it takes no new work
+ * until `node resume`. Jobs that run on it go on; `running` counts them.
+ */
+draining: boolean, 
+/**
+ * The SSH tunnel the hub keeps to it (`[nodes.<name>] ssh`); `null` when none is
+ * configured.
+ */
+tunnel: TunnelView | null, 
+/**
  * Its labels.
  */
 labels: Array<Label>, 
@@ -70,6 +82,11 @@ runtimes: Array<RuntimeView>,
  * Its agent accounts' quotas.
  */
 rateLimits: Array<RateLimitSnapshot>, 
+/**
+ * What `rateLimits` mean for new work, per runtime. A runtime without an entry has no
+ * known quota, like one that is `unknown`.
+ */
+quota: Array<QuotaView>, 
 /**
  * When it was last heard from (hub clock).
  */

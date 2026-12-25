@@ -48,6 +48,7 @@ fn started(start: &StartJob) -> KnownEvent {
         transcript_path: None,
         model: Some("gpt-6.2-sol".into()),
         quota_start: None,
+        commit: None,
     })
 }
 
@@ -88,6 +89,7 @@ fn running(start: &StartJob, phase: AttemptPhase) -> RunningAttempt {
         job: start.job,
         attempt: start.attempt,
         lease_epoch: start.lease_epoch,
+        job_key: None,
         phase,
         process: None,
         session_id: None,
@@ -151,6 +153,7 @@ async fn authentication_failures() -> TestResult {
             acked_seq: None,
             highest_lease_epoch: None,
             highest_job_id: None,
+            foreign_lease_epoch: None,
             info: node_info(&[]),
             running: vec![],
         }),
@@ -391,6 +394,25 @@ async fn start_job_is_resent_only_on_a_new_connection() -> TestResult {
     hub.shutdown().await
 }
 
+/// A repository that cannot be fetched now is a temporary reason (protocol 1.2): the job
+/// goes back to the queue and to the same node at its next heartbeat.
+#[tokio::test]
+async fn a_repository_that_cannot_be_fetched_is_tried_again() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let first = start_job(&mut node).await?;
+    node.events(vec![rejected(&first, RejectReason::RepoUnavailable)])
+        .await?;
+    let view = hub.api.job(job).await?;
+    assert_eq!(view["state"], "queued", "{view}");
+    assert_eq!(view["lastRejection"]["reason"], "repo_unavailable");
+    node.heartbeat(vec![]).await?;
+    let second = start_job(&mut node).await?;
+    assert_eq!(second.attempt.get(), first.attempt.get() + 1);
+    hub.shutdown().await
+}
+
 #[tokio::test]
 async fn rejections_are_handled_by_reason() -> TestResult {
     let hub = TestHub::start().await?;
@@ -584,11 +606,10 @@ async fn a_stale_epoch_rejection_waits_for_reconciliation() -> TestResult {
 async fn a_stale_epoch_rejection_lets_a_heartbeat_adopt() -> TestResult {
     let hub = TestHub::start().await?;
     let token = hub.provision("win-laptop").await?;
-    // A first connection shows the loss and raises the hub's counters above epoch 50;
-    // the node's next connection reports the same and shows nothing.
+    // The hub is past epoch 50, so what the node reports shows nothing.
+    hub.write_db("UPDATE hub_counters SET next = 51 WHERE name = 'lease_epoch'")?;
     let mut spec = NodeSpec::new(token, node_info(&[]));
     spec.highest_lease_epoch = Some(50);
-    connect(&hub, spec.clone()).await?.close().await?;
     let mut node = connect(&hub, spec).await?;
     assert!(node.welcome.accepts_new_work, "{:?}", node.welcome);
 
@@ -1037,6 +1058,7 @@ fn stray(job: u64, attempt: u32, epoch: u64) -> TestResult<StartJob> {
         task: colonyctl_protocol::ids::TaskId::new("t"),
         attempt: AttemptNo::new(attempt),
         lease_epoch: LeaseEpoch::new(epoch),
+        job_key: None,
         agent: serde_json::from_value(start_template())?,
         workspace: colonyctl_protocol::domain::WorkspaceSpec::Directory {
             path: "/work".into(),
@@ -1050,7 +1072,8 @@ fn stray(job: u64, attempt: u32, epoch: u64) -> TestResult<StartJob> {
 
 /// A hub whose node `win-laptop` connected once with `first` (recording its information,
 /// so that dispatch accepts jobs for it) and is offline, and a job of `agent` queued
-/// meanwhile. Returns the node's first spec, for connecting again as the same instance.
+/// meanwhile, before the hub's latest start: a hub that finds it lost state counts such jobs
+/// as from before the restore. Returns the node's first spec, for connecting again as the same instance.
 async fn queued_job_and_offline_node(
     agent: &str,
     first: NodeSpec,
@@ -1060,6 +1083,7 @@ async fn queued_job_and_offline_node(
     let first = NodeSpec { token, ..first };
     connect(&hub, first.clone()).await?.close().await?;
     let job = hub.api.dispatch_ok(agent, "x").await?;
+    let hub = hub.restart(common::DEFAULT_CONFIG).await?;
     Ok((hub, first, job))
 }
 
@@ -1105,10 +1129,10 @@ async fn an_unknown_attempt_of_a_queued_job_is_adopted() -> TestResult {
 /// attempt is revoked even when everything else holds, and the job is assigned afresh.
 #[tokio::test]
 async fn an_unknown_attempt_is_not_adopted_without_a_sign_of_lost_state() -> TestResult {
-    // The first connection raises the hub's lease epoch counter above 50.
-    let mut first = NodeSpec::new(any_token()?, node_info(&[]));
+    let first = NodeSpec::new(any_token()?, node_info(&[]));
+    let (hub, mut first, job) = queued_job_and_offline_node("tester", first).await?;
+    hub.write_db("UPDATE hub_counters SET next = 51 WHERE name = 'lease_epoch'")?;
     first.highest_lease_epoch = Some(50);
-    let (hub, first, job) = queued_job_and_offline_node("tester", first).await?;
     let stray = stray(job, 3, 40)?;
     let mut spec = first;
     spec.running = vec![running(&stray, AttemptPhase::Running)];
@@ -1127,7 +1151,7 @@ async fn an_unknown_attempt_is_not_adopted_without_a_sign_of_lost_state() -> Tes
 
 /// A node that does not meet the job's lasting requirements (here it no longer has the
 /// phone the job needs) does not get the job by reporting an attempt of it, even after
-/// showing that the hub lost state.
+/// showing that the hub lost state; the job is from before the restore and ends as `lost`.
 #[tokio::test]
 async fn an_unknown_attempt_is_not_adopted_by_a_node_without_the_job_requirements() -> TestResult {
     let first = NodeSpec::new(any_token()?, node_info(&["phone"]));
@@ -1144,8 +1168,8 @@ async fn an_unknown_attempt_is_not_adopted_by_a_node_without_the_job_requirement
         (stop.job.get(), stop.lease_epoch.get(), stop.reason),
         (job, 40, StopReason::LeaseRevoked)
     );
-    let view = hub.api.job(job).await?;
-    assert_eq!(view["state"], "queued", "{view}");
+    let view = hub.api.job_until(job, |j| j["state"] == "finished").await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
     assert_eq!(view["attempts"], 0, "{view}");
     node.no_command(Duration::from_millis(300)).await?;
     hub.shutdown().await
@@ -1153,7 +1177,7 @@ async fn an_unknown_attempt_is_not_adopted_by_a_node_without_the_job_requirement
 
 /// An attempt whose lease epoch is above the `highestLeaseEpoch` the node reported in
 /// this connection's `authenticate` is revoked, even after the node showed that the hub
-/// lost state; the job is assigned afresh.
+/// lost state; the job is from before the restore and ends as `lost`.
 #[tokio::test]
 async fn an_unknown_attempt_above_the_reported_highest_epoch_is_not_adopted() -> TestResult {
     let first = NodeSpec::new(any_token()?, node_info(&[]));
@@ -1169,8 +1193,9 @@ async fn an_unknown_attempt_above_the_reported_highest_epoch_is_not_adopted() ->
         (stop.job.get(), stop.lease_epoch.get(), stop.reason),
         (job, 45, StopReason::LeaseRevoked)
     );
-    let start = start_job(&mut node).await?;
-    assert_eq!((start.job.get(), start.attempt.get()), (job, 1));
+    let view = hub.api.job_until(job, |j| j["state"] == "finished").await?;
+    assert_eq!(view["outcome"], "lost", "{view}");
+    assert_eq!(view["attempts"], 0, "{view}");
     hub.shutdown().await
 }
 
@@ -1297,15 +1322,8 @@ async fn a_node_reconnecting_before_reconciliation_keeps_its_sign_of_lost_state(
     let mut a_spec = a.spec.clone();
     a.close().await?;
     let held = hub.api.dispatch_ok("tester", "held").await?;
-    let unknown = RunningAttempt {
-        job: JobId::new(held),
-        attempt: AttemptNo::new(1),
-        lease_epoch: LeaseEpoch::new(50),
-        phase: AttemptPhase::Running,
-        process: None,
-        session_id: None,
-        stop_requested: false,
-    };
+    let hub = hub.restart(&config).await?;
+    let unknown = unknown_attempt(held);
     // node-a shows that the hub lost state: it ran `held` under an epoch the hub never
     // handed out, and has two events the hub has not received.
     a_spec.highest_seq = Some(2);
@@ -1348,15 +1366,8 @@ async fn the_pause_ends_when_the_node_that_showed_the_loss_is_lost() -> TestResu
     // A job queued in the hub's records that node-a runs under an epoch the hub never
     // handed out (the hub lost it).
     let held = hub.api.dispatch_ok("tester", "held").await?;
-    let unknown = RunningAttempt {
-        job: JobId::new(held),
-        attempt: AttemptNo::new(1),
-        lease_epoch: LeaseEpoch::new(50),
-        phase: AttemptPhase::Running,
-        process: None,
-        session_id: None,
-        stop_requested: false,
-    };
+    let hub = hub.restart(&config).await?;
+    let unknown = unknown_attempt(held);
     // It comes back showing that the hub lost state, with a backlog it never sends.
     spec.highest_seq = Some(acked + 2);
     spec.acked_seq = Some(acked);
@@ -1392,6 +1403,7 @@ fn unknown_attempt(job: u64) -> RunningAttempt {
         job: JobId::new(job),
         attempt: AttemptNo::new(1),
         lease_epoch: LeaseEpoch::new(50),
+        job_key: None,
         phase: AttemptPhase::Running,
         process: None,
         session_id: None,
@@ -1415,6 +1427,7 @@ async fn a_disabled_node_that_showed_the_loss_still_has_its_attempts_end_lost() 
     let mut spec = a.spec.clone();
     a.close().await?;
     let held = hub.api.dispatch_ok("tester", "held").await?;
+    let hub = hub.restart(&config).await?;
     // node-a comes back showing that the hub lost state, runs `held`, and never sends its
     // backlog.
     spec.highest_seq = Some(2);
@@ -1452,6 +1465,7 @@ async fn a_node_that_lost_a_label_and_showed_the_loss_still_has_its_attempts_end
     let mut spec = a.spec.clone();
     a.close().await?;
     let held = hub.api.dispatch_ok("lab-tester", "held").await?;
+    let hub = hub.restart(&before).await?;
     spec.highest_seq = Some(2);
     spec.highest_lease_epoch = Some(100);
     spec.running = vec![unknown_attempt(held)];

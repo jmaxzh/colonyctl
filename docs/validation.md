@@ -178,6 +178,53 @@ On a Windows 11 Home laptop:
 Design change: the node's sshd needs keep-alives, which the machine's owner sets (architecture §3); sshd then ends the
 stale session by itself. To be re-tested in M2.
 
+## M2 installation and tunnels: to be verified for M2
+
+The automatic tests register nothing, start no scheduled task or LaunchAgent and open no SSH connection (development.md
+§5). These steps need real machines. Nothing here has been done yet.
+
+**Installing on Windows**, with the user logged in to the desktop:
+
+1. `node install --token-file <file>` in an ordinary terminal, in an elevated one, over SSH, and with an account that is
+   not an administrator. The task is accepted each time, no window appears, and `doctor` says that the node runs in the
+   desktop session.
+2. The same with a data directory whose path has spaces, `&` and non-ASCII characters. One with `%NAME%` is refused before
+   anything changes.
+3. Restart the machine and log in: the node comes online by itself.
+4. End `colonyctl.exe`: it runs again after about 2 seconds. `schtasks /End` during a job: launcher, node and agent are all
+   gone. `schtasks /Run` right after `/End` (which is what an upgrade does) starts it.
+5. Install while nobody is logged in: it fails after 30 seconds, says why, and leaves nothing registered.
+
+**Installing on macOS**, over SSH, with the user logged in to the desktop:
+
+6. `launchctl print gui/<uid>/io.github.jmaxzh.colonyctl.node-<hash>` shows the agent; the node finds Codex and git.
+7. `kill -9` the node: it runs again. Log out and in: it starts.
+8. `node uninstall --force` during a job leaves no agent process behind, also when the node was killed hard just before.
+
+**Upgrading**, on both:
+
+9. During a job it refuses and the job goes on, also while the job is still being prepared. After `drain --wait` it
+   upgrades, and `resume` brings the node back.
+10. A new file that cannot start: the old version and its database come back, and the node runs.
+11. Drop the SSH session during an install, before and after the program was stopped. Running the command again repairs it.
+12. A nearly full disk, so that the new version fails while it migrates: the old version runs again.
+13. On macOS, whether permissions such as screen recording have to be granted again.
+
+**Tunnels:**
+
+14. With `[nodes.<name>] ssh` the tunnel is shown as `up`: this confirms what the real `ssh` prints.
+15. End that `ssh`: another runs within 10 seconds.
+16. With the two sshd lines set, cut the network for more than a minute: the tunnel is back within 2 minutes. Without
+    them, `doctor` on the node warns.
+17. Kill the hub hard while a tunnel is up, on macOS too: the next start ends the old `ssh` and the tunnel comes up.
+18. A destination with a `LocalForward` in `~/.ssh/config` is refused, and `doctor` names it. One behind a `ProxyJump`
+    whose jump host has `BatchMode yes` and would ask for a password ends with an error instead of waiting.
+
+**Hub:** 19. `up --install`, `colonyctl board`, `down`; `down` refuses while a job runs on the hub's machine and not for one
+on another node.
+
+**CI:** 20. The binaries job builds both artifacts, and each starts on a machine without a Rust toolchain.
+
 ## Summary
 
 | Spike | Result | Design changes |

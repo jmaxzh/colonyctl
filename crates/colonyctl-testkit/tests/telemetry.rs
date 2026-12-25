@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use colonyctl_protocol::node::auth::AccountHmacKey;
 use colonyctl_testkit::{
-    FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, FAKE_CODEX_VERSION, TEST_AGENT, TestCluster,
-    TestResult, eventually, fake_codex, write_fake_codex_scenario,
+    FAKE_CODEX_ACCOUNT_ID, FAKE_CODEX_EMAIL, FAKE_CODEX_SCENARIO_FILE_NAME, FAKE_CODEX_VERSION,
+    TEST_AGENT, TestCluster, TestResult, eventually, fake_codex, write_fake_codex_scenario,
 };
 use serde_json::json;
 
@@ -227,7 +227,15 @@ const CONFIG_SECRET: &str = "tok-docs-5150";
 #[tokio::test]
 async fn a_codex_job_records_its_environment_session_and_quota() -> TestResult {
     let cluster = TestCluster::start(&fake_codex!()).await?;
-    write_fake_codex_scenario(&cluster.codex_home(), "success")?;
+    // The quota read after the job differs from what the job itself reports (43 %).
+    std::fs::write(
+        cluster.codex_home().join(FAKE_CODEX_SCENARIO_FILE_NAME),
+        json!({
+            "scenario": "success",
+            "rateLimits": { "primary": { "usedPercent": 44, "windowDurationMins": 300 } }
+        })
+        .to_string(),
+    )?;
     std::fs::write(
         cluster.codex_home().join("config.toml"),
         format!(
@@ -356,7 +364,16 @@ async fn a_codex_job_records_its_environment_session_and_quota() -> TestResult {
     .await?;
     assert_eq!(concurrent, 0);
 
-    // The next job starts with the quota the node holds.
+    // After the job the node read the quota again; the next job starts with that.
+    eventually(AFTER_CLOSE, || async {
+        let nodes = api.get("/api/v1/nodes").await.ok()?;
+        let windows = nodes[0]["rateLimits"].as_array()?;
+        windows
+            .iter()
+            .any(|w| w["limitId"] == "primary" && w["usedPercent"] == 44.0)
+            .then_some(())
+    })
+    .await?;
     let next = api
         .dispatch(TEST_AGENT, "Run the tests again.", &repo, json!({}))
         .await?;
@@ -366,6 +383,6 @@ async fn a_codex_job_records_its_environment_session_and_quota() -> TestResult {
         [next as i64],
         |row| row.get(0),
     )?;
-    assert!(quota_start.contains("\"usedPercent\":43"), "{quota_start}");
+    assert!(quota_start.contains("\"usedPercent\":44"), "{quota_start}");
     cluster.shutdown().await
 }

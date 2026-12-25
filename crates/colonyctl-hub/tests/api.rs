@@ -182,6 +182,21 @@ async fn the_board_login_link_is_single_use_and_the_cookie_cannot_dispatch() -> 
     // A used link says how to get a new one; the API token mints one, the cookie not.
     let used = client.get(&link).send().await?;
     assert!(used.text().await?.contains("colonyctl board"));
+    for path in [
+        "/api/v1/nodes",
+        "/api/v1/nodes/win-laptop/drain",
+        "/api/v1/nodes/win-laptop/resume",
+        "/api/v1/nodes/win-laptop/forget",
+    ] {
+        let managed = client
+            .post(hub.api.url(path))
+            .header("Cookie", &pair)
+            .header("Origin", &origin)
+            .json(&json!({}))
+            .send()
+            .await?;
+        assert_eq!(managed.status(), 403, "{path}: the cookie manages no nodes");
+    }
     let minted = client
         .post(hub.api.url("/api/v1/board/login-links"))
         .header("Cookie", &pair)
@@ -348,6 +363,18 @@ async fn dispatch_errors() -> TestResult {
         .await?;
     assert_eq!(status, 422);
     assert_eq!(body["missing"][0]["requirement"], "workspace");
+
+    // The same for a repository no node registers.
+    for kind in ["git_worktree", "repository"] {
+        let workspace = json!({"kind": kind, "repo": "app"});
+        let (status, body) = hub
+            .api
+            .dispatch("tester", "x", json!({"workspace": workspace}))
+            .await?;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["missing"][0]["requirement"], "repo");
+        assert_eq!(body["missing"][0]["value"], "app");
+    }
 
     let (status, body) = hub.api.dispatch("nobody", "x", json!({})).await?;
     assert_eq!(status, 404);

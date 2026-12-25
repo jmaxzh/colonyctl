@@ -4,9 +4,9 @@ use colonyctl_protocol::api::{
     DispatchRequest, DispatchResponse, ErrorDetail, JobActionResponse, StopRequest,
 };
 use colonyctl_protocol::domain::{Dispatcher, JobState, Outcome, WorkspaceSpec};
-use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, TaskId};
+use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch, NodeName, TaskId};
 use colonyctl_protocol::node::limits::{MAX_FRAME_BYTES, MAX_PROMPT_BYTES};
-use colonyctl_protocol::node::{FrameError, HubFrame, StartJob, StopReason, encode_frame};
+use colonyctl_protocol::node::{FrameError, HubFrame, JobKey, StartJob, StopReason, encode_frame};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::{self, Built};
@@ -19,6 +19,9 @@ use crate::views;
 
 /// The longest default title taken from the prompt's first line.
 const TITLE_BYTES: usize = 200;
+
+/// The longest `ref` of a `git_worktree` workspace.
+const MAX_REF_BYTES: usize = 255;
 
 /// The result of a dispatch: the response and whether a new job was created.
 pub(crate) struct Dispatched {
@@ -87,10 +90,16 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             "timeoutS must be at least 1",
         ));
     }
-    if !matches!(request.workspace, WorkspaceSpec::Directory { .. }) {
+    // The node checks the ref with git; this only keeps out what no ref can be.
+    if let WorkspaceSpec::GitWorktree {
+        git_ref: Some(git_ref),
+        ..
+    } = &request.workspace
+        && (git_ref.is_empty() || git_ref.len() > MAX_REF_BYTES)
+    {
         return Err(Fail::invalid(
             Some("workspace"),
-            "only directory workspaces are supported in this version",
+            format!("`ref` must have 1 to {MAX_REF_BYTES} bytes"),
         ));
     }
     let Some(def) = core.config.agents.get(&request.agent) else {
@@ -115,6 +124,7 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         &built.snapshot.definition,
         requires.clone(),
         &request.workspace,
+        request.node.as_ref().map(NodeName::as_str),
     );
     let timeout_s = request.timeout_s.or(core.config.hub.default_timeout_s);
     check_frame_size(&request, &built, &requires, timeout_s)?;
@@ -194,8 +204,8 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         let title = request.title.clone().unwrap_or_else(|| default_title(&request.prompt));
         tx.execute(
             "INSERT INTO jobs (id, task, title, agent, agent_def, runtime, model, prompt, workspace_json, requires_json,
-                               timeout_s, dispatcher_kind, dispatcher_session, dispatcher_turn, state, queued_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', ?15)",
+                               timeout_s, dispatcher_kind, dispatcher_session, dispatcher_turn, state, queued_at_ms, target_node, job_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued', ?15, ?16, ?17)",
             params![
                 i64_of(job_id),
                 task.as_str(),
@@ -211,7 +221,9 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
                 enum_str(&request.dispatcher.kind),
                 request.dispatcher.session_id.as_ref().map(|s| s.as_str()),
                 request.dispatcher.turn_id.as_ref().map(|t| t.as_str()),
-                now
+                now,
+                needs.node,
+                JobKey::random().to_hex()
             ],
         )?;
         if let Some(key) = &request.client_request_id {
@@ -260,6 +272,7 @@ fn check_frame_size(
             .unwrap_or_else(|| TaskId::new("x".repeat(256))),
         attempt: AttemptNo::new(u32::MAX),
         lease_epoch: LeaseEpoch::new(u64::MAX),
+        job_key: Some(JobKey::from_bytes([0xff; 16])),
         agent: built.snapshot.clone(),
         workspace: request.workspace.clone(),
         prompt: request.prompt.clone(),

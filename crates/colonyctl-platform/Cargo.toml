@@ -1,6 +1,6 @@
 [package]
 name = "colonyctl-platform"
-description = "Platform differences for colonyctl: autostart, process trees, paths and the credential store. Depends on nothing else in the workspace."
+description = "Platform differences for colonyctl: autostart, process trees and paths. Depends on nothing else in the workspace."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ publish.workspace = true
 directories.workspace = true
 process-wrap = { workspace = true, features = ["tokio1"] }
 thiserror.workspace = true
+time = { workspace = true, features = ["formatting", "macros", "parsing"] }
 tokio = { workspace = true, features = ["process", "rt", "time"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -20,6 +21,7 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Console",
@@ -31,6 +33,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+insta.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "time"] }
 

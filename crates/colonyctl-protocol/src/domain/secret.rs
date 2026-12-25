@@ -1,8 +1,8 @@
 /// The prefix of a node secret reference: `${node:NAME}`.
 ///
 /// Secret references may appear in MCP server `env` and `headers` values. The hub stores
-/// and forwards them verbatim; only the node resolves them, from the operating system's
-/// credential store, and passes them on through environment variables only: to a stdio
+/// and forwards them verbatim; only the node resolves them, from a file only its
+/// user can read (`secrets.toml`), and passes them on through environment variables only: to a stdio
 /// server in its environment, to a URL server's headers through an environment variable
 /// the agent CLI reads (Codex `bearer_token_env_var` / `env_http_headers`). Values never
 /// appear on a command line or in a file. Known secret values are replaced before data

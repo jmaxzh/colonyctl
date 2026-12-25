@@ -18,7 +18,7 @@ use colonyctl_protocol::node::NoticeLevel;
 use colonyctl_protocol::steps::{
     FileChangeKind, PlanEntry, PlanEntryStatus, StepPayload, ToolKind, ToolStatus, lifecycle,
 };
-use colonyctl_protocol::usage::{CumulativeUsage, RateLimitSnapshot, TokenCounts};
+use colonyctl_protocol::usage::{CreditsSnapshot, CumulativeUsage, RateLimitSnapshot, TokenCounts};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -647,47 +647,99 @@ fn warning(method: &str, params: &Value) -> Vec<Parsed> {
     }))]
 }
 
+/// `account/rateLimits/updated`: a sparse update. What it leaves out is `None` in the
+/// snapshots, and whoever keeps them merges them into what is known.
 fn rate_limits_event(params: &Value) -> Result<Vec<Parsed>, String> {
     let snapshot = params
         .get("rateLimits")
         .ok_or_else(|| "missing field `rateLimits`".to_owned())?;
-    let (_, windows) = rate_limit_windows(snapshot, Timestamp::now())?;
+    let (_, windows) = rate_limit_windows(snapshot, is_main_limit(snapshot), Timestamp::now())?;
     Ok(windows
         .into_iter()
         .map(|w| Parsed::Event(SessionEvent::RateLimit(w)))
         .collect())
 }
 
-/// The windows of a Codex `RateLimitSnapshot`, and its plan.
+/// The id of Codex's main limit; others are limits of their own, for example of a model.
+const MAIN_LIMIT_ID: &str = "codex";
+
+/// Whether a Codex `RateLimitSnapshot` is of the account's main limit, by its `limitId`.
+pub(crate) fn is_main_limit(snapshot: &Value) -> bool {
+    snapshot["limitId"]
+        .as_str()
+        .is_none_or(|id| id.is_empty() || id == MAIN_LIMIT_ID)
+}
+
+/// The windows of a Codex `RateLimitSnapshot`, and its plan. Each carries what the snapshot
+/// says about the account: its credits and whether it reached its spending limit. The
+/// spending limit itself (`individualLimit`) becomes a window named `spend`; a snapshot
+/// without any window that still says something about the account becomes one named
+/// `account`.
 pub(crate) fn rate_limit_windows(
     snapshot: &Value,
+    main: bool,
     observed_at: Timestamp,
 ) -> Result<(Option<String>, Vec<RateLimitSnapshot>), String> {
     let s: WireRateLimits = parse(snapshot)?;
-    let prefix = s.limit_id.filter(|id| !id.is_empty() && id != "codex");
+    let credits = s.credits.as_ref().and_then(|c| {
+        Some(CreditsSnapshot {
+            has_credits: c["hasCredits"].as_bool()?,
+            unlimited: c["unlimited"].as_bool().unwrap_or(false),
+        })
+    });
+    // Older versions name the reason only. `rate_limit_reached` is a used-up window.
+    let spend_limit_reached = s.spend_control_reached.or_else(|| {
+        s.rate_limit_reached_type
+            .as_deref()
+            .is_some_and(|reason| reason.ends_with("_usage_limit_reached"))
+            .then_some(true)
+    });
+    let timestamp = |seconds: i64| {
+        seconds
+            .checked_mul(1000)
+            .and_then(|ms| Timestamp::from_unix_millis(ms).ok())
+    };
+    let prefix = s
+        .limit_id
+        .filter(|id| !id.is_empty() && id != MAIN_LIMIT_ID);
+    let window = |name: &str, used_percent, minutes: Option<u64>, resets_at| RateLimitSnapshot {
+        runtime: RuntimeId::Codex,
+        limit_id: match &prefix {
+            Some(prefix) => format!("{prefix}/{name}"),
+            None => name.to_owned(),
+        },
+        plan: s.plan_type.clone(),
+        window_minutes: minutes.and_then(|m| u32::try_from(m).ok()),
+        used: None,
+        limit: None,
+        used_percent,
+        resets_at,
+        observed_at,
+        status: None,
+        credits,
+        spend_limit_reached,
+        main: Some(main),
+    };
     let mut windows = Vec::new();
-    for (name, window) in [("primary", s.primary), ("secondary", s.secondary)] {
-        let Some(window) = window else { continue };
-        windows.push(RateLimitSnapshot {
-            runtime: RuntimeId::Codex,
-            limit_id: match &prefix {
-                Some(prefix) => format!("{prefix}/{name}"),
-                None => name.to_owned(),
-            },
-            plan: s.plan_type.clone(),
-            window_minutes: window
-                .window_duration_mins
-                .and_then(|m| u32::try_from(m).ok()),
-            used: None,
-            limit: None,
-            used_percent: Some(window.used_percent),
-            resets_at: window
-                .resets_at
-                .and_then(|s| s.checked_mul(1000))
-                .and_then(|ms| Timestamp::from_unix_millis(ms).ok()),
-            observed_at,
-            status: None,
-        });
+    for (name, wire) in [("primary", s.primary), ("secondary", s.secondary)] {
+        if let Some(wire) = wire {
+            windows.push(window(
+                name,
+                Some(wire.used_percent),
+                wire.window_duration_mins,
+                wire.resets_at.and_then(timestamp),
+            ));
+        }
+    }
+    if let Some(limit) = s.individual_limit.filter(Value::is_object) {
+        windows.push(window(
+            "spend",
+            limit["remainingPercent"].as_f64().map(|p| 100.0 - p),
+            None,
+            limit["resetsAt"].as_i64().and_then(timestamp),
+        ));
+    } else if windows.is_empty() && (credits.is_some() || spend_limit_reached.is_some()) {
+        windows.push(window("account", None, None, None));
     }
     Ok((s.plan_type, windows))
 }
@@ -1078,6 +1130,16 @@ struct WireRateLimits {
     primary: Option<WireWindow>,
     #[serde(default)]
     secondary: Option<WireWindow>,
+    /// `{hasCredits, unlimited, balance}`; read leniently, like the rest about the account.
+    #[serde(default)]
+    credits: Option<Value>,
+    /// The account's spending limit: `{remainingPercent, resetsAt, ...}`.
+    #[serde(default)]
+    individual_limit: Option<Value>,
+    #[serde(default)]
+    spend_control_reached: Option<bool>,
+    #[serde(default)]
+    rate_limit_reached_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1427,8 +1489,9 @@ mod tests {
             "secondary": null,
             "credits": { "hasCredits": false, "unlimited": false }
         });
-        let (plan, windows) =
-            rate_limit_windows(&snapshot, Timestamp::now()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!is_main_limit(&snapshot));
+        let (plan, windows) = rate_limit_windows(&snapshot, false, Timestamp::now())
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(plan.as_deref(), Some("plus"));
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].limit_id, "codex_other/primary");
@@ -1438,9 +1501,75 @@ mod tests {
             Some(1_798_000_000_000)
         );
         assert!(
-            rate_limit_windows(&json!({"primary": {"usedPercent": "x"}}), Timestamp::now())
-                .is_err()
+            rate_limit_windows(
+                &json!({"primary": {"usedPercent": "x"}}),
+                true,
+                Timestamp::now()
+            )
+            .is_err()
         );
+        assert_eq!(windows[0].main, Some(false));
+        assert_eq!(
+            windows[0].credits,
+            Some(CreditsSnapshot {
+                has_credits: false,
+                unlimited: false
+            })
+        );
+        assert_eq!(windows[0].spend_limit_reached, None);
+    }
+
+    /// What a real account at its limit answered: used up, but with credits it still runs.
+    #[test]
+    fn an_account_on_credits() {
+        let snapshot = json!({
+            "limitId": "codex",
+            "primary": { "usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1798000000 },
+            "credits": { "hasCredits": true, "unlimited": false, "balance": "12" },
+            "spendControlReached": false,
+            "rateLimitReachedType": "rate_limit_reached"
+        });
+        assert!(is_main_limit(&snapshot));
+        let (_, windows) =
+            rate_limit_windows(&snapshot, true, Timestamp::now()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].used_percent, Some(100.0));
+        assert_eq!(windows[0].credits.map(|c| c.has_credits), Some(true));
+        assert_eq!(windows[0].spend_limit_reached, Some(false));
+        assert_eq!(windows[0].main, Some(true));
+    }
+
+    #[test]
+    fn the_spending_limit() {
+        let read = |snapshot: Value| {
+            rate_limit_windows(&snapshot, true, Timestamp::now())
+                .unwrap_or_else(|e| panic!("{e}"))
+                .1
+        };
+        // A version that does not say `spendControlReached`.
+        let windows = read(json!({
+            "primary": { "usedPercent": 20 },
+            "individualLimit": { "limit": "50", "used": "50", "remainingPercent": 0, "resetsAt": 1798000000 },
+            "rateLimitReachedType": "workspace_member_usage_limit_reached"
+        }));
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().all(|w| w.spend_limit_reached == Some(true)));
+        assert_eq!(windows[1].limit_id, "spend");
+        assert_eq!(windows[1].used_percent, Some(100.0));
+        assert!(windows[1].resets_at.is_some());
+        // An account without windows still says something.
+        let windows = read(json!({ "credits": { "hasCredits": false, "unlimited": true } }));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].limit_id, "account");
+        assert_eq!(windows[0].used_percent, None);
+        assert_eq!(windows[0].credits.map(|c| c.unlimited), Some(true));
+        // An update that says nothing about the account clears nothing.
+        let windows = read(json!({ "primary": { "usedPercent": 5 }, "credits": null }));
+        assert_eq!(
+            (windows[0].credits, windows[0].spend_limit_reached),
+            (None, None)
+        );
+        assert!(read(json!({})).is_empty());
     }
 
     /// A sub-agent's turn in its own thread neither ends the job's turn nor sets the

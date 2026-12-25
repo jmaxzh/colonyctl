@@ -70,6 +70,10 @@ pub struct HubSettings {
     pub lost_after_s: u64,
     /// How long nodes wait after an interrupt before ending the process tree, in seconds.
     pub stop_grace_s: u32,
+    /// How many days the hub keeps the files nodes uploaded for a job (raw output,
+    /// transcripts, telemetry) after the job finished; `0` keeps them for good. Steps,
+    /// usage and results stay in the database either way.
+    pub keep_files_days: u32,
 }
 
 impl Default for HubSettings {
@@ -84,6 +88,7 @@ impl Default for HubSettings {
             quiet_after_s: 600,
             lost_after_s: 900,
             stop_grace_s: 30,
+            keep_files_days: 30,
         }
     }
 }
@@ -99,8 +104,8 @@ pub struct NodeEntry {
     pub priority: i32,
     /// Labels added to the node's own.
     pub labels: Vec<Label>,
-    /// The SSH destination the hub keeps a reverse tunnel to (M2), for example
-    /// `user@mac-mini`.
+    /// The SSH destination the hub keeps a reverse tunnel to, as `ssh` takes it: for
+    /// example `user@mac-mini`, or a host of `~/.ssh/config`. Unset: no tunnel.
     pub ssh: Option<String>,
 }
 
@@ -118,12 +123,27 @@ impl HubConfig {
             server.validate(name)?;
         }
         for (agent, def) in &self.agents {
+            def.validate(agent)?;
             if let Some(server) = def.mcp.iter().find(|s| !self.mcp.contains_key(*s)) {
                 return Err(DefinitionError::UnknownMcpServer {
                     agent: agent.to_string(),
                     server: server.clone(),
                 }
                 .into());
+            }
+        }
+        for (name, node) in &self.nodes {
+            // It becomes an argument of `ssh`: one that starts with `-` would be an option.
+            if let Some(ssh) = &node.ssh
+                && (ssh.is_empty()
+                    || ssh.starts_with('-')
+                    || ssh.contains(|c: char| c.is_whitespace() || c.is_control()))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "`nodes.{name}.ssh` must be one SSH destination such as `user@mac-mini`: \
+                     `{}`",
+                    ssh.escape_debug()
+                )));
             }
         }
         if self.hub.max_unfinished_jobs < self.hub.max_unfinished_jobs_per_task {

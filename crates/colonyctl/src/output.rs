@@ -4,7 +4,8 @@
 use std::fmt::Write as _;
 
 use colonyctl_protocol::api::{
-    AgentView, DispatchResponse, JobActionResponse, JobView, NodeView, StepView, TaskView,
+    AgentView, DispatchResponse, JobActionResponse, JobView, NodeView, QuotaState, StepView,
+    TaskView, TunnelState,
 };
 use colonyctl_protocol::steps::StepPayload;
 use serde::Serialize;
@@ -151,6 +152,17 @@ pub fn job_detail(job: &JobView) -> String {
         "  node:      {}",
         job.node.as_ref().map(|n| n.as_str()).unwrap_or("-")
     );
+    if let Some(target) = &job.target_node
+        && job.node.as_ref() != Some(target)
+    {
+        let _ = writeln!(out, "  only on:   {target}");
+    }
+    if let Some(directory) = &job.working_directory {
+        let _ = writeln!(out, "  directory: {directory}");
+    }
+    if let Some(commit) = &job.commit {
+        let _ = writeln!(out, "  commit:    {commit}");
+    }
     let _ = writeln!(out, "  state:     {}", wire(&job.state));
     let _ = writeln!(out, "  outcome:   {}", opt(job.outcome.as_ref()));
     if let Some(node_outcome) = &job.node_outcome {
@@ -175,7 +187,16 @@ pub fn job_detail(job: &JobView) -> String {
         let _ = writeln!(out, "  tokens:    {}", tokens.total());
     }
     if let Some(waiting) = &job.waiting_for {
-        let _ = writeln!(out, "  waiting:   {}", wire(&waiting.reason));
+        let node = waiting
+            .node
+            .as_ref()
+            .map(|node| format!(" ({node})"))
+            .unwrap_or_default();
+        let until = waiting
+            .resets_at
+            .map(|at| format!(", resets {at}"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  waiting:   {}{node}{until}", wire(&waiting.reason));
     }
     if let Some(rejection) = &job.last_rejection {
         let _ = writeln!(
@@ -273,15 +294,56 @@ pub fn nodes_table(nodes: &[NodeView]) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "{:<12} {:<7} {:>3}/{:<4} {}",
+            "{:<12} {:<7} {:>3}/{:<4} {}{}",
             node.name.as_str(),
             if node.online { "yes" } else { "no" },
             node.running,
             node.max_parallel,
-            runtimes.join(", ")
+            runtimes.join(", "),
+            node_notes(node)
         );
     }
     out
+}
+
+/// What is wrong with a node's tunnel, and why it gets no new jobs, or only the last ones:
+/// draining, its quota used up.
+fn node_notes(node: &NodeView) -> String {
+    let mut notes = Vec::new();
+    if let Some(tunnel) = &node.tunnel {
+        let error = tunnel
+            .last_error
+            .as_ref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        match tunnel.state {
+            TunnelState::Up if node.online => {}
+            TunnelState::Up => {
+                notes.push("tunnel up, but its node program is not connected".to_owned());
+            }
+            _ => notes.push(format!("tunnel {}{error}", wire(&tunnel.state))),
+        }
+    }
+    if node.draining {
+        notes.push("draining".to_owned());
+    }
+    for quota in &node.quota {
+        let state = match quota.state {
+            QuotaState::Exhausted => "quota used up",
+            QuotaState::CreditsOnly => "quota used up, runs on credits",
+            _ => continue,
+        };
+        let until = quota
+            .resets_at
+            .map(|at| format!(", resets {at}"))
+            .unwrap_or_default();
+        notes.push(format!("{}: {state}{until}", quota.runtime));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", notes.join("; "))
+    }
 }
 
 /// A task header line.

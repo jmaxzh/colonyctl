@@ -17,8 +17,8 @@
 //! `setpgid` or `setsid`): a tree with a marker ([`ProcessTree::with_marker`]) is also
 //! ended and watched by its marker. Once the root is reaped, its group id may belong to
 //! another group, so the group is then only signalled when its members carry the marker.
-//! A process that drops its environment is not tracked; cgroups on Linux are considered
-//! for M2.
+//! A process that drops its environment is not tracked; cgroups on Linux are a
+//! later option.
 
 use std::process::ExitStatus;
 use std::time::Duration;
@@ -206,10 +206,13 @@ pub async fn kill_recorded_tree(
     Ok(outcome)
 }
 
-/// Whether processes of a recorded tree may still run: the root with its recorded start
-/// time, or (Windows) descendants of it, (Unix) members of its process group; without a
-/// recorded root, processes carrying the attempt's marker. Nothing of a tree launched in
-/// another boot runs.
+/// Whether processes of a recorded tree are found running: the root with its recorded start
+/// time, (Windows) descendants of it, (Unix) members of its process group, or processes
+/// carrying the attempt's marker. Nothing of a tree launched in another boot runs.
+///
+/// `false` within the same boot is no proof: a process that left the group and shows no
+/// marker (it dropped its environment, or the system does not let others read it), or whose
+/// parents have ended on Windows, is not found.
 pub fn recorded_tree_alive(
     recorded: &RecordedLaunch,
     current_boot: &str,

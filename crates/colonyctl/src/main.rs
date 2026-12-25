@@ -5,7 +5,8 @@
 //! The binary is thin wiring: `up` and `node run` start the hub and the node through
 //! their entry points (`colonyctl_hub::Hub::start`, `colonyctl_node::Node::start`); the
 //! other commands and the MCP server call the hub's HTTP API on `127.0.0.1`. Logs go to
-//! stderr, so stdout carries only results (and the MCP protocol).
+//! stderr, so stdout carries only results (and the MCP protocol); those of a hub or node in
+//! the background go to daily files.
 
 #![forbid(unsafe_code)]
 
@@ -17,15 +18,20 @@ mod home;
 mod identity;
 mod mcp;
 mod output;
+mod program;
 
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::Parser;
+use colonyctl_platform::DailyLog;
+use colonyctl_platform::service::{BackgroundProgram, LOG_DIR_NAME};
 use tracing_subscriber::EnvFilter;
 
-use crate::cli::{Cli, Command, NodeCommand};
+use crate::cli::{Cli, Command, NodeCommand, UpArgs};
 use crate::failure::Failure;
+use crate::home::Home;
 use crate::identity::Environment;
 use crate::output::Output;
 
@@ -81,19 +87,39 @@ fn usage_error(error: &clap::Error) -> ExitCode {
 }
 
 /// Logs to stderr: `RUST_LOG` if set, otherwise `info` for the long-running programs and
-/// `warn` for everything else.
+/// `warn` for everything else. A program in the background logs to a file a day in the data
+/// directory's `logs/`.
 fn init_logging(command: &Command) {
     let default = match command {
-        Command::Up(_)
+        Command::Up(UpArgs { install: false, .. })
         | Command::Node {
-            command: NodeCommand::Run,
+            command: NodeCommand::Run(_),
         } => "info",
         _ => "warn",
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
-    let _ = tracing_subscriber::fmt()
+    let logs = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .try_init();
+        .with_target(false);
+    let background = match command {
+        Command::Up(args) if args.background => Some(BackgroundProgram::Hub),
+        Command::Node {
+            command: NodeCommand::Run(args),
+        } if args.background => Some(BackgroundProgram::Node),
+        _ => None,
+    };
+    match background.zip(Home::locate().ok()) {
+        Some((program, home)) => {
+            let file = DailyLog::new(home.dir.join(LOG_DIR_NAME), program.name());
+            let _ = logs
+                .with_ansi(false)
+                .with_writer(Mutex::new(file))
+                .try_init();
+            // Nobody sees stderr, where a panic would go.
+            std::panic::set_hook(Box::new(|panic| tracing::error!("{panic}")));
+        }
+        None => {
+            let _ = logs.with_writer(std::io::stderr).try_init();
+        }
+    }
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { JobView } from '../api/types';
 import { currentActivity, displayStatus, elapsedMs, isFailure, jobAction, quietForMs, usageNote } from './jobs';
 import { buildLog } from './steps';
 import { finishedJob, makeJob } from './testing';
@@ -71,16 +72,24 @@ describe('currentActivity', () => {
         makeJob({
           id: 1,
           state: 'queued',
-          waitingFor: { reason: 'resource', resource: 'phone', node: 'win-laptop', heldBy: 7 },
+          waitingFor: { reason: 'resource', resource: 'phone', node: 'win-laptop', heldBy: 7, resetsAt: null },
         }),
       ).text,
     ).toBe('Waiting for phone on win-laptop · held by #7');
     // After repeated temporary rejections the hub waits up to 10 minutes whatever the node
     // reports, so the text promises no trigger (api.md §3.2).
     expect(
-      currentActivity(makeJob({ id: 1, state: 'queued', waitingFor: { reason: 'rejected', resource: null, node: 'local', heldBy: null } }))
+      currentActivity(makeJob({ id: 1, state: 'queued', waitingFor: { reason: 'rejected', resource: null, node: 'local', heldBy: null, resetsAt: null } }))
         .text,
     ).toBe('Rejected by local · will be offered again later');
+    const waiting = (waitingFor: NonNullable<JobView['waitingFor']>) =>
+      currentActivity(makeJob({ id: 1, state: 'queued', waitingFor })).text;
+    const base = { resource: null, node: 'mac-mini', heldBy: null, resetsAt: null };
+    expect(waiting({ ...base, reason: 'draining' })).toBe('Waiting for mac-mini to be resumed · it is draining');
+    expect(waiting({ ...base, reason: 'quota' })).toBe('Waiting for agent quota on mac-mini');
+    expect(waiting({ ...base, reason: 'quota', resetsAt: '2026-12-27T10:00:00Z' })).toMatch(
+      /^Waiting for agent quota on mac-mini · resets .*\d\d:\d\d$/,
+    );
     const nowDoing = { nowDoing: 'cargo test', verdictSummary: null, error: null, finalMessage: null, finalMessageTruncated: false };
     expect(currentActivity(makeJob({ id: 2, untrusted: nowDoing })).text).toBe('cargo test');
     const error = { ...nowDoing, nowDoing: null, error: 'boom\nmore' };
@@ -88,6 +97,11 @@ describe('currentActivity', () => {
       text: 'boom',
       tone: 'danger',
     });
+    // The hub says why when the node was not simply offline.
+    const restored = { ...nowDoing, nowDoing: null, error: 'the hub was restored from a backup' };
+    expect(currentActivity(finishedJob(3, '2026-12-21T11:00:00.000Z', { outcome: 'lost', untrusted: restored })).text).toBe(
+      'the hub was restored from a backup',
+    );
     const stopped = finishedJob(4, '2026-12-21T11:00:00.000Z', {
       outcome: 'stopped',
       stop: { requestedAt: '2026-12-21T11:00:00.000Z', requestedBy: 'board', reason: null },

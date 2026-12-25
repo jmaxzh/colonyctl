@@ -49,7 +49,13 @@ pub(super) fn kill_recorded(
     match query(root.pid)? {
         // The root still runs: its group is the attempt's.
         Some(info) if info.alive && info.start_time == root.start_time && root.start_time != 0 => {
-            return kill_group_checked(root.pid);
+            let group = kill_group_checked(root.pid)?;
+            // The root itself too: it may have moved to another group.
+            let killed = to_pid(root.pid).is_some_and(|pid| {
+                // SAFETY: plain system call without pointers.
+                unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
+            });
+            return Ok(if killed { RecordedTree::Killed } else { group });
         }
         // The pid belongs to another process: the recorded group cannot exist any more,
         // because a pid is not reused while it is the id of a process group with members.
@@ -333,7 +339,54 @@ fn can_read_environments() -> bool {
 }
 
 pub(super) fn recorded_tree_alive(root: ProcessIdentity) -> Result<bool, PlatformError> {
-    Ok(group_alive(root.pid))
+    // The root runs, in whatever group it is now, or its group still has members.
+    let root_alive = matches!(
+        query(root.pid)?,
+        Some(info) if info.alive && info.start_time == root.start_time
+    );
+    Ok(root_alive || group_runs(root.pid))
+}
+
+/// Whether process group `pgid` has a member that runs. [`group_alive`] also says so for
+/// members that ended and only wait for their parent to collect them; those use nothing
+/// any more, and a parent that never collects them must not keep the tree alive for good.
+/// A member whose state cannot be read counts as running.
+#[cfg(not(target_os = "macos"))]
+fn group_runs(pgid: u32) -> bool {
+    match signal_group(pgid, 0) {
+        Err(e) => e.raw_os_error() == Some(libc::EPERM),
+        // Where processes cannot be listed, the group counts as running.
+        Ok(()) => !can_read_environments() || group_members(pgid).map_or(true, |m| !m.is_empty()),
+    }
+}
+
+/// See above. macOS answers a signal to a group whose members all ended with `EPERM`, as
+/// for another user's group, so the members are asked one by one.
+#[cfg(target_os = "macos")]
+fn group_runs(pgid: u32) -> bool {
+    let Some(group) = to_pid(pgid) else {
+        return false;
+    };
+    if !group_alive(pgid) {
+        return false;
+    }
+    let mut pids: Vec<libc::pid_t> = vec![0; 4096];
+    let bytes =
+        libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `pids` is a writable buffer of `bytes` bytes.
+    let found =
+        unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast::<libc::c_void>(), bytes) };
+    let Ok(found) = usize::try_from(found) else {
+        return true;
+    };
+    pids.iter()
+        .take(found)
+        .filter_map(|&pid| u32::try_from(pid).ok().filter(|&pid| pid != 0))
+        .any(|pid| match query(pid) {
+            Ok(Some(info)) => info.alive,
+            Ok(None) => false,
+            Err(_) => true,
+        })
 }
 
 #[cfg(target_os = "linux")]

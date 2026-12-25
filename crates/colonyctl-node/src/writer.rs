@@ -16,7 +16,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use colonyctl_protocol::node::limits::MAX_EVENTS_PER_BATCH;
-use colonyctl_protocol::node::{KnownEvent, NodeEvent, ProtocolVersion};
+use colonyctl_protocol::node::{KnownEvent, NodeEvent, ProtocolVersion, RejectReason};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -81,6 +81,16 @@ impl EventQueue {
             (Some(needed), Some(version)) => needed <= version,
             _ => true,
         }
+    }
+
+    /// The reason of a `job_rejected` as the hub of the version negotiated last can handle
+    /// it ([`RejectReason::narrowed`]).
+    pub fn reason_for_hub(&self, reason: RejectReason) -> RejectReason {
+        let negotiated = *self
+            .negotiated
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        negotiated.map_or(reason, |version| reason.narrowed(version))
     }
 
     /// Queues an event; waits while the queue is full. An event whose kind the
@@ -244,6 +254,18 @@ mod tests {
         queue.push(usage_summary()).await;
         queue.flush().await;
         assert_eq!(pending(&store), 3);
+    }
+
+    /// A hub of 1.1 would take `repo_unavailable` for a lasting reason.
+    #[tokio::test]
+    async fn reject_reasons_are_narrowed_for_an_older_hub() {
+        let (queue, _task) = EventQueue::start(store());
+        let reason = RejectReason::RepoUnavailable;
+        assert_eq!(queue.reason_for_hub(reason), reason);
+        queue.set_negotiated(ProtocolVersion::new(1, 1));
+        assert_eq!(queue.reason_for_hub(reason), RejectReason::Capacity);
+        queue.set_negotiated(ProtocolVersion::new(1, 2));
+        assert_eq!(queue.reason_for_hub(reason), reason);
     }
 
     #[tokio::test]

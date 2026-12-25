@@ -701,6 +701,7 @@ mod tests {
             permissions: Permissions::ReadOnly,
             requires: SnapshotRequirements::default(),
             verdict: VerdictMode::Off,
+            user_plugins: false,
         };
         let job = JobSpec {
             job: JobId::new(1),
@@ -855,6 +856,9 @@ mod tests {
             resets_at: None,
             observed_at: Timestamp::now(),
             status: Some(colonyctl_protocol::usage::RateLimitStatus::Rejected),
+            credits: None,
+            spend_limit_reached: None,
+            main: None,
         };
         lock(&runtime.latest).insert("five_hour".into(), snapshot.clone());
         let quota = runtime.quota().await.unwrap_or_else(|| panic!("no quota"));

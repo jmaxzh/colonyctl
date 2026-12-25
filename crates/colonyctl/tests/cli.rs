@@ -498,6 +498,118 @@ fn wait_that_times_out_exits_with_9() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("timed out; still pending: #4"));
 }
 
+/// A `NodeView` as the hub sends it.
+fn node_view(name: &str, running: u32, draining: bool) -> Value {
+    json!({
+        "name": name, "os": null, "platform": null, "online": true, "local": false, "priority": 0,
+        "maxParallel": 1, "running": running, "acceptsNewWork": !draining, "pausedReason": null,
+        "draining": draining, "tunnel": null, "labels": [], "resources": [], "runtimes": [],
+        "rateLimits": [], "lastSeenAt": null,
+        "quota": [{"runtime": "codex", "state": "exhausted", "resetsAt": "2026-12-27T10:00:00Z"}]
+    })
+}
+
+/// `node drain --wait` returns once nothing runs on the node, and asks through a restart of
+/// the hub.
+#[test]
+fn drain_waits_until_nothing_runs() {
+    let polls = std::sync::atomic::AtomicU32::new(0);
+    let api = FakeApi::start(move |request| {
+        if request.path.ends_with("/drain") {
+            return (
+                200,
+                json!({"node": node_view("mac-mini", 2, true), "changed": true}),
+            );
+        }
+        match polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => (200, json!([node_view("mac-mini", 1, true)])),
+            1 => error(ErrorDetail::Unavailable, "restarting"),
+            _ => (200, json!([node_view("mac-mini", 0, true)])),
+        }
+    });
+    let home = api.home();
+    let output = run(
+        home.path(),
+        &["node", "drain", "mac-mini", "--wait", "--json"],
+    );
+    assert_eq!(code(&output), 0, "{output:?}");
+    let result = stdout_json(&output);
+    assert_eq!(
+        (&result["changed"], &result["node"]["running"]),
+        (&json!(true), &json!(0))
+    );
+    let requests = api.requests();
+    assert_eq!(requests[0].path, "/api/v1/nodes/mac-mini/drain");
+    assert_eq!(requests.len(), 4);
+
+    // Without `--wait` it says what still runs.
+    let output = run(home.path(), &["node", "drain", "mac-mini"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("2 job(s) still run"), "{text}");
+    let output = run(home.path(), &["status", "--nodes"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("[draining; codex: quota used up, resets"),
+        "{text}"
+    );
+}
+
+/// The token goes into a new file only the user can read, and nowhere else.
+#[test]
+fn node_add_writes_the_token_to_a_new_private_file() {
+    const NODE_TOKEN: &str = "cnode1.0123456789abcdef.secret";
+    let api = FakeApi::start(|request| {
+        if request.body["name"] == "taken" {
+            return error(ErrorDetail::Conflict { job: None }, "registered already");
+        }
+        (
+            201,
+            json!({"node": request.body["name"], "token": NODE_TOKEN}),
+        )
+    });
+    let home = api.home();
+    let file = home.path().join("mac.token");
+    let path = file.to_string_lossy().into_owned();
+    for json in [true, false] {
+        let mut args = vec!["node", "add", "mac-mini", "--token-file", &path];
+        if json {
+            args.push("--json");
+        }
+        let output = run(home.path(), &args);
+        assert_eq!(code(&output), 0, "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).ok().as_deref(),
+            Some(NODE_TOKEN)
+        );
+        assert_eq!(colonyctl_platform::is_private_file(&file).ok(), Some(true));
+        for text in [&output.stdout, &output.stderr] {
+            assert!(
+                !String::from_utf8_lossy(text).contains("secret"),
+                "{output:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&file);
+    }
+
+    // A refused name leaves no file behind.
+    let output = run(
+        home.path(),
+        &["node", "add", "taken", "--token-file", &path],
+    );
+    assert_eq!(code(&output), 4, "{output:?}");
+    assert!(!file.exists());
+    // An existing file is left alone, and nothing is registered.
+    std::fs::write(&file, "mine").unwrap_or_else(|e| panic!("{e}"));
+    let before = api.requests().len();
+    let output = run(
+        home.path(),
+        &["node", "add", "mac-mini", "--token-file", &path],
+    );
+    assert_eq!(code(&output), 2, "{output:?}");
+    assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some("mine"));
+    assert_eq!(api.requests().len(), before);
+}
+
 #[test]
 fn commands_of_later_milestones_say_so() {
     let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -507,9 +619,6 @@ fn commands_of_later_milestones_say_so() {
         vec!["reprocess"],
         vec!["purge", "--older-than", "30d"],
         vec!["self-update"],
-        vec!["node", "install", "--token-file", "-"],
-        vec!["down"],
-        vec!["up", "--install"],
     ] {
         let output = run(home.path(), &args);
         assert_eq!(code(&output), 2, "{args:?}");
@@ -518,6 +627,27 @@ fn commands_of_later_milestones_say_so() {
     }
     let output = run(home.path(), &["label", "1", "--json"]);
     assert_eq!(stderr_json(&output)["code"], "invalid_request");
+}
+
+/// Only here: on Windows and macOS these commands change what starts at login, which no test
+/// does (`commands/install/tests.rs` runs them against a service of the test's own).
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_installs_nothing() {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    for (args, instead) in [
+        (&["node", "install"][..], "colonyctl node run"),
+        (&["node", "uninstall"][..], "colonyctl node run"),
+        (&["up", "--install"][..], "colonyctl up"),
+        (&["down"][..], "colonyctl up"),
+    ] {
+        let output = run(home.path(), args);
+        assert_eq!(code(&output), 2, "{args:?}");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains(instead), "{args:?}: {text}");
+    }
+    let left = std::fs::read_dir(home.path()).map(Iterator::count);
+    assert_eq!(left.ok(), Some(0));
 }
 
 #[test]

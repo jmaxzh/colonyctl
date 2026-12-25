@@ -2,7 +2,7 @@
 //!
 //! Every identifier serialises as its inner value (`serde(transparent)`): integers as
 //! JSON numbers, strings and UUIDs as JSON strings. Names that end up in configuration,
-//! file systems or scheduling ([`ResourceName`], [`Label`], [`ArtifactName`]) are checked
+//! file systems or scheduling ([`ResourceName`], [`RepoName`], [`Label`], [`ArtifactName`]) are checked
 //! when they are deserialised.
 
 use std::borrow::Cow;
@@ -371,6 +371,19 @@ string_id! {
 }
 
 checked_name! {
+    /// The name of a repository registered in `node.toml` (`[repos.<name>]`):
+    /// `[a-z0-9][a-z0-9._-]{0,63}`, which can start the name of a worktree's directory on
+    /// every platform.
+    RepoName,
+    check = is_simple_name,
+    schema = {
+        "description": "The name of a repository registered on nodes (`[repos.<name>]`): `[a-z0-9][a-z0-9._-]{0,63}`.",
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    }
+}
+
+checked_name! {
     /// The name of an exclusive resource attached to a node, for example `phone` or
     /// `screen`: `[a-z0-9][a-z0-9._-]{0,63}`.
     ResourceName,
@@ -471,6 +484,8 @@ mod tests {
     #[test]
     fn checked_names() {
         assert!("phone".parse::<ResourceName>().is_ok());
+        assert!("my-app".parse::<RepoName>().is_ok());
+        assert!("../my-app".parse::<RepoName>().is_err());
         assert!("Phone".parse::<ResourceName>().is_err());
         assert!(serde_json::from_str::<Label>("\"gpu-2\"").is_ok());
         assert!(serde_json::from_str::<Label>("\"-x\"").is_err());

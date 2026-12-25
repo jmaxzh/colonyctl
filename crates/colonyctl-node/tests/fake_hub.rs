@@ -665,9 +665,13 @@ impl AgentSession for FakeSession {
 struct Setup {
     dir: tempfile::TempDir,
     token: NodeToken,
+    /// Whether the node is started as the hub's own (`NodeOptions::hubs_own`).
+    hubs_own: bool,
     runtime: Arc<FakeRuntime>,
     /// `[policy] mcp_commands`.
     mcp_commands: Vec<McpCommandRule>,
+    /// Instead of the node's own hour.
+    cleanup_interval: Option<Duration>,
 }
 
 impl Setup {
@@ -677,12 +681,14 @@ impl Setup {
         Ok(Self {
             dir,
             token: NodeToken::generate(),
+            hubs_own: false,
             runtime: Arc::new(FakeRuntime {
                 script,
                 gate,
                 starts: AtomicUsize::new(0),
             }),
             mcp_commands: Vec::new(),
+            cleanup_interval: None,
         })
     }
 
@@ -707,14 +713,18 @@ impl Setup {
         config.node.min_free_disk_bytes = 0;
         let mut runtimes = RuntimeRegistry::new();
         runtimes.register(self.runtime.clone());
-        Node::start(NodeOptions::new(
+        let mut options = NodeOptions::new(
             self.node_dir(),
             hub.url(),
             self.token.clone(),
             config,
             runtimes,
-        ))
-        .await
+        );
+        options.hubs_own = self.hubs_own;
+        if let Some(interval) = self.cleanup_interval {
+            options.cleanup_interval = interval;
+        }
+        Node::start(options).await
     }
 
     fn start_job(&self, job: u64, epoch: u64) -> Value {
@@ -754,12 +764,14 @@ fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Val
         permissions: Permissions::WorkspaceWrite,
         requires: SnapshotRequirements::default(),
         verdict: VerdictMode::Structured,
+        user_plugins: false,
     };
     let command = StartJob {
         job: JobId::new(job),
         task: TaskId::new("cli:1"),
         attempt: AttemptNo::FIRST,
         lease_epoch: LeaseEpoch::new(epoch),
+        job_key: None,
         agent: AgentDefSnapshot::new(AgentName::new("tester"), false, definition)
             .unwrap_or_else(|e| panic!("{e}")),
         workspace: WorkspaceSpec::Directory {
@@ -1074,6 +1086,42 @@ async fn a_stop_before_accepting_reports_stopped_not_started() -> TestResult {
     Ok(())
 }
 
+/// A stop that must interrupt no job: declined while an attempt is being prepared, which then
+/// goes on, as do new ones; once nothing runs, no new attempt gets in.
+#[tokio::test]
+async fn an_idle_node_closes_and_a_busy_one_does_not() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let gate = Arc::new(Notify::new());
+    let setup = Setup::new(Script::Complete, Some(gate.clone()))?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    while conn.heartbeat().await["running"][0]["phase"] != "preparing" {}
+    assert_eq!(node.close_if_idle(), Err(1));
+    assert_eq!(conn.heartbeat().await["draining"], false);
+    // A permit, whether or not the runtime waits already.
+    gate.notify_one();
+    let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+    assert_eq!(count_kind(&events, "job_accepted"), 1);
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while node.close_if_idle().is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "still busy");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    conn.send_value(&setup.start_job(2, 2));
+    let events = conn.events_until(|e| has_kind(e, "job_rejected")).await;
+    let rejected = events
+        .iter()
+        .find(|e| e["event"]["kind"] == "job_rejected")
+        .ok_or("no rejection")?;
+    assert_eq!(rejected["event"]["reason"], "draining");
+    assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn attempts_left_by_a_crash_are_reported_lost() -> TestResult {
     let mut hub = FakeHub::start().await?;
@@ -1161,6 +1209,87 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     };
     assert_eq!(complete, Some(true));
     assert_eq!(stored, Some(archive));
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// The node records which files the hub has. Once it has them all and the job ended a week
+/// ago, the job directory goes on the second look, and a later `collect` is ignored.
+#[tokio::test]
+async fn a_job_directory_goes_a_week_after_its_files_were_uploaded() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let mut setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let collect = serde_json::json!({
+        "type": "collect", "job": 1, "attempt": 1, "leaseEpoch": 1,
+        "items": ["raw_output", "transcript"],
+    });
+    conn.send_value(&collect);
+    let database = setup.node_dir().join("node.db");
+    let states = || -> TestResult<(String, String, String)> {
+        let db = rusqlite::Connection::open(&database)?;
+        Ok(db.query_row(
+            "SELECT raw_output_state, transcript_state, otel_state FROM job_dirs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (raw, transcript, otel) = states()?;
+        if raw == "uploaded" && transcript != "pending" {
+            assert_eq!(otel, "pending", "nobody asked for it");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{raw} {transcript}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    node.shutdown().await?;
+
+    let dir = JobDir::for_attempt(
+        &setup.node_dir(),
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    assert!(dir.raw_archive().is_file());
+    let db = rusqlite::Connection::open(setup.node_dir().join("node.db"))?;
+    db.execute_batch(
+        "UPDATE job_dirs SET otel_state = 'nothing';
+         UPDATE launches SET ended_at_ms = ended_at_ms - 8 * 24 * 3600 * 1000;",
+    )?;
+    drop(db);
+    setup.cleanup_interval = Some(Duration::from_millis(100));
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while dir.path().exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the directory stays"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Ignored, not answered with notices about missing files; the next job's events follow.
+    conn.send_value(&collect);
+    conn.send_value(&setup.start_job(2, 2));
+    let events = conn
+        .events_until(|e| {
+            e.iter()
+                .any(|e| e["event"]["kind"] == "job_finished" && e["event"]["job"] == 2)
+        })
+        .await;
+    let artifacts = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "artifact")
+        .count();
+    assert_eq!(artifacts, 1, "only the first one, sent again");
+    assert!(!has_kind(&events, "notice"), "{events:?}");
     node.shutdown().await?;
     Ok(())
 }
@@ -1368,5 +1497,97 @@ async fn skill_bundles_are_fetched_once_and_unpacked() -> TestResult {
     );
     assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 2);
     node.shutdown().await?;
+    Ok(())
+}
+
+/// Crashes the node while it runs job 4 (epoch 9, with a key), with nothing acknowledged;
+/// returns the `hello` it sent.
+async fn leave_unsent_events(hub: &mut FakeHub, setup: &Setup) -> TestResult<Hello> {
+    let node = setup.start(hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, _) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    let mut start = setup.start_job(4, 9);
+    start["jobKey"] = "ab".repeat(16).into();
+    conn.send_value(&start);
+    conn.events_until(|e| has_kind(e, "job_started")).await;
+    let heartbeat = conn.heartbeat().await;
+    assert_eq!(heartbeat["running"][0]["jobKey"], "ab".repeat(16));
+    drop(node);
+    drop(conn);
+    Ok(hello)
+}
+
+/// The node's data directory registered again, under another name or with another hub: the
+/// new registration gets nothing of the old one's, and the epochs in the records are named
+/// as another registration's, no sign that this hub lost state.
+#[tokio::test]
+async fn another_registration_starts_afresh() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let mut setup = Setup::new(Script::Hang, None)?;
+    let before = leave_unsent_events(&mut hub, &setup).await?;
+
+    setup.token = NodeToken::generate();
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (hello, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_ne!(hello.stream_id, before.stream_id);
+    assert_eq!(hello.generation.get(), 1);
+    assert_eq!(hello.node_instance, before.node_instance);
+    assert_eq!(authenticate.highest_seq, None);
+    assert_eq!(authenticate.acked_seq, None);
+    assert_eq!(authenticate.highest_lease_epoch, None);
+    assert_eq!(authenticate.highest_job_id, None);
+    assert_eq!(authenticate.foreign_lease_epoch, Some(LeaseEpoch::new(9)));
+    assert!(authenticate.running.is_empty(), "{authenticate:?}");
+    let heartbeat = conn.heartbeat().await;
+    assert_eq!(heartbeat["outbox"]["pendingEvents"], 0, "{heartbeat}");
+    // Another job of this hub has the old one's number.
+    conn.send_value(&setup.start_job(4, 10));
+    let events = conn.events_until(|e| has_kind(e, "job_started")).await;
+    assert!(
+        events.iter().all(|e| e["event"]["leaseEpoch"] == 10),
+        "{events:?}"
+    );
+    assert_eq!(events[0]["seq"], 1);
+    node.shutdown().await?;
+
+    // The same registration again: nothing changes.
+    drop(conn);
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    let (again, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    assert_eq!(again.stream_id, hello.stream_id);
+    assert_eq!(authenticate.highest_lease_epoch, Some(LeaseEpoch::new(10)));
+    assert_eq!(authenticate.foreign_lease_epoch, Some(LeaseEpoch::new(9)));
+    assert_eq!(authenticate.running.len(), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// `colonyctl up` gives the hub's own node a fresh token at every start: that is the same
+/// registration, and nothing is lost. A node of an earlier version remembers no token and
+/// keeps its stream.
+#[tokio::test]
+async fn a_fresh_token_of_the_hubs_own_node_keeps_the_stream() -> TestResult {
+    for upgraded in [false, true] {
+        let mut hub = FakeHub::start().await?;
+        let mut setup = Setup::new(Script::Hang, None)?;
+        setup.hubs_own = !upgraded;
+        let before = leave_unsent_events(&mut hub, &setup).await?;
+        if upgraded {
+            let db = rusqlite::Connection::open(setup.node_dir().join("node.db"))?;
+            db.execute("UPDATE node_identity SET token_id = NULL", [])?;
+        }
+        setup.token = NodeToken::generate();
+        let node = setup.start(&hub).await?;
+        let mut conn = hub.connection().await;
+        let (hello, authenticate) = hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+        assert_eq!(hello.stream_id, before.stream_id);
+        assert_eq!(authenticate.highest_lease_epoch, Some(LeaseEpoch::new(9)));
+        assert_eq!(authenticate.foreign_lease_epoch, None);
+        let events = conn.events_until(|e| has_kind(e, "job_finished")).await;
+        assert!(has_kind(&events, "job_accepted"));
+        node.shutdown().await?;
+    }
     Ok(())
 }

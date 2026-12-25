@@ -16,7 +16,8 @@ use colonyctl_protocol::node::{
 };
 use colonyctl_protocol::steps::{Step, StepPayload};
 use colonyctl_protocol::usage::{
-    BillingMode, RateLimitSnapshot, RateLimitStatus, TokenCounts, UsageRecord, UsageSource,
+    BillingMode, CreditsSnapshot, RateLimitSnapshot, RateLimitStatus, TokenCounts, UsageRecord,
+    UsageSource,
 };
 use common::{DEFAULT_CONFIG, FakeNode, NodeSpec, TestHub, TestResult, node_info};
 use serde_json::json;
@@ -91,6 +92,7 @@ fn started(start: &StartJob, session: Option<&str>) -> KnownEvent {
         transcript_path: None,
         model: Some("model-a".into()),
         quota_start: Some(vec![snapshot(Some(RateLimitStatus::Allowed))]),
+        commit: None,
     })
 }
 
@@ -127,6 +129,9 @@ fn snapshot(status: Option<RateLimitStatus>) -> RateLimitSnapshot {
         resets_at: None,
         observed_at: Timestamp::now(),
         status,
+        credits: None,
+        spend_limit_reached: None,
+        main: None,
     }
 }
 
@@ -247,6 +252,39 @@ async fn session_info_fills_the_session_and_the_attempt() -> TestResult {
     );
     assert_eq!(stored(&hub, "session_info")?, vec![(1, None), (1, None)]);
     hub.shutdown().await
+}
+
+/// Text from a node is bounded, and `commit` is a git object id or nothing: people paste it
+/// into commands.
+#[tokio::test]
+async fn the_working_directory_is_cut_and_the_commit_checked() -> TestResult {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    for (commit, stored) in [
+        (sha1.clone(), Some(sha1.clone())),
+        ("a".repeat(64), Some("a".repeat(64))),
+        ("0123456".into(), None),
+        (format!("{}$(x)", &sha1[..36]), None),
+        (format!("{sha1}\n"), None),
+    ] {
+        let hub = TestHub::start_with(&config()).await?;
+        let mut node = node(&hub).await?;
+        let start = accepted(&hub, &mut node, "claude").await?;
+        let mut event = started(&start, Some("sess"));
+        if let KnownEvent::JobStarted(e) = &mut event {
+            e.working_directory = "é".repeat(5000);
+            e.commit = Some(commit.clone());
+        }
+        node.events(vec![event]).await?;
+        let (directory, found): (String, Option<String>) = hub.db()?.query_row(
+            "SELECT working_directory, git_commit FROM attempts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(directory, "é".repeat(2048));
+        assert_eq!(found, stored, "{commit:?}");
+        hub.shutdown().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -669,6 +707,58 @@ async fn quota_snapshots_and_rate_limit_status_are_stored() -> TestResult {
     assert_eq!(start_json[0]["status"], "allowed");
     assert_eq!(start_json[0]["limitId"], "five_hour");
     assert_eq!(end_json[0]["status"], "rejected");
+    hub.shutdown().await
+}
+
+/// What protocol 1.2 adds to quota snapshots, and the commit of a worktree, reach their
+/// columns; a snapshot without them leaves NULL.
+#[tokio::test]
+async fn credits_and_the_checked_out_commit_are_stored() -> TestResult {
+    let hub = TestHub::start_with(&config()).await?;
+    let mut node = node(&hub).await?;
+    let job = hub.api.dispatch_ok("claude", "x").await?;
+    let start = start_job(&mut node).await?;
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let mut begun = started(&start, Some("sess-1"));
+    if let KnownEvent::JobStarted(e) = &mut begun {
+        e.commit = Some(commit.into());
+    }
+    let limit = |snapshot| {
+        KnownEvent::RateLimit(RateLimitEvent {
+            job: None,
+            attempt: None,
+            lease_epoch: None,
+            snapshot,
+        })
+    };
+    node.events(vec![
+        begun,
+        limit(RateLimitSnapshot {
+            credits: Some(CreditsSnapshot {
+                has_credits: true,
+                unlimited: false,
+            }),
+            spend_limit_reached: Some(false),
+            main: Some(true),
+            ..snapshot(None)
+        }),
+        limit(snapshot(None)),
+    ])
+    .await?;
+    let view = hub.api.job(job).await?;
+    assert_eq!(view["commit"], commit);
+    assert_eq!(view["workingDirectory"], "/work/repo");
+    assert_eq!(view["targetNode"], json!(null));
+    type Row = [Option<i64>; 4];
+    let rows: Vec<Row> = hub
+        .db()?
+        .prepare(
+            "SELECT has_credits, unlimited_credits, spend_limit_reached, main_limit
+             FROM rate_limits ORDER BY id",
+        )?
+        .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(rows, [[Some(1), Some(0), Some(0), Some(1)], [None; 4]]);
     hub.shutdown().await
 }
 

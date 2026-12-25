@@ -10,24 +10,28 @@ mod board;
 mod dispatch;
 mod error;
 pub mod mcp;
+mod nodes;
 mod proof;
 mod views;
 mod wait;
 
 pub use board::{
     BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardEvent, BoardLoginLink,
-    BoardSnapshot, HubPause,
+    BoardSnapshot, HubPause, StorageWarning, StorageWarningKind,
 };
 pub use dispatch::{
     DISPATCH_HASH_DOMAIN, DispatchRequest, DispatchResponse, JobActionResponse, JobList,
     ListJobsQuery, ListTasksQuery, StepKindList, StepList, StepsQuery, StopRequest, TaskList,
 };
 pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
+pub use nodes::{
+    AddNodeRequest, AddNodeResponse, ForgetNodeResponse, NodeActionRequest, NodeActionResponse,
+};
 pub use proof::{HEALTH_CHALLENGE_PARAM, HUB_PROOF_DOMAIN, HubChallenge, HubProof, hub_proof};
 pub use views::{
     AgentView, JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView,
-    Rejection, ResourceView, RuntimeView, StepView, StopInfo, TaskCounts, TaskView, WaitReason,
-    WaitingFor,
+    QuotaState, QuotaView, Rejection, ResourceView, RuntimeView, StepView, StopInfo, TaskCounts,
+    TaskView, TunnelState, TunnelView, WaitReason, WaitingFor,
 };
 pub use wait::{MAX_WAIT_TIMEOUT_S, WaitMode, WaitRequest, WaitRequestError, WaitResponse};
 
@@ -42,8 +46,16 @@ pub mod routes {
     pub const HEALTH: &str = "/api/v1/health";
     /// `GET`: [`super::AgentView`] list.
     pub const AGENTS: &str = "/api/v1/agents";
-    /// `GET`: [`super::NodeView`] list.
+    /// `GET`: [`super::NodeView`] list; `POST` (API token only): register a node
+    /// ([`super::AddNodeRequest`], [`super::AddNodeResponse`]).
     pub const NODES: &str = "/api/v1/nodes";
+    /// `POST` (API token only): give the node no new work ([`super::NodeActionResponse`]).
+    pub const NODE_DRAIN: &str = "/api/v1/nodes/{name}/drain";
+    /// `POST` (API token only): end `drain` ([`super::NodeActionResponse`]).
+    pub const NODE_RESUME: &str = "/api/v1/nodes/{name}/resume";
+    /// `POST` (API token only): revoke the node's token and give it no more jobs
+    /// ([`super::ForgetNodeResponse`]).
+    pub const NODE_FORGET: &str = "/api/v1/nodes/{name}/forget";
     /// `GET`: [`super::JobList`] ([`super::ListJobsQuery`]); `POST`: dispatch
     /// ([`super::DispatchRequest`]).
     pub const JOBS: &str = "/api/v1/jobs";

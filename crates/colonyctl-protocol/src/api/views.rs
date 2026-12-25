@@ -39,6 +39,14 @@ pub struct JobView {
     pub model: Option<String>,
     /// The node of the latest attempt; `None` while queued without a placement.
     pub node: Option<NodeName>,
+    /// The node the dispatch named, if it named one: the job runs there or waits for it.
+    pub target_node: Option<NodeName>,
+    /// The latest attempt's working directory on its node, once the agent started. For a
+    /// `git_worktree` workspace, the worktree.
+    pub working_directory: Option<String>,
+    /// The commit checked out for the latest attempt of a `git_worktree` workspace, once the
+    /// agent started.
+    pub commit: Option<String>,
     /// The scheduler state.
     pub state: JobState,
     /// Set exactly when `state` is `finished`. Decided by the hub; once the job finished
@@ -155,6 +163,8 @@ pub struct WaitingFor {
     pub node: Option<NodeName>,
     /// The job holding the resource, if known.
     pub held_by: Option<JobId>,
+    /// When the node's quota resets, for `quota`, if known.
+    pub resets_at: Option<Timestamp>,
 }
 
 /// Why a queued job waits.
@@ -175,6 +185,8 @@ pub enum WaitReason {
     /// such rejection by the same node in a row only after a wait as well (15 s, doubling
     /// with each further one, at most 10 minutes).
     Rejected,
+    /// Every eligible node is draining (`colonyctl node drain`).
+    Draining,
 }
 
 /// A stop or cancel request.
@@ -273,6 +285,12 @@ pub struct NodeView {
     /// the board snapshot); otherwise the reason of an online node that is paused itself
     /// (for example `incompatible_version`), else `null`.
     pub paused_reason: Option<PauseReason>,
+    /// Whether it is draining (`colonyctl node drain`), online or not: it takes no new work
+    /// until `node resume`. Jobs that run on it go on; `running` counts them.
+    pub draining: bool,
+    /// The SSH tunnel the hub keeps to it (`[nodes.<name>] ssh`); `null` when none is
+    /// configured.
+    pub tunnel: Option<TunnelView>,
     /// Its labels.
     pub labels: Vec<Label>,
     /// Its resources.
@@ -281,8 +299,65 @@ pub struct NodeView {
     pub runtimes: Vec<RuntimeView>,
     /// Its agent accounts' quotas.
     pub rate_limits: Vec<RateLimitSnapshot>,
+    /// What `rateLimits` mean for new work, per runtime. A runtime without an entry has no
+    /// known quota, like one that is `unknown`.
+    pub quota: Vec<QuotaView>,
     /// When it was last heard from (hub clock).
     pub last_seen_at: Option<Timestamp>,
+}
+
+/// The SSH tunnel to a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelView {
+    /// Its state. `up` with the node offline means that the machine is reachable but its
+    /// node program is not connected.
+    pub state: TunnelState,
+    /// The latest error, also after the tunnel recovered.
+    pub last_error: Option<String>,
+    /// Since when it is in this state (hub clock).
+    pub since: Timestamp,
+}
+
+/// The state of an SSH tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TunnelState {
+    /// `ssh` runs, but the port is not forwarded yet.
+    Connecting,
+    /// The node port is forwarded.
+    Up,
+    /// `ssh` ended; the hub starts it again after a wait.
+    Down,
+}
+
+/// Whether a runtime's account on a node has quota left, decided from its main limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaView {
+    /// The runtime.
+    pub runtime: RuntimeId,
+    /// Whether it has quota.
+    pub state: QuotaState,
+    /// When the used-up window resets, for `credits_only` and `exhausted`, if known.
+    pub resets_at: Option<Timestamp>,
+}
+
+/// Whether an agent account has quota left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QuotaState {
+    /// It has.
+    Ok,
+    /// The plan's quota is used up, but the account has credits: it still runs jobs, and
+    /// other nodes are preferred.
+    CreditsOnly,
+    /// It has none: the node gets no job of this runtime until the quota resets.
+    Exhausted,
+    /// Not known, or the report is too old. The node gets jobs as if it had quota.
+    Unknown,
 }
 
 /// A resource on a node.

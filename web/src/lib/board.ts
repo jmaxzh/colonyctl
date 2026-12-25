@@ -8,11 +8,46 @@ import type {
   NodeName,
   NodeView,
   RuntimeView,
+  StorageWarning,
   TaskCounts,
   TaskId,
   TaskView,
 } from '../api/types';
+import { formatStarted } from './format';
 import { displayStatus, isFailure, isUnfinished } from './jobs';
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+export interface NodeBadge {
+  text: string;
+  color: 'grey' | 'orange';
+  /** More about it, for a tooltip. */
+  detail: string | null;
+}
+
+/** Why a node takes no new jobs, or only the last ones, and what is wrong with its tunnel. */
+export function nodeBadges(node: NodeView, now: number): NodeBadge[] {
+  const badges: NodeBadge[] = [];
+  const add = (text: string, color: NodeBadge['color'] = 'grey', detail: string | null = null) =>
+    badges.push({ text, color, detail });
+  if (!node.online) add('offline');
+  if (node.tunnel !== null) {
+    const { state, lastError } = node.tunnel;
+    if (state === 'down') add('tunnel down', 'orange', lastError);
+    else if (state === 'connecting') add('tunnel connecting', 'grey', lastError);
+    else if (!node.online) add('tunnel up', 'grey', 'The machine is reachable, but its node program is not connected.');
+  }
+  if (node.online && node.pausedReason !== null) add(node.pausedReason === 'reconciling' ? 'reconciling' : 'paused');
+  if (node.draining) add('draining', 'grey', 'Takes no new jobs until it is resumed.');
+  for (const { runtime, state, resetsAt } of node.quota) {
+    const resets = resetsAt === null ? '' : ` · resets ${formatStarted(resetsAt, now)}`;
+    if (state === 'exhausted') add('quota used up', 'orange', `${runtimeLabel(runtime)}${resets}`);
+    else if (state === 'credits_only') add('on credits', 'grey', `${runtimeLabel(runtime)}: quota used up${resets}`);
+  }
+  return badges;
+}
 
 // ---------------------------------------------------------------------------
 // Browsing rules (architecture §12, api.md §5)
@@ -178,6 +213,23 @@ export function pauseNotice(paused: HubPause | null): string | null {
   return `New work paused: reconciling with ${named}${more > 0 ? ` and ${more} more` : ''}`;
 }
 
+const GIB = 1024 ** 3;
+
+/**
+ * The top bar's notice while the hub refuses the files nodes upload, because its disk or a
+ * node's share of it is full; `null` while it takes them.
+ */
+export function storageNotice(warnings: readonly StorageWarning[]): string | null {
+  if (warnings.length === 0) return null;
+  const disk = warnings.find((warning) => warning.kind === 'disk_low');
+  const nodes = warnings.flatMap((warning) => (warning.node === null ? [] : [warning.node]));
+  const reasons = [
+    ...(disk === undefined ? [] : [`${(disk.bytes / GIB).toFixed(1)} GiB free on the hub`]),
+    ...(nodes.length === 0 ? [] : [`limit reached for ${nodes.join(', ')}`]),
+  ];
+  return `Files not saved: ${reasons.join('; ')}`;
+}
+
 // ---------------------------------------------------------------------------
 // Board state: the snapshot plus the stream's updates
 // ---------------------------------------------------------------------------
@@ -192,6 +244,8 @@ export interface BoardData {
   nodes: ReadonlyMap<NodeName, NodeView>;
   /** Set while the hub assigns no new work to any node (it reconciles after losing state). */
   hubPaused: HubPause | null;
+  /** Why the hub refuses files that nodes upload; empty while it takes them. */
+  storageWarnings: readonly StorageWarning[];
   /** When each job view arrived (board clock), to advance running durations. */
   receivedAt: ReadonlyMap<JobId, number>;
 }
@@ -213,6 +267,7 @@ export function emptyBoard(): BoardData {
     jobs: new Map(),
     nodes: new Map(),
     hubPaused: null,
+    storageWarnings: [],
     receivedAt: new Map(),
   };
 }
@@ -246,6 +301,7 @@ export function applySnapshot(
     jobs,
     nodes: new Map(snapshot.nodes.map((node) => [node.name, node])),
     hubPaused: snapshot.hubPaused,
+    storageWarnings: snapshot.storageWarnings,
     receivedAt: received,
   };
 }

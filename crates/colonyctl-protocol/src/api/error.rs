@@ -195,6 +195,12 @@ pub enum RequirementKind {
     /// A `${node:NAME}` secret one of the definition's MCP servers refers to (not in any
     /// node's `mcp_secrets`).
     McpSecret,
+    /// The node the dispatch names (`node`).
+    Node,
+    /// The registered repository the workspace names (`[repos.<name>]` of the nodes).
+    Repo,
+    /// The definition's `user_plugins` (no node has `[policy] allow_user_plugins`).
+    UserPlugins,
     /// A kind this version does not know. Read only; the hub never produces it.
     #[serde(other)]
     Other,

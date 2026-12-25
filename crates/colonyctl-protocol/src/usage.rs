@@ -154,6 +154,29 @@ pub struct RateLimitSnapshot {
     /// Code's `rate_limit_event`; protocol 1.1).
     #[serde(default)]
     pub status: Option<RateLimitStatus>,
+    /// The account's credits beyond its plan, if the vendor reports them (protocol 1.2):
+    /// with credits an account can still run after a window reached 100 %.
+    #[serde(default)]
+    pub credits: Option<CreditsSnapshot>,
+    /// Whether the account reached its spending limit, if the vendor says so (protocol
+    /// 1.2). Then credits no longer help.
+    #[serde(default)]
+    pub spend_limit_reached: Option<bool>,
+    /// Whether this is a window of the account's main limit (`true`) or of a limit of its
+    /// own, for example of a single model (`false`), if the node can tell (protocol 1.2).
+    /// Only the main limit decides whether the account can take work.
+    #[serde(default)]
+    pub main: Option<bool>,
+}
+
+/// Credits an agent account can use beyond its plan (protocol 1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditsSnapshot {
+    /// Whether the account has credits left.
+    pub has_credits: bool,
+    /// Whether its credits are unlimited.
+    pub unlimited: bool,
 }
 
 /// Whether an account's quota window still allows requests. Receivers read values of

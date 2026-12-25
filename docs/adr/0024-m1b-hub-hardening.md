@@ -1,6 +1,7 @@
 # 0024. M1b hub hardening: adoption preconditions, pausing every node, a proof for API clients
 
-- Status: Accepted
+- Status: Accepted, amended by [0025](0025-m2-multiple-machines.md) (after a restore the hub waits for every node and
+  runs no job up to a cutoff again; `up --after-restore` closes the window described below)
 - Date: 2026-12-23
 - Amends: [0022](0022-m1a-review-decisions.md)
 

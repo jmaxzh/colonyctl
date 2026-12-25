@@ -7,8 +7,8 @@ use colonyctl_protocol::config::{McpCommandRule, NodeConfig};
 use colonyctl_protocol::domain::Platform;
 use colonyctl_protocol::ids::ResourceName;
 use colonyctl_protocol::node::{
-    Heartbeat, NodeInfo, OsInfo, Probe, ProbeResult, ProtocolVersion, ResourceInfo, ResourceState,
-    ResourceStatus, RuntimeInfo, Software,
+    Heartbeat, NodeInfo, OsInfo, Probe, ProbeResult, ProtocolVersion, RepoInfo, ResourceInfo,
+    ResourceState, ResourceStatus, RuntimeInfo, Software,
 };
 
 use crate::context::Context;
@@ -53,17 +53,20 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
         mcp_commands: mcp_commands_for(config, protocol),
         mcp_urls: config.policy.mcp_urls.clone(),
         mcp_secrets: config.policy.mcp_secrets.clone(),
-        workspace_roots: config
-            .policy
-            .workspace_roots
-            .iter()
+        workspace_roots: policy::workspace_roots(config, &ctx.worktrees.root)
             // The hub compares these lexically with the paths dispatchers send, so they go
             // out in plain form (never Windows' internal `\\?\` form).
             .map(|root| {
-                let resolved = paths::resolve(root).unwrap_or_else(|_| root.clone());
+                let resolved = paths::resolve(&root).unwrap_or(root);
                 paths::plain(&resolved).to_string_lossy().into_owned()
             })
             .collect(),
+        repos: config
+            .repos
+            .keys()
+            .map(|name| RepoInfo { name: name.clone() })
+            .collect(),
+        user_plugins: config.policy.allow_user_plugins,
     }
 }
 
@@ -143,7 +146,7 @@ pub(crate) fn heartbeat(ctx: &Context, executor: &Executor) -> Heartbeat {
         free_disk_bytes: colonyctl_platform::free_disk_bytes(&ctx.data_dir).ok(),
         rate_limits: ctx.rate_limits(),
         outbox: ctx.store.stats().unwrap_or_default(),
-        draining: false,
+        draining: executor.is_closed(),
     }
 }
 

@@ -8,7 +8,7 @@
 //! Frames are queued before the database is released, so nodes get commands in the order
 //! their transactions committed.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use colonyctl_protocol::Sha256Digest;
 use colonyctl_protocol::api::{ApiError, ErrorDetail, WaitingFor};
 use colonyctl_protocol::config::HubConfig;
+use colonyctl_protocol::domain::RuntimeId;
 use colonyctl_protocol::ids::{JobId, ResourceName};
 use colonyctl_protocol::node::auth::{AccountHmacKey, BlobToken};
 use colonyctl_protocol::node::{
@@ -27,6 +28,8 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::keys::NodeKeys;
+use crate::quota::{self, Quota};
+use crate::tunnel::Tunnel;
 use crate::util::now_ms;
 
 /// How often nodes send heartbeats, in seconds (`welcome.heartbeatIntervalS`).
@@ -94,6 +97,8 @@ pub(crate) enum Change {
     /// The nodes the hub waits to reconcile with changed (`BoardSnapshot.hubPaused`, and
     /// every node's `pausedReason`).
     HubPaused,
+    /// Whether the hub has room for nodes' files changed (`BoardSnapshot.storageWarnings`).
+    Storage,
     /// A new step of a job.
     Step {
         /// The job.
@@ -193,16 +198,45 @@ pub(crate) struct NodeLive {
     /// The resources whose state in `resources` a probe result reported after the latest
     /// heartbeat.
     probed: HashSet<ResourceName>,
-    /// Quotas from the latest heartbeat.
+    /// Quotas from the latest heartbeat and the events since; until the first heartbeat after
+    /// the hub started, those it stored ([`crate::store::latest_rate_limits`]).
     pub rate_limits: Vec<RateLimitSnapshot>,
-    /// Whether the node is draining.
+    /// Whether the node says it is draining itself (`node drain` is in the database).
     pub draining: bool,
+    /// How far the node's clock is ahead of the hub's, from the latest heartbeat.
+    pub clock_skew_ms: i64,
 }
 
 impl NodeLive {
     /// Whether the node is connected.
     pub(crate) fn online(&self) -> bool {
         self.conn.is_some()
+    }
+
+    /// The quota of the node's agent accounts at `now` (hub clock).
+    pub(crate) fn quota(&self, now: i64) -> BTreeMap<RuntimeId, Quota> {
+        quota::by_runtime(&self.rate_limits, now, self.clock_skew_ms)
+    }
+
+    /// Takes one window that an event reported; one that is older than what is known
+    /// (events wait in the node's outbox, heartbeats do not) changes nothing. Returns whether
+    /// it was taken.
+    pub(crate) fn take_rate_limit(&mut self, snapshot: &RateLimitSnapshot) -> bool {
+        let known = self
+            .rate_limits
+            .iter_mut()
+            .find(|s| s.runtime == snapshot.runtime && s.limit_id == snapshot.limit_id);
+        match known {
+            Some(known) if known.observed_at > snapshot.observed_at => false,
+            Some(known) => {
+                known.clone_from(snapshot);
+                true
+            }
+            None => {
+                self.rate_limits.push(snapshot.clone());
+                true
+            }
+        }
     }
 
     /// Takes the resource states of a heartbeat; returns whether they changed.
@@ -263,6 +297,9 @@ pub(crate) struct Core {
     pub api_addr: SocketAddr,
     /// When this hub process started (hub clock).
     pub started_ms: i64,
+    /// The highest job id in use when this hub process started, before `--after-restore`
+    /// skipped ahead: the restore cutoff if a node shows that the database was restored.
+    pub job_at_start: u64,
     db: Mutex<Connection>,
     /// The API token (64 hex characters).
     pub api_token: String,
@@ -272,6 +309,8 @@ pub(crate) struct Core {
     pub node_keys: NodeKeys,
     /// Live node state by name.
     pub nodes: Mutex<HashMap<String, NodeLive>>,
+    /// The SSH tunnels the hub keeps, by node ([`crate::tunnel`]).
+    pub tunnels: Mutex<HashMap<String, Tunnel>>,
     /// Why queued jobs wait, as of the latest scheduler pass.
     pub waiting: Mutex<HashMap<u64, WaitingFor>>,
     /// The latest successfully built snapshot hash of every agent.
@@ -295,6 +334,8 @@ pub(crate) struct Core {
     /// Serialises the uploads of one blob of one node (`(node, sha256)`): a stuck upload
     /// holds up only retries of the same blob, never other uploads.
     pub blob_locks: Mutex<HashMap<(String, String), BlobLock>>,
+    /// The uploads refused for lack of room since the hub started (`blobs`).
+    pub refused_uploads: Mutex<crate::blobs::RefusedUploads>,
     next_conn: AtomicU64,
 }
 
@@ -317,6 +358,7 @@ pub(crate) struct CoreParts {
     pub account_hmac_key: AccountHmacKey,
     pub node_keys: NodeKeys,
     pub first_change_id: u64,
+    pub job_at_start: u64,
     pub agent_hashes: HashMap<String, Sha256Digest>,
 }
 
@@ -332,11 +374,13 @@ impl Core {
             config: parts.config,
             api_addr: parts.api_addr,
             started_ms: now_ms(),
+            job_at_start: parts.job_at_start,
             db: Mutex::new(parts.db),
             api_token: parts.api_token,
             account_hmac_key: parts.account_hmac_key,
             node_keys: parts.node_keys,
             nodes: Mutex::new(HashMap::new()),
+            tunnels: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             agent_hashes: Mutex::new(parts.agent_hashes),
             changes,
@@ -350,6 +394,7 @@ impl Core {
             handshakes: Mutex::new((0, 0)),
             unauthenticated: AtomicUsize::new(0),
             blob_locks: Mutex::new(HashMap::new()),
+            refused_uploads: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
         }
     }
@@ -494,7 +539,9 @@ impl Core {
 /// A frame as a node of the negotiated version `protocol` may receive it (protocol §5.1):
 /// `collect` keeps only the items that version defines and is dropped when none is left,
 /// and also when the majors differ (`None`: such a node gets no commands). Other frames
-/// are unchanged.
+/// are unchanged. A `start_job` can need no narrowing: the scheduler offers a job that
+/// needs a registered repository, the user's plugins or skills only to a node that reports
+/// them, which an older node never does.
 pub(crate) fn narrow_frame(frame: HubFrame, protocol: Option<ProtocolVersion>) -> Option<HubFrame> {
     match frame {
         HubFrame::Collect(mut collect) => {
@@ -555,6 +602,10 @@ mod tests {
             Some(CollectItem::ALL.to_vec())
         );
         assert_eq!(
+            items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 2)))),
+            Some(CollectItem::ALL.to_vec())
+        );
+        assert_eq!(
             items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 0)))),
             Some(vec![CollectItem::RawOutput, CollectItem::Transcript])
         );
@@ -590,6 +641,7 @@ mod tests {
             account_hmac_key: AccountHmacKey::random(),
             node_keys: NodeKeys::load(&dir.path().join("node-keys"))?,
             first_change_id: 0,
+            job_at_start: 0,
             agent_hashes: HashMap::new(),
         }));
         let (tx, mut queue) = mpsc::unbounded_channel();

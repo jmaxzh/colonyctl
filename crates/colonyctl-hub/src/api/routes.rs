@@ -7,12 +7,12 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{StatusCode, Uri};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use colonyctl_protocol::api::{
-    DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM, HubChallenge, JobList, ListJobsQuery,
-    ListTasksQuery, StepList, StepsQuery, StopRequest, TaskList, WaitMode, WaitRequest,
-    WaitRequestError, WaitResponse, hub_proof,
+    AddNodeRequest, DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM, HubChallenge, JobList,
+    ListJobsQuery, ListTasksQuery, NodeActionRequest, StepList, StepsQuery, StopRequest, TaskList,
+    WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
 };
 use colonyctl_protocol::domain::JobState;
 use colonyctl_protocol::ids::JobId;
@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use super::{ApiFail, Caller};
 use crate::core::{Core, Fail, wait_shutdown};
 use crate::util::{enum_str, i64_of};
-use crate::{jobs, views};
+use crate::{jobs, nodes, views};
 
 type ApiResult<T> = Result<T, ApiFail>;
 
@@ -135,8 +135,78 @@ pub(crate) async fn agents(State(core): State<Arc<Core>>) -> Response {
 
 /// `GET /api/v1/nodes`.
 pub(crate) async fn nodes(State(core): State<Arc<Core>>) -> ApiResult<Response> {
-    let nodes = core.read(|conn| views::nodes(&core, conn))?;
-    Ok(Json(nodes).into_response())
+    let list = core.read(|conn| views::nodes(&core, conn))?;
+    Ok(Json(list).into_response())
+}
+
+/// Refuses callers other than the API token's holder.
+fn token_only(caller: Option<Extension<Caller>>, what: &str) -> ApiResult<()> {
+    if caller.map(|Extension(c)| c) == Some(Caller::Token) {
+        return Ok(());
+    }
+    Err(ApiFail::new(
+        ErrorDetail::Forbidden,
+        format!("only the API token may {what}"),
+    ))
+}
+
+/// `POST /api/v1/nodes`: registers a node; the answer holds its token.
+pub(crate) async fn add_node(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    token_only(caller, "manage nodes")?;
+    let request: AddNodeRequest = parse_body(&body)?;
+    let added = nodes::add(&core, &request.name)?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(added),
+    )
+        .into_response())
+}
+
+/// Checks a request that names a node in its path: the caller, and an empty body.
+fn node_action(caller: Option<Extension<Caller>>, body: &Bytes) -> ApiResult<()> {
+    token_only(caller, "manage nodes")?;
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let NodeActionRequest {} = parse_body(body)?;
+    }
+    Ok(())
+}
+
+/// `POST /api/v1/nodes/{name}/drain`.
+pub(crate) async fn drain_node(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    node_action(caller, &body)?;
+    Ok(Json(nodes::set_draining(&core, &name, true)?).into_response())
+}
+
+/// `POST /api/v1/nodes/{name}/resume`.
+pub(crate) async fn resume_node(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    node_action(caller, &body)?;
+    Ok(Json(nodes::set_draining(&core, &name, false)?).into_response())
+}
+
+/// `POST /api/v1/nodes/{name}/forget`.
+pub(crate) async fn forget_node(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    node_action(caller, &body)?;
+    Ok(Json(nodes::forget(&core, &name)?).into_response())
 }
 
 /// `GET /api/v1/jobs`.
@@ -172,12 +242,7 @@ pub(crate) async fn dispatch(
     caller: Option<Extension<Caller>>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    if caller.map(|Extension(c)| c) != Some(Caller::Token) {
-        return Err(ApiFail::new(
-            ErrorDetail::Forbidden,
-            "only the API token may dispatch",
-        ));
-    }
+    token_only(caller, "dispatch")?;
     let request: DispatchRequest = parse_body(&body)?;
     let dispatched = jobs::dispatch(&core, request)?;
     let status = if dispatched.created {
@@ -327,12 +392,7 @@ pub(crate) async fn wait(
     caller: Option<Extension<Caller>>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    if caller.map(|Extension(c)| c) != Some(Caller::Token) {
-        return Err(ApiFail::new(
-            ErrorDetail::Forbidden,
-            "only the API token may wait",
-        ));
-    }
+    token_only(caller, "wait")?;
     let request: WaitRequest = parse_body(&body)?;
     request.validate().map_err(|e| {
         let field = match e {

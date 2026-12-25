@@ -45,6 +45,7 @@ async fn running(hub: &TestHub, node: &mut FakeNode) -> TestResult<StartJob> {
             transcript_path: None,
             model: None,
             quota_start: None,
+            commit: None,
         }),
     ])
     .await?;

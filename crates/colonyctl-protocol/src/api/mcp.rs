@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, StopRequest};
 use super::wait::{WaitMode, WaitRequest};
 use crate::domain::{Dispatcher, JobState, Requirements, WorkspaceSpec};
-use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, TaskId};
+use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, RepoName, TaskId};
 use crate::steps::StepKind;
 
 /// The number of steps `get_job_steps` returns when `limit` is not given.
@@ -160,8 +160,25 @@ pub struct DispatchJobParams {
     #[serde(default)]
     pub client_request_id: Option<ClientRequestId>,
     /// The working directory on the node: `{"kind": "directory", "path": "..."}`. It must
-    /// lie under one of the node's allowed workspace roots.
-    pub workspace: WorkspaceSpec,
+    /// lie under one of the node's allowed workspace roots. Give either this or `repo`.
+    #[serde(default, deserialize_with = "optional_workspace")]
+    pub workspace: Option<WorkspaceSpec>,
+    /// Instead of `workspace`: a git repository registered on the nodes, by name (never a
+    /// path or a URL). The job runs in a new worktree of its own.
+    #[serde(default)]
+    pub repo: Option<RepoName>,
+    /// With `repo`: the branch of the remote, tag or commit to check out (default: the
+    /// remote's default branch).
+    #[serde(rename = "ref", default)]
+    pub git_ref: Option<String>,
+    /// With `repo`: run in the node's own checkout as it is, without a worktree. Only for
+    /// jobs that change no code.
+    #[serde(default)]
+    pub no_worktree: bool,
+    /// Run the job on this node only (see `list_nodes`); it waits while the node is offline,
+    /// busy, draining or out of quota. Leave it out to let the hub choose.
+    #[serde(default)]
+    pub node: Option<NodeName>,
     /// Extra requirements, for example `{"resources": ["phone"]}`.
     #[serde(default)]
     pub requires: Requirements,
@@ -171,9 +188,21 @@ pub struct DispatchJobParams {
 }
 
 impl DispatchJobParams {
-    /// The API request, with the dispatcher identified by the MCP server.
-    pub fn into_request(self, dispatcher: Dispatcher) -> DispatchRequest {
-        DispatchRequest {
+    /// The API request, with the dispatcher identified by the MCP server; an error says
+    /// which of `workspace`, `repo`, `ref` and `no_worktree` do not go together.
+    pub fn into_request(self, dispatcher: Dispatcher) -> Result<DispatchRequest, &'static str> {
+        let workspace = match (self.workspace, self.repo) {
+            (Some(_), Some(_)) | (None, None) => return Err("give either workspace or repo"),
+            (Some(workspace), None) => {
+                if self.git_ref.is_some() || self.no_worktree {
+                    return Err("ref and no_worktree need repo");
+                }
+                workspace
+            }
+            (None, Some(repo)) => WorkspaceSpec::of_repo(repo, self.git_ref, self.no_worktree)
+                .ok_or("ref cannot be given with no_worktree: the checkout is used as it is")?,
+        };
+        Ok(DispatchRequest {
             agent: self.agent,
             prompt: self.prompt,
             title: self.title,
@@ -181,11 +210,22 @@ impl DispatchJobParams {
             task_title: self.task_title,
             dispatcher,
             client_request_id: self.client_request_id,
-            workspace: self.workspace,
+            workspace,
+            node: self.node,
             requires: self.requires,
             timeout_s: self.timeout_s,
-        }
+        })
     }
+}
+
+/// [`WorkspaceSpec::deserialize_strict`] for a field that may be missing or `null`.
+fn optional_workspace<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<WorkspaceSpec>, D::Error> {
+    Option::<serde_json::Value>::deserialize(deserializer)?
+        .map(WorkspaceSpec::deserialize_strict)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 /// Parameters of `wait_jobs`.

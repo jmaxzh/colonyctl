@@ -5,8 +5,9 @@ shared, and every step and token is recorded.**
 
 [简体中文](README.zh-CN.md)
 
-> **Status: pre-release (M1b).** One machine, Codex and Claude Code. The quickstart was checked by hand with a real
-> Codex on Windows and macOS for M1a; Claude Code support is tested without the real CLI
+> **Status: pre-release (M2).** Codex and Claude Code, on one or several machines. The quickstart was checked by hand
+> with a real Codex on Windows and macOS for M1a; what several machines need (installation, tunnels, worktrees) is only
+> tested with test doubles so far; Claude Code support is tested without the real CLI
 > ([how](#claude-code-support-and-how-it-is-tested)). The architecture is written down in
 > [docs/architecture.md](docs/architecture.md) and the [decision records](docs/adr/); see the roadmap below.
 
@@ -70,9 +71,9 @@ tested with hand-written stream-json fixtures and `fake-claude`, a test double t
 flags. Apart from an early spike that confirmed a few flags (S5), the real CLI has not been part of the project's
 checks. If a job misbehaves, its raw output archive shows exactly what Claude Code sent.
 
-## Quickstart (M1b, pre-release)
+## Quickstart (pre-release)
 
-> **M1b is a pre-release.** It runs Codex and Claude Code jobs on one machine. Its end-to-end tests drive the hub, the
+> **colonyctl is a pre-release.** Start with one machine; [more machines](#add-another-machine) come after. Its end-to-end tests drive the hub, the
 > node and the runtimes with test doubles: `fake-codex`, which speaks Codex's `app-server` protocol, and
 > `fake-claude`. With a real Codex (0.180.0-alpha.5, from the Codex app on Windows 11 and from ChatGPT.app on macOS)
 > the quickstart was checked by hand for M1a: read-only and writing jobs, the sandbox, stopping a job and recovery
@@ -142,6 +143,22 @@ colonyctl logs 1 --tail 20
 `dispatch` prints the job id (`#1` for the first job); `wait` returns when it has finished; `status --json` and the
 other commands print the API's JSON. `colonyctl stop 1` stops a job.
 
+To give jobs a checkout of their own, register the repository in `node.toml` and name it instead of a path:
+
+```toml
+[repos.my-repo]
+path = 'C:\src\my-repo'
+```
+
+```powershell
+colonyctl dispatch --agent coder --repo my-repo --ref feature/login --prompt "Fix the failing login test."
+```
+
+The node fetches the branch (or tag, or commit; without `--ref` the remote's default branch) from `origin` and runs the
+job in a new git worktree, on no branch, so your own checkout stays as it is. A week after the last job in it ended the
+node removes the worktree, unless it holds changed or untracked files or commits that no branch or remote has;
+`colonyctl doctor` lists those it keeps. `--no-worktree` runs the job in your checkout itself.
+
 **6. Let an orchestrator agent dispatch.** `colonyctl mcp` serves the MCP tools (`dispatch_job`, `wait_jobs`,
 `get_job`, `get_job_steps`, `stop_job`, ...; [docs/api.md §7](docs/api.md#7-mcp-tools)) to the hub of this machine.
 
@@ -197,6 +214,98 @@ job loads only the MCP servers its agent names, not your own. The node's owner d
 `mcp_secrets`. All three allow nothing until you fill them; `colonyctl doctor` names the entry each server needs
 ([docs/development.md §4](docs/development.md#4-data-directory)).
 
+### Start at login
+
+`colonyctl up` ends with its terminal. On Windows and macOS,
+
+```powershell
+colonyctl up --install
+```
+
+copies colonyctl into the data directory, runs the hub and its local node in the background, without a window, and
+starts them whenever you log in. `colonyctl board` prints a login link for the board, `colonyctl doctor` shows whether
+they run, and `logs/` in the data directory holds their logs. `colonyctl down` stops them and removes the start at login.
+On Windows it needs `colonyctl-background.exe` next to `colonyctl.exe`: `cargo install --path crates/colonyctl-background
+--locked`. Linux: run `colonyctl up` from a systemd user service of your own.
+
+### Add another machine
+
+You need SSH access from the hub's machine with a key (no password prompt), and an account that is logged in to the
+desktop of the other machine: agents run in that session.
+
+1. On the hub, register the node, and tell the hub how to reach it. Restart the hub after changing `colonyctl.toml`.
+
+   ```powershell
+   colonyctl node add mac-mini --token-file mac-mini.token
+   ```
+
+   ```toml
+   # colonyctl.toml
+   [nodes.mac-mini]
+   ssh = "me@mac-mini"       # what you would type after `ssh`
+   ```
+
+   Connect once by hand (`ssh me@mac-mini`), so that the host key is known. The hub then keeps an SSH tunnel to it,
+   through which the node connects; no port is opened to the network on either machine. The hub refuses a destination for
+   which your `~/.ssh/config` forwards other ports (`LocalForward` and the like): give it a `Host` of its own. For a
+   machine behind a jump host (`ProxyJump`), set `BatchMode yes` for the jump host there, so that its `ssh` never waits for
+   an answer.
+
+2. Copy colonyctl (on Windows also `colonyctl-background.exe`) and the token file to the machine. Both programs can be
+   built there, or taken from a CI run's artifacts (`chmod +x colonyctl` on macOS).
+
+3. On the machine, write the configuration, edit it as in step 3 of the quickstart, and install the node:
+
+   ```sh
+   ./colonyctl init --workspace-root ~/src
+   ./colonyctl node install --token-file mac-mini.token
+   ```
+
+   Then delete both copies of the token file. The node starts whenever you log in. Set `COLONYCTL_HOME` for these commands if the data
+   directory should be elsewhere; the installed node keeps using it.
+
+4. Add two lines to the machine's sshd configuration (`/etc/ssh/sshd_config`, on Windows
+   `C:\ProgramData\ssh\sshd_config`), above the first `Match` line, and restart sshd. Without them a dropped network
+   connection can block the tunnel for hours. colonyctl never changes this file; `colonyctl doctor` on the machine checks it.
+
+   ```text
+   ClientAliveInterval 15
+   ClientAliveCountMax 3
+   ```
+
+`colonyctl status --nodes` and the board show each node and what is wrong with its tunnel.
+
+**Upgrade a node** with the new version's files on the machine: `colonyctl node drain mac-mini --wait` on the hub,
+`./colonyctl node install` there, `colonyctl node resume mac-mini` on the hub. If the new version does not start, the old
+one is put back with its database, and the command says why. If the command itself was interrupted, by a dropped
+connection for example, run it again: it first puts the old version back. macOS may ask again for permissions such as screen recording,
+which it grants to one version of a program. `colonyctl up --install` upgrades the hub in the same way.
+
+**Remove a node**: `colonyctl node uninstall` there (its data stays), `colonyctl node forget mac-mini` on the hub.
+
+### Back up and restore
+
+Stop the hub and copy the data directory without `node/` (that is this machine's node, which keeps its own records). To
+copy only the database while the hub runs, use SQLite's backup (`sqlite3 colonyctl.db ".backup copy.db"`), not a plain
+copy. The directory holds credentials (`api-token`, `secrets/`): keep copies as private as the original.
+
+To restore, stop the hub, put the files back (delete `colonyctl.db-wal` and `colonyctl.db-shm` next to an older
+`colonyctl.db`), and start it **once** with the command below. An installed hub is stopped with `colonyctl down`; run
+`colonyctl up --install` again once it has settled.
+
+```powershell
+colonyctl up --after-restore
+```
+
+The restored records do not know what ran since the backup. So the hub first waits until every node has reported (or
+stayed offline for `lost_after_s`, 15 minutes), takes over the jobs that still run, and ends every other unfinished job
+from before the restore as `lost`; dispatch those again if you need them. New jobs wait meanwhile and get ids 100,000
+higher.
+
+The restore also brings back how the nodes were managed at the time of the backup. Add nodes again that were added since,
+and repeat every `colonyctl node forget` and `colonyctl node drain` from since then: a forgotten node is registered
+again, and its old token works again.
+
 ## How it works
 
 ```text
@@ -237,7 +346,7 @@ Checked on 2026-12-22 against each project's documentation.
 | Spikes | Validate the riskiest assumptions first (Codex per-job MCP and skills, slow-disk throughput, Windows autostart, telemetry egress, Claude flags, tunnels) |
 | M1a | One machine, Codex: hub, node, reliable delivery, CLI, MCP, live board |
 | M1b | Claude Code (tested with fixtures and a test double, not the real CLI), telemetry and transcripts, usage reconciliation, per-job MCP and skills; stricter rules for taking back running jobs after a hub restore, clients that verify the hub before sending the token ([ADR 0024](docs/adr/0024-m1b-hub-hardening.md)) |
-| M2 | Multiple machines: autostart on Windows/macOS/Linux, device leases, probes, quotas, upgrades |
+| M2 | Multiple machines: autostart on Windows and macOS, SSH tunnels, repositories by name with a git worktree per job, choosing the node, quotas, draining and upgrades, removing old files ([ADR 0025](docs/adr/0025-m2-multiple-machines.md)) |
 | M3 | ACP agents, experiments, evaluations, metrics catalogue |
 | v0.1.0 | Docs site, release pipeline, quickstart verified on Windows, macOS and Linux |
 

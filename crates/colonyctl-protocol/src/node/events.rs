@@ -434,6 +434,9 @@ pub enum RejectReason {
     /// The command is malformed (for example a snapshot whose hash does not match), or a
     /// secret the definition refers to is not available on the node.
     InvalidRequest,
+    /// The repository could not be fetched now: the network, its credentials or a lock
+    /// (protocol 1.2). A `ref` that does not exist is `workspace_unavailable`.
+    RepoUnavailable,
     /// A reason of a later version. Only received, never sent; handled like
     /// [`RejectHandling::ExcludeNode`].
     #[serde(other)]
@@ -461,6 +464,7 @@ impl JsonSchema for RejectReason {
                 "workspace_unavailable",
                 "disk_full",
                 "invalid_request",
+                "repo_unavailable",
             ],
         )
     }
@@ -470,9 +474,11 @@ impl RejectReason {
     /// What the hub does with an attempt rejected for this reason.
     pub fn handling(self) -> RejectHandling {
         match self {
-            Self::ResourceBusy | Self::Capacity | Self::Draining | Self::DiskFull => {
-                RejectHandling::RetryLater
-            }
+            Self::ResourceBusy
+            | Self::Capacity
+            | Self::Draining
+            | Self::DiskFull
+            | Self::RepoUnavailable => RejectHandling::RetryLater,
             Self::StaleEpoch => RejectHandling::Reconcile,
             Self::ResourceMissing
             | Self::RuntimeUnavailable
@@ -482,6 +488,16 @@ impl RejectReason {
             | Self::WorkspaceUnavailable
             | Self::InvalidRequest
             | Self::Unknown => RejectHandling::ExcludeNode,
+        }
+    }
+
+    /// The reason as a hub of the negotiated version `protocol` can handle it: a hub of 1.1
+    /// reads `repo_unavailable` as unknown, hence lasting, so it gets `capacity`, which is
+    /// temporary too. The event's `detail` says what happened.
+    pub fn narrowed(self, protocol: ProtocolVersion) -> Self {
+        match self {
+            Self::RepoUnavailable if protocol < ProtocolVersion::new(1, 2) => Self::Capacity,
+            other => other,
         }
     }
 }
@@ -518,6 +534,10 @@ pub struct JobStarted {
     /// each window of the runtime's account (protocol 1.1), if it holds any.
     #[serde(default)]
     pub quota_start: Option<Vec<RateLimitSnapshot>>,
+    /// The commit the node checked out for a `git_worktree` workspace, as a full object id
+    /// (protocol 1.2); `None` for other workspaces.
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 /// A step of an attempt.

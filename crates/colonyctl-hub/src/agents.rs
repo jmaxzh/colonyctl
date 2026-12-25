@@ -126,6 +126,7 @@ fn build_def(
         permissions: def.permissions,
         requires: SnapshotRequirements::from(&def.requires),
         verdict: def.verdict,
+        user_plugins: def.user_plugins,
     };
     let snapshot =
         AgentDefSnapshot::new(name.clone(), false, definition).map_err(|e| e.to_string())?;

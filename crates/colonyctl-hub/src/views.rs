@@ -21,8 +21,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents;
 use crate::core::{Core, Fail};
+use crate::quota;
 use crate::sched;
 use crate::store;
+use crate::tunnel;
 use crate::util::{cut, i64_of, now_ms, parse_enum, ts, u32_of, u64_of};
 
 const NOW_DOING_BYTES: usize = 200;
@@ -30,7 +32,8 @@ const NOW_DOING_BYTES: usize = 200;
 const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.model, j.state, j.outcome, j.verdict,
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
-        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled
+        (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled,
+        a.working_directory, j.target_node, a.git_commit
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -58,6 +61,9 @@ struct JobRow {
     attempt: Option<u32>,
     skew_ms: Option<i64>,
     usage_reconciled: Option<bool>,
+    working_directory: Option<String>,
+    target_node: Option<String>,
+    git_commit: Option<String>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -87,6 +93,9 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         attempt: row.get::<_, Option<i64>>(21)?.map(u32_of),
         skew_ms: row.get(22)?,
         usage_reconciled: row.get(23)?,
+        working_directory: row.get(24)?,
+        target_node: row.get(25)?,
+        git_commit: row.get(26)?,
     })
 }
 
@@ -139,6 +148,9 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         } else {
             r.node.map(NodeName::new)
         },
+        target_node: r.target_node.map(NodeName::new),
+        working_directory: r.working_directory,
+        commit: r.git_commit,
         state: r.state,
         outcome: r.outcome,
         node_outcome: r.node_outcome.filter(|o| Some(*o) != r.outcome),
@@ -462,7 +474,8 @@ pub(crate) fn tasks_page(
 /// Every node's view.
 pub(crate) fn nodes(core: &Core, conn: &Connection) -> Result<Vec<NodeView>, Fail> {
     let hub_paused = !store::reconcile_pending(conn)?.is_empty();
-    let mut stmt = conn.prepare("SELECT name FROM nodes ORDER BY name")?;
+    let mut stmt =
+        conn.prepare("SELECT name FROM nodes WHERE forgotten_at_ms IS NULL ORDER BY name")?;
     let names: Vec<String> = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -475,7 +488,7 @@ pub(crate) fn nodes(core: &Core, conn: &Connection) -> Result<Vec<NodeView>, Fai
     Ok(out)
 }
 
-/// One node's view.
+/// One node's view; `None` for a node that is not registered, also a forgotten one.
 pub(crate) fn node(core: &Core, conn: &Connection, name: &str) -> Result<Option<NodeView>, Fail> {
     let hub_paused = !store::reconcile_pending(conn)?.is_empty();
     node_view(core, conn, name, hub_paused)
@@ -489,12 +502,21 @@ fn node_view(
     name: &str,
     hub_paused: bool,
 ) -> Result<Option<NodeView>, Fail> {
-    type NodeRow = (bool, bool, Option<String>, Option<String>, Option<i64>, i64);
+    type NodeRow = (
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        bool,
+    );
     let row: Option<NodeRow> = conn
         .query_row(
             "SELECT local, accepts_new_work, paused_reason, info_json, last_seen_at_ms,
-                    (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping'))
-             FROM nodes n WHERE name = ?1",
+                    (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
+                    draining
+             FROM nodes n WHERE name = ?1 AND forgotten_at_ms IS NULL",
             [name],
             |r| {
                 Ok((
@@ -504,11 +526,12 @@ fn node_view(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get::<_, i64>(6)? != 0,
                 ))
             },
         )
         .optional()?;
-    let Some((local, accepts, own_pause, info_json, last_seen, running)) = row else {
+    let Some((local, accepts, own_pause, info_json, last_seen, running, draining)) = row else {
         return Ok(None);
     };
     let info: Option<NodeInfo> = info_json.and_then(|j| serde_json::from_str(&j).ok());
@@ -522,13 +545,19 @@ fn node_view(
         leased.insert(resource, u64_of(job));
     }
     let caps = sched::node_caps(core, name.to_owned(), local, info.clone());
-    let (online, live_resources, rate_limits) = {
+    let (online_since, live_resources, rate_limits, quota) = {
         let live = core.live();
         match live.get(name) {
-            Some(n) => (n.online(), n.resources.clone(), n.rate_limits.clone()),
-            None => (false, Vec::new(), Vec::new()),
+            Some(n) => (
+                n.conn.as_ref().map(|conn| conn.online_since_ms),
+                n.resources.clone(),
+                n.rate_limits.clone(),
+                quota::views(n.quota(now_ms())),
+            ),
+            None => (None, Vec::new(), Vec::new(), Vec::new()),
         }
     };
+    let online = online_since.is_some();
     let resources = info
         .as_ref()
         .map(|i| {
@@ -555,7 +584,7 @@ fn node_view(
         priority: caps.priority,
         max_parallel: info.as_ref().map_or(0, |i| i.max_parallel),
         running: u32_of(running),
-        accepts_new_work: online && accepts && !hub_paused,
+        accepts_new_work: online && accepts && !draining && !hub_paused,
         paused_reason: if hub_paused {
             Some(PauseReason::Reconciling)
         } else if online {
@@ -563,6 +592,8 @@ fn node_view(
         } else {
             None
         },
+        draining,
+        tunnel: tunnel::view(core, name, online_since),
         labels: caps.labels,
         resources,
         runtimes: info
@@ -581,6 +612,7 @@ fn node_view(
             })
             .unwrap_or_default(),
         rate_limits,
+        quota,
         last_seen_at: last_seen.map(ts),
     }))
 }
@@ -776,6 +808,7 @@ pub(crate) fn board(core: &Core, conn: &Connection) -> Result<BoardSnapshot, Fai
         jobs,
         nodes: nodes(core, conn)?,
         hub_paused: hub_pause(conn)?,
+        storage_warnings: crate::blobs::storage_warnings(core, conn)?,
     })
 }
 

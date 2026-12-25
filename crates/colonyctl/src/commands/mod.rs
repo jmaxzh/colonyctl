@@ -3,14 +3,17 @@
 //! (`docs/api.md` §8).
 
 pub mod doctor;
+pub mod install;
 pub mod jobs;
 pub mod local;
+pub mod nodes;
 
 use std::sync::Arc;
 
+use colonyctl_platform::service::BackgroundProgram;
 use rmcp::ServiceExt;
 
-use crate::cli::{Cli, Command, NodeCommand};
+use crate::cli::{Cli, Command, InstallArgs, NodeCommand};
 use crate::failure::Failure;
 use crate::home::Home;
 use crate::identity::Environment;
@@ -21,13 +24,33 @@ use crate::output::Output;
 pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
     let out = Output { json: cli.json };
     match cli.command {
-        Command::Up(args) if args.install => Err(not_yet("up --install", "M2")),
-        Command::Up(_) => local::up(&Home::locate()?, out).await,
+        Command::Up(args) if args.install => {
+            let install = InstallArgs {
+                force: args.force,
+                ..InstallArgs::default()
+            };
+            install::install(&Home::locate()?, BackgroundProgram::Hub, install, out).await
+        }
+        Command::Up(args) => local::up(&Home::locate()?, args, out).await,
         Command::Node { command } => match command {
-            NodeCommand::Run => local::node_run(&Home::locate()?, out).await,
-            NodeCommand::Install(_) => Err(not_yet("node install", "M2")),
-            NodeCommand::Drain(_) => Err(not_yet("node drain", "M2")),
-            NodeCommand::Forget(_) => Err(not_yet("node forget", "M2")),
+            NodeCommand::Run(args) => local::node_run(&Home::locate()?, args.background, out).await,
+            NodeCommand::Install(args) => {
+                install::install(&Home::locate()?, BackgroundProgram::Node, args, out).await
+            }
+            NodeCommand::Uninstall(args) => {
+                let home = Home::locate()?;
+                install::uninstall(&home, BackgroundProgram::Node, args.force, out).await
+            }
+            NodeCommand::Add(args) => nodes::add(&Home::locate()?.api_client()?, args, out).await,
+            NodeCommand::Drain(args) => {
+                nodes::drain(&Home::locate()?.api_client()?, args, out).await
+            }
+            NodeCommand::Resume(args) => {
+                nodes::resume(&Home::locate()?.api_client()?, args, out).await
+            }
+            NodeCommand::Forget(args) => {
+                nodes::forget(&Home::locate()?.api_client()?, args, out).await
+            }
         },
         Command::Init(args) => local::init(&Home::locate()?, args, out),
         Command::Doctor => doctor::doctor(&Home::locate()?, out).await,
@@ -50,7 +73,9 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
         }
         Command::Status(args) => jobs::status(&Home::locate()?.api_client()?, args, out).await,
         Command::Logs(args) => jobs::logs(&Home::locate()?.api_client()?, args, out).await,
-        Command::Down(_) => Err(not_yet("down", "it comes with `up --install` in M2")),
+        Command::Down(args) => {
+            install::uninstall(&Home::locate()?, BackgroundProgram::Hub, args.force, out).await
+        }
         Command::Label(_) => Err(not_yet("label", "M3")),
         Command::Exp(_) => Err(not_yet("exp", "M3")),
         Command::Reprocess(_) => Err(not_yet("reprocess", "M3")),

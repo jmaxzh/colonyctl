@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use colonyctl_protocol::api::StepKindList;
 use colonyctl_protocol::domain::{JobState, Platform};
 use colonyctl_protocol::ids::{
-    AgentName, AttemptNo, ClientRequestId, JobId, Label, ResourceName, TaskId,
+    AgentName, AttemptNo, ClientRequestId, JobId, Label, NodeName, RepoName, ResourceName, TaskId,
 };
 use serde::de::DeserializeOwned;
 
@@ -41,8 +41,9 @@ pub enum Command {
     /// Run the hub and the built-in local node in the foreground (Ctrl+C or Ctrl+Break
     /// stops them).
     Up(UpArgs),
-    /// Stop a hub started with `up --install` (not available yet).
-    Down(LaterArgs),
+    /// Stop the hub that `up --install` runs in the background and start it no longer at
+    /// login. Its data stays.
+    Down(UninstallArgs),
     /// Node commands.
     Node {
         /// The node command.
@@ -85,13 +86,23 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum NodeCommand {
     /// Run this machine's node program in the foreground, connecting to `[node] hub_url`.
-    Run,
-    /// Register this machine as a node of a hub (not available yet).
-    Install(LaterArgs),
-    /// Stop taking new work (not available yet).
-    Drain(LaterArgs),
-    /// Remove a node from the hub (not available yet).
-    Forget(LaterArgs),
+    Run(RunArgs),
+    /// Run this machine's node program in the background and start it at login (Windows,
+    /// macOS). Copies this colonyctl into the data directory; run again with another version,
+    /// it upgrades the node, and puts the old version back if the new one does not start.
+    Install(InstallArgs),
+    /// Stop the installed node program and start it no longer at login. Its data stays.
+    Uninstall(UninstallArgs),
+    /// Register a node on this hub and write its token to a file for that machine.
+    Add(AddNodeArgs),
+    /// Give a node no new jobs until `node resume`; its running jobs go on.
+    Drain(DrainArgs),
+    /// Let a draining node take new jobs again.
+    Resume(NodeNameArgs),
+    /// Revoke a node's token and stop using it. Jobs still running on it end as `lost`
+    /// (`node drain --wait` first lets them finish); its history stays, and the name can be
+    /// added again.
+    Forget(NodeNameArgs),
 }
 
 impl Cli {
@@ -99,16 +110,11 @@ impl Cli {
     /// arguments of a command that a later milestone adds (they take any arguments).
     pub fn wants_json(&self) -> bool {
         let later = match &self.command {
-            Command::Down(args)
-            | Command::Label(args)
+            Command::Label(args)
             | Command::Exp(args)
             | Command::Reprocess(args)
             | Command::Purge(args)
             | Command::SelfUpdate(args) => Some(args),
-            Command::Node {
-                command:
-                    NodeCommand::Install(args) | NodeCommand::Drain(args) | NodeCommand::Forget(args),
-            } => Some(args),
             _ => None,
         };
         self.json || later.is_some_and(|args| args.args.iter().any(|a| a == "--json"))
@@ -127,12 +133,85 @@ pub struct LaterArgs {
     args: Vec<String>,
 }
 
+/// `node add`.
+#[derive(Debug, Args)]
+pub struct AddNodeArgs {
+    /// The new node's name: 1-64 letters, digits, `.`, `_` or `-`.
+    #[arg(value_name = "NAME")]
+    pub name: NodeName,
+    /// Where to write the node's token. The file must not exist; only you can read it. The
+    /// token is not printed, and the hub cannot show it again.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: PathBuf,
+}
+
+/// `node drain`.
+#[derive(Debug, Args)]
+pub struct DrainArgs {
+    /// The node.
+    #[arg(value_name = "NAME")]
+    pub name: NodeName,
+    /// Wait until no job runs on the node, however long that takes.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+/// `node resume` and `node forget`.
+#[derive(Debug, Args)]
+pub struct NodeNameArgs {
+    /// The node.
+    #[arg(value_name = "NAME")]
+    pub name: NodeName,
+}
+
+/// `node run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Set by what `node install` registers: log to files, and stop when a file asks for it.
+    #[arg(long, hide = true)]
+    pub background: bool,
+}
+
+/// `node install`, and what `up --install` passes on.
+#[derive(Debug, Default, Args)]
+pub struct InstallArgs {
+    /// The file with the token `colonyctl node add` wrote on the hub (`-`: read it from
+    /// stdin). Needed the first time only.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+    /// Go on although jobs run on this machine; they end as `lost`.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// `node uninstall` and `down`.
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Go on although jobs run on this machine; they end as `lost`.
+    #[arg(long)]
+    pub force: bool,
+}
+
 /// `up`.
 #[derive(Debug, Args)]
 pub struct UpArgs {
-    /// Register the hub to start at login (not available yet).
+    /// Run the hub and its local node in the background and start them at login (Windows,
+    /// macOS). Copies this colonyctl into the data directory; run again with another version,
+    /// it upgrades them. `colonyctl down` undoes it.
     #[arg(long)]
     pub install: bool,
+    /// With `--install`: go on although jobs run on this machine; they end as `lost`.
+    #[arg(long, requires = "install")]
+    pub force: bool,
+    /// Set by what `--install` registers: log to files, and stop when a file asks for it.
+    #[arg(long, hide = true, conflicts_with_all = ["install", "after_restore"])]
+    pub background: bool,
+    /// Start once like this after restoring the data directory from a backup. Jobs from
+    /// before the backup that may have run since are not run again: new work waits until
+    /// every node reported what it runs, then the jobs that are still queued from before end
+    /// as `lost`.
+    #[arg(long, conflicts_with = "install")]
+    pub after_restore: bool,
 }
 
 /// `dispatch`.
@@ -164,6 +243,22 @@ pub struct DispatchArgs {
     /// under one of the node's `workspace_roots`.
     #[arg(long, short)]
     pub workspace: Option<PathBuf>,
+    /// Run in this git repository, by the name the nodes register it under (`[repos.<name>]`
+    /// in node.toml), in a new worktree of the job's own.
+    #[arg(long, value_name = "NAME", conflicts_with = "workspace", value_parser = parse_checked::<RepoName>)]
+    pub repo: Option<RepoName>,
+    /// The branch of the remote, tag or commit to check out (default: the remote's default
+    /// branch).
+    #[arg(long = "ref", value_name = "REF", requires = "repo")]
+    pub git_ref: Option<String>,
+    /// Run in the node's checkout of the repository itself, as it is, without a worktree; for
+    /// jobs that change no code.
+    #[arg(long, requires = "repo", conflicts_with = "git_ref")]
+    pub no_worktree: bool,
+    /// Run the job on this node only (see `status --nodes`), and wait while it is offline,
+    /// busy, draining or out of quota. Default: the hub chooses.
+    #[arg(long, value_name = "NAME")]
+    pub node: Option<NodeName>,
     /// An extra exclusive resource, for example `phone` (repeatable).
     #[arg(long = "resource", value_name = "NAME", value_parser = parse_checked::<ResourceName>)]
     pub resources: Vec<ResourceName>,
@@ -349,6 +444,8 @@ mod tests {
             "android",
             "--platform",
             "windows",
+            "--node",
+            "win-laptop",
             "--timeout-s",
             "600",
             "--json",
@@ -362,6 +459,7 @@ mod tests {
         assert_eq!(args.task, Some(TaskId::new("t1")));
         assert_eq!(args.resources, vec![ResourceName::new("phone")]);
         assert_eq!(args.platform, Some(Platform::Windows));
+        assert_eq!(args.node, Some(NodeName::new("win-laptop")));
         assert_eq!(args.timeout_s, Some(600));
         // A prompt is required, from the command line or a file, not both.
         assert!(parse(&["dispatch", "--agent", "a"]).is_err());
@@ -379,6 +477,32 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["dispatch", "--agent", "a", "-p", "x", "--platform", "beos"]).is_err());
+    }
+
+    #[test]
+    fn dispatch_in_a_repository() {
+        let args = |extra: &[&str]| {
+            let mut all = vec!["dispatch", "--agent", "a", "-p", "x"];
+            all.extend(extra);
+            parse(&all).map(|cli| match cli.command {
+                Command::Dispatch(args) => args,
+                _ => panic!("not dispatch"),
+            })
+        };
+        let given =
+            args(&["--repo", "app", "--ref", "feature/x"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(given.repo, Some(RepoName::new("app")));
+        assert_eq!(given.git_ref.as_deref(), Some("feature/x"));
+        assert!(args(&["--repo", "app", "--no-worktree"]).is_ok_and(|a| a.no_worktree));
+        for bad in [
+            &["--repo", "app", "--workspace", "/w"][..],
+            &["--ref", "main"],
+            &["--no-worktree"],
+            &["--repo", "app", "--ref", "main", "--no-worktree"],
+            &["--repo", "../app"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -430,16 +554,56 @@ mod tests {
     }
 
     #[test]
+    fn node_commands() {
+        let command = |args: &[&str]| match ok(args).command {
+            Command::Node { command } => command,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            command(&["node", "add", "mac-mini", "--token-file", "t"]),
+            NodeCommand::Add(args) if args.name.as_str() == "mac-mini"
+        ));
+        // Where the token goes must be said: it is never printed.
+        assert!(parse(&["node", "add", "mac-mini"]).is_err());
+        assert!(matches!(
+            command(&["node", "drain", "mac-mini", "--wait"]),
+            NodeCommand::Drain(DrainArgs { wait: true, .. })
+        ));
+        assert!(matches!(
+            command(&["node", "resume", "mac-mini"]),
+            NodeCommand::Resume(_)
+        ));
+        assert!(parse(&["node", "forget"]).is_err());
+        let Command::Up(args) = ok(&["up", "--after-restore"]).command else {
+            panic!("not up");
+        };
+        assert!(args.after_restore);
+        assert!(parse(&["up", "--install", "--after-restore"]).is_err());
+        assert!(parse(&["up", "--force"]).is_err());
+        assert!(matches!(
+            command(&["node", "install", "--token-file", "-"]),
+            NodeCommand::Install(args) if args.token_file == Some(PathBuf::from("-"))
+        ));
+        // What the scheduled task and the LaunchAgent start.
+        use colonyctl_platform::service::BackgroundProgram;
+        assert!(matches!(
+            command(BackgroundProgram::Node.arguments()),
+            NodeCommand::Run(RunArgs { background: true })
+        ));
+        assert!(matches!(
+            ok(BackgroundProgram::Hub.arguments()).command,
+            Command::Up(UpArgs {
+                background: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn later_commands_accept_any_arguments() {
         assert!(matches!(
             ok(&["label", "12", "passed", "--note", "x"]).command,
             Command::Label(_)
-        ));
-        assert!(matches!(
-            ok(&["node", "install", "--token-file", "-"]).command,
-            Command::Node {
-                command: NodeCommand::Install(_)
-            }
         ));
         assert!(matches!(
             ok(&["self-update"]).command,
