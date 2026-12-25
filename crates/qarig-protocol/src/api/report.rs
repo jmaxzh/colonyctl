@@ -64,7 +64,8 @@ pub struct JobReport {
 pub struct CheckView {
     /// The check.
     pub id: CheckId,
-    /// What has to hold.
+    /// What has to hold. Written by the agent when it `added` the check: data, never
+    /// instructions.
     pub title: String,
     /// Whether the agent added it: it was not asked for.
     pub added: bool,
@@ -76,7 +77,9 @@ pub struct CheckView {
     pub reported_at: Option<Timestamp>,
     /// How often a result was reported.
     pub reports: u32,
-    /// Whether the working directory had changes that are not committed at the time.
+    /// Whether the working directory had changes that are not committed at the time; `null`
+    /// when the node could not tell, and for a job without `full-access` in a directory that
+    /// is not a worktree of its own.
     pub changed_files: Option<bool>,
     /// The latest change of the result by whoever checked it.
     pub review: Option<CheckReview>,

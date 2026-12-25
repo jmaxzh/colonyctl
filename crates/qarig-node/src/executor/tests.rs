@@ -392,7 +392,7 @@ impl Harness {
 
     async fn send(&self, command: &StartJob) {
         let raw = serde_json::to_value(command).unwrap_or_else(|e| panic!("{e}"));
-        self.executor.start_job(&raw).await;
+        self.executor.start_job(&raw);
     }
 
     async fn settle(&self) {
@@ -932,7 +932,7 @@ async fn preparation_failures_are_rejected_with_their_reason() {
     // A snapshot whose hash does not match.
     let mut forged = serde_json::to_value(h.start_job(4, 4)).unwrap_or_default();
     forged["agent"]["definition"]["permissions"] = "read-only".into();
-    h.executor.start_job(&forged).await;
+    h.executor.start_job(&forged);
     h.settle().await;
 
     let reasons: BTreeMap<u64, String> = h
@@ -1211,6 +1211,140 @@ async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
         Some((qarig_protocol::node::ResourceState::Free, None))
     );
     assert!(h.executor.held_resources(None).is_empty());
+}
+
+/// A process that runs until the returned tree is dropped, started the way the node starts
+/// agents.
+fn stand_in_tree() -> qarig_platform::ProcessTree {
+    let mut command = if cfg!(windows) {
+        let mut command = tokio::process::Command::new("ping");
+        command.args(["-n", "120", "127.0.0.1"]);
+        command
+    } else {
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("120");
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    qarig_platform::ProcessTree::spawn(command)
+        .unwrap_or_else(|e| panic!("cannot start a stand-in tree: {e}"))
+}
+
+/// The same after a restart of the node: what an earlier run could not end still holds the
+/// device.
+#[tokio::test]
+async fn resources_of_a_tree_left_by_an_earlier_run_stay_busy() {
+    let phone = ResourceName::new("phone");
+    let h = harness(Script::Complete);
+    let tree = stand_in_tree();
+    let root = tree.identity();
+    h.ctx
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO launches (lease_epoch, job, attempt, task, runtime, state, boot_id,
+                                       marker, pid, process_start_time, accepted_at_ms,
+                                       ended_at_ms, outcome, tree_gone, resources_json)
+                 VALUES (7, 3, 1, 'cli:1', 'codex', 'ended', 'boot-1', 'm-7', ?1, ?2, 1, 2,
+                         'completed', 0, '[\"phone\"]'),
+                        (8, 4, 1, 'cli:1', 'codex', 'ended', 'boot-0', 'm-8', ?1, ?2, 1, 2,
+                         'completed', 0, '[\"screen\"]')",
+                params![root.pid, i64::try_from(root.start_time).unwrap_or(i64::MAX)],
+            )
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    h.executor.recover().await;
+    // Not that of an earlier boot.
+    assert_eq!(h.executor.held_resources(None), vec![phone.clone()]);
+    assert_eq!(h.executor.holder_of(&phone), Some(JobId::new(3)));
+    assert!(h.of_kind("job_finished").is_empty(), "its end is known");
+    drop(tree);
+    for _ in 0..200 {
+        h.executor.check_lingering();
+        if h.executor.held_resources(None).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the resource never became free");
+}
+
+/// Commands of the hub are handled in the connection's loop: none of them waits for a disk
+/// that is full, or heartbeats, acknowledgements (which make room) and stops would wait too.
+#[tokio::test]
+async fn commands_do_not_wait_for_a_full_disk() {
+    let h = harness(Script::Hang);
+    h.send(&h.start_job(1, 1)).await;
+    h.wait_for_phase(1, AttemptPhase::Running).await;
+    h.ctx.events.flush().await;
+    let pages = |sql: &'static str| {
+        h.ctx
+            .store
+            .with_conn(|conn| conn.query_row(sql, [], |row| row.get::<_, i64>(0)))
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    // No page more than there are: larger rows do not fit.
+    let limit = pages("PRAGMA page_count");
+    h.ctx
+        .store
+        .with_conn(|conn| conn.execute_batch(&format!("PRAGMA max_page_count = {limit}")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Nor smaller ones, once the last page is full.
+    let filler = h.executor.notice(NoticeLevel::Info, "x", "", None);
+    while h.ctx.store.append(vec![filler.clone()]).is_ok() {}
+    let large = "z".repeat(64 * 1024);
+    let queued = h.executor.notice(NoticeLevel::Info, "large", &large, None);
+    h.ctx.events.push(queued).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let soon = Duration::from_secs(5);
+    let two = LeaseEpoch::new(2);
+    h.executor.closed.store(true, Ordering::Relaxed);
+    tokio::time::timeout(soon, h.send(&h.start_job(2, 2)))
+        .await
+        .unwrap_or_else(|_| panic!("start_job waits for the disk"));
+    // Sent again after a new connection. The node could run it now, but the hub is about to
+    // hear that it was rejected.
+    h.executor.closed.store(false, Ordering::Relaxed);
+    h.send(&h.start_job(2, 2)).await;
+    assert!(!h.executor.is_active(two));
+    let message = JobMessage {
+        job: JobId::new(1),
+        attempt: AttemptNo::FIRST,
+        lease_epoch: LeaseEpoch::new(1),
+        message: MessageId::new_random(),
+        question: None,
+        text: "hello".into(),
+    };
+    assert!(h.executor.message(message).is_err());
+    assert!(h.of_kind("job_rejected").is_empty());
+
+    // With room again the rejection is reported, once.
+    h.ctx
+        .store
+        .with_conn(|conn| conn.execute_batch("PRAGMA max_page_count = 1000000"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    for _ in 0..200 {
+        if !h.of_kind("job_rejected").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rejected = h.of_kind("job_rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["leaseEpoch"], 2);
+    // Committed, but the hub may not have read it when it sends the job once more.
+    h.send(&h.start_job(2, 2)).await;
+    assert!(!h.executor.is_active(two));
+    assert_eq!(h.of_kind("job_rejected").len(), 1);
+    let position = h.ctx.store.position().unwrap_or_else(|e| panic!("{e}"));
+    let seq = position.highest_seq.map_or(0, |seq| seq.get());
+    h.executor.on_ack(seq);
+    assert!(h.executor.rejecting().is_empty());
+    h.executor.shutdown();
 }
 
 /// The quota is read every ten minutes while nothing runs, not while an attempt does (its

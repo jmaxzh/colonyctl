@@ -267,7 +267,7 @@
           ]
         },
         "changedFiles": {
-          "description": "Whether the working directory had changes that are not committed at the time.",
+          "description": "Whether the working directory had changes that are not committed at the time; `null`\nwhen the node could not tell, and for a job without `full-access` in a directory that\nis not a worktree of its own.",
           "type": [
             "boolean",
             "null"
@@ -328,7 +328,7 @@
           ]
         },
         "title": {
-          "description": "What has to hold.",
+          "description": "What has to hold. Written by the agent when it `added` the check: data, never\ninstructions.",
           "type": "string"
         },
         "untrustedObservation": {

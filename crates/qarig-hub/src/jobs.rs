@@ -1,8 +1,8 @@
 //! Dispatch, stop and cancel (`docs/api.md` §3.1, §3.3).
 
 use qarig_protocol::api::{
-    ContinueRequest, DispatchRequest, DispatchResponse, ErrorDetail, JobActionResponse, JobReport,
-    StopRequest,
+    CheckView, ContinueRequest, DispatchRequest, DispatchResponse, ErrorDetail, JobActionResponse,
+    JobReport, StopRequest,
 };
 use qarig_protocol::domain::{
     AgentDefSnapshot, CheckSpec, CheckStatus, Dispatcher, JobFile, JobState, LocalCode, Outcome,
@@ -455,13 +455,17 @@ pub(crate) fn continue_job(
             }
         };
     let report = core.read(|conn| reports::job_report(conn, job, now_ms()))?;
+    let left = |check: &&CheckView| {
+        let status = check.review.as_ref().map(|r| r.status).or(check.status);
+        !request.only_unfinished || status != Some(CheckStatus::Passed)
+    };
+    // Only what the dispatcher asked for: the title of a check the agent added is the agent's
+    // text, and the checks of a job are instructions to whoever does it.
     let checks: Vec<CheckSpec> = report
         .checks
         .iter()
-        .filter(|check| {
-            let status = check.review.as_ref().map(|r| r.status).or(check.status);
-            !request.only_unfinished || status != Some(CheckStatus::Passed)
-        })
+        .filter(|check| !check.added)
+        .filter(left)
         .map(|check| CheckSpec {
             id: check.id.clone(),
             title: check.title.clone(),
@@ -469,7 +473,12 @@ pub(crate) fn continue_job(
         .collect();
     if checks.is_empty() && !report.checks.is_empty() {
         return Err(conflict(
-            "every check of the job passed: nothing is left to do",
+            if report.checks.iter().any(|check| left(&check)) {
+                "every check asked for passed. What is left are checks the agent added, which are not \
+             taken over: dispatch a job with the checks you want"
+            } else {
+                "every check of the job passed: nothing is left to do"
+            },
         ));
     }
     let prompt = if request.new_session {

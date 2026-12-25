@@ -200,6 +200,10 @@ pub(crate) struct Executor {
     /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
     /// epoch: their resources stay busy until the remaining processes are gone.
     lingering: Mutex<BTreeMap<u64, Lingering>>,
+    /// Lease epochs whose rejection the hub has not acknowledged, with its sequence number once
+    /// it is committed. The hub may send the `start_job` again until it knows: that must not
+    /// start what it is about to hear was rejected.
+    rejecting: Mutex<BTreeMap<u64, Option<u64>>>,
     /// Held while evidence is uploaded.
     uploading_evidence: tokio::sync::Mutex<()>,
 }
@@ -444,12 +448,19 @@ impl Executor {
             collecting: Mutex::new(HashMap::new()),
             noticed: Mutex::new(HashSet::new()),
             lingering: Mutex::new(BTreeMap::new()),
+            rejecting: Mutex::new(BTreeMap::new()),
             uploading_evidence: tokio::sync::Mutex::new(()),
         })
     }
 
     fn lingering(&self) -> MutexGuard<'_, BTreeMap<u64, Lingering>> {
         self.lingering
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn rejecting(&self) -> MutexGuard<'_, BTreeMap<u64, Option<u64>>> {
+        self.rejecting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -605,12 +616,13 @@ impl Executor {
     /// Commits events directly (outside the batch writer), after what is queued. A
     /// transient failure (a full disk, an I/O error) is retried until the commit
     /// succeeds: these are lifecycle events, which are never dropped.
-    async fn commit_now(&self, events: Vec<NewEvent>) {
+    /// Returns the last event's sequence number, or `None` if they could not be committed.
+    async fn commit_now(&self, events: Vec<NewEvent>) -> Option<u64> {
         self.ctx.events.flush().await;
         let mut failures = 0u32;
         loop {
             match self.ctx.store.append(events.clone()) {
-                Ok(_) => return,
+                Ok(seqs) => return seqs.last().map(|seq| seq.get()),
                 Err(e) if e.is_transient() => {
                     tracing::error!(error = %e, failures, "cannot commit events; retrying");
                     tokio::time::sleep(crate::db::retry_delay(failures)).await;
@@ -618,10 +630,38 @@ impl Executor {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "cannot commit events");
-                    return;
+                    return None;
                 }
             }
         }
+    }
+
+    /// [`Self::commit_now`] for the connection's loop, which never waits for the disk: while
+    /// it does, no heartbeat leaves, and no acknowledgement (which makes room) or stop is read.
+    fn commit_later(self: &Arc<Self>, event: NewEvent) {
+        let this = Arc::clone(self);
+        self.spawn(async move {
+            this.commit_now(vec![event]).await;
+        });
+    }
+
+    /// Rejects an attempt; from now on its `start_job` is ignored.
+    async fn reject(&self, ids: AttemptIds, rejection: &Rejection) {
+        let epoch = ids.epoch.get();
+        self.rejecting().insert(epoch, None);
+        let committed = self.commit_now(vec![self.rejected(ids, rejection)]).await;
+        match committed {
+            Some(seq) => self.rejecting().insert(epoch, Some(seq)),
+            None => self.rejecting().remove(&epoch),
+        };
+    }
+
+    /// [`Self::reject`], as [`Self::commit_later`] does. If the node ends before that is
+    /// committed, the hub sends the `start_job` again.
+    fn reject_later(self: &Arc<Self>, ids: AttemptIds, rejection: Rejection) {
+        self.rejecting().insert(ids.epoch.get(), None);
+        let this = Arc::clone(self);
+        self.spawn(async move { this.reject(ids, &rejection).await });
     }
 
     /// A notice, about an attempt if it names one.
@@ -660,7 +700,7 @@ impl Executor {
 
     /// Handles a `start_job` frame, given as received so that the snapshot's hash is
     /// checked on the JSON the hub sent.
-    pub async fn start_job(self: &Arc<Self>, raw: &Value) {
+    pub fn start_job(self: &Arc<Self>, raw: &Value) {
         let ids = (|| {
             Some(AttemptIds {
                 job: JobId::new(raw.get("job")?.as_u64()?),
@@ -675,7 +715,7 @@ impl Executor {
                 "a start_job without job, attempt and lease epoch was ignored",
                 None,
             );
-            self.commit_now(vec![notice]).await;
+            self.commit_later(notice);
             return;
         };
         let agent = raw.get("agent").cloned().unwrap_or(Value::Null);
@@ -684,33 +724,33 @@ impl Executor {
                 RejectReason::InvalidRequest,
                 "the definition snapshot's hash does not match its content",
             );
-            self.reject_unless_known(ids, &rejection).await;
+            self.reject_unless_known(ids, rejection);
             return;
         }
         match serde_json::from_value::<StartJob>(raw.clone()) {
-            Ok(command) => self.handle_start(command).await,
+            Ok(command) => self.handle_start(command),
             Err(e) => {
                 let rejection = Rejection::new(
                     RejectReason::InvalidRequest,
                     format!("invalid start_job: {e}"),
                 );
-                self.reject_unless_known(ids, &rejection).await;
+                self.reject_unless_known(ids, rejection);
             }
         }
     }
 
     /// Rejects an attempt the node has not seen yet (a known one is never rejected: it
     /// is being prepared, runs, or has ended).
-    async fn reject_unless_known(&self, ids: AttemptIds, rejection: &Rejection) {
-        let known = self.attempts().contains_key(&ids.epoch.get())
+    fn reject_unless_known(self: &Arc<Self>, ids: AttemptIds, rejection: Rejection) {
+        let known = self.rejecting().contains_key(&ids.epoch.get())
+            || self.attempts().contains_key(&ids.epoch.get())
             || matches!(self.ctx.store.launch(ids.epoch), Ok(Some(_)));
         if !known {
-            let event = self.rejected(ids, rejection);
-            self.commit_now(vec![event]).await;
+            self.reject_later(ids, rejection);
         }
     }
 
-    async fn handle_start(self: &Arc<Self>, command: StartJob) {
+    fn handle_start(self: &Arc<Self>, command: StartJob) {
         let ids = AttemptIds {
             job: command.job,
             attempt: command.attempt,
@@ -726,6 +766,9 @@ impl Executor {
             tracing::debug!(job = %ids.job, epoch = ids.epoch.get(), "repeated start_job ignored");
             return;
         }
+        if self.rejecting().contains_key(&ids.epoch.get()) {
+            return;
+        }
         match self.ctx.store.launch(ids.epoch) {
             Ok(Some(row)) => {
                 let other_job = row
@@ -739,9 +782,10 @@ impl Executor {
                         "a start_job names a lease epoch this node knows for another attempt",
                         Some(ids),
                     );
-                    self.commit_now(vec![notice]).await;
+                    self.commit_later(notice);
                 } else if row.state == "ended" || row.state == "lost" {
-                    self.resend_finished(&row).await;
+                    let this = Arc::clone(self);
+                    self.spawn(async move { this.resend_finished(&row).await });
                 }
                 return;
             }
@@ -767,16 +811,14 @@ impl Executor {
                 RejectReason::StaleEpoch,
                 "this node knows a higher lease epoch for the job",
             );
-            let event = self.rejected(ids, &rejection);
-            self.commit_now(vec![event]).await;
+            self.reject_later(ids, rejection);
             return;
         }
         if let Err(e) = self.ctx.store.note_start_job(ids.job, ids.epoch) {
             tracing::error!(error = %e, "cannot record the start_job");
         }
         if let Some(rejection) = self.admission() {
-            let event = self.rejected(ids, &rejection);
-            self.commit_now(vec![event]).await;
+            self.reject_later(ids, rejection);
             return;
         }
         let (stop, stop_rx) = watch::channel(None);
@@ -797,8 +839,7 @@ impl Executor {
         if !self.take(attempt) {
             let rejection =
                 Rejection::new(RejectReason::Draining, "the node program is about to stop");
-            let event = self.rejected(ids, &rejection);
-            self.commit_now(vec![event]).await;
+            self.reject_later(ids, rejection);
             return;
         }
         let this = Arc::clone(self);
@@ -877,8 +918,7 @@ impl Executor {
         let mut prepared = match end {
             PrepareEnd::Rejected(rejection) => {
                 tracing::info!(job = %ids.job, reason = ?rejection.reason, "attempt rejected");
-                let event = self.rejected(ids, &rejection);
-                self.commit_now(vec![event]).await;
+                self.reject(ids, &rejection).await;
                 self.attempts().remove(&ids.epoch.get());
                 self.discard_unstarted(ids.epoch).await;
                 return;
@@ -952,6 +992,7 @@ impl Executor {
             dir,
             plan,
             commit,
+            place,
             telemetry: _,
             mut reports,
             question_wait,
@@ -975,9 +1016,9 @@ impl Executor {
         let runtime_id = runtime.id();
         // Gathered while the agent starts; the session's report completes it.
         let fingerprint = tokio::spawn(fprint::gather(fprint::Source {
+            place,
             runtime: runtime_id.clone(),
             executable: plan.program.clone(),
-            working_dir: spec.working_dir.clone(),
             inputs: runtime.fingerprint_inputs(&spec),
             redactor: self.ctx.redactor().clone(),
             key: *self
@@ -1500,52 +1541,51 @@ impl Executor {
     }
 
     /// Handles a `message` frame. Its id is recorded together with the event that says the
-    /// node has it, so it is taken once, whatever happens.
-    pub async fn message(&self, command: JobMessage) {
+    /// node has it, so it is taken once, whatever happens. The error means that it could not be
+    /// recorded (a full disk) and was not given to the agent.
+    pub fn message(self: &Arc<Self>, command: JobMessage) -> Result<(), crate::db::DbError> {
         let ids = AttemptIds {
             job: command.job,
             attempt: command.attempt,
             epoch: command.lease_epoch,
         };
         let id = command.message.to_string();
-        let known: Result<bool, _> = self.ctx.store.with_conn(|conn| {
+        let known: bool = self.ctx.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
                 [&id],
                 |row| row.get(0),
             )
-        });
-        if !matches!(known, Ok(false)) {
-            return;
+        })?;
+        if known {
+            return Ok(());
         }
         let target = self
             .attempts()
             .get(&ids.epoch.get())
             .filter(|a| a.ids == ids && a.is_active())
             .map(|a| a.messages.clone());
-        self.ctx.events.flush().await;
         let received = message_event(ids, command.message, MessageState::Received, None);
-        let taken = self.ctx.store.commit(vec![received], |tx, _| {
+        self.ctx.store.commit(vec![received], |tx, _| {
             tx.execute(
                 "INSERT INTO messages (id, lease_epoch, received_at_ms) VALUES (?1, ?2, ?3)",
                 params![id, epoch_i64(ids.epoch), now_ms()],
             )
-        });
-        if let Err(e) = taken {
-            // Not given to the agent: the hub hears nothing of it and reports it as failed.
-            tracing::error!(error = %e, "cannot record a message for an agent");
-            return;
-        }
+        })?;
         let message = command.message;
         if target.is_none_or(|target| target.send(command).is_err()) {
-            self.message_result(
-                ids,
-                message,
-                MessageState::Failed,
-                Some("the job's agent does not run any more"),
-            )
-            .await;
+            let this = Arc::clone(self);
+            self.spawn(async move {
+                this.message_result(
+                    ids,
+                    message,
+                    MessageState::Failed,
+                    Some("the job's agent does not run any more"),
+                )
+                .await;
+            });
         }
+        Ok(())
     }
 
     /// The verdict of a job with checks: what follows from them when the agent completed its
@@ -2111,8 +2151,11 @@ impl Executor {
         running
     }
 
-    /// Forgets ended attempts whose `job_finished` is acknowledged.
+    /// Forgets ended attempts whose `job_finished`, and rejected ones whose `job_rejected`, is
+    /// acknowledged.
     pub fn on_ack(&self, upto: u64) {
+        self.rejecting()
+            .retain(|_, seq| seq.is_none_or(|seq| seq > upto));
         self.attempts()
             .retain(|_, a| a.is_active() || a.finished_seq.is_none_or(|seq| seq > upto));
     }

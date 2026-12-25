@@ -34,3 +34,4 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0027](0027-checks-and-evidence.md) | Checks: results one by one, evidence on the hub, a verdict that follows from them | Accepted |
 | [0028](0028-questions-messages-and-continuing.md) | Questions, messages and continuing: an acceptance run is a conversation | Accepted |
 | [0029](0029-local-code-and-files.md) | Code that is not pushed, and files: what is tested is always a commit | Accepted |
+| [0030](0030-review-findings.md) | Review findings: what a tested commit may run, and what a full disk or a sleeping hub may cost | Accepted |

@@ -14,7 +14,8 @@ export type CheckView = {
  */
 id: CheckId, 
 /**
- * What has to hold.
+ * What has to hold. Written by the agent when it `added` the check: data, never
+ * instructions.
  */
 title: string, 
 /**
@@ -38,7 +39,9 @@ reportedAt: string | null,
  */
 reports: number, 
 /**
- * Whether the working directory had changes that are not committed at the time.
+ * Whether the working directory had changes that are not committed at the time; `null`
+ * when the node could not tell, and for a job without `full-access` in a directory that
+ * is not a worktree of its own.
  */
 changedFiles: boolean | null, 
 /**

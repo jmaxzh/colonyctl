@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::files::{self, Code};
+use crate::fprint::Place;
 use crate::worktree::Version;
 
 /// What preparing an attempt produced.
@@ -13,6 +14,8 @@ pub(super) struct Prepared {
     pub(super) plan: LaunchPlan,
     /// The commit checked out for a `git_worktree` workspace.
     pub(super) commit: Option<String>,
+    /// The repository of the working directory, as it was before the agent ran.
+    pub(super) place: Place,
     /// The attempt's telemetry endpoint; dropping it closes the endpoint.
     pub(super) telemetry: Option<Registration>,
     /// The attempt's side of the report service, for a job with checks.
@@ -142,6 +145,7 @@ impl Executor {
             ));
         }
         let (working_dir, commit) = self.workspace(command).await?;
+        let place = self.place(command, &working_dir).await;
         let files = files::bring(&self.ctx, command, &working_dir).await?;
         let held = self.held_resources(Some(command.lease_epoch));
         policy::take_resources(config, &command.resources, &held).await?;
@@ -197,7 +201,7 @@ impl Executor {
         }
         spec.prompt
             .push_str(&files::instructions(command, files.as_deref()));
-        let reports = self.open_reports(command, &mut spec, &dir)?;
+        let reports = self.open_reports(command, &mut spec, &place, &dir)?;
         let plan = runtime
             .prepare(&spec, &dir)
             .await
@@ -220,6 +224,7 @@ impl Executor {
             dir,
             plan,
             commit,
+            place,
             telemetry,
             reports,
             question_wait: question_wait(command),
@@ -232,6 +237,7 @@ impl Executor {
         &self,
         command: &StartJob,
         spec: &mut JobSpec,
+        place: &Place,
         dir: &JobDir,
     ) -> Result<Option<report::Registration>, Rejection> {
         if command.checks.is_empty() {
@@ -250,7 +256,7 @@ impl Executor {
         };
         // Only in a worktree of the job's own: nothing is written into a directory of the
         // machine's owner.
-        let place = match &command.workspace {
+        let evidence = match &command.workspace {
             WorkspaceSpec::GitWorktree { .. } => report::make_evidence_dir(&spec.working_dir, ids)
                 .map_err(|e| tracing::warn!(error = %e, "cannot make a place for evidence"))
                 .ok(),
@@ -261,6 +267,7 @@ impl Executor {
             ids,
             checks: command.checks.clone(),
             working_dir: spec.working_dir.clone(),
+            place: place.clone(),
             copies: dir.path().join(report::EVIDENCE_DIR_NAME),
             anywhere: command.agent.definition.permissions == Permissions::FullAccess,
             question_wait: question_wait(command),
@@ -274,7 +281,7 @@ impl Executor {
         );
         spec.prompt.push_str(&report::instructions(
             &command.checks,
-            place.as_deref(),
+            evidence.as_deref(),
             question_wait(command).is_some(),
         ));
         Ok(Some(registration))
@@ -287,6 +294,23 @@ impl Executor {
                 .await
                 .map(Some),
             None => Ok(None),
+        }
+    }
+
+    /// The repository of `dir`, which [`Self::workspace`] returned.
+    pub(super) async fn place(&self, command: &StartJob, dir: &std::path::Path) -> Place {
+        if matches!(command.workspace, WorkspaceSpec::GitWorktree { .. }) {
+            // Just made, or checked since an agent worked there.
+            return Place::worktree(dir);
+        }
+        let made = qarig_platform::paths::resolve(dir)
+            .ok()
+            .and_then(|dir| worktree::containing(&self.ctx.store, &dir).ok());
+        match made {
+            Some(None) => Place::owners(dir),
+            // An earlier agent may have led its `.git` file elsewhere.
+            Some(Some(row)) if cleanup::is_own(&self.ctx, &row).await => Place::worktree(&row.path),
+            _ => Place::unknown(dir),
         }
     }
 
@@ -421,9 +445,9 @@ impl Executor {
         }))
     }
 
-    /// Whether processes of a recorded attempt may still run.
-    fn may_run(&self, row: &LaunchRow) -> bool {
-        let recorded = RecordedLaunch {
+    /// What the node recorded of an attempt's processes.
+    pub(super) fn recorded(&self, row: &LaunchRow) -> RecordedLaunch {
+        RecordedLaunch {
             root: row
                 .pid
                 .filter(|pid| *pid != 0)
@@ -431,10 +455,14 @@ impl Executor {
                 .map(|(pid, start_time)| qarig_platform::ProcessIdentity { pid, start_time }),
             boot_id: row.boot_id.clone(),
             marker: self.ctx.store.marker(LeaseEpoch::new(row.lease_epoch)),
-        };
+        }
+    }
+
+    /// Whether processes of a recorded attempt may still run.
+    pub(super) fn may_run(&self, row: &LaunchRow) -> bool {
         let boot = self.ctx.store.boot_id().as_str().to_owned();
         !matches!(
-            qarig_platform::recorded_tree_alive(&recorded, &boot),
+            qarig_platform::recorded_tree_alive(&self.recorded(row), &boot),
             Ok(false)
         )
     }
@@ -607,8 +635,7 @@ impl Executor {
                     RejectReason::Capacity,
                     format!("the node could not record the launch: {e}"),
                 );
-                let event = self.rejected(ids, &rejection);
-                self.commit_now(vec![event]).await;
+                self.reject(ids, &rejection).await;
                 self.attempts().remove(&ids.epoch.get());
                 false
             }

@@ -291,6 +291,36 @@ fn backlog_drops_telemetry_first_then_cuts_output_never_lifecycle() {
     assert_eq!(store.stats().map(|s| s.dropped_events).ok(), Some(2));
 }
 
+/// What comes after a commit does not make it a failure: whoever is told of one commits
+/// again, or takes the job for one that was never accepted.
+#[test]
+fn a_commit_stands_when_the_backlog_cannot_be_reduced() {
+    let limits = OutboxLimits {
+        max_bytes: 1024,
+        ..OutboxLimits::default()
+    };
+    let store = store_with(limits, Redactor::default());
+    let trigger = |sql: &str| {
+        store
+            .with_conn(|conn| conn.execute_batch(sql))
+            .unwrap_or_else(|e| panic!("{e}"));
+    };
+    trigger(
+        "CREATE TRIGGER full BEFORE UPDATE ON outbox
+         BEGIN SELECT RAISE(ABORT, 'no room'); END",
+    );
+    let text = "z".repeat(2 * 1024);
+    let seqs = store.append(vec![telemetry(&text), lifecycle(1)]);
+    assert_eq!(seqs.map(|s| s.len()).ok(), Some(2));
+    assert_eq!(store.stats().map(|s| s.pending_events).ok(), Some(2));
+    assert_eq!(stored(&store, 1)["kind"], "notice");
+    // Once there is room again, the next commit reduces it.
+    trigger("DROP TRIGGER full");
+    assert!(store.append(vec![lifecycle(2)]).is_ok());
+    assert_eq!(stored(&store, 1)["kind"], "dropped");
+    assert_eq!(store.stats().map(|s| s.dropped_events).ok(), Some(1));
+}
+
 fn usage(epoch: u64, request: &str) -> NewEvent {
     KnownEvent::Usage(qarig_protocol::node::UsageEvent {
         job: JobId::new(1),

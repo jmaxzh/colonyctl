@@ -243,6 +243,19 @@ async fn examine(
     Ok(paths::plain(&owner.common_dir))
 }
 
+/// Whether a worktree is still one of the repository it was made from: git in it reads that
+/// repository's configuration and no other.
+pub(crate) async fn is_own(ctx: &Context, row: &Worktree) -> bool {
+    let Ok(place) = check_place(&row.path) else {
+        return false;
+    };
+    let look = Look {
+        git: &ctx.worktrees.git,
+        path: &row.path,
+    };
+    check_owner(ctx, &look, row, &place).await.is_ok()
+}
+
 /// Whether another version may be checked out in a worktree an agent used, before git reads a
 /// file there: it is still the worktree it was made as (an agent can rewrite its `.git` file, and
 /// a repository of the agent's could name a filter that would run as the node), nobody holds it,

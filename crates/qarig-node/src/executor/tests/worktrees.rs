@@ -616,6 +616,31 @@ async fn a_job_can_run_in_the_checkout_itself_or_in_an_earlier_jobs_worktree() {
     assert_eq!(f.h.of_kind("job_started").len(), started);
 }
 
+/// A later job in an earlier job's worktree does not take the repository that job's agent made
+/// of it for the owner's.
+#[tokio::test]
+async fn a_worktree_led_elsewhere_has_no_repository() {
+    let f = fixture(Script::Complete);
+    f.run(&f.job(1, None)).await;
+    let tree = f.root.join("app-1-1");
+    let later = StartJob {
+        workspace: WorkspaceSpec::Directory {
+            path: tree.to_string_lossy().into_owned(),
+        },
+        ..f.h.start_job(2, 2)
+    };
+    let state = async || {
+        let place = f.h.executor.place(&later, &tree).await;
+        crate::fprint::git_state(&place, true).await
+    };
+    let own = state().await.unwrap_or_else(|| panic!("no git state"));
+    assert_eq!(own["commit"], f.repo.main.as_str());
+    let seed = f.repo.seed.join(".git");
+    std::fs::write(tree.join(".git"), format!("gitdir: {}", seed.display()))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(state().await, None);
+}
+
 /// A worktree stays while a later job works in it, however long ago the job it was made for
 /// ended, and its age counts from the last one.
 #[tokio::test]
@@ -692,7 +717,7 @@ async fn a_worktree_in_use_is_not_removed() {
     let ctx = Arc::new(ctx);
     let executor = Executor::new(ctx.clone());
     let raw = serde_json::to_value(&later).unwrap_or_else(|e| panic!("{e}"));
-    executor.start_job(&raw).await;
+    executor.start_job(&raw);
     until("preparing", || executor.uses(&worktree)).await;
     cleanup::pass(&ctx, &executor, Some(now_ms())).await;
     assert_eq!(f.directories(), ["app-1-1"], "a job is about to use it");

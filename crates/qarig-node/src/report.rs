@@ -174,6 +174,8 @@ pub(crate) struct Setup {
     pub ids: AttemptIds,
     pub checks: Vec<CheckSpec>,
     pub working_dir: PathBuf,
+    /// Its repository.
+    pub place: fprint::Place,
     /// Where the copies of the evidence go.
     pub copies: PathBuf,
     /// Whether evidence may lie outside the working directory (`full-access` jobs, which can
@@ -620,7 +622,9 @@ impl Session {
         let title = if known(&args.id) || state.added.iter().any(|(id, _)| *id == args.id) {
             None
         } else {
-            let title = args.title.as_deref().unwrap_or_default().trim();
+            // On one line, like the titles of a dispatcher in the lists they are shown in.
+            let title = args.title.as_deref().unwrap_or_default();
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
             if title.is_empty() {
                 let asked: Vec<&str> = self.setup.checks.iter().map(|c| c.id.as_str()).collect();
                 return Err(format!(
@@ -639,7 +643,7 @@ impl Session {
                     "Not recorded: a job has at most {MAX_CHECKS} checks."
                 ));
             }
-            Some(title.to_owned())
+            Some(title)
         };
         let observation = args.observation.trim();
         if observation.is_empty() || observation.len() > MAX_OBSERVATION_BYTES {
@@ -665,7 +669,9 @@ impl Session {
             let copied = self.take_file(file, &mut bytes).await?;
             evidence.push(copied);
         }
-        let git = fprint::git_state(&self.setup.working_dir).await;
+        // The agent runs by now. It must not choose what git runs outside its sandbox.
+        let count = self.setup.place.is_worktree() || self.setup.anywhere;
+        let git = fprint::git_state(&self.setup.place, count).await;
         let number = |key: &str| git.as_ref().and_then(|g| g[key].as_u64());
         let report = state.reports + 1;
         let outcome = CheckOutcome {
@@ -847,7 +853,7 @@ fn media_type(name: &str) -> Option<&'static str> {
 }
 
 /// Whether a path leads to a network share or a device (Windows).
-fn names_another_machine(path: &Path) -> bool {
+pub(crate) fn names_another_machine(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     matches!(
         path.components().next(),

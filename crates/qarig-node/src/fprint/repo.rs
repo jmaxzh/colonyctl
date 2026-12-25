@@ -13,6 +13,8 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use crate::report::names_another_machine;
+
 /// The most bytes read from `HEAD`, a loose ref, `commondir` or a `.git` file.
 const MAX_SMALL_FILE: u64 = 64 * 1024;
 
@@ -22,8 +24,10 @@ const MAX_SYMREF_DEPTH: usize = 5;
 /// A repository found from a workspace directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Repo {
+    /// The top directory of its work tree.
+    pub(super) top: PathBuf,
     /// The git directory: `HEAD` and per-worktree refs.
-    git_dir: PathBuf,
+    pub(super) git_dir: PathBuf,
     /// The directory with the shared refs and `packed-refs` (the git directory itself,
     /// except in a worktree).
     common_dir: PathBuf,
@@ -40,12 +44,15 @@ pub(super) struct Head {
 
 /// The repository `dir` is in: the nearest `.git` of `dir` and its ancestors. `None` when
 /// there is none, or when the nearest is neither a git directory nor a `gitdir:` file
-/// naming one (git refuses such a workspace too).
+/// naming one (git refuses such a workspace too). A file that leads from this machine to
+/// another one is not followed: Windows would log in there.
 pub(super) fn find(dir: &Path) -> Option<Repo> {
     let dot_git = dir
         .ancestors()
         .map(|ancestor| ancestor.join(".git"))
         .find(|candidate| candidate.exists())?;
+    let top = dot_git.parent()?.to_path_buf();
+    let away = |path: &Path| names_another_machine(path) && !names_another_machine(dir);
     let git_dir = if dot_git.is_dir() {
         dot_git
     } else {
@@ -54,16 +61,20 @@ pub(super) fn find(dir: &Path) -> Option<Repo> {
         if target.is_empty() {
             return None;
         }
-        dot_git.parent()?.join(target)
+        top.join(target)
     };
-    if !git_dir.join("HEAD").is_file() {
+    if away(&git_dir) || !git_dir.join("HEAD").is_file() {
         return None;
     }
     let common_dir = match read_small(&git_dir.join("commondir")) {
         Some(text) if !text.trim().is_empty() => git_dir.join(text.trim()),
         _ => git_dir.clone(),
     };
+    if away(&common_dir) {
+        return None;
+    }
     Some(Repo {
+        top,
         git_dir,
         common_dir,
     })

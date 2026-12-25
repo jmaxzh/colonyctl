@@ -290,6 +290,7 @@ for receivers of 1.3:
 | `message` | a new command (§8.2), sent to nodes of 1.4 only |
 | `question`, `question_answered`, `message_result` | new events (§8.3) |
 
+A node that cannot record a `message` (a full disk) closes the connection, so that the sender hears that it failed.
 A `message` is never sent again. The node records its id in the transaction that commits `message_result {state: received}` and
 ignores an id it knows. When a node has connected again and the hub has applied its backlog, a message without any
 `message_result` has failed.
@@ -427,7 +428,8 @@ node's own pause; the hub simply sends no `start_job`. A node leaves the set whe
 - the hub has reconciled with it: its backlog is applied and the attempts it reports are compared (§7.2), on this or a
   later connection. If the database fails meanwhile, the hub tries again at the node's next heartbeat. A node of an
   incompatible version is not reconciled (§5), so it leaves the set only as below;
-- it stayed offline beyond `[hub] lost_after_s` (counted from the hub's start at the earliest) and its live attempts
+- it stayed offline beyond `[hub] lost_after_s` (counted from the hub's start at the earliest, and only while the hub
+  runs: not while its machine sleeps, since no node can come back then) and its live attempts
   ended as `lost`. These include the attempts it
   reported in the `authenticate` that showed the loss: the set keeps them with the node's `highestLeaseEpoch`, and the
   hub records them under the adoption rules (§7.2) before it ends the node's attempts, so their jobs, queued in the
@@ -533,7 +535,8 @@ gets a `start_job` with an epoch it knows, but with another key, does not take i
   `launching`, `running` or `stopping` is ended (its recorded process tree killed; without a recorded pid, the
   processes carrying its marker) and reported `lost` once its process tree is confirmed gone. Nothing is retried
   automatically; a retry is a new attempt with a new epoch.
-- **Repeated `start_job`** (same job, attempt and epoch): while the attempt is preparing or runs, the node ignores it;
+- **Repeated `start_job`** (same job, attempt and epoch): while the attempt is preparing or runs, and while the hub has not
+  acknowledged its `job_rejected`, the node ignores it;
   once it ended, the node sends its `job_finished` again with a new sequence number. It never starts an attempt twice.
 - **`stop_job` while preparing**: the node cancels the preparation and sends `job_finished` with outcome `stopped`
   and `exit.end = not_started` (never `job_rejected`, which would requeue the job).

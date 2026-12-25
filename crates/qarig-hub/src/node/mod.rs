@@ -914,6 +914,7 @@ fn disconnected(core: &Arc<Core>, node: &str, conn_id: u64) {
             Some(entry) if entry.conn.as_ref().is_some_and(|c| c.id == conn_id) => {
                 entry.conn = None;
                 entry.offline_since_ms = now;
+                entry.offline_since_awake = core.awake.reading(std::time::Instant::now());
                 true
             }
             _ => false,

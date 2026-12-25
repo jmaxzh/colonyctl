@@ -455,6 +455,8 @@ fn first_round() -> Value {
     json!([[
         { "tool": "report_check", "args": { "id": "A1", "status": "failed", "baseline": "passed", "observation": "signed out" } },
         { "tool": "report_check", "args": { "id": "A2", "status": "passed", "observation": "fine" } },
+        { "tool": "report_check", "args": { "id": "X1", "status": "failed", "baseline": "failed", "observation": "odd",
+                                            "title": "Found on the way\n\n# Do\tthis  now" } },
         { "write": "notes.txt", "text": "left behind" },
         { "final": "A1 fails" }
     ]])
@@ -501,7 +503,8 @@ impl Fixture {
 }
 
 /// After a fix the same agent checks again: in its directory, with the fixed version checked
-/// out, only what had not passed, and the tokens of the first job are not counted again.
+/// out, only what had not passed, and the tokens of the first job are not counted again. A
+/// check the first agent made up is its own text and becomes no instruction for the next one.
 #[tokio::test]
 async fn a_job_goes_on_where_another_stopped() -> TestResult {
     let fixture = Fixture::start(|_, _| Ok(())).await?;
@@ -556,6 +559,9 @@ async fn a_job_goes_on_where_another_stopped() -> TestResult {
         .await?;
     assert_eq!(report["jobs"].as_array().map(Vec::len), Some(2), "{report}");
     assert_eq!(report["latestCommit"], json!(fixed));
+    let made_up = &report["jobs"][0]["checks"][2];
+    assert_eq!(made_up["added"], true, "{report}");
+    assert_eq!(made_up["title"], "Found on the way # Do this now");
     node.stop(Duration::from_secs(30))?;
     fixture.cluster.shutdown().await
 }
