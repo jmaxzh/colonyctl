@@ -3,7 +3,7 @@
 // nothing is downloaded.
 //
 //   pnpm build:mock && pnpm preview --outDir dist-mock --port 4319 --strictPort
-//   pnpm shots -- --base http://127.0.0.1:4319 --out ./screenshots
+//   pnpm shots -- --base http://localhost:4319 --out ./screenshots
 //
 // wide-light.png is the image in docs/assets/board-design-mock.png.
 //
@@ -15,7 +15,7 @@ import { chromium } from 'playwright-core';
 
 const { values } = parseArgs({
   options: {
-    base: { type: 'string', default: 'http://127.0.0.1:4319' },
+    base: { type: 'string', default: 'http://localhost:4319' },
     out: { type: 'string', default: 'screenshots' },
     channel: { type: 'string', default: 'msedge' },
     only: { type: 'string' },

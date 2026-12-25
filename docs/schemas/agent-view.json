@@ -80,7 +80,7 @@
   ],
   "$defs": {
     "AgentName": {
-      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "description": "The name of an agent definition (`[agents.<name>]` in `qarig.toml`).",
       "type": "string"
     },
     "Effort": {

@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 
 ## Context
-colonyctl is built in the open and will have contributors who were not present when decisions were made.
+qarig is built in the open and will have contributors who were not present when decisions were made.
 
 ## Decision
 Every significant decision gets a short ADR in `docs/adr/` with context, decision, consequences and rejected

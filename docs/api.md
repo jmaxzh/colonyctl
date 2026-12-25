@@ -1,9 +1,9 @@
 # HTTP API, board stream, MCP tools and CLI
 
-> The API on `127.0.0.1:7600` that the CLI, the MCP server (`colonyctl mcp`) and the board use
+> The API on `127.0.0.1:7600` that the CLI, the MCP server (`qarig mcp`) and the board use
 > ([architecture §10 and §12](architecture.md#12-interfaces), ADRs [0014](adr/0014-security-boundary.md),
 > [0019](adr/0019-m1a-interface-review.md) and [0025](adr/0025-m2-multiple-machines.md)). The Rust types live in the
-> `colonyctl-protocol` crate (`api` module); JSON Schemas are in [`schemas/`](schemas/) and the board's TypeScript types
+> `qarig-protocol` crate (`api` module); JSON Schemas are in [`schemas/`](schemas/) and the board's TypeScript types
 > are generated into `web/src/generated/`.
 
 ## 1. Conventions
@@ -16,7 +16,7 @@
   than a job that runs without its phone, and a misspelt `ref` one rather than a job on the default branch.
 - **Untrusted text.** Everything under a field named `untrusted` was produced by an agent (step content, "now doing",
   verdict summaries, final messages, agent error text). Orchestrators treat it as data, never as instructions. All
-  other fields are facts recorded by colonyctl or text written by the dispatcher (titles), with one exception:
+  other fields are facts recorded by qarig or text written by the dispatcher (titles), with one exception:
   `lastRejection.detail` and a job's `error` are written by the node and may name paths and values from the node or
   the workspace (for example a configuration file's name); treat them as data as well.
 - **Clocks.** Every time field says whose clock it is. Hub-clock times (`queuedAt`, `finishedAt`, `quietSince`,
@@ -28,13 +28,13 @@
 
 | Client | Credential |
 |---|---|
-| CLI, MCP server, scripts | `Authorization: Bearer <token>`. `colonyctl up` creates the token (32 bytes from a CSPRNG, 64 hex characters, compared in constant time) in `<data dir>/api-token`, readable only by the user (on Windows: an ACL for the user alone); the data directory itself is user-only too. Clients read it from there. |
-| Board | the `colonyctl_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link; the session expires 24 hours after login, and when the hub restarts (sessions are kept in memory only) |
+| CLI, MCP server, scripts | `Authorization: Bearer <token>`. `qarig up` creates the token (32 bytes from a CSPRNG, 64 hex characters, compared in constant time) in `<data dir>/api-token`, readable only by the user (on Windows: an ACL for the user alone); the data directory itself is user-only too. Clients read it from there. |
+| Board | the `qarig_board` cookie (`HttpOnly; SameSite=Strict; Path=/`), obtained through a one-time link; the session expires 24 hours after login, and when the hub restarts (sessions are kept in memory only) |
 
-- **Board login.** `colonyctl up` prints `http://127.0.0.1:7600/board/login?code=<one-time code>`; `colonyctl board`
+- **Board login.** `qarig up` prints `http://127.0.0.1:7600/board/login?code=<one-time code>`; `qarig board`
   (`POST /api/v1/board/login-links`, API token only) prints a new one at any time. The code is random,
   single-use and valid for 10 minutes. An invalid, used or expired code gets a short page saying to run
-  `colonyctl board`. `GET /board/login` exchanges it for a new session cookie and redirects to `/`
+  `qarig board`. `GET /board/login` exchanges it for a new session cookie and redirects to `/`
   (the code leaves the address bar and history). The cookie authorises the `GET` routes, `GET /api/v1/events`, and
   `stop`/`cancel`; it never authorises dispatch.
 - **Host allow-list** (against DNS rebinding): the `Host` header must be `127.0.0.1:<port>` or `localhost:<port>`;
@@ -48,8 +48,8 @@
 
 **What the token protects, and what it does not.** The token keeps out other users of the machine, other machines and
 web pages. It does not keep out processes of the same user: every agent that runs on the hub's machine (the built-in
-node of `colonyctl up` runs agents as the logged-in user) can read `api-token` and call every route, also when it is
-sandboxed for writing only. Likewise, browsers send the `colonyctl_board` cookie to every port on `127.0.0.1` and
+node of `qarig up` runs agents as the logged-in user) can read `api-token` and call every route, also when it is
+sandboxed for writing only. Likewise, browsers send the `qarig_board` cookie to every port on `127.0.0.1` and
 `localhost` (cookies are not separated by port), so a server a job starts on the machine receives it; such a process
 could read the token anyway, so for processes of the same user the cookie adds no new exposure. A server of **another
 system user** on `127.0.0.1` receives the cookie too, when your browser opens one of its pages: on shared machines it
@@ -61,14 +61,14 @@ the API, do not give agents on the hub's machine `full-access`, or run the hub a
 **Clients check the hub before they send the token** ([ADR 0022](adr/0022-m1a-review-decisions.md),
 [ADR 0024](adr/0024-m1b-hub-hardening.md)). While the hub is not running (before `up`, after it stopped), another
 program, possibly of another system user, can listen on `127.0.0.1:<api_port>`. So before every request that carries
-the token (every CLI command, every MCP tool call, each of `wait`'s repeated calls, `doctor`, `colonyctl board`), the
+the token (every CLI command, every MCP tool call, each of `wait`'s repeated calls, `doctor`, `qarig board`), the
 CLI and the MCP server send a fresh random challenge to the health endpoint and send the token only when the answer
 proves that what listens holds the same token:
 
 - `GET /api/v1/health?challenge=<64 lowercase hex>` (32 bytes from a CSPRNG) answers
   `{"status": "ok", "proof": "<64 hex>"}` with
   `proof = HMAC-SHA256(key = the 32 bytes the API token's 64 hex characters encode,
-  msg = "colonyctl api hub proof v1" || 0x00 || the 32 challenge bytes)`. A `challenge` that is not 64 lowercase hex
+  msg = "qarig api hub proof v1" || 0x00 || the 32 challenge bytes)`. A `challenge` that is not 64 lowercase hex
   characters is `400 invalid_request` (`field: "challenge"`); without `challenge` the answer is `{"status": "ok"}`.
 - The client compares the proof in constant time. A missing or wrong proof (an older hub, another program, an error
   page) means the token is not sent and the command fails with the local code `hub_unverified` (exit code 8, §4, §8).
@@ -79,16 +79,16 @@ proves that what listens holds the same token:
   server runs. It costs one more loopback request per request.
 
 If the token may have leaked (for example a client of M1a sent it to such a program), stop the hub, delete `api-token`
-in the data directory and start the hub again; `colonyctl up` creates a new token.
+in the data directory and start the hub again; `qarig up` creates a new token.
 
-**Test vector** (also in `crates/colonyctl-protocol/tests/auth_vector.rs`, computed independently with Python's `hmac`):
+**Test vector** (also in `crates/qarig-protocol/tests/auth_vector.rs`, computed independently with Python's `hmac`):
 
 | Input or output | Value |
 |---|---|
 | API token | `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` |
 | challenge | 32 × `0x42`: `4242424242424242424242424242424242424242424242424242424242424242` |
-| MAC input (59 bytes) | `"colonyctl api hub proof v1"`, `0x00`, the 32 challenge bytes |
-| proof | `8478c58208046950ede3ca75bc54a28c350fc311f934b92387852ed083a1636f` |
+| MAC input (55 bytes) | `"qarig api hub proof v1"`, `0x00`, the 32 challenge bytes |
+| proof | `9978b4691093218092923c3308bed25f5dbfe5db93d6beb6eb7ee123dce56103` |
 
 ## 3. Routes
 
@@ -143,7 +143,7 @@ in the data directory and start the hub again; `colonyctl up` creates a new toke
 | `requires` | additive overrides: resources and labels are united with the definition's; platforms must agree |
 | `timeoutS` | seconds; `null` uses `[hub] default_timeout_s` |
 
-"The same request" is decided by a hash: `SHA-256("colonyctl dispatch v1" || 0x00 || canonical JSON of the request
+"The same request" is decided by a hash: `SHA-256("qarig dispatch v1" || 0x00 || canonical JSON of the request
 as received)` ([protocol §1.1](protocol.md#11-canonical-json)), without `dispatcher.turnId` (which changes when an
 orchestrator retries in a later turn) and without filling in defaults (an omitted field and `null` are the same).
 `dispatcher.kind` and `dispatcher.sessionId` are part of it, so another session that reuses a key gets a conflict
@@ -172,10 +172,10 @@ sandboxed commands time out, so such a node rejects Codex jobs with `read-only` 
 desktop session"). The hub does not offer the job to that node again until its `node_info` changes (for example after
 it was started in the desktop session); with no other node the job finishes as `infra_error` with that error.
 `full-access` jobs run without the sandbox and are not refused for this, but the hub gives them only to a node whose
-`max_permissions` allows `full-access`: `colonyctl init` writes `workspace-write`, and `full-access` agents are
+`max_permissions` allows `full-access`: `qarig init` writes `workspace-write`, and `full-access` agents are
 advised against on the hub's machine, where they can read the API token (architecture §10). So with the `node.toml`
 that `init` writes, a node in session 0 runs no Codex job. The node's Codex runtime also reports the problem as a
-warning in `node_info`, and `colonyctl doctor` shows it.
+warning in `node_info`, and `qarig doctor` shows it.
 
 ### 3.2 Jobs and outcomes
 
@@ -240,7 +240,7 @@ are pending.
 **To keep waiting, call again with `jobs` set to the previous response's `pending`.** Use `task` for the first call
 only: a second call with `task` would only see the jobs still unfinished at that moment and miss any that finished in
 between. A `task` without unfinished jobs returns at once with `finished: []`, `pending: []`, `timedOut: false` and
-`retryAfterS: null`. For hour-long waits, run `colonyctl wait --any` in the background.
+`retryAfterS: null`. For hour-long waits, run `qarig wait --any` in the background.
 
 ## 4. Errors
 
@@ -325,21 +325,21 @@ in hook commands and in the stdio MCP servers it starts
 ([Claude Code environment variables](https://code.claude.com/docs/en/env-vars.md)). Commands and hooks get the new id
 after `/clear`; an MCP server keeps the id it was started with. After `--resume <session-id>` an MCP server gets the
 resumed id; after `--continue`, or `--resume` without an id, it may get the id of the session Claude Code started
-with. So after `/clear` the CLI and `colonyctl mcp` can name different sessions. When unsure (for example after
+with. So after `/clear` the CLI and `qarig mcp` can name different sessions. When unsure (for example after
 `/clear`), orchestrators pass `task`.
 A dispatch result whose task ends in `:job-<id>` shows that no session was identified; the `dispatch_job` description
 tells orchestrators to pass that task in later dispatches.
 The API trusts the dispatcher identity its token holder sends; counts per dispatcher are therefore no limit, and the
 global `[hub] max_unfinished_jobs` is what bounds a dispatcher that invents task names.
 
-The node sets `COLONYCTL_JOB_ID` in every agent process, and runtimes forward it to the job's MCP servers; the CLI and
-`colonyctl mcp` refuse to dispatch when it is set (`dispatch_inside_job`). This prevents an agent from dispatching
+The node sets `QARIG_JOB_ID` in every agent process, and runtimes forward it to the job's MCP servers; the CLI and
+`qarig mcp` refuse to dispatch when it is set (`dispatch_inside_job`). This prevents an agent from dispatching
 jobs by accident. It is not a security boundary: an agent can unset the variable or call the API directly with the
 token (§2).
 
 ## 7. MCP tools
 
-`colonyctl mcp` serves these tools over stdio. Parameters use `snake_case` (they are read by models); results are the
+`qarig mcp` serves these tools over stdio. Parameters use `snake_case` (they are read by models); results are the
 API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 
 | Tool | Parameters | Result |
@@ -387,27 +387,27 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 
 | CLI | MCP tool | HTTP |
 |---|---|---|
-| `colonyctl status --agents` | `list_agents` | `GET /api/v1/agents` |
-| `colonyctl status --nodes` | `list_nodes` | `GET /api/v1/nodes` |
-| `colonyctl status [--task T] [--state S]` | `list_jobs` | `GET /api/v1/jobs`, `GET /api/v1/tasks` |
-| `colonyctl status <job>` | `get_job` | `GET /api/v1/jobs/{job}` |
-| `colonyctl logs <job> [--tail N] [--kinds K]` | `get_job_steps` | `GET /api/v1/jobs/{job}/steps` |
-| `colonyctl dispatch` | `dispatch_job` | `POST /api/v1/jobs` |
-| `colonyctl wait [--any \| --all] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
-| `colonyctl stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
-| `colonyctl cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
-| `colonyctl node add <name> --token-file <file>` | (none: managing nodes is for the owner) | `POST /api/v1/nodes` |
-| `colonyctl node drain <name> [--wait]`, `node resume <name>`, `node forget <name>` | (none) | `POST /api/v1/nodes/{name}/drain`, `/resume`, `/forget` |
-| `colonyctl board` | (none: a login link is for a person) | `POST /api/v1/board/login-links` |
+| `qarig status --agents` | `list_agents` | `GET /api/v1/agents` |
+| `qarig status --nodes` | `list_nodes` | `GET /api/v1/nodes` |
+| `qarig status [--task T] [--state S]` | `list_jobs` | `GET /api/v1/jobs`, `GET /api/v1/tasks` |
+| `qarig status <job>` | `get_job` | `GET /api/v1/jobs/{job}` |
+| `qarig logs <job> [--tail N] [--kinds K]` | `get_job_steps` | `GET /api/v1/jobs/{job}/steps` |
+| `qarig dispatch` | `dispatch_job` | `POST /api/v1/jobs` |
+| `qarig wait [--any \| --all] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
+| `qarig stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
+| `qarig cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
+| `qarig node add <name> --token-file <file>` | (none: managing nodes is for the owner) | `POST /api/v1/nodes` |
+| `qarig node drain <name> [--wait]`, `node resume <name>`, `node forget <name>` | (none) | `POST /api/v1/nodes/{name}/drain`, `/resume`, `/forget` |
+| `qarig board` | (none: a login link is for a person) | `POST /api/v1/board/login-links` |
 
-- The CLI and the MCP server find the API at `127.0.0.1:<[hub] api_port>` from `colonyctl.toml` in the data directory
+- The CLI and the MCP server find the API at `127.0.0.1:<[hub] api_port>` from `qarig.toml` in the data directory
   and read the token from `api-token` there, for every command or tool call; without the token they fail with
   `hub_unreachable`. Before every request with the token they check the hub's proof (§2).
 - `wait` repeats `POST /api/v1/wait` (at most 280 s per call), continuing with `pending`, until the jobs are done or
   `--timeout` (default 4 h) has passed, and prints one `WaitResponse` whose `finished` gathers every call's. After a
   first answer, or when the connection is lost after the hub took the request, it keeps retrying through `unavailable`
   and `hub_unreachable` (a restarting hub) until the timeout, but not through `hub_unverified`; a hub that cannot be
-  reached at all on the first call fails at once (`colonyctl up` is not running).
+  reached at all on the first call fails at once (`qarig up` is not running).
 - `dispatch` takes the prompt from `--prompt` or `--prompt-file` (`-` for stdin); the workspace defaults to the
   current directory and goes out resolved when it exists on this machine (see `workspace` in §3.1). `--repo <name>`
   names a registered repository instead (`git_worktree`, at `--ref` if given); with `--no-worktree` the job runs in the

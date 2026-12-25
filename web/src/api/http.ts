@@ -40,7 +40,7 @@ async function readError(response: Response): Promise<ApiRequestError> {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
-  // The `colonyctl_board` cookie authenticates the board; the browser adds `Origin` to
+  // The `qarig_board` cookie authenticates the board; the browser adds `Origin` to
   // POSTs, which the hub requires for state changes made with the cookie (api.md §2).
   const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...init, headers });
   if (!response.ok) throw await readError(response);

@@ -8,7 +8,7 @@
 
 ## Context
 
-Until M1b colonyctl runs on one machine, in the foreground. Using it on several raises questions the earlier decisions
+Until M1b qarig runs on one machine, in the foreground. Using it on several raises questions the earlier decisions
 left open:
 
 - Nodes have to start by themselves, in the user's desktop session, and be upgraded without losing jobs or data.
@@ -36,8 +36,8 @@ left open:
   explanation. `up --install` and `down` do the same for the hub. Tokens are read from a file or stdin, never from the
   command line, and never printed.
 - The operating system's own means start the programs in the user's session: a scheduled task with a logon trigger on
-  Windows, a LaunchAgent on macOS. On Linux colonyctl installs nothing; it runs in the foreground as before.
-- On Windows a small launcher, `colonyctl-background.exe`, starts the program without a console window. It puts itself
+  Windows, a LaunchAgent on macOS. On Linux qarig installs nothing; it runs in the foreground as before.
+- On Windows a small launcher, `qarig-background.exe`, starts the program without a console window. It puts itself
   into a job object that ends every process in it when it closes, so ending the launcher ends the program and its
   agents, and it restarts the program after an unexpected exit, waiting longer each time. The task's own restart
   settings are not relied on.
@@ -54,7 +54,7 @@ fixed options (no prompts, fail when the port cannot be forwarded, keep-alives).
 that the port is forwarded or when the node is connected. It is started again after 2 seconds, doubling to 60. The board
 shows its state apart from the node's, so "no tunnel" and "tunnel, but no node program" look different. After a silent
 drop the node's sshd has to end the dead session itself: `ClientAliveInterval 15` and `ClientAliveCountMax 3`. The
-machine's owner sets them, `doctor` checks them; colonyctl changes no sshd configuration and ends no process of others.
+machine's owner sets them, `doctor` checks them; qarig changes no sshd configuration and ends no process of others.
 
 **Repositories by name.** Every node registers its checkouts under a name (`[repos.<name>]`), the same name on every
 machine. A workspace names the repository, never a path or a URL:
@@ -133,7 +133,7 @@ own node gets a new token at every `up` and is exempt.
 | job directories on nodes | after 7 days, once their files are uploaded; after 14 days (or the configured time, if that is longer) also when the hub never took them, with a note on the job |
 | directories and worktrees of attempts that were never accepted | at once |
 | uploaded files on the hub (raw output, transcripts, telemetry) | after 30 days; the database keeps steps, usage and results |
-| worktrees colonyctl created | after 7 days, and only when no file in it is changed (compared by content) or untracked, every commit that was ever checked out in it can be reached from a branch or remote, no repository, worktree or mounted disk lies inside, it has no submodules, it still belongs to the registered repository, no job uses it or is about to, and no process of an earlier one may still run |
+| worktrees qarig created | after 7 days, and only when no file in it is changed (compared by content) or untracked, every commit that was ever checked out in it can be reached from a branch or remote, no repository, worktree or mounted disk lies inside, it has no submodules, it still belongs to the registered repository, no job uses it or is about to, and no process of an earlier one may still run |
 
 - A worktree that fails one of these conditions stays, and `doctor` lists it with the reason. Ignored files (build
   output) do not keep it; only the `.gitignore` files in the worktree say what is ignored, not the user's or the

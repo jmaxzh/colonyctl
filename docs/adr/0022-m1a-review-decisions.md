@@ -58,7 +58,7 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
   why and what to do (start the node in the desktop session). The hub keeps that node away from the job until its
   `node_info` changes; with no other node the job ends as `infra_error` with that text. `full-access` jobs run
   without the sandbox and are not blocked by this check, but the detail does not suggest them: a node takes them only
-  when its `max_permissions` allows `full-access`, which `colonyctl init` does not write (`workspace-write`), and
+  when its `max_permissions` allows `full-access`, which `qarig init` does not write (`workspace-write`), and
   `full-access` agents on the hub's machine can read the API token (architecture §10). The runtime also reports a
   warning, which reaches `node_info` and `doctor`. Outside Windows the session is always interactive and nothing is
   refused. The answer comes from the operating system unless the runtime's options set it: the test kit sets it to
@@ -70,7 +70,7 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
   again on the same data directory while the node keeps running. During one job the durability test kills the hub
   twice while it applies the backlog that piled up while it was down (in transactions of up to 128 events) and drops
   the node's connection once while it applies one. It checks that each kill came after the hub stored part of the
-  backlog and before it stored all of it, then compares `node.db` with `colonyctl.db`, checks that `fake-codex`
+  backlog and before it stored all of it, then compares `node.db` with `qarig.db`, checks that `fake-codex`
   started once and that no hub process or agent is left. A hub changed to store a batch in one transaction and apply it
   in a second one fails this test; the in-process test it replaces passed with the same change.
 
@@ -92,7 +92,7 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
   to any node, not only to that one, until that node is reconciled, and it adopts the unknown attempts that node
   reports in `authenticate` (under the rules above). One window remains and is documented: after a restore, a node
   that did not run the lost attempts can connect before the node that did. Nothing has shown the loss yet, so the hub
-  can give such a job to the first node, and the job then runs twice. In M1a `colonyctl up` provisions one local node
+  can give such a job to the first node, and the job then runs twice. In M1a `qarig up` provisions one local node
   and `node install`, which adds other nodes, is not available yet, so there is no other node to give such a job to,
   neither in this window nor in the one of item 5.
 - **API clients check the hub before they send the token.** The CLI, the MCP server and `doctor` send a random
@@ -108,16 +108,16 @@ A review of M1a after the integration findings ([ADR 0021](0021-m1a-integration-
   after login. On a machine shared with other system users, a server of another user on `127.0.0.1` or `localhost`
   receives the cookie when the browser opens one of its pages, and can read jobs and stop or cancel them until the
   session ends; api.md §2 says so. Sessions are kept in the hub's memory only, so they also end when the hub restarts;
-  `colonyctl board` prints a new login link.
+  `qarig board` prints a new login link.
 
 ## Consequences
 
 - A node that stays busy or short of disk space rejects a job at most once every 10 minutes once the wait has grown;
   the job can reach that node up to 10 minutes after the cause is gone, while other nodes can take it at once.
 - On Windows a node started over SSH or as a service runs only `full-access` Codex jobs, and with the `node.toml` that
-  `colonyctl init` writes (`max_permissions = "workspace-write"`) none at all; the others end as `infra_error` with
+  `qarig init` writes (`max_permissions = "workspace-write"`) none at all; the others end as `infra_error` with
   `runtime_unavailable` and the reason, instead of `agent_error` after timeouts.
-- The durability tests need the `test-hub` binary (`cargo build -p colonyctl-testkit --bins`; `cargo test --workspace`
+- The durability tests need the `test-hub` binary (`cargo build -p qarig-testkit --bins`; `cargo test --workspace`
   builds it).
 - Until M1b, a node, or an agent that reads its node's token, can take over a queued job by reporting it in a
   heartbeat, and a hub that lost state can give a job that a node still runs to another node. Both must be closed

@@ -9,7 +9,7 @@
       "$ref": "#/$defs/NodeName"
     },
     "token": {
-      "description": "Its token (`cnode1.<id>.<secret>`), a credential. The hub keeps only the key derived\nfrom it, so this is the only time it can be read. `Debug` leaves it out.",
+      "description": "Its token (`qnode1.<id>.<secret>`), a credential. The hub keeps only the key derived\nfrom it, so this is the only time it can be read. `Debug` leaves it out.",
       "type": "string"
     }
   },

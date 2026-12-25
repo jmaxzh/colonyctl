@@ -1667,7 +1667,7 @@
           "const": "agent_error"
         },
         {
-          "description": "colonyctl or the machine failed (spawn error, workspace error, lost resource).",
+          "description": "qarig or the machine failed (spawn error, workspace error, lost resource).",
           "type": "string",
           "const": "infra_error"
         },
@@ -2157,12 +2157,12 @@
           "const": "free"
         },
         {
-          "description": "Held by a colonyctl job.",
+          "description": "Held by a qarig job.",
           "type": "string",
           "const": "held"
         },
         {
-          "description": "In use outside colonyctl (for example by the machine's owner).",
+          "description": "In use outside qarig (for example by the machine's owner).",
           "type": "string",
           "const": "busy"
         },
@@ -2502,7 +2502,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "For example `colonyctl`.",
+          "description": "For example `qarig`.",
           "type": "string"
         },
         "version": {

@@ -1,0 +1,40 @@
+---
+source: crates/qarig-platform/src/service/tests.rs
+expression: definition
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.jmaxzh.qarig.hub-a2282818</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/me/Library/Application Support/qarig/bin/qarig</string>
+        <string>up</string>
+        <string>--background</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>QARIG_HOME</key>
+        <string>/Users/me/Library/Application Support/qarig</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>/Users/me/Library/Application Support/qarig</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
+</dict>
+</plist>

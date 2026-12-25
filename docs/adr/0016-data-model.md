@@ -9,7 +9,7 @@
 - Usage has one row per API request, deduplicated by `(source, request_id)`, with normalised token classes; cumulative
   totals are kept separately for reconciliation only.
 - Nodes archive each agent's raw output byte for byte; derived rows record parser version and source offset;
-  `colonyctl reprocess` rebuilds them.
+  `qarig reprocess` rebuilds them.
 - Tables for attempts, turns, evaluations (append-only), cases, experiments, assignments, a dated price book and node
   snapshots. Each attempt records an environment fingerprint and quota snapshots.
 - Experiments: assignments are generated and persisted before dispatch; variants of a case run in blocks on the same

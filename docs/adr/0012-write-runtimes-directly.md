@@ -20,6 +20,6 @@ parsing logic may be adapted with attribution in `THIRD-PARTY-NOTICES`.
 
 ## Consequences
 - No dependency on the third-party crates.io packages named `codex-app-server-protocol` / `codex-protocol`, and no git
-  dependency on the whole Codex workspace, so colonyctl can be published to crates.io.
+  dependency on the whole Codex workspace, so qarig can be published to crates.io.
 - Codex CLI upgrades no longer break every job; raw archives allow re-processing.
 - We own more code, guarded by contract tests recorded from real CLIs.

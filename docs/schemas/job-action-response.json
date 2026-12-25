@@ -19,7 +19,7 @@
   ],
   "$defs": {
     "AgentName": {
-      "description": "The name of an agent definition (`[agents.<name>]` in `colonyctl.toml`).",
+      "description": "The name of an agent definition (`[agents.<name>]` in `qarig.toml`).",
       "type": "string"
     },
     "AttemptNo": {
@@ -396,7 +396,7 @@
           "const": "agent_error"
         },
         {
-          "description": "colonyctl or the machine failed (spawn error, workspace error, lost resource).",
+          "description": "qarig or the machine failed (spawn error, workspace error, lost resource).",
           "type": "string",
           "const": "infra_error"
         },
@@ -621,7 +621,7 @@
           "const": "rejected"
         },
         {
-          "description": "Every eligible node is draining (`colonyctl node drain`).",
+          "description": "Every eligible node is draining (`qarig node drain`).",
           "type": "string",
           "const": "draining"
         }

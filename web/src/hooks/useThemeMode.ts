@@ -3,7 +3,7 @@ import { useMediaQuery } from './useMediaQuery';
 
 export type ThemeMode = 'light' | 'dark';
 
-const STORAGE_KEY = 'colonyctl.theme';
+const STORAGE_KEY = 'qarig.theme';
 
 function readOverride(): ThemeMode | null {
   const fromUrl = new URLSearchParams(window.location.search).get('theme');

@@ -279,173 +279,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
-name = "colonyctl"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "axum",
- "clap",
- "colonyctl-hub",
- "colonyctl-node",
- "colonyctl-platform",
- "colonyctl-protocol",
- "colonyctl-runtimes",
- "colonyctl-testkit",
- "reqwest",
- "rmcp",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "colonyctl-background"
-version = "0.0.0"
-dependencies = [
- "colonyctl-platform",
- "colonyctl-testkit",
- "serde_json",
- "tempfile",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "colonyctl-hub"
-version = "0.0.0"
-dependencies = [
- "axum",
- "bytes",
- "colonyctl-platform",
- "colonyctl-protocol",
- "futures-util",
- "hex",
- "mime_guess",
- "rand 0.10.5",
- "reqwest",
- "rusqlite",
- "rust-embed",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
-]
-
-[[package]]
-name = "colonyctl-node"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.23.1",
- "colonyctl-platform",
- "colonyctl-protocol",
- "colonyctl-runtimes",
- "flate2",
- "futures-util",
- "opentelemetry-proto",
- "prost",
- "rand 0.10.5",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "toml",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "colonyctl-platform"
-version = "0.0.0"
-dependencies = [
- "directories",
- "insta",
- "libc",
- "process-wrap",
- "tempfile",
- "thiserror",
- "time",
- "tokio",
- "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "colonyctl-protocol"
-version = "0.0.0"
-dependencies = [
- "hex",
- "hmac",
- "rand 0.10.5",
- "schemars",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror",
- "time",
- "toml",
- "ts-rs",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "colonyctl-runtimes"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "colonyctl-platform",
- "colonyctl-protocol",
- "insta",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "toml",
- "uuid",
-]
-
-[[package]]
-name = "colonyctl-testkit"
-version = "0.0.0"
-dependencies = [
- "colonyctl-hub",
- "colonyctl-node",
- "colonyctl-platform",
- "colonyctl-protocol",
- "colonyctl-runtimes",
- "opentelemetry-proto",
- "prost",
- "reqwest",
- "rusqlite",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1483,6 +1316,173 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "qarig"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "qarig-hub",
+ "qarig-node",
+ "qarig-platform",
+ "qarig-protocol",
+ "qarig-runtimes",
+ "qarig-testkit",
+ "reqwest",
+ "rmcp",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "qarig-background"
+version = "0.0.0"
+dependencies = [
+ "qarig-platform",
+ "qarig-testkit",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "qarig-hub"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "hex",
+ "mime_guess",
+ "qarig-platform",
+ "qarig-protocol",
+ "rand 0.10.5",
+ "reqwest",
+ "rusqlite",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+]
+
+[[package]]
+name = "qarig-node"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "opentelemetry-proto",
+ "prost",
+ "qarig-platform",
+ "qarig-protocol",
+ "qarig-runtimes",
+ "rand 0.10.5",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "qarig-platform"
+version = "0.0.0"
+dependencies = [
+ "directories",
+ "insta",
+ "libc",
+ "process-wrap",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "qarig-protocol"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "rand 0.10.5",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "time",
+ "toml",
+ "ts-rs",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "qarig-runtimes"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "insta",
+ "qarig-platform",
+ "qarig-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "qarig-testkit"
+version = "0.0.0"
+dependencies = [
+ "opentelemetry-proto",
+ "prost",
+ "qarig-hub",
+ "qarig-node",
+ "qarig-platform",
+ "qarig-protocol",
+ "qarig-runtimes",
+ "reqwest",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

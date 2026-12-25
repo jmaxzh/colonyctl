@@ -71,7 +71,7 @@ ignored, so minor versions can add fields.
 - Directory workspaces must lie under the node's `workspace_roots` (default: none) and away from the data directory and
   agent configuration. File-change approvals resolve links and junctions and deny requests that name no files.
 - Same-user trust is stated as it is: jobs on the hub's machine can read the API token, and jobs on any node can read
-  the node token. `COLONYCTL_JOB_ID` prevents accidental recursion only. Recommended: no `full-access` agents on the
+  the node token. `QARIG_JOB_ID` prevents accidental recursion only. Recommended: no `full-access` agents on the
   hub's machine, or a separate system user for the hub. Peer-process checks on the API are not built (listed as a
   risk).
 - Credentials are not stored in the public database: node keys and the account HMAC key are user-only files. Account

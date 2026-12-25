@@ -1,5 +1,5 @@
 /*
- * colonyctl theme: Feishu (Lark) colour and type tokens on top of Semi Design.
+ * qarig theme: Feishu (Lark) colour and type tokens on top of Semi Design.
  *
  * Semi declares its variables on `body` and `body[theme-mode="dark"]`; the
  * `html body` prefix below wins regardless of stylesheet order (Semi's CSS is

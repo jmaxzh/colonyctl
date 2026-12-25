@@ -1,20 +1,20 @@
 // Checks that the board, served by the real hub, triggers no Content-Security-Policy
-// violation in a browser (docs/development.md §6). It runs the colonyctl binary (with the
+// violation in a browser (docs/development.md §6). It runs the qarig binary (with the
 // built board embedded) in a temporary data directory, with fake-codex as the node's Codex,
 // dispatches jobs through the CLI, logs in with the one-time board link and goes through
 // the board's views in the system's Google Chrome, driven by playwright-core. Nothing is
 // downloaded and no real agent runs.
 //
 //   cd web && pnpm build && cd ..
-//   cargo build --bin colonyctl --bin fake-codex     # embeds web/dist
+//   cargo build --bin qarig --bin fake-codex     # embeds web/dist
 //   cd web && pnpm csp-check
 //
 // It fails on any `securitypolicyviolation` event (listened for before the board's own
 // scripts run) and on console errors that mention the Content Security Policy.
 //
 // Environment: CHROME_PATH runs another Chromium-based browser instead of Google Chrome
-// (for example Microsoft Edge); COLONYCTL_BIN names the colonyctl binary (default
-// target/debug/colonyctl), with fake-codex next to it.
+// (for example Microsoft Edge); QARIG_BIN names the qarig binary (default
+// target/debug/qarig), with fake-codex next to it.
 // Options: --headed (show the browser).
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -30,8 +30,8 @@ const { values: options } = parseArgs({ options: { headed: { type: 'boolean', de
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const EXE = process.platform === 'win32' ? '.exe' : '';
-const COLONYCTL = resolve(process.env.COLONYCTL_BIN || join(ROOT, 'target', 'debug', `colonyctl${EXE}`));
-const FAKE_CODEX = join(dirname(COLONYCTL), `fake-codex${EXE}`);
+const QARIG = resolve(process.env.QARIG_BIN || join(ROOT, 'target', 'debug', `qarig${EXE}`));
+const FAKE_CODEX = join(dirname(QARIG), `fake-codex${EXE}`);
 /** The task the first two jobs share, so the board shows a task with several jobs. */
 const TASK = 'csp-check';
 const CSP_TEXT = /content[- ]security[- ]policy/i;
@@ -63,33 +63,33 @@ function freePort() {
   });
 }
 
-/** colonyctl's environment: the temporary directories, never the user's data or Codex. */
+/** qarig's environment: the temporary directories, never the user's data or Codex. */
 function environment(dirs) {
-  const env = { ...process.env, COLONYCTL_HOME: dirs.home, CODEX_HOME: dirs.codex };
-  for (const name of ['CLAUDE_CODE_SESSION_ID', 'COLONYCTL_JOB_ID', 'RUST_LOG']) delete env[name];
+  const env = { ...process.env, QARIG_HOME: dirs.home, CODEX_HOME: dirs.codex };
+  for (const name of ['CLAUDE_CODE_SESSION_ID', 'QARIG_JOB_ID', 'RUST_LOG']) delete env[name];
   return env;
 }
 
-/** Runs `colonyctl --json <args>` and returns what it printed, as JSON. */
+/** Runs `qarig --json <args>` and returns what it printed, as JSON. */
 function cli(env, args) {
   return new Promise((done, fail) => {
-    execFile(COLONYCTL, ['--json', ...args], { env, timeout: 90_000, windowsHide: true }, (error, stdout, stderr) => {
+    execFile(QARIG, ['--json', ...args], { env, timeout: 90_000, windowsHide: true }, (error, stdout, stderr) => {
       if (error) {
-        fail(new Error(`colonyctl ${args.join(' ')}: ${error.message}\n${stdout}${stderr}`));
+        fail(new Error(`qarig ${args.join(' ')}: ${error.message}\n${stdout}${stderr}`));
         return;
       }
       try {
         done(JSON.parse(stdout));
       } catch {
-        fail(new Error(`colonyctl ${args.join(' ')} printed no JSON: ${stdout}${stderr}`));
+        fail(new Error(`qarig ${args.join(' ')} printed no JSON: ${stdout}${stderr}`));
       }
     });
   });
 }
 
-/** Starts `colonyctl --json up`; `started` resolves to the JSON it prints once ready. */
+/** Starts `qarig --json up`; `started` resolves to the JSON it prints once ready. */
 function startUp(env) {
-  const child = spawn(COLONYCTL, ['--json', 'up'], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(QARIG, ['--json', 'up'], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-8_000);
@@ -110,8 +110,8 @@ function startUp(env) {
       }
     });
     child.once('error', fail);
-    child.once('exit', (code, signal) => fail(new Error(`colonyctl up exited (${signal ?? code}):\n${stderr}`)));
-    setTimeout(() => fail(new Error(`colonyctl up printed nothing within 60 s:\n${stderr}`)), 60_000).unref();
+    child.once('exit', (code, signal) => fail(new Error(`qarig up exited (${signal ?? code}):\n${stderr}`)));
+    setTimeout(() => fail(new Error(`qarig up printed nothing within 60 s:\n${stderr}`)), 60_000).unref();
   });
   return { child, started, log: () => stderr };
 }
@@ -142,7 +142,7 @@ async function stopUp(child) {
  */
 async function configure(dirs, env) {
   await cli(env, ['init', '--workspace-root', dirs.work]);
-  const hubFile = join(dirs.home, 'colonyctl.toml');
+  const hubFile = join(dirs.home, 'qarig.toml');
   const ports = `api_port = ${await freePort()}\nnode_port = ${await freePort()}\n`;
   const hub = await readFile(hubFile, 'utf8');
   if (!/^\[hub\][ \t]*\r?\n/m.test(hub)) throw new Error(`no [hub] table in ${hubFile}`);
@@ -242,8 +242,8 @@ async function checkBoard(browser, loginUrl, jobs, results) {
     console.log(`visited: ${name}`);
   };
   const boardReady = async () => {
-    if (await page.getByText('The board was not built into this colonyctl binary').count()) {
-      throw new Error('the hub serves the placeholder page: run `pnpm build` in web/, then build colonyctl again');
+    if (await page.getByText('The board was not built into this qarig binary').count()) {
+      throw new Error('the hub serves the placeholder page: run `pnpm build` in web/, then build qarig again');
     }
     await page.locator('[data-task-id]').first().waitFor();
   };
@@ -373,8 +373,8 @@ function report({ violations, notes, visited }) {
 }
 
 async function main() {
-  for (const file of [COLONYCTL, FAKE_CODEX]) {
-    if (!existsSync(file)) throw new Error(`${file} is missing: run \`cargo build --bin colonyctl --bin fake-codex\``);
+  for (const file of [QARIG, FAKE_CODEX]) {
+    if (!existsSync(file)) throw new Error(`${file} is missing: run \`cargo build --bin qarig --bin fake-codex\``);
   }
   const root = await mkdtemp(join(tmpdir(), 'ccsp-'));
   const dirs = {
@@ -402,7 +402,7 @@ async function main() {
     const started = await up.started;
     const loginUrl = started.boardLoginUrl;
     if (typeof loginUrl !== 'string' || !loginUrl.includes('/board/login?code=')) {
-      throw new Error(`colonyctl up printed no login link: ${JSON.stringify(started)}`);
+      throw new Error(`qarig up printed no login link: ${JSON.stringify(started)}`);
     }
     await until('the local node to come online', async () => {
       const nodes = await cli(env, ['status', '--nodes']);
@@ -425,7 +425,7 @@ async function main() {
     console.log(`jobs: ${outcomes.join(', ')}`);
     if (!report(results)) process.exitCode = 1;
   } catch (error) {
-    if (up !== null && up.log()) console.error(`colonyctl up wrote:\n${up.log()}`);
+    if (up !== null && up.log()) console.error(`qarig up wrote:\n${up.log()}`);
     throw error;
   } finally {
     await browser?.close();

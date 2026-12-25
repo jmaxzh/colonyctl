@@ -9,7 +9,7 @@ acknowledgements, atomic state files (temp file, fsync, rename, directory fsync)
 after reconnect. Its runner as a whole is per-run, carries Paperclip business concepts and ships for macOS and Linux only.
 
 ## Decision
-Adapt `runner-core/src/durable/` (state, transport and their recovery tests) into `crates/colonyctl-delivery`. Remove
+Adapt `runner-core/src/durable/` (state, transport and their recovery tests) into `crates/qarig-delivery`. Remove
 launch tickets and per-frame encryption (we use TLS plus node tokens), Paperclip business messages and AWS
 dependencies; make it symmetric for both directions; use our frame format.
 

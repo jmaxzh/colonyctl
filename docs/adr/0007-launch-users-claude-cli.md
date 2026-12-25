@@ -9,7 +9,7 @@ claude.ai login or rate limits for their products, including agents built on the
 Claude is built on the Agent SDK.
 
 ## Decision
-The Claude Code runtime launches the user's installed `claude` CLI in headless stream-json mode. colonyctl never
+The Claude Code runtime launches the user's installed `claude` CLI in headless stream-json mode. qarig never
 initiates a login and never reads or stores credentials. Users who prefer API billing can configure an API key for
 their own CLI. `doctor` warns when `ANTHROPIC_API_KEY` would silently switch the CLI to API billing.
 

@@ -98,7 +98,7 @@ export function TopBar({
   return (
     <header className={styles.bar}>
       <div className={styles.brand}>
-        <span className={styles.name}>colonyctl</span>
+        <span className={styles.name}>qarig</span>
         <span className={styles.live} aria-live="polite">
           <Badge dot type={live ? 'success' : 'warning'} className={styles.liveDot} />
           <span className={styles.liveText}>

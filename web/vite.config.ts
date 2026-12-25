@@ -12,7 +12,7 @@ import type { ProxyOptions } from 'vite';
  */
 export default defineConfig(({ command, mode }) => {
   const mock = command === 'serve' ? mode !== 'hub' && mode !== 'production' : mode === 'mock';
-  const hub = process.env.COLONYCTL_API ?? 'http://127.0.0.1:7600';
+  const hub = process.env.QARIG_API ?? 'http://127.0.0.1:7600';
   // The hub accepts only its own Host and Origin (api.md §2), so the proxy presents both as the hub's.
   const toHub: ProxyOptions = {
     target: hub,
@@ -26,7 +26,7 @@ export default defineConfig(({ command, mode }) => {
   const proxy = { '/api': toHub, '/board': toHub };
   return {
     plugins: [react()],
-    define: { __COLONYCTL_MOCK__: JSON.stringify(mock) },
+    define: { __QARIG_MOCK__: JSON.stringify(mock) },
     server: { proxy },
     preview: { proxy },
     build: {

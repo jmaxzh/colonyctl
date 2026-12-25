@@ -55,7 +55,7 @@ because a user's settings file would otherwise override them; inherited `OTEL_*`
 
 **Permissions for Claude Code.** Requests the runtime cannot honour are refused or narrowed, never approximated:
 
-| colonyctl | macOS, Linux | Native Windows |
+| qarig | macOS, Linux | Native Windows |
 |---|---|---|
 | `read-only` | `--permission-mode dontAsk`; `--tools` limited to reading, searching, planning and subagent tools: no shell, no file edits, no network tools | the same |
 | `workspace-write` | `--permission-mode acceptEdits`; file-edit tools and Bash; Claude Code's sandbox on (`sandbox.enabled`, `autoAllowBashIfSandboxed`, `allowUnsandboxedCommands = false`) with no network domains; no network tools | the same without shell tools (Bash, PowerShell): there is no sandbox to keep commands inside the workspace |
