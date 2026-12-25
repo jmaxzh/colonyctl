@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::report::CheckCounts;
 use crate::domain::{
     Dispatcher, Effort, JobState, Outcome, Permissions, Platform, Requirements, RuntimeId, Verdict,
     VerdictMode,
@@ -58,6 +59,8 @@ pub struct JobView {
     pub node_outcome: Option<Outcome>,
     /// The agent's verdict, if it reported one.
     pub verdict: Option<Verdict>,
+    /// Where its checks stand; `null` for a job without checks.
+    pub checks: Option<CheckCounts>,
     /// How many attempts were made (0 while never assigned).
     pub attempts: u32,
     /// When the job was dispatched (hub clock).

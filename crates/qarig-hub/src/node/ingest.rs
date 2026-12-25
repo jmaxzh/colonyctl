@@ -9,8 +9,8 @@ use qarig_protocol::domain::{JobState, Outcome, RuntimeId};
 use qarig_protocol::ids::StreamId;
 use qarig_protocol::node::limits::MAX_PATH_BYTES;
 use qarig_protocol::node::{
-    CollectItem, EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent, NodeInfo,
-    ProcessEnd, SessionInfoEvent, StopReason,
+    ArtifactKind, CollectItem, EventBatch, EventEnvelope, JobFinished, KnownEvent, NodeEvent,
+    NodeInfo, ProcessEnd, SessionInfoEvent, StopReason,
 };
 use qarig_protocol::steps::truncate_text;
 use qarig_protocol::usage::{BillingMode, RateLimitStatus, UsageSource};
@@ -382,12 +382,6 @@ fn owned(
     Ok(store::attempt_by_epoch(tx, node, epoch)?.filter(|a| a.job == job && a.attempt == attempt))
 }
 
-/// Whether `text` is a full git object id (SHA-1 or SHA-256): the board shows it and people
-/// paste it into commands.
-fn is_object_id(text: &str) -> bool {
-    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Applies a known event. Returns whether it changed state.
 fn apply(
     core: &Core,
@@ -523,7 +517,7 @@ fn apply(
                     node_time,
                     now,
                     quota_start,
-                    e.commit.as_deref().filter(|id| is_object_id(id))
+                    e.commit.as_deref().filter(|id| store::is_object_id(id))
                 ],
             )?;
             let job = store::job(tx, a.job)?;
@@ -791,6 +785,9 @@ fn apply(
                     now
                 ],
             )?;
+            if e.artifact_kind == ArtifactKind::File {
+                fx.job(a.job);
+            }
             Ok(true)
         }
         KnownEvent::JobFinished(e) => {
@@ -881,6 +878,18 @@ fn apply(
             apply_session_info(tx, node, &a, e)?;
             fx.job(a.job);
             Ok(true)
+        }
+        KnownEvent::CheckResult(e) => {
+            // Also of an attempt the hub already ended: what was found out counts.
+            let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?
+            else {
+                return Ok(false);
+            };
+            let new = crate::reports::store_result(tx, e, node_time, now)?;
+            if new {
+                fx.job(a.job);
+            }
+            Ok(new)
         }
         KnownEvent::UsageSummary(e) => {
             let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?
@@ -1073,10 +1082,13 @@ fn record_report(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let checks = (!e.checks.is_empty())
+        .then(|| serde_json::to_string(&e.checks))
+        .transpose()?;
     tx.execute(
         "UPDATE attempts SET node_outcome = ?3, tree_gone = ?4, verdict = ?5, verdict_summary = ?6, exit_code = ?7,
                 exit_signal = ?8, process_end = ?9, error = ?10, stop_requested = ?11, duration_ms = ?12,
-                node_ended_at_ms = ?13, quota_end_json = coalesce(?14, quota_end_json)
+                node_ended_at_ms = ?13, quota_end_json = coalesce(?14, quota_end_json), checks_json = ?15
          WHERE job = ?1 AND attempt = ?2",
         params![
             i64_of(a.job),
@@ -1092,7 +1104,8 @@ fn record_report(
             i64::from(e.stop_requested),
             e.duration_ms.map(i64_of),
             node_time,
-            quota_end
+            quota_end,
+            checks
         ],
     )?;
     tx.execute(
@@ -1136,6 +1149,7 @@ fn finish_attempt(
         && job.attempts == a.attempt
     {
         store::finish_job(tx, fx, job.id, outcome, ending, now)?;
+        crate::reports::job_ended(tx, job.id, a.attempt)?;
     }
     fx.job(a.job);
     fx.nodes.insert(a.node.clone());

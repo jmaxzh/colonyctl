@@ -80,6 +80,8 @@ pub(crate) struct Needs {
     pub repo: Option<String>,
     /// The only node that may run the job, if the dispatch named one.
     pub node: Option<String>,
+    /// Whether the job has checks to report on.
+    pub checks: bool,
 }
 
 impl Needs {
@@ -131,6 +133,7 @@ impl Needs {
             },
             repo: workspace.repo().map(ToString::to_string),
             node: node.map(str::to_owned),
+            checks: false,
         }
     }
 
@@ -171,6 +174,9 @@ impl Needs {
         }
         if let Some(repo) = &self.repo {
             all.push((RequirementKind::Repo, repo.clone()));
+        }
+        if self.checks {
+            all.push((RequirementKind::Checks, "reported".to_owned()));
         }
         all
     }
@@ -218,6 +224,8 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         // A node of protocol 1.1 reports nothing: it would ignore the definition's
         // `userPlugins` and run the job without them.
         RequirementKind::UserPlugins => info.user_plugins,
+        // A node of protocol 1.2 would ignore them and report nothing.
+        RequirementKind::Checks => info.checks,
         // A node of protocol 1.1 reports none.
         RequirementKind::Repo => info.repos.iter().any(|repo| repo.name.as_str() == value),
         RequirementKind::Workspace => {
@@ -683,12 +691,9 @@ pub(crate) fn job_needs(conn: &Connection, job: &JobCore) -> Result<Option<Needs
     let Some(workspace) = job.workspace() else {
         return Ok(None);
     };
-    Ok(Some(Needs::new(
-        &def,
-        job.requires(),
-        &workspace,
-        job.target_node.as_deref(),
-    )))
+    let mut needs = Needs::new(&def, job.requires(), &workspace, job.target_node.as_deref());
+    needs.checks = !crate::reports::specs(conn, job.id)?.is_empty();
+    Ok(Some(needs))
 }
 
 /// The rejections of a job, oldest first. Temporary rejections in a row are counted per
@@ -1267,6 +1272,7 @@ mod tests {
             workspace_roots: roots.iter().map(|r| (*r).to_owned()).collect(),
             repos: vec![],
             user_plugins: false,
+            checks: false,
         }
     }
 

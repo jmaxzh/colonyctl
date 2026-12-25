@@ -6,6 +6,7 @@ import type {
   JobActionResponse,
   JobId,
   JobList,
+  JobReport,
   JobView,
   ListJobsQuery,
   ListTasksQuery,
@@ -14,6 +15,7 @@ import type {
   StopRequest,
   TaskId,
   TaskList,
+  TaskReport,
   TaskView,
 } from './types';
 
@@ -161,6 +163,9 @@ export const httpApi: BoardApi = {
   getTask: (id: TaskId) => request<TaskView>(`/api/v1/tasks/${encodeURIComponent(id)}`),
   listTasks: (query: Partial<ListTasksQuery>) => request<TaskList>(`/api/v1/tasks${queryString(query)}`),
   listJobs: (query: Partial<ListJobsQuery>) => request<JobList>(`/api/v1/jobs${queryString(query)}`),
+  getJobReport: (id: JobId) => request<JobReport>(`/api/v1/jobs/${id}/report`),
+  getTaskReport: (id: TaskId) => request<TaskReport>(`/api/v1/tasks/${encodeURIComponent(id)}/report`),
+  fileUrl: (sha256: string) => `/api/v1/files/${sha256}`,
   stopJob: (id: JobId) => post<JobActionResponse>(`/api/v1/jobs/${id}/stop`, BOARD_STOP),
   cancelJob: (id: JobId) => post<JobActionResponse>(`/api/v1/jobs/${id}/cancel`, BOARD_STOP),
 };

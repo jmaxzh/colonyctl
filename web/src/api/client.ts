@@ -5,6 +5,7 @@ import type {
   JobActionResponse,
   JobId,
   JobList,
+  JobReport,
   JobView,
   ListJobsQuery,
   ListTasksQuery,
@@ -12,6 +13,7 @@ import type {
   StepsQuery,
   TaskId,
   TaskList,
+  TaskReport,
   TaskView,
 } from './types';
 
@@ -52,6 +54,12 @@ export interface BoardApi {
   listTasks(query: Partial<ListTasksQuery>): Promise<TaskList>;
   /** `GET /api/v1/jobs`, newest first. */
   listJobs(query: Partial<ListJobsQuery>): Promise<JobList>;
+  /** `GET /api/v1/jobs/{job}/report`. */
+  getJobReport(id: JobId): Promise<JobReport>;
+  /** `GET /api/v1/tasks/{task}/report`. */
+  getTaskReport(id: TaskId): Promise<TaskReport>;
+  /** Where a file shown as evidence is: `GET /api/v1/files/{sha256}`. */
+  fileUrl(sha256: string): string;
   /** `POST /api/v1/jobs/{job}/stop`: interrupt a running job. */
   stopJob(id: JobId): Promise<JobActionResponse>;
   /** `POST /api/v1/jobs/{job}/cancel`: finish a queued job without running it. */

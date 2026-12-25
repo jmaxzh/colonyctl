@@ -26,6 +26,7 @@ reqwest = { workspace = true, features = ["json"] }
 rmcp = { workspace = true, default-features = false, features = ["server", "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

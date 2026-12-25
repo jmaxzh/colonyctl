@@ -13,6 +13,7 @@ import type {
   TaskView,
 } from './types';
 import { DEMO_NOW, DEMO_QUIET_AFTER_S, demoData, latestChange, taskCounts } from '../fixtures/demo';
+import { demoFileUrl, demoReport, demoTaskReport } from '../fixtures/report';
 import { EARLIER_AFTER_MS, FAILED_TODAY_MS, hasUnfinishedJobs, taskActivityAt, visibleJobs } from '../lib/board';
 import { isFailure } from '../lib/jobs';
 
@@ -190,6 +191,9 @@ export const mockApi: BoardApi = {
     const { slice, next } = page(jobs, query.limit, (job) => String(job.id), before === null ? null : String(before));
     return { jobs: structuredClone(slice), nextBefore: next === null ? null : Number(next) };
   },
+  getJobReport: async (id: JobId) => demoReport(findJob(id)),
+  getTaskReport: async (id: TaskId) => demoTaskReport(id, data.tasks, data.jobs),
+  fileUrl: demoFileUrl,
   stopJob: async (id: JobId): Promise<JobActionResponse> => {
     const job = findJob(id);
     if (job.state === 'finished' || job.state === 'stopping') return { job: structuredClone(job), changed: false };

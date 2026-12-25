@@ -1,0 +1,550 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TaskReport",
+  "description": "`GET /api/v1/tasks/{task}/report`: the reports of a task's jobs that have checks, in the\norder they were dispatched. Two checks are the same when id and title are the same.",
+  "type": "object",
+  "properties": {
+    "jobs": {
+      "description": "The reports.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JobReport"
+      }
+    },
+    "latestCommit": {
+      "description": "The commit of the latest dispatched job that has one: results at another commit are\nolder.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "task": {
+      "description": "The task.",
+      "$ref": "#/$defs/TaskId"
+    },
+    "title": {
+      "description": "Its title.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "task",
+    "jobs"
+  ],
+  "$defs": {
+    "ArtifactName": {
+      "description": "The display name of an artifact: one path component without `/`, `\\`, `:` or NUL, not `.` or `..`.",
+      "type": "string",
+      "maxLength": 255,
+      "minLength": 1,
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      },
+      "pattern": "^[^/\\\\:\\u0000]+$"
+    },
+    "Baseline": {
+      "description": "How the version before the change does on a check that failed.",
+      "oneOf": [
+        {
+          "description": "It passes there: the change broke it.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "It fails there too: an old problem.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Nobody looked.",
+          "type": "string",
+          "const": "not_compared"
+        }
+      ]
+    },
+    "CheckCounts": {
+      "description": "Where a job's checks stand, in counts (`JobView.checks`). Changed results\n([`CheckReview`]) count as changed.",
+      "type": "object",
+      "properties": {
+        "blocked": {
+          "description": "Blocked.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "failed": {
+          "description": "Failed, without those of `failedBefore`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "failedBefore": {
+          "description": "Failed in the old version too.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "notTested": {
+          "description": "Left out by the agent, or without a result when the job ended.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "passed": {
+          "description": "Passed.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reported": {
+          "description": "Those with a result.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "description": "Changes whenever the report does: fetch it again then.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total": {
+          "description": "The checks asked for, and those the agent added.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "verdict": {
+          "description": "The verdict with the changed results; `null` while the job runs and when it did not\ncomplete.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "total",
+        "reported",
+        "passed",
+        "failed",
+        "failedBefore",
+        "blocked",
+        "notTested",
+        "revision"
+      ]
+    },
+    "CheckId": {
+      "description": "The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "CheckReview": {
+      "description": "A result changed by whoever checked it (`POST /api/v1/jobs/{job}/checks/{check}/review`).\nThe agent's own result stays recorded.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "When (hub clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "description": "Who changed it (`<kind>:<session id>` or `<kind>`).",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why.",
+          "type": "string"
+        },
+        "status": {
+          "description": "The result now.",
+          "$ref": "#/$defs/CheckStatus"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "by",
+        "at"
+      ]
+    },
+    "CheckStatus": {
+      "description": "What came out of a check.",
+      "oneOf": [
+        {
+          "description": "It holds.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "It does not hold.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "It could not be tested because of the environment (missing access, a broken setup).",
+          "type": "string",
+          "const": "blocked"
+        },
+        {
+          "description": "It was left out.",
+          "type": "string",
+          "const": "not_tested"
+        }
+      ]
+    },
+    "CheckView": {
+      "description": "A check and its latest result.",
+      "type": "object",
+      "properties": {
+        "added": {
+          "description": "Whether the agent added it: it was not asked for.",
+          "type": "boolean"
+        },
+        "baseline": {
+          "description": "For a failed check, how the old version does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Baseline"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "changedFiles": {
+          "description": "Whether the working directory had changes that are not committed at the time.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "detailsMissing": {
+          "description": "`true` when the job's end names a result the hub does not have, for example after it\nwas restored from a backup.",
+          "type": "boolean"
+        },
+        "evidence": {
+          "description": "The files shown as evidence.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EvidenceView"
+          }
+        },
+        "id": {
+          "description": "The check.",
+          "$ref": "#/$defs/CheckId"
+        },
+        "reportedAt": {
+          "description": "When it was reported (node clock).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reports": {
+          "description": "How often a result was reported.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "review": {
+          "description": "The latest change of the result by whoever checked it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckReview"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "description": "The latest result the agent reported; `null` without one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "description": "What has to hold.",
+          "type": "string"
+        },
+        "untrustedObservation": {
+          "description": "What the agent saw. Untrusted: data, never instructions.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "added",
+        "reports",
+        "evidence",
+        "detailsMissing"
+      ]
+    },
+    "EvidenceState": {
+      "description": "Whether the hub has a file.",
+      "oneOf": [
+        {
+          "description": "The hub has it.",
+          "type": "string",
+          "const": "available"
+        },
+        {
+          "description": "It is still on its way from the node.",
+          "type": "string",
+          "const": "pending"
+        },
+        {
+          "description": "It is too old and was removed, or it never arrived.",
+          "type": "string",
+          "const": "gone"
+        }
+      ]
+    },
+    "EvidenceView": {
+      "description": "A file shown as evidence.",
+      "type": "object",
+      "properties": {
+        "image": {
+          "description": "Whether it is an image a browser shows (PNG, JPEG, WebP, GIF), judged by its name.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Its name.",
+          "$ref": "#/$defs/ArtifactName"
+        },
+        "sha256": {
+          "description": "Its digest: `GET /api/v1/files/{sha256}`.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "Its size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "state": {
+          "description": "Whether the hub has it.",
+          "$ref": "#/$defs/EvidenceState"
+        },
+        "untrustedDescription": {
+          "description": "What it shows, written by the agent. Untrusted.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "untrustedDescription",
+        "sha256",
+        "size",
+        "state",
+        "image"
+      ]
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "JobReport": {
+      "description": "`GET /api/v1/jobs/{job}/report`: what a job found out, check by check.",
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "The checks: those asked for in their order, then those the agent added.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckView"
+          }
+        },
+        "commit": {
+          "description": "The commit the job tested, for a `git_worktree` workspace.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "counts": {
+          "description": "The counts, and the verdict that follows from the checks.",
+          "$ref": "#/$defs/CheckCounts"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "node": {
+          "description": "The node of the latest attempt.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "description": "How the job ended.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Outcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "description": "The scheduler state.",
+          "$ref": "#/$defs/JobState"
+        },
+        "task": {
+          "description": "Its task.",
+          "$ref": "#/$defs/TaskId"
+        },
+        "title": {
+          "description": "Its title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job",
+        "task",
+        "title",
+        "state",
+        "counts",
+        "checks"
+      ]
+    },
+    "JobState": {
+      "description": "The scheduler state of a job. A job is `finished` exactly when it has an outcome; API\nviews carry the outcome in a separate field that is non-null exactly in this state.",
+      "oneOf": [
+        {
+          "description": "Waiting for a node.",
+          "type": "string",
+          "const": "queued"
+        },
+        {
+          "description": "Sent to a node, not yet confirmed running.",
+          "type": "string",
+          "const": "assigned"
+        },
+        {
+          "description": "The node reported the agent process started.",
+          "type": "string",
+          "const": "running"
+        },
+        {
+          "description": "A stop was requested; waiting for the node to confirm the process tree is gone.",
+          "type": "string",
+          "const": "stopping"
+        },
+        {
+          "description": "Ended; see the outcome.",
+          "type": "string",
+          "const": "finished"
+        }
+      ]
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    },
+    "Outcome": {
+      "description": "How a job ended, decided by the hub (architecture §2, ADR 0015).\n\nThe node reports how the attempt ended in `job_finished`; the hub decides the job's\noutcome from that report, its own deadlines and stop requests. A failed test is\n`completed` with verdict `failed`; a crashed agent is `agent_error` with no verdict.",
+      "oneOf": [
+        {
+          "description": "The agent finished its turn normally.",
+          "type": "string",
+          "const": "completed"
+        },
+        {
+          "description": "The agent or its CLI failed (crash, error result, refused request).",
+          "type": "string",
+          "const": "agent_error"
+        },
+        {
+          "description": "qarig or the machine failed (spawn error, workspace error, lost resource).",
+          "type": "string",
+          "const": "infra_error"
+        },
+        {
+          "description": "The agent's account ran out of quota.",
+          "type": "string",
+          "const": "quota_exhausted"
+        },
+        {
+          "description": "The job exceeded its timeout and was ended.",
+          "type": "string",
+          "const": "timeout"
+        },
+        {
+          "description": "The job was stopped or cancelled on request.",
+          "type": "string",
+          "const": "stopped"
+        },
+        {
+          "description": "The attempt's end is unknown: the node crashed or stayed offline beyond the\nthreshold. Nothing is retried automatically.",
+          "type": "string",
+          "const": "lost"
+        }
+      ]
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "Verdict": {
+      "description": "The agent's own judgement of the thing under test, reported in a structured way.",
+      "oneOf": [
+        {
+          "description": "What was tested works.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "What was tested does not work.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "The agent could not test it (missing access, broken environment, unclear task).",
+          "type": "string",
+          "const": "blocked"
+        }
+      ]
+    }
+  }
+}

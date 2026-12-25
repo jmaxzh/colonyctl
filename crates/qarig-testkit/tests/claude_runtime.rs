@@ -459,7 +459,7 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     );
     assert_eq!(start["mcpEnvResolved"]["mobile"], true);
     let names = start["envNames"].as_array().ok_or("no names")?;
-    assert!(names.iter().any(|n| n == "CCTL_MOBILE_MOBILE_TOKEN"));
+    assert!(names.iter().any(|n| n == "QARIG_MCP_MOBILE_MOBILE_TOKEN"));
     assert_eq!(start["env"]["DISABLE_AUTOUPDATER"], "1");
     assert_eq!(start["env"]["DISABLE_ERROR_REPORTING"], "1");
     assert_eq!(start["env"]["QARIG_JOB_ID"], "7");
@@ -470,7 +470,7 @@ async fn a_successful_turn_end_to_end() -> TestResult {
     assert!(start["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"].is_null());
     let mcp = std::fs::read_to_string(attempt.job_dir.path().join("config").join("mcp.json"))?;
     assert!(
-        mcp.contains("${CCTL_MOBILE_MOBILE_TOKEN}") && !mcp.contains(SECRET),
+        mcp.contains("${QARIG_MCP_MOBILE_MOBILE_TOKEN}") && !mcp.contains(SECRET),
         "{mcp}"
     );
 

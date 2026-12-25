@@ -18,6 +18,7 @@ import styles from './App.module.css';
 
 // The drawer pulls in Markdown rendering and the log; load it on first use.
 const JobDrawer = lazy(() => import('./components/JobDrawer'));
+const RoundsSheet = lazy(() => import('./components/RoundsSheet'));
 
 const TICK_MS = 1_000;
 /** How long a row stays highlighted after a jump. */
@@ -177,6 +178,14 @@ export default function App({ api }: { api: BoardApi }) {
     [stopJob, cancelJob],
   );
 
+  // Like the drawer's job: kept while the sheet closes.
+  const [roundsTask, setRoundsTask] = useState<TaskId | null>(null);
+  const [roundsVisible, setRoundsVisible] = useState(false);
+  const showRounds = useCallback((id: TaskId) => {
+    setRoundsTask(id);
+    setRoundsVisible(true);
+  }, []);
+
   const listed = layout.current.flatMap((group) => group.jobs);
   const active = listed.filter(isUnfinished).length;
   const nodes = useMemo(() => [...data.nodes.values()], [data.nodes]);
@@ -190,6 +199,7 @@ export default function App({ api }: { api: BoardApi }) {
     highlight,
     onOpenJob: openJob,
     onAction: handleAction,
+    onShowRounds: showRounds,
   };
 
   return (
@@ -242,9 +252,22 @@ export default function App({ api }: { api: BoardApi }) {
         </section>
         <NodesPanel nodes={nodes} jobs={data.jobs.values()} now={now} onOpenJob={openJob} />
       </main>
+      {roundsTask !== null && (
+        <Suspense fallback={null}>
+          <RoundsSheet
+            api={api}
+            visible={roundsVisible}
+            task={data.tasks.get(roundsTask) ?? null}
+            jobs={[...data.jobs.values()].filter((job) => job.task === roundsTask)}
+            onClose={() => setRoundsVisible(false)}
+            onOpenJob={openJob}
+          />
+        </Suspense>
+      )}
       {drawerJobId !== null && (
         <Suspense fallback={null}>
           <JobDrawer
+            api={api}
             visible={params.job !== null}
             job={drawerJob}
             task={drawerTask}

@@ -407,6 +407,11 @@
           "const": "user_plugins"
         },
         {
+          "description": "Checks reported one by one (`checks`; no node runs a version that does).",
+          "type": "string",
+          "const": "checks"
+        },
+        {
           "description": "A kind this version does not know. Read only; the hub never produces it.",
           "type": "string",
           "const": "other"

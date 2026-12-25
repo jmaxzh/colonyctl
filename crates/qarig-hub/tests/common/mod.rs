@@ -324,6 +324,7 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
         workspace_roots: vec![WORK_ROOT.into()],
         repos: vec![],
         user_plugins: false,
+        checks: true,
     }
 }
 

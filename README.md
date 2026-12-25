@@ -35,8 +35,10 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 - **Never two jobs on one screen.** Jobs say what they need (`screen`, `phone`, `platform = "macos"`), and qarig queues
   them until it is free. A command of yours can tell the node that a device is in use by you
   ([how](#screens-and-phones)).
-- **Answers with a verdict.** An agent can be asked for `passed`, `failed` or `blocked` with a summary, and the agent
-  that dispatched the job is woken when it is there.
+- **One result per check, with evidence you can open.** List what has to hold (`--check "A1=Reopen the tab: still signed
+  in"`). The agent reports each result while it works, with screenshots and logs, and says whether the old version fails
+  too. They come to your machine: look at them on the board, or `qarig report 57 --out report/`. The verdict follows
+  from the results, so "everything passed" with two checks left out does not count as passed.
 - **No lost events, no double runs.** Nodes store events before they send them, and the hub acknowledges only what it
   has committed. Each execution is attempted at most once; after a crash you see `lost`, never a silent rerun.
 - **Keeps the record.** For every job: the agent's raw output, every step, usage per API request, its own telemetry
@@ -378,8 +380,8 @@ From each project's documentation on 2026-12-24; we have not run them.
 
 Done: one machine (M1a, M1b) and several machines (M2). Next, in this order:
 
-1. **A complete acceptance run.** One result per check, with the screenshots on your machine; the agent can ask instead
-   of giving up, take a message while it works, and go on where the last round ended; changes you have not pushed.
+1. **A complete acceptance run.** Done: a result per check, with the evidence on your machine. Next: the agent can ask
+   instead of giving up, take a message while it works, and go on where the last round ended; changes you have not pushed.
 2. **Fewer blocked runs.** Another agent when the first is out of quota; dispatching from any of your machines; preparing
    the environment; noticing that you are using the screen.
 3. **For more people.** More agents through [ACP](https://agentclientprotocol.com), phones by model, prebuilt binaries,

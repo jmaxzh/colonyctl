@@ -106,6 +106,10 @@ in the data directory and start the hub again; `qarig up` creates a new token.
 | `GET` | `/api/v1/jobs/{job}` | | `JobView` | `not_found` |
 | `GET` | `/api/v1/jobs/{job}/steps` | query `StepsQuery` (`attempt`, `afterSeq`, `tail`, `kinds` comma-separated, `limit` ≤ 1000) | `StepList` (`nextAfterSeq`) | `not_found`, `invalid_request` |
 | `POST` | `/api/v1/jobs/{job}/stop` | `StopRequest` | `JobActionResponse` | `not_found` |
+| `GET` | `/api/v1/jobs/{job}/report` | – | `JobReport` (§3.5) | `not_found` |
+| `GET` | `/api/v1/tasks/{task}/report` | – | `TaskReport` (§3.5) | `not_found` |
+| `POST` | `/api/v1/jobs/{job}/checks/{check}/review` | `ReviewCheckRequest` (API token only) | `JobReport` | `not_found`, `invalid_request` |
+| `GET` | `/api/v1/files/{sha256}` | `Range` | the file (§3.5) | `not_found` |
 | `POST` | `/api/v1/jobs/{job}/cancel` | `StopRequest` | `JobActionResponse` | `not_found`, `conflict` (the job is no longer queued) |
 | `GET` | `/api/v1/tasks` | query `ListTasksQuery` (`session`, `before`, `limit` ≤ 500) | `TaskList` (most recent activity first, `nextBefore`) | `invalid_request` |
 | `GET` | `/api/v1/tasks/{task}` | | `TaskView` | `not_found` |
@@ -242,6 +246,28 @@ only: a second call with `task` would only see the jobs still unfinished at that
 between. A `task` without unfinished jobs returns at once with `finished: []`, `pending: []`, `timedOut: false` and
 `retryAfterS: null`. For hour-long waits, run `qarig wait --any` in the background.
 
+### 3.5 Checks and reports
+
+A dispatch may list what the job has to find out: `checks: [{"id": "A1", "title": "Close the tab and open it again: still
+signed in"}]` (at most 200; ids `[A-Za-z0-9._-]{1,32}`, unique; titles of 1 to 500 bytes). The agent reports each result while it
+works, with files as evidence ([ADR 0027](adr/0027-checks-and-evidence.md)).
+
+- `JobView.checks` has the counts: `total`, `reported`, `passed`, `failed`, `failedBefore` (failed, but in the old version too),
+  `blocked`, `notTested`, and `verdict`. It is `null` for a job without checks. `revision` changes whenever the report does.
+- `JobReport` has every check: those asked for in their order, then those the agent `added`; the latest result with
+  `baseline`, `evidence` and, untrusted, what the agent saw. `status: null` means that nothing was reported (yet).
+  `detailsMissing` marks a result only the end of the job names, for example after the hub was restored from a backup.
+- `TaskReport` has the reports of all jobs of a task that have checks. Two checks are the same when id **and** title are:
+  ids are often given out anew in every round. Results at another commit than `latestCommit` are older.
+- The verdict of a job that completed follows from its checks: `failed` when one failed that is not shown to fail in the old
+  version too, else `blocked` when one is blocked or has no result, else `passed`. A job that did not complete has none.
+- `review` changes a result, with a reason. The agent's stays in `status`; `review` has the new one. `JobView.verdict`
+  stays what the job ended with, `checks.verdict` and the task's `byVerdict` follow the change.
+- `evidence[].state` is `available`, `pending` (on its way from the node) or `gone`. `GET /files/{sha256}` gives the file: PNG,
+  JPEG, WebP, GIF (by their content) and text to look at, anything else as a download, always with
+  `Content-Security-Policy: default-src 'none'; sandbox` and `nosniff`. With the board's cookie only evidence can be fetched,
+  with the API token every file of an attempt.
+
 ## 4. Errors
 
 Every error has the body `ApiError`: `{"code": "...", "message": "...", ...details}`.
@@ -349,10 +375,12 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `list_jobs` | `task?`, `state?`, `limit?` (default 20), `before?` | `JobList`; each `untrusted` text cut to 1 KiB (`untrusted.truncated`, `finalMessageTruncated`); `get_job` has it whole |
 | `get_job` | `job` | `JobView` |
 | `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
-| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?` | `DispatchResponse` |
+| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?`, `checks?` | `DispatchResponse` |
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `timeout_s` (≤ 280) | `WaitResponse` |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
+| `get_report` | `job` or `task`, `files?` (default true), `not_passed?` | `JobReport` or `TaskReport`; each fetched file has a `localPath` on this machine (`downloads/` in the data directory, kept for a week; at most 256 MiB per call; `filesLeftOut` counts those over that and those the hub did not send) |
+| `review_check` | `job`, `check`, `status`, `reason` | `JobReport` |
 
 - A failed call returns a tool result with `isError: true` whose text is the `ApiError` JSON (§4), including the
   local codes `dispatch_inside_job`, `hub_unreachable` and `hub_unverified`; it is never a JSON-RPC error. With one
@@ -395,6 +423,8 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 | `qarig dispatch` | `dispatch_job` | `POST /api/v1/jobs` |
 | `qarig wait [--any \| --all] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
 | `qarig stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
+| `qarig report <job>` or `--task <task>` (`--out <dir>` writes Markdown and the evidence) | `get_report` | `GET /api/v1/jobs/{job}/report`, `GET /api/v1/tasks/{task}/report` |
+| `qarig review <job> <check> <result> --reason <text>` | `review_check` | `POST /api/v1/jobs/{job}/checks/{check}/review` |
 | `qarig cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
 | `qarig node add <name> --token-file <file>` | (none: managing nodes is for the owner) | `POST /api/v1/nodes` |
 | `qarig node drain <name> [--wait]`, `node resume <name>`, `node forget <name>` | (none) | `POST /api/v1/nodes/{name}/drain`, `/resume`, `/forget` |

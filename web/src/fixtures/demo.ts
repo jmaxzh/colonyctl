@@ -23,6 +23,7 @@ import type {
 } from '../api/types';
 import type { StopInfo } from '../generated/StopInfo';
 import { firstLine } from '../lib/format';
+import { demoCommit, demoCounts } from './report';
 
 /**
  * `at('15:15:02')` → ISO timestamp for that wall-clock time on the demo day, in the
@@ -192,11 +193,12 @@ function job(input: AuthoredJob): DemoJob {
     node: input.node,
     targetNode: null,
     workingDirectory: null,
-    commit: null,
+    commit: demoCommit(input.id),
     state: input.state,
     outcome: input.outcome ?? null,
     nodeOutcome: input.nodeOutcome ?? null,
     verdict: input.verdict,
+    checks: demoCounts(input.id, input.state === 'finished'),
     attempts: input.state === 'queued' ? 0 : 1,
     queuedAt: input.queuedAt,
     startedAt: input.startedAt,
@@ -225,6 +227,19 @@ function job(input: AuthoredJob): DemoJob {
   };
   return { view, steps };
 }
+
+// ---------------------------------------------------------------------------
+// An acceptance run in two rounds on two machines; its checks are in report.ts
+// ---------------------------------------------------------------------------
+const acceptGui: AgentRef = { name: 'accept-gui', runtime: 'codex', model: 'gpt-6.2-sol' };
+const accept = (id: number, node: string, title: string, from: string, to: string | null, verdict: Verdict | null, doing: string, conclusion?: string) =>
+  job({ id, task: 'task-accept', title, agent: acceptGui, node, state: to === null ? 'running' : 'finished', ...(to === null ? {} : { outcome: 'completed' as const }), verdict, queuedAt: at(from), startedAt: at(from), finishedAt: to === null ? null : at(to), lastActivityAt: to === null ? at('15:41:50') : at(to), tokens: tokens(402_000, 331_000, 12_400, 5_200), ...(conclusion === undefined ? {} : { conclusion }), steps: [{ kind: 'lifecycle', at: at(from), text: `Started on ${node} · lock acquired: screen` }, { kind: 'command', at: at(from), command: doing, exitCode: 0, durationMs: 41_000, output: 'ok' }] });
+const ACCEPT_JOBS = [
+  accept(1051, 'win-desktop', 'Sign-in survives closing the tab (Windows)', '14:36:10', '15:04:02', 'failed', 'node accept/run.mjs --check A7', 'Closing the last tab signs the user out (A1). The rest passed, is an old problem (A5) or needs an account (A6).'),
+  accept(1052, 'mac-mini', 'Sign-in survives closing the tab (macOS)', '14:38:20', '15:05:11', 'failed', 'node accept/run.mjs --check A7', 'Same as on Windows: A1 fails, A5 is an old problem.'),
+  accept(1054, 'win-desktop', 'Check what had not passed (Windows)', '15:31:00', null, null, 'node accept/idle.mjs --minutes 20'),
+  accept(1055, 'mac-mini', 'Check what had not passed (macOS)', '15:30:10', null, null, 'node accept/run.mjs --check A6'),
+];
 
 // ---------------------------------------------------------------------------
 // Task 1: Checkout flow regression on Android
@@ -1153,6 +1168,7 @@ const job1006 = job({
 // ---------------------------------------------------------------------------
 
 const ALL_JOBS: DemoJob[] = [
+  ...ACCEPT_JOBS,
   job1041,
   job1042,
   job1043,
@@ -1211,6 +1227,7 @@ interface AuthoredTask {
 const claudeSession = (sessionId: string): TaskView['dispatcher'] => ({ kind: 'claude-code', sessionId, turnId: null });
 
 const TASKS: AuthoredTask[] = [
+  { id: 'task-accept', title: 'MR 128: stay signed in after closing the tab', dispatcher: claudeSession('sess-88ab02'), createdAt: at('14:35:40') },
   {
     id: 'task-checkout',
     title: 'Checkout flow regression on Android',
@@ -1285,13 +1302,13 @@ const NODES: NodeView[] = [
     local: false,
     priority: 30,
     maxParallel: 3,
-    running: 0,
+    running: 1,
     acceptsNewWork: true,
     pausedReason: null,
     draining: false,
     tunnel: null,
     labels: [],
-    resources: [{ name: 'emulator', state: 'free', heldBy: null }],
+    resources: [{ name: 'screen', state: 'held', heldBy: 1054 }, { name: 'emulator', state: 'free', heldBy: null }],
     runtimes: [{ runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: 'subscription' }, { runtime: 'codex', installed: true, version: '0.180.0', loggedIn: true, billingMode: 'subscription' }],
     rateLimits: [rateLimit('claude-code', 300, 35, at('18:10:00')), rateLimit('codex', 300, 18, at('19:55:00'))],
     quota: [],
@@ -1325,13 +1342,13 @@ const NODES: NodeView[] = [
     local: false,
     priority: 20,
     maxParallel: 2,
-    running: 1,
+    running: 2,
     acceptsNewWork: true,
     pausedReason: null,
     draining: false,
     tunnel: null,
     labels: [],
-    resources: [{ name: 'screen', state: 'held', heldBy: 1037 }],
+    resources: [{ name: 'screen', state: 'held', heldBy: 1055 }],
     runtimes: [{ runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: 'api' }, { runtime: 'codex', installed: true, version: '0.180.0', loggedIn: false, billingMode: null }],
     rateLimits: [rateLimit('claude-code', 300, 81, at('17:30:00'))],
     quota: [],

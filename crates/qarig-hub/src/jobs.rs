@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::agents::{self, Built};
 use crate::blobs;
 use crate::core::{Core, Effects, Fail};
+use crate::reports;
 use crate::sched::{self, Needs};
 use crate::store::{self, Ending};
 use crate::util::{cut, enum_str, i64_of, now_ms, u64_of};
@@ -90,6 +91,7 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             "timeoutS must be at least 1",
         ));
     }
+    reports::check_specs(&request.checks)?;
     // The node checks the ref with git; this only keeps out what no ref can be.
     if let WorkspaceSpec::GitWorktree {
         git_ref: Some(git_ref),
@@ -120,12 +122,13 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
     if let Ok(mut hashes) = core.agent_hashes.lock() {
         hashes.insert(request.agent.to_string(), built.snapshot.hash);
     }
-    let needs = Needs::new(
+    let mut needs = Needs::new(
         &built.snapshot.definition,
         requires.clone(),
         &request.workspace,
         request.node.as_ref().map(NodeName::as_str),
     );
+    needs.checks = !request.checks.is_empty();
     let timeout_s = request.timeout_s.or(core.config.hub.default_timeout_s);
     check_frame_size(&request, &built, &requires, timeout_s)?;
     let now = now_ms();
@@ -226,6 +229,7 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
                 JobKey::random().to_hex()
             ],
         )?;
+        reports::store_specs(tx, job_id, &request.checks)?;
         if let Some(key) = &request.client_request_id {
             tx.execute(
                 "INSERT INTO client_requests (client_request_id, request_sha256, job, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -276,6 +280,7 @@ fn check_frame_size(
         agent: built.snapshot.clone(),
         workspace: request.workspace.clone(),
         prompt: request.prompt.clone(),
+        checks: request.checks.clone(),
         bundles: built.bundle_refs(),
         resources: requires.resources.clone(),
         timeout_s,

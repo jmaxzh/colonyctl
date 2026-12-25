@@ -29,7 +29,8 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    /// Adds a secret value, and its JSON-escaped form if that differs. Values shorter
+    /// Adds a secret value, its JSON-escaped form if that differs, and its UTF-16 forms (what
+    /// some Windows programs write into their logs). Values shorter
     /// than [`MIN_SECRET_LEN`] bytes are ignored.
     pub fn add(&self, secret: &str) {
         if secret.len() < MIN_SECRET_LEN {
@@ -44,10 +45,14 @@ impl Redactor {
                     .map(str::to_owned)
             })
             .filter(|escaped| escaped != secret);
+        let wide = |bytes: fn(u16) -> [u8; 2]| secret.encode_utf16().flat_map(bytes).collect();
+        let forms = std::iter::once(secret.as_bytes().to_vec())
+            .chain(escaped.map(String::into_bytes))
+            .chain([wide(u16::to_le_bytes), wide(u16::to_be_bytes)]);
         let mut secrets = self.secrets.write().unwrap_or_else(PoisonError::into_inner);
-        for form in std::iter::once(secret.to_owned()).chain(escaped) {
-            if !secrets.iter().any(|s| s == form.as_bytes()) {
-                secrets.push(form.into_bytes());
+        for form in forms {
+            if !secrets.contains(&form) {
+                secrets.push(form);
             }
         }
         // Longest first, so a secret that contains another is masked whole.
@@ -60,6 +65,15 @@ impl Redactor {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .is_empty()
+    }
+
+    /// The length in bytes of the longest form of a secret.
+    pub fn longest(&self) -> usize {
+        self.secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .map_or(0, Vec::len)
     }
 
     /// `data` with every known secret masked.

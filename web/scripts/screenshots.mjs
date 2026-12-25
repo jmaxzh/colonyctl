@@ -33,6 +33,10 @@ const shots = [
   { name: 'drawer-dark', viewport: WIDE, query: { theme: 'dark', job: DRAWER_JOB } },
   { name: 'narrow-light', viewport: NARROW, query: { theme: 'light' }, mobile: true },
   { name: 'narrow-dark', viewport: NARROW, query: { theme: 'dark' }, mobile: true },
+  { name: 'checks-light', viewport: WIDE, query: { theme: 'light', job: 1051 } },
+  { name: 'checks-dark', viewport: WIDE, query: { theme: 'dark', job: 1051 } },
+  { name: 'checks-narrow', viewport: NARROW, query: { theme: 'light', job: 1051 }, mobile: true },
+  { name: 'rounds-light', viewport: WIDE, query: { theme: 'light' }, rounds: true },
 ];
 
 const only = values.only ? new Set(values.only.split(',')) : null;
@@ -59,6 +63,11 @@ try {
     if (shot.query.job !== undefined) {
       await page.waitForSelector('.semi-sidesheet-inner');
       // Let the slide-in animation and the async Markdown render settle.
+      await page.waitForTimeout(800);
+    }
+    if (shot.rounds) {
+      await page.getByRole('button', { name: 'All rounds' }).click();
+      await page.waitForSelector('.semi-sidesheet-inner table');
       await page.waitForTimeout(800);
     }
     // Let the live clock tick once so "updated Ns ago" is realistic.

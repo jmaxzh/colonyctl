@@ -8,6 +8,14 @@
       "description": "The agent definition to use.",
       "$ref": "#/$defs/AgentName"
     },
+    "checks": {
+      "description": "What the job has to find out, one by one (at most 200, ids unique). The agent reports\neach result with its evidence, and the job's verdict follows from them.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CheckSpec"
+      }
+    },
     "clientRequestId": {
       "description": "Idempotency key: a repeated dispatch with the same key and the same request\n([`DispatchRequest::idempotency_hash`]) returns the first job; the same key with a\ndifferent request is `409 conflict`. Keys are global: use a UUID.",
       "anyOf": [
@@ -103,6 +111,30 @@
     "AgentName": {
       "description": "The name of an agent definition (`[agents.<name>]` in `qarig.toml`).",
       "type": "string"
+    },
+    "CheckId": {
+      "description": "The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "CheckSpec": {
+      "description": "One thing a job has to find out, for example \"close the tab and open it again: still\nsigned in\".",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The check's id, unique in the job, for example `A1`.",
+          "$ref": "#/$defs/CheckId"
+        },
+        "title": {
+          "description": "What has to hold, in one sentence (at most 500 bytes).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title"
+      ]
     },
     "ClientRequestId": {
       "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",

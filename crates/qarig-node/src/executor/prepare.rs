@@ -13,6 +13,8 @@ pub(super) struct Prepared {
     pub(super) commit: Option<String>,
     /// The attempt's telemetry endpoint; dropping it closes the endpoint.
     pub(super) telemetry: Option<Registration>,
+    /// The attempt's side of the report service, for a job with checks.
+    pub(super) reports: Option<report::Registration>,
 }
 
 pub(super) enum PrepareEnd {
@@ -93,6 +95,21 @@ impl Executor {
                 ),
             ));
         }
+        if !command.checks.is_empty()
+            && command
+                .agent
+                .definition
+                .mcp
+                .contains_key(report::SERVER_NAME)
+        {
+            return Err(Rejection::new(
+                RejectReason::InvalidRequest,
+                format!(
+                    "the MCP server name `{}` is qarig's own in a job with checks",
+                    report::SERVER_NAME
+                ),
+            ));
+        }
         let (working_dir, commit) = self.workspace(command).await?;
         let held = self.held_resources(Some(command.lease_epoch));
         policy::take_resources(config, &command.resources, &held).await?;
@@ -140,7 +157,8 @@ impl Executor {
             receiver.register(owner, &dir, runtime.telemetry())
         });
         let endpoint = telemetry.as_ref().map(Registration::endpoint);
-        let spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
+        let mut spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
+        let reports = self.open_reports(command, &mut spec, &dir)?;
         let plan = runtime
             .prepare(&spec, &dir)
             .await
@@ -164,7 +182,58 @@ impl Executor {
             plan,
             commit,
             telemetry,
+            reports,
         })
+    }
+
+    /// For a job with checks: opens the attempt's URL of the report service, adds it to the
+    /// job's MCP servers and tells the agent in the prompt how to report.
+    fn open_reports(
+        &self,
+        command: &StartJob,
+        spec: &mut JobSpec,
+        dir: &JobDir,
+    ) -> Result<Option<report::Registration>, Rejection> {
+        if command.checks.is_empty() {
+            return Ok(None);
+        }
+        let Some(server) = &self.ctx.reports else {
+            return Err(Rejection::new(
+                RejectReason::UnsupportedOption,
+                "the report service of this node is not running, so results cannot be reported",
+            ));
+        };
+        let ids = AttemptIds {
+            job: command.job,
+            attempt: command.attempt,
+            epoch: command.lease_epoch,
+        };
+        // Only in a worktree of the job's own: nothing is written into a directory of the
+        // machine's owner.
+        let place = match &command.workspace {
+            WorkspaceSpec::GitWorktree { .. } => report::make_evidence_dir(&spec.working_dir, ids)
+                .map_err(|e| tracing::warn!(error = %e, "cannot make a place for evidence"))
+                .ok(),
+            _ => None,
+        };
+        let registration = server.register(report::Setup {
+            ctx: self.ctx.clone(),
+            ids,
+            checks: command.checks.clone(),
+            working_dir: spec.working_dir.clone(),
+            copies: dir.path().join(report::EVIDENCE_DIR_NAME),
+            anywhere: command.agent.definition.permissions == Permissions::FullAccess,
+        });
+        spec.agent.definition.mcp.insert(
+            report::SERVER_NAME.to_owned(),
+            SnapshotMcpServer {
+                url: Some(registration.url().to_owned()),
+                ..SnapshotMcpServer::default()
+            },
+        );
+        spec.prompt
+            .push_str(&report::instructions(&command.checks, place.as_deref()));
+        Ok(Some(registration))
     }
 
     /// The attempt's working directory, and the commit checked out for it if it gets a

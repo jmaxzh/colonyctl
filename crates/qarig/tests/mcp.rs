@@ -108,6 +108,8 @@ async fn the_tools_and_their_parameter_schemas() {
             tools::WAIT_JOBS,
             tools::STOP_JOB,
             tools::CANCEL_JOB,
+            tools::GET_REPORT,
+            tools::REVIEW_CHECK,
         ]
     );
     // Parameters are the published schemas (docs/schemas/mcp-*.json), without their
@@ -120,6 +122,8 @@ async fn the_tools_and_their_parameter_schemas() {
         (tools::WAIT_JOBS, "mcp-wait-jobs"),
         (tools::STOP_JOB, "mcp-stop-job"),
         (tools::CANCEL_JOB, "mcp-stop-job"),
+        (tools::GET_REPORT, "mcp-get-report"),
+        (tools::REVIEW_CHECK, "mcp-review-check"),
     ];
     for tool in &listed {
         let schema = Value::Object(tool.input_schema.as_ref().clone());

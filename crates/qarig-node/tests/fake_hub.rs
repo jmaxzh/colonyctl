@@ -787,6 +787,7 @@ fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Val
             path: work.to_string_lossy().into_owned(),
         },
         prompt: "Check the login page.".into(),
+        checks: vec![],
         bundles,
         resources: vec![],
         timeout_s: None,

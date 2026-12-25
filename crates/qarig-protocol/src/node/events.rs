@@ -19,10 +19,10 @@ use super::ProtocolVersion;
 use super::auth::AccountHmac;
 use super::blob::BlobRef;
 use super::heartbeat::ProcessIdentity;
-use crate::domain::{Outcome, VerdictReport};
+use crate::domain::{Baseline, CheckOutcome, CheckStatus, Outcome, VerdictReport};
 use crate::ids::{
-    ArtifactName, AttemptNo, BootId, Generation, JobId, LeaseEpoch, Seq, SessionId, StreamId,
-    TurnId,
+    ArtifactName, AttemptNo, BootId, CheckId, Generation, JobId, LeaseEpoch, Seq, SessionId,
+    StreamId, TurnId,
 };
 use crate::steps::Step;
 use crate::usage::{BillingMode, CumulativeUsage, RateLimitSnapshot, UsageRecord, UsageSource};
@@ -261,6 +261,8 @@ pub enum KnownEvent {
     SessionInfo(SessionInfoEvent),
     /// A usage source is complete for an attempt (protocol 1.1).
     UsageSummary(UsageSummaryEvent),
+    /// The agent reported the result of a check (protocol 1.3).
+    CheckResult(CheckResultEvent),
 }
 
 impl KnownEvent {
@@ -281,6 +283,7 @@ impl KnownEvent {
         "turn_ended",
         "session_info",
         "usage_summary",
+        "check_result",
     ];
 
     /// The event's `kind`.
@@ -301,6 +304,7 @@ impl KnownEvent {
             Self::TurnEnded(_) => "turn_ended",
             Self::SessionInfo(_) => "session_info",
             Self::UsageSummary(_) => "usage_summary",
+            Self::CheckResult(_) => "check_result",
         }
     }
 
@@ -314,7 +318,8 @@ impl KnownEvent {
             | Self::JobFinished(_)
             | Self::Dropped(_)
             | Self::SessionInfo(_)
-            | Self::UsageSummary(_) => EventClass::Lifecycle,
+            | Self::UsageSummary(_)
+            | Self::CheckResult(_) => EventClass::Lifecycle,
             Self::Usage(_)
             | Self::UsageTotals(_)
             | Self::RateLimit(_)
@@ -328,7 +333,9 @@ impl KnownEvent {
     pub fn class_of(kind: &str) -> Option<EventClass> {
         Some(match kind {
             "job_accepted" | "job_rejected" | "job_started" | "artifact" | "job_finished"
-            | "dropped" | "session_info" | "usage_summary" => EventClass::Lifecycle,
+            | "dropped" | "session_info" | "usage_summary" | "check_result" => {
+                EventClass::Lifecycle
+            }
             "usage" | "usage_totals" | "rate_limit" | "otel" | "notice" => EventClass::Telemetry,
             "step" | "turn_ended" => EventClass::Output,
             _ => return None,
@@ -337,12 +344,14 @@ impl KnownEvent {
 
     /// The lowest protocol version that defines `kind` in the form this crate writes, or
     /// `None` for a kind this version does not know: 1.1 for `session_info`,
-    /// `usage_summary` and `otel` (whose 1.0 form was a placeholder), 1.0 for the others.
+    /// `usage_summary` and `otel` (whose 1.0 form was a placeholder), 1.3 for `check_result`,
+    /// 1.0 for the others.
     /// A node commits an event only when the version it negotiated last defines its kind
     /// (`docs/protocol.md` §5); events already in the outbox are sent as they are.
     pub fn version_of(kind: &str) -> Option<ProtocolVersion> {
         match kind {
             "session_info" | "usage_summary" | "otel" => Some(ProtocolVersion::new(1, 1)),
+            "check_result" => Some(ProtocolVersion::new(1, 3)),
             _ if Self::KINDS.contains(&kind) => Some(ProtocolVersion::new(1, 0)),
             _ => None,
         }
@@ -737,6 +746,57 @@ pub struct JobFinished {
     /// each window of the runtime's account (protocol 1.1), if it holds any.
     #[serde(default)]
     pub quota_end: Option<Vec<RateLimitSnapshot>>,
+    /// Where each of the job's checks stood at the end (protocol 1.3), those the agent added
+    /// included. When the agent completed its work, `verdict` follows from them
+    /// ([`crate::domain::verdict_of`]) and not from what the agent said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckOutcome>,
+}
+
+/// The agent reported the result of a check. A check may be reported again: the latest
+/// report counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResultEvent {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch of the attempt.
+    pub lease_epoch: LeaseEpoch,
+    /// The number of the report in the attempt, from 1.
+    pub report: u32,
+    /// The check.
+    pub check: CheckId,
+    /// Its title, for a check the agent added (at most
+    /// [`crate::domain::MAX_CHECK_TITLE_BYTES`]).
+    pub title: Option<String>,
+    /// The result.
+    pub status: CheckStatus,
+    /// For a failed check, how the old version does.
+    pub baseline: Option<Baseline>,
+    /// What the agent saw, at most [`super::limits::MAX_OBSERVATION_BYTES`].
+    pub observation: String,
+    /// The files that show it, at most [`super::limits::MAX_EVIDENCE_PER_RESULT`]. The node
+    /// has a copy of each and uploads it as a `file` artifact.
+    pub evidence: Vec<CheckEvidence>,
+    /// The commit checked out in the working directory at the time, if it is a repository.
+    pub commit: Option<String>,
+    /// Whether it had changes that are not committed.
+    pub changed_files: Option<bool>,
+}
+
+/// A file shown as evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckEvidence {
+    /// The file's name.
+    pub name: ArtifactName,
+    /// What it shows, at most [`super::limits::MAX_OBSERVATION_BYTES`].
+    pub description: String,
+    /// The blob.
+    #[serde(flatten)]
+    pub blob: BlobRef,
 }
 
 /// How an agent process ended.

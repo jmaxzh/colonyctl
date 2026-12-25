@@ -227,6 +227,81 @@
         "storageWarnings"
       ]
     },
+    "CheckCounts": {
+      "description": "Where a job's checks stand, in counts (`JobView.checks`). Changed results\n([`CheckReview`]) count as changed.",
+      "type": "object",
+      "properties": {
+        "blocked": {
+          "description": "Blocked.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "failed": {
+          "description": "Failed, without those of `failedBefore`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "failedBefore": {
+          "description": "Failed in the old version too.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "notTested": {
+          "description": "Left out by the agent, or without a result when the job ended.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "passed": {
+          "description": "Passed.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reported": {
+          "description": "Those with a result.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "revision": {
+          "description": "Changes whenever the report does: fetch it again then.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total": {
+          "description": "The checks asked for, and those the agent added.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "verdict": {
+          "description": "The verdict with the changed results; `null` while the job runs and when it did not\ncomplete.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verdict"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "total",
+        "reported",
+        "passed",
+        "failed",
+        "failedBefore",
+        "blocked",
+        "notTested",
+        "revision"
+      ]
+    },
     "CreditsSnapshot": {
       "description": "Credits an agent account can use beyond its plan (protocol 1.2).",
       "type": "object",
@@ -481,6 +556,17 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "checks": {
+          "description": "Where its checks stand; `null` for a job without checks.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckCounts"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "commit": {
           "description": "The commit checked out for the latest attempt of a `git_worktree` workspace, once the\nagent started.",

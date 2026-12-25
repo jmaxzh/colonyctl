@@ -30,6 +30,9 @@ pub const WAIT_MARGIN: Duration = Duration::from_secs(30);
 /// How long the check of the hub before a request may take.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long fetching a file (at most 256 MiB, over loopback) may take.
+const FILE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// A client of the hub's API.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -91,6 +94,28 @@ impl ApiClient {
             .bearer_auth(&self.token)
             .timeout(REQUEST_TIMEOUT);
         self.send(request).await
+    }
+
+    /// `GET` of a file with the token, once the hub proved itself.
+    pub async fn get_bytes<S: AsRef<str>>(&self, path: &[S]) -> Result<Vec<u8>, Failure> {
+        self.health().await?;
+        let response = self
+            .http
+            .get(self.url(path, &[]))
+            .bearer_auth(&self.token)
+            .timeout(FILE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| self.transport_error(&e))?;
+        let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| self.transport_error(&e))?;
+        if status.is_success() {
+            return Ok(Vec::from(body));
+        }
+        Err(error_from_response(status.as_u16(), &body))
     }
 
     /// `POST` of a JSON body with the token, once the hub proved itself

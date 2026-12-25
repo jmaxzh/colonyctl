@@ -1,4 +1,6 @@
-import type { Dispatcher, JobView, TaskCounts, TaskView } from '../api/types';
+import { Button } from '@douyinfe/semi-ui-19';
+import { IconGridView } from '@douyinfe/semi-icons';
+import type { Dispatcher, JobView, TaskCounts, TaskId, TaskView } from '../api/types';
 import { formatStarted } from '../lib/format';
 import { JobSegments } from './JobSegments';
 import { STATUS_META, VERDICT_META, type StateMeta } from './statusMeta';
@@ -51,9 +53,11 @@ interface TaskSectionHeaderProps {
   jobs: readonly JobView[];
   now: number;
   highlighted: boolean;
+  /** Shows every check of the task in every round. */
+  onShowRounds: (id: TaskId) => void;
 }
 
-export function TaskSectionHeader({ task, jobs, now, highlighted }: TaskSectionHeaderProps) {
+export function TaskSectionHeader({ task, jobs, now, highlighted, onShowRounds }: TaskSectionHeaderProps) {
   const callOuts = CALL_OUTS.map((callOut) => ({ ...callOut, value: callOut.count(task.counts) })).filter(
     (callOut) => callOut.value > 0,
   );
@@ -80,6 +84,20 @@ export function TaskSectionHeader({ task, jobs, now, highlighted }: TaskSectionH
               </span>
             ))}
           </span>
+        )}
+        {jobs.some((job) => job.checks !== null) && (
+          <Button
+            size="small"
+            theme="borderless"
+            icon={<IconGridView />}
+            onClick={(event) => {
+              // The header around it opens and closes the group.
+              event.stopPropagation();
+              onShowRounds(task.id);
+            }}
+          >
+            All rounds
+          </Button>
         )}
         <JobSegments jobs={jobs} counts={task.counts} />
       </div>

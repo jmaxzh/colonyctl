@@ -262,6 +262,30 @@
         "hubProof"
       ]
     },
+    "CheckId": {
+      "description": "The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "CheckSpec": {
+      "description": "One thing a job has to find out, for example \"close the tab and open it again: still\nsigned in\".",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The check's id, unique in the job, for example `A1`.",
+          "$ref": "#/$defs/CheckId"
+        },
+        "title": {
+          "description": "What has to hold, in one sentence (at most 500 bytes).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title"
+      ]
+    },
     "Collect": {
       "description": "Upload attachments of an attempt as blobs and report them with `artifact` events.\nIgnored for an attempt with another lease epoch.",
       "type": "object",
@@ -310,6 +334,11 @@
           "description": "The raw OpenTelemetry requests the node's receiver archived for the attempt\n(protocol 1.1), uploaded as an `otel` artifact.",
           "type": "string",
           "const": "otel"
+        },
+        {
+          "description": "The files the agent showed as evidence that the hub does not have (protocol 1.3),\nuploaded as `file` artifacts.",
+          "type": "string",
+          "const": "files"
         },
         {
           "description": "An item of a later version. Only received, never sent: the node skips it and\nstill uploads the items it knows.",
@@ -769,6 +798,13 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/BlobRef"
+          }
+        },
+        "checks": {
+          "description": "What the job has to find out, one by one (protocol 1.3). The node gives the agent a\ntool to report each result. Only nodes that say they do (`NodeInfo.checks`) get such a\njob.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckSpec"
           }
         },
         "job": {

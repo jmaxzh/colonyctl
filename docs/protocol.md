@@ -1,6 +1,6 @@
 # Node protocol
 
-> Version 1.2. The protocol between the hub and the node programs
+> Version 1.3. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
@@ -265,6 +265,18 @@ Version 1.2 (M2) adds, all optional for receivers of 1.1:
   own), `spend` for the account's spending limit, and `account` when Codex reports credits without any window.
 - A hub of 1.1 reads `repo_unavailable` as an unknown, hence lasting reason, so a node sends it `capacity` instead,
   which is temporary too; `detail` says what happened.
+
+### 5.3 What 1.3 adds
+
+Version 1.3 ([ADR 0027](adr/0027-checks-and-evidence.md)) adds checks, all optional for receivers of 1.2:
+
+| Where | What |
+|---|---|
+| `node_info` | `checks`: whether agents on the node can report results. The hub gives a job with checks only to such a node (`unsatisfiable_requirements`, `checks`) |
+| `start_job` | `checks`: `[{id, title}]`, at most 200, left out when empty |
+| `check_result` | a new event (§8.3) |
+| `job_finished` | `checks`: `[{id, status, baseline}]`, where each check stood at the end, `not_tested` for one without a result; left out when empty. When the agent completed its work, `verdict` follows from them |
+| `collect` | the item `files`: the evidence that has not arrived, uploaded as `file` artifacts |
 
 ## 6. Node → hub: the outbox
 
@@ -569,6 +581,7 @@ Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional
 | `dropped` | lifecycle | §6.3 |
 | `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex: `SHA-256("qarig env fingerprint v1" \|\| 0x00 \|\| canonical(envFingerprintJson))`, §1.1, computed over the whole object also when it is left out), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. Two producers: the attempt's runtime, once its session reported itself (all fields but `accountHmac` when the agent gives no account id, with the environment fingerprint of [architecture §9.6](architecture.md#96-confounders)), and the telemetry receiver (`accountHmac`, below). Every `session_info` carries the attempt's session id once the node knows it. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
 | `usage_summary` | lifecycle | 1.1. `source` (a usage source), `records` (how many `usage` records of that source the node sent for the attempt), `dropped` (how many it had to drop): the source is complete for the attempt. Sent by the node for `codex_rollout` after it uploaded the attempt's rollout (`collect {transcript}`; the records read from it are committed just before, the `artifact` event just after) and for `otel` when it closes the attempt's telemetry endpoint, if the runtime reads usage from telemetry. Sent again, with the same records, when the hub asks for the transcript again. It overtakes the records (lifecycle before telemetry), so the hub waits until it holds `records` rows, counting `dropped` markers of `usage` events, before it reconciles ([data model §4](data-model.md#4-usage-one-row-per-api-request)) |
+| `check_result` | lifecycle | 1.3. The agent reported a check: `report` (its number in the attempt, from 1; the highest of a check counts), `check` (id), `title` (only for a check the agent added), `status` (`passed`, `failed`, `blocked`, `not_tested`), `baseline` (for `failed`: `passed`, `failed` or `not_compared` in the version before the change), `observation` (≤ 4 KiB), `evidence` (≤ 20 entries `{name, description, sha256, size, mediaType}`), `commit` and `changedFiles` of the working directory. Committed together with the node's record of the files, before the agent gets its answer. The files follow as `artifact` events of kind `file`, also while the attempt runs |
 
 The node's telemetry receiver ([architecture §9.1](architecture.md#91-sources-and-keys)) produces `otel` events: one per
 export request it accepted on an attempt's endpoint, split into several when it would exceed the event limit. A record
@@ -674,6 +687,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Reconnect delay after `rejected` | at least 5 s |
 | Per job and per node | blob bytes limited by the hub (16 GiB per job, 64 GiB per node, not configurable yet; only what is still stored counts, and the hub removes old files by age, `[hub] keep_files_days`); a new upload is also refused while it, plus what unfinished uploads still have to send, would leave less than 1 GiB free on the hub's disk; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
 | Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, qarig's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check; the agent then runs in, and `job_started.workingDirectory` reports, the plain form (on Windows without the `\\?\` prefix, which `cmd.exe` refuses); a directory whose plain form is longer than Windows programs accept without long path support (257 UTF-16 units) is refused as `workspace_unavailable` |
+| evidence | 20 files per result, 256 MiB per file, 512 MiB per attempt; `observation` and descriptions 4 KiB |
 
 ## 11. Conformance
 

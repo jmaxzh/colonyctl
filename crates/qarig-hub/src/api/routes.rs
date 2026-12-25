@@ -7,12 +7,13 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use qarig_protocol::Sha256Digest;
 use qarig_protocol::api::{
     AddNodeRequest, DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM, HubChallenge, JobList,
-    ListJobsQuery, ListTasksQuery, NodeActionRequest, StepList, StepsQuery, StopRequest, TaskList,
-    WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
+    ListJobsQuery, ListTasksQuery, NodeActionRequest, ReviewCheckRequest, StepList, StepsQuery,
+    StopRequest, TaskList, WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
 };
 use qarig_protocol::domain::JobState;
 use qarig_protocol::ids::JobId;
@@ -20,8 +21,9 @@ use serde::de::DeserializeOwned;
 
 use super::{ApiFail, Caller};
 use crate::core::{Core, Fail, wait_shutdown};
+use crate::util::now_ms;
 use crate::util::{enum_str, i64_of};
-use crate::{jobs, nodes, views};
+use crate::{blobs, jobs, nodes, reports, views};
 
 type ApiResult<T> = Result<T, ApiFail>;
 
@@ -307,6 +309,60 @@ pub(crate) async fn steps(
         })
     })?;
     Ok(Json(list).into_response())
+}
+
+/// `GET /api/v1/jobs/{job}/report`.
+pub(crate) async fn job_report(
+    State(core): State<Arc<Core>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let id = job_id(&id)?;
+    let report = core.read(|conn| reports::job_report(conn, id, now_ms()))?;
+    Ok(Json(report).into_response())
+}
+
+/// `GET /api/v1/tasks/{task}/report`.
+pub(crate) async fn task_report(
+    State(core): State<Arc<Core>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let report = core.read(|conn| reports::task_report(conn, &id, now_ms()))?;
+    Ok(Json(report).into_response())
+}
+
+/// `POST /api/v1/jobs/{job}/checks/{check}/review`.
+pub(crate) async fn review_check(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path((id, check)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    token_only(caller, "change a result")?;
+    let id = job_id(&id)?;
+    let request: ReviewCheckRequest = parse_body(&body)?;
+    Ok(Json(reports::review(&core, id, &check, &request)?).into_response())
+}
+
+/// `GET /api/v1/files/{sha256}`: with the board's cookie only files shown as evidence, with
+/// the API token any file of an attempt.
+pub(crate) async fn file(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(sha): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let evidence_only = caller.map(|Extension(c)| c) != Some(Caller::Token);
+    let Ok(digest) = sha.parse::<Sha256Digest>() else {
+        return Err(reports::no_file(&sha).into());
+    };
+    if !core.read(|conn| reports::may_fetch(conn, &digest, evidence_only))? {
+        return Err(reports::no_file(&sha).into());
+    }
+    let mut response = blobs::serve(&core, digest, &headers).await;
+    if response.status().is_success() {
+        reports::guard_file(&mut response, &blobs::blob_path(&core.data_dir, &digest));
+    }
+    Ok(response)
 }
 
 fn stop_body(body: &Bytes) -> ApiResult<StopRequest> {

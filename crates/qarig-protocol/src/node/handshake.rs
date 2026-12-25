@@ -378,6 +378,10 @@ pub struct NodeInfo {
     /// whose definition sets `userPlugins`.
     #[serde(default)]
     pub user_plugins: bool,
+    /// Whether agents on this node can report the results of checks one by one (protocol
+    /// 1.3). `false` for an older node, which gets no job with checks.
+    #[serde(default)]
+    pub checks: bool,
 }
 
 /// A repository registered on a node (protocol 1.2).

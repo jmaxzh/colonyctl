@@ -1,0 +1,14 @@
+.heading { font-size: 16px; font-weight: 600; }
+.heading small { margin-left: 10px; color: var(--semi-color-text-2); font-size: 12px; font-weight: 400; }
+.scroll { overflow-x: auto; }
+.table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: 13px; }
+.table th { padding: 8px 12px; border-bottom: 1px solid var(--board-divider); color: var(--semi-color-text-2); font-size: 12px; line-height: 20px; font-weight: 500; text-align: left; vertical-align: bottom; }
+.table th a { color: var(--semi-color-link); text-decoration: none; }
+.table td { padding: 10px 12px; border-bottom: 1px solid var(--board-row-divider); vertical-align: top; }
+.table tbody th { width: 34%; }
+.table th b { margin-right: 6px; color: var(--semi-color-text-2); font-size: 12px; }
+.table small { color: var(--semi-color-text-2); }
+.mark { display: inline-flex; margin-right: 6px; font-size: 14px; vertical-align: -2px; }
+.old { background: var(--board-section-bg); opacity: 0.62; }
+.none { color: var(--semi-color-text-3); }
+.table tbody th { padding: 10px 12px; border-bottom: 1px solid var(--board-row-divider); color: var(--semi-color-text-0); font-size: 13px; font-weight: 400; vertical-align: top; }

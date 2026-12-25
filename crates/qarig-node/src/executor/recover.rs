@@ -67,6 +67,7 @@ impl Executor {
                 tree_gone,
                 // Recovered after a restart: the node holds no quota of that time.
                 quota_end: None,
+                checks: vec![],
             };
             self.commit_finished(ids, end, None, "lost").await;
         }

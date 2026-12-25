@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::agents;
 use crate::core::{Core, Fail};
 use crate::quota;
+use crate::reports;
 use crate::sched;
 use crate::store;
 use crate::tunnel;
@@ -31,7 +32,7 @@ const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.mo
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
         (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled,
-        a.working_directory, j.target_node, a.git_commit
+        a.working_directory, j.target_node, a.git_commit, j.reviewed_verdict
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -62,6 +63,7 @@ struct JobRow {
     working_directory: Option<String>,
     target_node: Option<String>,
     git_commit: Option<String>,
+    reviewed_verdict: Option<Verdict>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -94,6 +96,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         working_directory: row.get(24)?,
         target_node: row.get(25)?,
         git_commit: row.get(26)?,
+        reviewed_verdict: opt_enum(27)?.and_then(|s| parse_enum(&s)),
     })
 }
 
@@ -153,6 +156,15 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         outcome: r.outcome,
         node_outcome: r.node_outcome.filter(|o| Some(*o) != r.outcome),
         verdict: r.verdict,
+        checks: reports::counts(
+            conn,
+            r.id,
+            r.attempts,
+            reports::Ended {
+                finished,
+                verdict: r.reviewed_verdict.or(r.verdict),
+            },
+        )?,
         attempts: r.attempts,
         queued_at: ts(r.queued_at_ms),
         started_at: r.node_started_ms.map(ts),
@@ -394,8 +406,8 @@ fn task_view(conn: &Connection, t: TaskRow) -> Result<TaskView, Fail> {
 fn task_counts(conn: &Connection, task: &str) -> Result<TaskCounts, Fail> {
     let mut counts = TaskCounts::default();
     let mut stmt = conn.prepare(
-        "SELECT state, outcome, verdict, quiet_since_ms IS NOT NULL, count(*) FROM jobs WHERE task = ?1
-         GROUP BY state, outcome, verdict, quiet_since_ms IS NOT NULL",
+        "SELECT state, outcome, coalesce(reviewed_verdict, verdict) AS shown, quiet_since_ms IS NOT NULL, count(*)
+           FROM jobs WHERE task = ?1 GROUP BY state, outcome, shown, quiet_since_ms IS NOT NULL",
     )?;
     let rows = stmt.query_map([task], |r| {
         Ok((
@@ -753,7 +765,7 @@ pub(crate) fn counts(conn: &Connection) -> Result<BoardCounts, Fail> {
             (SELECT count(*) FROM jobs WHERE state = 'running' AND state <> 'finished' AND quiet_since_ms IS NOT NULL),
             (SELECT count(*) FROM jobs WHERE state = 'queued' AND state <> 'finished'),
             (SELECT count(*) FROM jobs WHERE state = 'finished' AND finished_at_ms >= ?1
-                AND (outcome NOT IN ('completed', 'stopped') OR verdict = 'failed'))",
+                AND (outcome NOT IN ('completed', 'stopped') OR coalesce(reviewed_verdict, verdict) = 'failed'))",
         [day_ago],
         |r| {
             Ok(BoardCounts {

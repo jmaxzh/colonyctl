@@ -596,12 +596,16 @@ mod tests {
         };
         let all = collect(CollectItem::ALL.to_vec());
         assert_eq!(
-            items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 1)))),
+            items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 3)))),
             Some(CollectItem::ALL.to_vec())
         );
         assert_eq!(
             items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 2)))),
-            Some(CollectItem::ALL.to_vec())
+            Some(vec![
+                CollectItem::RawOutput,
+                CollectItem::Transcript,
+                CollectItem::Otel
+            ])
         );
         assert_eq!(
             items(narrow_frame(all.clone(), Some(ProtocolVersion::new(1, 0)))),

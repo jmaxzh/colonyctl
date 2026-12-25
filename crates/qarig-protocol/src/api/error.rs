@@ -201,6 +201,8 @@ pub enum RequirementKind {
     Repo,
     /// The definition's `user_plugins` (no node has `[policy] allow_user_plugins`).
     UserPlugins,
+    /// Checks reported one by one (`checks`; no node runs a version that does).
+    Checks,
     /// A kind this version does not know. Read only; the hub never produces it.
     #[serde(other)]
     Other,

@@ -51,6 +51,9 @@ pub fn json_schemas() -> Vec<(&'static str, Schema)> {
         root::<api::WaitResponse>("wait-response"),
         root::<api::StopRequest>("stop-request"),
         root::<api::JobActionResponse>("job-action-response"),
+        root::<api::JobReport>("job-report"),
+        root::<api::TaskReport>("task-report"),
+        root::<api::ReviewCheckRequest>("review-check-request"),
         root::<api::BoardSnapshot>("board-snapshot"),
         root::<api::BoardEvent>("board-event"),
         // MCP tool parameters.
@@ -60,6 +63,8 @@ pub fn json_schemas() -> Vec<(&'static str, Schema)> {
         root::<mcp::DispatchJobParams>("mcp-dispatch-job"),
         root::<mcp::WaitJobsParams>("mcp-wait-jobs"),
         root::<mcp::StopJobParams>("mcp-stop-job"),
+        root::<mcp::GetReportParams>("mcp-get-report"),
+        root::<mcp::ReviewCheckParams>("mcp-review-check"),
         // Configuration files.
         root::<HubConfig>("hub-config"),
         root::<NodeConfig>("node-config"),
@@ -97,6 +102,9 @@ pub fn export_typescript(out_dir: &Path) -> Result<(), ts_rs::ExportError> {
     api::AgentView::export_all(&cfg)?;
     api::WaitRequest::export_all(&cfg)?;
     api::WaitResponse::export_all(&cfg)?;
+    api::JobReport::export_all(&cfg)?;
+    api::TaskReport::export_all(&cfg)?;
+    api::ReviewCheckRequest::export_all(&cfg)?;
     api::BoardSnapshot::export_all(&cfg)?;
     api::BoardEvent::export_all(&cfg)?;
     Ok(())

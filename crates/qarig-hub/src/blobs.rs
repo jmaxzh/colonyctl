@@ -428,7 +428,7 @@ pub(crate) fn blobs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(BLOBS_DIR_NAME)
 }
 
-fn blob_path(data_dir: &Path, sha: &Sha256Digest) -> PathBuf {
+pub(crate) fn blob_path(data_dir: &Path, sha: &Sha256Digest) -> PathBuf {
     blobs_dir(data_dir).join(sha.to_hex())
 }
 
@@ -820,6 +820,11 @@ pub(crate) async fn download(
             None,
         );
     };
+    serve(&core, sha, &headers).await
+}
+
+/// Answers with a stored file, or the part of it `Range` asks for.
+pub(crate) async fn serve(core: &Core, sha: Sha256Digest, headers: &HeaderMap) -> Response {
     let found: Option<(i64, bool)> = match core.read(|conn| {
         Ok(conn
             .query_row(

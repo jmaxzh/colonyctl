@@ -12,6 +12,7 @@ mod error;
 pub mod mcp;
 mod nodes;
 mod proof;
+mod report;
 mod views;
 mod wait;
 
@@ -28,6 +29,10 @@ pub use nodes::{
     AddNodeRequest, AddNodeResponse, ForgetNodeResponse, NodeActionRequest, NodeActionResponse,
 };
 pub use proof::{HEALTH_CHALLENGE_PARAM, HUB_PROOF_DOMAIN, HubChallenge, HubProof, hub_proof};
+pub use report::{
+    CheckCounts, CheckReview, CheckView, EvidenceState, EvidenceView, JobReport,
+    ReviewCheckRequest, TaskReport,
+};
 pub use views::{
     AgentView, JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView,
     QuotaState, QuotaView, Rejection, ResourceView, RuntimeView, StepView, StopInfo, TaskCounts,
@@ -63,6 +68,13 @@ pub mod routes {
     pub const JOB: &str = "/api/v1/jobs/{job}";
     /// `GET`: [`super::StepList`] ([`super::StepsQuery`]).
     pub const JOB_STEPS: &str = "/api/v1/jobs/{job}/steps";
+    /// `GET`: [`super::JobReport`].
+    pub const JOB_REPORT: &str = "/api/v1/jobs/{job}/report";
+    /// `POST` (API token only): change the result of a check ([`super::ReviewCheckRequest`]);
+    /// returns [`super::JobReport`].
+    pub const CHECK_REVIEW: &str = "/api/v1/jobs/{job}/checks/{check}/review";
+    /// `GET`: a file shown as evidence, by its SHA-256.
+    pub const FILE: &str = "/api/v1/files/{sha256}";
     /// `POST`: stop a job ([`super::StopRequest`]).
     pub const JOB_STOP: &str = "/api/v1/jobs/{job}/stop";
     /// `POST`: cancel a queued job ([`super::StopRequest`]).
@@ -71,6 +83,8 @@ pub mod routes {
     pub const TASKS: &str = "/api/v1/tasks";
     /// `GET`: one [`super::TaskView`].
     pub const TASK: &str = "/api/v1/tasks/{task}";
+    /// `GET`: [`super::TaskReport`].
+    pub const TASK_REPORT: &str = "/api/v1/tasks/{task}/report";
     /// `POST`: long-poll for finished jobs ([`super::WaitRequest`]).
     pub const WAIT: &str = "/api/v1/wait";
     /// `GET`: [`super::BoardSnapshot`].

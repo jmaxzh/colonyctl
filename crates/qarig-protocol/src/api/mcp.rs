@@ -11,9 +11,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, StopRequest};
+use super::report::ReviewCheckRequest;
 use super::wait::{WaitMode, WaitRequest};
-use crate::domain::{Dispatcher, JobState, Requirements, WorkspaceSpec};
-use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, RepoName, TaskId};
+use crate::domain::{CheckSpec, CheckStatus, Dispatcher, JobState, Requirements, WorkspaceSpec};
+use crate::ids::{
+    AgentName, AttemptNo, CheckId, ClientRequestId, JobId, NodeName, RepoName, TaskId,
+};
 use crate::steps::StepKind;
 
 /// The number of steps `get_job_steps` returns when `limit` is not given.
@@ -51,6 +54,11 @@ pub mod tools {
     pub const STOP_JOB: &str = "stop_job";
     /// Cancel a queued job ([`super::StopJobParams`]); returns `JobActionResponse`.
     pub const CANCEL_JOB: &str = "cancel_job";
+    /// Get the results of a job's or a task's checks ([`super::GetReportParams`]); returns
+    /// `JobReport` or `TaskReport`, with the evidence's local paths.
+    pub const GET_REPORT: &str = "get_report";
+    /// Change the result of a check ([`super::ReviewCheckParams`]); returns `JobReport`.
+    pub const REVIEW_CHECK: &str = "review_check";
 }
 
 /// Parameters of `list_jobs`.
@@ -185,6 +193,12 @@ pub struct DispatchJobParams {
     /// Timeout in seconds.
     #[serde(default)]
     pub timeout_s: Option<u64>,
+    /// What the job has to find out, one by one, for example `[{"id": "A1", "title":
+    /// "Close the tab and open it again: still signed in"}]`. The agent reports each result
+    /// with screenshots or other files, and the job's verdict follows from them. Read them
+    /// with `get_report`. Do not repeat them in the prompt.
+    #[serde(default)]
+    pub checks: Vec<CheckSpec>,
 }
 
 impl DispatchJobParams {
@@ -214,6 +228,7 @@ impl DispatchJobParams {
             node: self.node,
             requires: self.requires,
             timeout_s: self.timeout_s,
+            checks: self.checks,
         })
     }
 }
@@ -275,6 +290,56 @@ impl StopJobParams {
     /// The API request, with the caller identified by the MCP server like a dispatcher.
     pub fn into_request(self, by: Dispatcher) -> StopRequest {
         StopRequest {
+            reason: self.reason,
+            by: Some(by),
+        }
+    }
+}
+
+/// Parameters of `get_report`. Give `job` or `task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetReportParams {
+    /// The job.
+    #[serde(default)]
+    pub job: Option<JobId>,
+    /// Every job of this task that has checks: all rounds and machines.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    /// Whether to fetch the evidence to this machine (default true). Each file then has a
+    /// `localPath` you can open.
+    #[serde(default = "yes")]
+    pub files: bool,
+    /// Only checks that did not pass (default false).
+    #[serde(default)]
+    pub not_passed: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Parameters of `review_check`: change a result after you found out that the agent was
+/// wrong, for example because its script or the environment failed. The agent's own result
+/// stays recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewCheckParams {
+    /// The job.
+    pub job: JobId,
+    /// The check.
+    pub check: CheckId,
+    /// The result it should have.
+    pub status: CheckStatus,
+    /// What you found out.
+    pub reason: String,
+}
+
+impl ReviewCheckParams {
+    /// The API request, with the caller identified by the MCP server like a dispatcher.
+    pub fn into_request(self, by: Dispatcher) -> ReviewCheckRequest {
+        ReviewCheckRequest {
+            status: self.status,
             reason: self.reason,
             by: Some(by),
         }
