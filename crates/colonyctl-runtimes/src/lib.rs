@@ -64,6 +64,7 @@ pub mod plan;
 pub mod redact;
 pub mod registry;
 mod runtime;
+mod stderr;
 pub mod telemetry;
 
 pub use approval::{AgentRequest, ApprovalPolicy, Decision};

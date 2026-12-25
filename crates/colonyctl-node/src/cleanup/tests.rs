@@ -987,7 +987,7 @@ async fn a_job_directory_of_a_started_attempt_is_never_discarded() {
 async fn a_job_directory_being_collected_stays() {
     let f = fixture();
     let path = f.job_dir(1, 20, ["pending"; 3], "exited");
-    let collecting = f.executor.begin_collect(LeaseEpoch::new(1));
+    let collecting = f.executor.begin_collect(LeaseEpoch::new(1), &[]);
     assert!(collecting.is_some());
     f.pass().await;
     assert!(path.is_dir());

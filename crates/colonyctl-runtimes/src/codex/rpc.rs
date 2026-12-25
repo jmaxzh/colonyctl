@@ -8,12 +8,12 @@
 //! error made it exit at once), every pending request fails with
 //! [`RuntimeError::SessionEnded`] and the channel closes, so nothing waits forever.
 //!
-//! Every line in both directions, and every line of the agent's stderr, is appended to the
-//! raw archive when one is given. The account's e-mail address, which Codex names when asked
-//! for the account, is masked there: the archive is uploaded to the hub (ADR 0008).
+//! Every line in both directions is appended to the raw archive when one is given. The
+//! account's e-mail address, which Codex names when asked for the account, is masked there:
+//! the archive is uploaded to the hub (ADR 0008).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -39,9 +39,6 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// the reader stops reading, which holds the agent back through its output pipe instead
 /// of buffering without limit while the node is stuck (a slow disk, a full outbox).
 const INCOMING_CAPACITY: usize = 1024;
-
-/// How many stderr lines are kept for error messages.
-const STDERR_TAIL_LINES: usize = 20;
 
 /// The JSON-RPC error code for a method the client does not handle.
 pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
@@ -108,7 +105,6 @@ pub(crate) struct RpcClient {
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicI64,
     archive: Option<RawArchive>,
-    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     /// The task reading the agent's output.
     reader: Mutex<Option<JoinHandle<()>>>,
 }
@@ -139,7 +135,6 @@ impl RpcClient {
             pending: Arc::new(Mutex::new(Pending::default())),
             next_id: AtomicI64::new(1),
             archive: archive.clone(),
-            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             reader: Mutex::new(None),
         });
         let (incoming, receiver) = mpsc::channel(INCOMING_CAPACITY);
@@ -152,43 +147,6 @@ impl RpcClient {
         ));
         *client.reader.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
         (client, receiver)
-    }
-
-    /// Archives the agent's stderr line by line and keeps the last lines for error
-    /// messages ([`RpcClient::stderr_tail`]).
-    /// The returned task ends when stderr closes.
-    pub(crate) fn read_stderr<R>(&self, stderr: R) -> JoinHandle<()>
-    where
-        R: AsyncRead + Send + Unpin + 'static,
-    {
-        let archive = self.archive.clone();
-        let tail = Arc::clone(&self.stderr_tail);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            while let Ok(Some(line)) = read_line(&mut reader).await {
-                if let Some(archive) = &archive {
-                    let _ = archive.append(Direction::Stderr, &line);
-                }
-                let text = String::from_utf8_lossy(&line).trim_end().to_owned();
-                if text.is_empty() {
-                    continue;
-                }
-                let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
-                if tail.len() == STDERR_TAIL_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(text);
-            }
-        })
-    }
-
-    /// The last lines the agent wrote to stderr, joined by newlines.
-    pub(crate) fn stderr_tail(&self) -> String {
-        let tail = self
-            .stderr_tail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        tail.iter().cloned().collect::<Vec<_>>().join("\n")
     }
 
     /// Whether the agent's output has ended.
@@ -819,6 +777,7 @@ mod tests {
     #[tokio::test]
     async fn every_line_is_archived_in_both_directions() {
         use crate::archive::{RawHeader, RawRecord, read_archive};
+        use crate::stderr::Stderr;
         use colonyctl_protocol::domain::RuntimeId;
         use colonyctl_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
 
@@ -832,9 +791,9 @@ mod tests {
         );
         let archive = RawArchive::create(&path, &header, Redactor::default())
             .unwrap_or_else(|e| panic!("{e}"));
-        let (client, mut incoming, mut server) = pair(Some(archive));
+        let (client, mut incoming, mut server) = pair(Some(archive.clone()));
         let (stderr_client, mut stderr_server) = tokio::io::duplex(1024);
-        client.read_stderr(stderr_client);
+        let mut stderr = Stderr::read(stderr_client, archive);
         stderr_server
             .write_all(b"warning: something\n")
             .await
@@ -857,14 +816,7 @@ mod tests {
             panic!("expected a notification");
         };
         let span = span.unwrap_or_else(|| panic!("no span"));
-        // The stderr reader runs on its own; wait for its line.
-        for _ in 0..100 {
-            if !client.stderr_tail().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(client.stderr_tail(), "warning: something");
+        assert_eq!(stderr.last_lines().await, "warning: something");
 
         let entries = read_archive(&path).unwrap_or_else(|e| panic!("{e}"));
         let lines: Vec<(Direction, String)> = entries
