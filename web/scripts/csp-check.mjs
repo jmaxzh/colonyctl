@@ -201,7 +201,7 @@ async function dispatchJobs(dirs, env) {
   const asks = [{ tool: 'ask', args: { question: '<b>Which account?</b>', tried: 'none' } }, { final: 'Asked.' }];
   const goesOn = [report('Q1', { status: 'passed' }), { final: 'Done.' }];
   await writeFile(join(dirs.codex, 'fake-codex.json'), JSON.stringify({ scenario: 'script', turns: [asks, goesOn] }));
-  const asking = await dispatch('Ask.', TASK, ['--check', 'Q1=It has an account']);
+  const asking = await dispatch('Ask.', 'csp-check-question', ['--check', 'Q1=It has an account']);
   await until('the question', async () => (await status(asking)).question !== null);
   // The node runs one job at a time (`max_parallel = 1`), so the others wait for the answer.
   const running = await dispatch('Keep working.');
