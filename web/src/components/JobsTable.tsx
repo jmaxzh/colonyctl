@@ -230,7 +230,7 @@ export function JobsTable({
       }}
       onRow={(job) => {
         if (!job) return {};
-        const quiet = displayStatus(job) === 'quiet';
+        const quiet = ['quiet', 'asking'].includes(displayStatus(job));
         const highlighted = highlight.job === job.id;
         return {
           className: `${styles.row} ${quiet ? styles.quietRow : ''} ${highlighted ? styles.highlightRow : ''}`,

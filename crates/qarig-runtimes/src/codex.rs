@@ -415,15 +415,6 @@ impl Runtime for CodexRuntime {
         Ok(Box::new(session::start(plan, io).await?))
     }
 
-    async fn resume(
-        &self,
-        _plan: LaunchPlan,
-        _previous: &SessionRef,
-        _io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("CodexRuntime::resume"))
-    }
-
     /// The rollout file `thread/start` reported, if it lies inside Codex's `sessions`
     /// directory and is not a credential file.
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {

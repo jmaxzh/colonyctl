@@ -197,13 +197,24 @@ async function dispatchJobs(dirs, env) {
   await writeFile(join(dirs.codex, 'fake-codex.json'), JSON.stringify({ scenario: 'script', turns: [turn] }));
   const checked = await dispatch('Accept it.', TASK, ['--check', 'A1=It opens', '--check', 'A2=It closes']);
   await finished(checked);
-  // Reports a thinking step every 100 ms until stopped.
-  await scenario('until-released');
+  // Asks something and waits for the answer, until the check gives it.
+  const asks = [{ tool: 'ask', args: { question: '<b>Which account?</b>', tried: 'none' } }, { final: 'Asked.' }];
+  const goesOn = [report('Q1', { status: 'passed' }), { final: 'Done.' }];
+  await writeFile(join(dirs.codex, 'fake-codex.json'), JSON.stringify({ scenario: 'script', turns: [asks, goesOn] }));
+  const asking = await dispatch('Ask.', 'csp-check-question', ['--check', 'Q1=It has an account']);
+  await until('the question', async () => (await status(asking)).question !== null);
+  // The node runs one job at a time (`max_parallel = 1`), so the others wait for the answer.
   const running = await dispatch('Keep working.');
-  await reach(running, 'running');
-  // The node runs one job at a time (`max_parallel = 1`), so this one waits.
   const queued = await dispatch('Wait your turn.');
-  return { completed, crashed, checked, running, queued, status, finished };
+  /** Answers the question; then `running` reports a thinking step every 100 ms until stopped. */
+  const answer = async () => {
+    // Read by the next fake-codex; the one that asks has read its own.
+    await scenario('until-released');
+    await cli(env, ['answer', String(asking), 'The test account']);
+    await finished(asking);
+    await reach(running, 'running');
+  };
+  return { completed, crashed, checked, asking, running, queued, status, finished, answer };
 }
 
 const rowSelector = (job) => `tr[data-row-key="${job}"]:not(.semi-table-row-section)`;
@@ -287,10 +298,21 @@ async function checkBoard(browser, loginUrl, jobs, results) {
     await visit('job table and nodes panel', async () => {
       await page.goto(loginUrl);
       await boardReady();
-      for (const job of [jobs.completed, jobs.crashed, jobs.running, jobs.queued]) {
+      for (const job of [jobs.completed, jobs.crashed, jobs.asking, jobs.running, jobs.queued]) {
         await page.locator(rowSelector(job)).waitFor();
       }
       await page.locator('#nodes-heading').waitFor();
+    });
+    await visit('job drawer: a question', async () => {
+      await page.locator(rowSelector(jobs.asking)).getByText('Question', { exact: true }).waitFor();
+      await page.locator(rowSelector(jobs.asking)).locator('a').first().click();
+      await openDrawer();
+      await drawer.getByText('<b>Which account?</b>', { exact: true }).waitFor();
+      await drawer.getByText(`qarig answer ${jobs.asking} --question 1`).waitFor();
+      await jobs.answer();
+      // Without a reload: the board follows the job.
+      await drawer.getByText('<b>Which account?</b>', { exact: true }).waitFor({ state: 'hidden' });
+      await closeDrawer();
     });
     await visit('tooltips', async () => {
       await page.locator('button[aria-label$=" running"]').hover();
@@ -327,7 +349,7 @@ async function checkBoard(browser, loginUrl, jobs, results) {
       if (await drawer.isVisible()) await closeDrawer();
     });
     await visit('all rounds of a task', async () => {
-      await page.getByRole('button', { name: 'All rounds' }).click();
+      await page.locator(`[data-task-id="${TASK}"]`).getByRole('button', { name: 'All rounds' }).click();
       await drawer.getByRole('row', { name: /A2 It closes/ }).getByText('failed').waitFor();
       await closeDrawer();
     });

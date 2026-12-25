@@ -54,6 +54,9 @@ pub fn json_schemas() -> Vec<(&'static str, Schema)> {
         root::<api::JobReport>("job-report"),
         root::<api::TaskReport>("task-report"),
         root::<api::ReviewCheckRequest>("review-check-request"),
+        root::<api::SendMessageRequest>("send-message-request"),
+        root::<api::MessageView>("message-view"),
+        root::<api::ContinueRequest>("continue-request"),
         root::<api::BoardSnapshot>("board-snapshot"),
         root::<api::BoardEvent>("board-event"),
         // MCP tool parameters.
@@ -65,6 +68,8 @@ pub fn json_schemas() -> Vec<(&'static str, Schema)> {
         root::<mcp::StopJobParams>("mcp-stop-job"),
         root::<mcp::GetReportParams>("mcp-get-report"),
         root::<mcp::ReviewCheckParams>("mcp-review-check"),
+        root::<mcp::SendMessageParams>("mcp-send-message"),
+        root::<mcp::ContinueJobParams>("mcp-continue-job"),
         // Configuration files.
         root::<HubConfig>("hub-config"),
         root::<NodeConfig>("node-config"),

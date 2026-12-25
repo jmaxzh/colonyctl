@@ -15,6 +15,7 @@ pub(super) struct Prepared {
     pub(super) telemetry: Option<Registration>,
     /// The attempt's side of the report service, for a job with checks.
     pub(super) reports: Option<report::Registration>,
+    pub(super) question_wait: Option<Duration>,
 }
 
 pub(super) enum PrepareEnd {
@@ -31,6 +32,26 @@ fn runtime_rejection(error: &RuntimeError) -> Rejection {
         _ => RejectReason::InvalidRequest,
     });
     Rejection::new(reason, error.to_string())
+}
+
+/// What an agent that goes on with earlier work is told of where it is.
+fn place_of_work(dir: &std::path::Path, commit: Option<&str>) -> String {
+    let mut text = format!("\n\n---\nYou work in `{}` again.", dir.display());
+    if let Some(commit) = commit {
+        text.push_str(&format!(
+            " Commit {commit} is checked out there now; what you saw of the files before may be out of date."
+        ));
+    }
+    text.push('\n');
+    text
+}
+
+/// How long the job's agent may wait for answers.
+fn question_wait(command: &StartJob) -> Option<Duration> {
+    command
+        .question_wait_s
+        .filter(|s| *s > 0)
+        .map(|s| Duration::from_secs(u64::from(s)))
 }
 
 impl Executor {
@@ -110,6 +131,7 @@ impl Executor {
                 ),
             ));
         }
+        let fork = self.earlier_session(command)?;
         let (working_dir, commit) = self.workspace(command).await?;
         let held = self.held_resources(Some(command.lease_epoch));
         policy::take_resources(config, &command.resources, &held).await?;
@@ -158,6 +180,11 @@ impl Executor {
         });
         let endpoint = telemetry.as_ref().map(Registration::endpoint);
         let mut spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
+        spec.fork = fork;
+        if command.continues.is_some() {
+            spec.prompt
+                .push_str(&place_of_work(&spec.working_dir, commit.as_deref()));
+        }
         let reports = self.open_reports(command, &mut spec, &dir)?;
         let plan = runtime
             .prepare(&spec, &dir)
@@ -183,6 +210,7 @@ impl Executor {
             commit,
             telemetry,
             reports,
+            question_wait: question_wait(command),
         })
     }
 
@@ -223,6 +251,7 @@ impl Executor {
             working_dir: spec.working_dir.clone(),
             copies: dir.path().join(report::EVIDENCE_DIR_NAME),
             anywhere: command.agent.definition.permissions == Permissions::FullAccess,
+            question_wait: question_wait(command),
         });
         spec.agent.definition.mcp.insert(
             report::SERVER_NAME.to_owned(),
@@ -231,8 +260,11 @@ impl Executor {
                 ..SnapshotMcpServer::default()
             },
         );
-        spec.prompt
-            .push_str(&report::instructions(&command.checks, place.as_deref()));
+        spec.prompt.push_str(&report::instructions(
+            &command.checks,
+            place.as_deref(),
+            question_wait(command).is_some(),
+        ));
         Ok(Some(registration))
     }
 
@@ -247,6 +279,11 @@ impl Executor {
                 attempt.working_dir = Some(dir.to_path_buf());
             }
         };
+        if let (WorkspaceSpec::GitWorktree { .. }, Some(from)) =
+            (&command.workspace, &command.continues)
+        {
+            return self.earlier_worktree(command, from, note_dir).await;
+        }
         if let WorkspaceSpec::GitWorktree { repo, git_ref } = &command.workspace {
             // Not minutes of fetching for a job whose device is in use.
             let held = self.held_resources(Some(command.lease_epoch));
@@ -297,6 +334,177 @@ impl Executor {
         )?;
         note_dir(&dir);
         Ok((dir, None))
+    }
+
+    /// For a job that goes on from an earlier one: checks that this node ran that and that
+    /// nothing of it runs any more (the hub may have given it up while the node was away), and
+    /// returns its session unless a new one is to be started.
+    fn earlier_session(&self, command: &StartJob) -> Result<Option<Fork>, Rejection> {
+        let Some(from) = &command.continues else {
+            return Ok(None);
+        };
+        let lasting = |detail: String| Rejection::new(RejectReason::WorkspaceUnavailable, detail);
+        let later = |detail: String| Rejection::new(RejectReason::Capacity, detail);
+        let row = self
+            .ctx
+            .store
+            .launch(from.lease_epoch)
+            .map_err(|e| later(format!("the launch records cannot be read: {e}")))?
+            .filter(|row| {
+                row.job == from.job.get()
+                    && row.attempt == from.attempt.get()
+                    && row.job_key.zip(from.job_key).is_none_or(|(a, b)| a == b)
+            })
+            .ok_or_else(|| {
+                lasting(format!(
+                    "this node has no record of job {}: dispatch a new job",
+                    from.job
+                ))
+            })?;
+        if self.is_active(from.lease_epoch) || !matches!(row.state.as_str(), "ended" | "lost") {
+            return Err(later(format!(
+                "job {} has not ended on this node",
+                from.job
+            )));
+        }
+        if self.may_run(&row) {
+            return Err(later(format!(
+                "processes of job {} may still run on this node",
+                from.job
+            )));
+        }
+        if from.new_session {
+            return Ok(None);
+        }
+        let dir = JobDir::for_attempt(&self.ctx.data_dir, from.job, from.attempt, from.lease_epoch);
+        let session: Option<SessionRef> = std::fs::read(dir.session_file())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let (Some(mut session), Some(id)) = (session, row.session_id) else {
+            return Err(lasting(format!(
+                "the agent session of job {} is not recorded here any more: continue with a new session",
+                from.job
+            )));
+        };
+        if session.runtime != command.agent.definition.runtime {
+            return Err(lasting(
+                "the session is another runtime's: continue with a new session".to_owned(),
+            ));
+        }
+        session.session_id = SessionId::new(id);
+        Ok(Some(Fork {
+            session,
+            usage: from.usage,
+        }))
+    }
+
+    /// Whether processes of a recorded attempt may still run.
+    fn may_run(&self, row: &LaunchRow) -> bool {
+        let recorded = RecordedLaunch {
+            root: row
+                .pid
+                .filter(|pid| *pid != 0)
+                .zip(row.process_start_time)
+                .map(|(pid, start_time)| qarig_platform::ProcessIdentity { pid, start_time }),
+            boot_id: row.boot_id.clone(),
+            marker: self.ctx.store.marker(LeaseEpoch::new(row.lease_epoch)),
+        };
+        let boot = self.ctx.store.boot_id().as_str().to_owned();
+        !matches!(
+            qarig_platform::recorded_tree_alive(&recorded, &boot),
+            Ok(false)
+        )
+    }
+
+    /// The job of an ended attempt in `dir` whose processes the node could not end, if some of
+    /// them still run.
+    fn left_running(&self, dir: &std::path::Path) -> Result<Option<JobId>, crate::db::DbError> {
+        let left: Vec<(i64, String)> = self.ctx.store.with_conn(|conn| {
+            conn.prepare(
+                "SELECT lease_epoch, working_dir FROM launches
+                  WHERE working_dir IS NOT NULL AND ended_at_ms IS NOT NULL AND tree_gone = 0",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        })?;
+        for (epoch, used) in left {
+            if !qarig_platform::paths::overlaps(std::path::Path::new(&used), dir) {
+                continue;
+            }
+            let epoch = LeaseEpoch::new(u64::try_from(epoch).unwrap_or_default());
+            if let Some(row) = self
+                .ctx
+                .store
+                .launch(epoch)?
+                .filter(|row| self.may_run(row))
+            {
+                return Ok(Some(JobId::new(row.job)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The worktree of the earlier job, with the commit asked for checked out.
+    async fn earlier_worktree(
+        &self,
+        command: &StartJob,
+        from: &ContinueFrom,
+        note_dir: impl Fn(&std::path::Path),
+    ) -> Result<(PathBuf, Option<String>), Rejection> {
+        let lasting = |detail: String| Rejection::new(RejectReason::WorkspaceUnavailable, detail);
+        let later = |detail: String| Rejection::new(RejectReason::Capacity, detail);
+        let unreadable =
+            |e: crate::db::DbError| later(format!("the recorded worktrees cannot be read: {e}"));
+        let removed = || {
+            lasting(format!(
+                "the worktree of job {} was removed: dispatch a new job",
+                from.job
+            ))
+        };
+        let dir: PathBuf = self
+            .ctx
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT working_dir FROM launches WHERE lease_epoch = ?1",
+                    [epoch_i64(from.lease_epoch)],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+            })
+            .map_err(unreadable)?
+            .map(PathBuf::from)
+            .ok_or_else(removed)?;
+        let resolved = qarig_platform::paths::resolve(&dir)
+            .map_err(|e| later(format!("`{}`: {e}", dir.display())))?;
+        let found = worktree::containing(&self.ctx.store, &resolved)
+            .map_err(unreadable)?
+            .ok_or_else(removed)?;
+        let using = self.ctx.worktrees.dirs.lock(&found.path).await;
+        let now = worktree::of_epoch(&self.ctx.store, found.epoch).map_err(unreadable)?;
+        if !worktree::root_is_there(&found.path) {
+            return Err(later(
+                "the worktree root is not there: its disk may not be mounted".to_owned(),
+            ));
+        }
+        if !now.is_some_and(|now| now.used && now.state == worktree::State::Ready) || !dir.is_dir()
+        {
+            return Err(removed());
+        }
+        if self.uses(&dir) {
+            return Err(later(format!(
+                "another job works in the worktree of job {}",
+                from.job
+            )));
+        }
+        if let Some(job) = self.left_running(&dir).map_err(unreadable)? {
+            return Err(later(format!(
+                "processes of job {job} may still run in the worktree"
+            )));
+        }
+        note_dir(&dir);
+        let git_ref = from.git_ref.as_deref();
+        let commit = worktree::switch(&self.ctx, command, &found, using, git_ref).await?;
+        Ok((dir, Some(commit)))
     }
 
     /// Commits `launching` with `job_accepted`, unless a stop arrived first. Returns

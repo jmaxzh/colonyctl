@@ -4,6 +4,16 @@
   "description": "`POST /api/v1/wait`: wait until jobs finish.\n\nTo keep waiting after a response, pass its `pending` ids as `jobs`. `task` is for the\nfirst call only: it means the task's jobs that are unfinished when the request\narrives, so a job that finishes between two calls would not be in the next call's set.\nAn empty set returns at once with nothing finished or pending.",
   "type": "object",
   "properties": {
+    "attention": {
+      "description": "Also return when a job needs attention: its agent asks something, it has been quiet for\nlong, or its node went away. Give 0 first, then each time the `attentionCursor` of the\nprevious response, so that nothing wakes you twice. `null` (the default): only return\nfor finished jobs.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
     "jobs": {
       "description": "The jobs to wait for. Exactly one of `jobs` (non-empty) and `task` is given.",
       "type": "array",

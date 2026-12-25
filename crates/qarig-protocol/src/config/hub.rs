@@ -64,6 +64,9 @@ pub struct HubSettings {
     pub max_unfinished_jobs: u32,
     /// A running job without activity for this long is shown as quiet, in seconds.
     pub quiet_after_s: u64,
+    /// How long an agent may wait for an answer to its question before its job ends as blocked,
+    /// in seconds. The job keeps its node's resources meanwhile. `0`: agents cannot ask.
+    pub question_wait_s: u32,
     /// How long a node may stay offline before its attempts are `lost`, in seconds. Once
     /// a job was ended as `lost` this way and its waiters were woken, its outcome stays;
     /// a `job_finished` that arrives later is recorded on the attempt only.
@@ -86,6 +89,7 @@ impl Default for HubSettings {
             max_unfinished_jobs_per_task: 20,
             max_unfinished_jobs: 100,
             quiet_after_s: 600,
+            question_wait_s: 1800,
             lost_after_s: 900,
             stop_grace_s: 30,
             keep_files_days: 30,

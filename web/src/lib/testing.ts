@@ -17,6 +17,8 @@ export function makeJob(overrides: Partial<JobView> & { id: number }): JobView {
     nodeOutcome: null,
     verdict: null,
     checks: null,
+    question: null,
+    continues: null,
     attempts: 1,
     queuedAt: '2026-12-21T10:00:00.000Z',
     startedAt: '2026-12-21T10:00:05.000Z',

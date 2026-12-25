@@ -113,6 +113,8 @@ in the data directory and start the hub again; `qarig up` creates a new token.
 | `POST` | `/api/v1/jobs/{job}/cancel` | `StopRequest` | `JobActionResponse` | `not_found`, `conflict` (the job is no longer queued) |
 | `GET` | `/api/v1/tasks` | query `ListTasksQuery` (`session`, `before`, `limit` ≤ 500) | `TaskList` (most recent activity first, `nextBefore`) | `invalid_request` |
 | `GET` | `/api/v1/tasks/{task}` | | `TaskView` | `not_found` |
+| `POST` | `/api/v1/jobs/{job}/messages` | `SendMessageRequest` | `MessageView` (§3.6) | `invalid_request`, `not_found`, `conflict` |
+| `POST` | `/api/v1/jobs/{job}/continue` | `ContinueRequest` | `DispatchResponse` (§3.6) | as for a dispatch, `not_found` |
 | `POST` | `/api/v1/wait` | `WaitRequest` | `WaitResponse` | `invalid_request`, `not_found` |
 | `GET` | `/api/v1/board` | | `BoardSnapshot` | |
 | `GET` | `/api/v1/events` | query `job` (optional) | `text/event-stream` of `BoardEvent` | |
@@ -241,6 +243,10 @@ are unfinished when the request arrives). `mode: any` returns as soon as at leas
 300 s. The response lists `finished` jobs (full `JobView`s), `pending` ids, `timedOut`, and `retryAfterS` when jobs
 are pending.
 
+With `attention` (a cursor, 0 at first) it also returns when a pending job needs you: its agent asks something (`question`), it is `quiet`
+(§3.2), or its node has been `offline` for a minute. `attention` in the response lists what holds now, also what an earlier
+response said; pass its `attentionCursor` next time, and only something new wakes you. `null` leaves all this out.
+
 **To keep waiting, call again with `jobs` set to the previous response's `pending`.** Use `task` for the first call
 only: a second call with `task` would only see the jobs still unfinished at that moment and miss any that finished in
 between. A `task` without unfinished jobs returns at once with `finished: []`, `pending: []`, `timedOut: false` and
@@ -267,6 +273,26 @@ works, with files as evidence ([ADR 0027](adr/0027-checks-and-evidence.md)).
   JPEG, WebP, GIF (by their content) and text to look at, anything else as a download, always with
   `Content-Security-Policy: default-src 'none'; sandbox` and `nosniff`. With the board's cookie only evidence can be fetched,
   with the API token every file of an attempt.
+
+### 3.6 Talking to agents, and continuing a job
+
+Both need the API token; the board's cookie is not enough ([ADR 0028](adr/0028-questions-messages-and-continuing.md)).
+
+- **Questions.** The agent of a job with checks can ask and then waits, at most `[hub] question_wait_s` (30 minutes).
+  `JobView.question` has the number, when the wait ends, and, untrusted, the text and what the agent tried. The time does
+  not count towards the timeout, and the job is not quiet. Without an answer it ends: checks without a result count as untested.
+- **`POST /jobs/{job}/messages`** with `SendMessageRequest {text, question, clientRequestId, by}`. `question` makes it the answer to that
+  question; without it the text goes to the agent while it works. While the agent waits for an answer, only an answer is taken.
+  The response (`MessageView`) comes when the fate of the message is known, at the latest after 20 seconds: `delivered`, `failed` (the
+  agent does not have it: send it again if it still matters) or `unknown`; `sent` and `received` mean that it is still on its way.
+  Nothing is sent twice. `conflict`: the job does not run, its node is not connected or too old, or the question is another.
+- **`POST /jobs/{job}/continue`** with `ContinueRequest {prompt, ref, onlyUnfinished, newSession, agent, title, timeoutS, clientRequestId,
+  dispatcher}` makes a new job in the same task, on the same node, in the same directory; `JobView.continues` names the earlier one.
+  Its agent is a copy that remembers the earlier job. `ref` checks out another version first, only in a worktree qarig made and
+  only when no file git knows is changed. The checks are the earlier job's, with `onlyUnfinished` those that have not
+  passed. `newSession` starts a new agent there, told how the earlier job ended, and allows another `agent`. `conflict`: the job has not
+  ended, never ran, or has nothing left to do. What only the node can see, such as a removed worktree, ends the new job as
+  `infra_error`.
 
 ## 4. Errors
 
@@ -376,11 +402,13 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `get_job` | `job` | `JobView` |
 | `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
 | `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?`, `checks?` | `DispatchResponse` |
-| `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `timeout_s` (≤ 280) | `WaitResponse` |
+| `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `cursor?`, `timeout_s` (≤ 280) | `WaitResponse`; always with `attention` (§3.4) |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
 | `get_report` | `job` or `task`, `files?` (default true), `not_passed?` | `JobReport` or `TaskReport`; each fetched file has a `localPath` on this machine (`downloads/` in the data directory, kept for a week; at most 256 MiB per call; `filesLeftOut` counts those over that and those the hub did not send) |
 | `review_check` | `job`, `check`, `status`, `reason` | `JobReport` |
+| `send_message` | `job`, `text`, `question?`, `client_request_id?` | `MessageView` |
+| `continue_job` | `job`, `prompt`, `ref?`, `only_unfinished?`, `new_session?`, `agent?`, `title?`, `timeout_s?`, `client_request_id?` | `DispatchResponse` |
 
 - A failed call returns a tool result with `isError: true` whose text is the `ApiError` JSON (§4), including the
   local codes `dispatch_inside_job`, `hub_unreachable` and `hub_unverified`; it is never a JSON-RPC error. With one
@@ -421,10 +449,12 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 | `qarig status <job>` | `get_job` | `GET /api/v1/jobs/{job}` |
 | `qarig logs <job> [--tail N] [--kinds K]` | `get_job_steps` | `GET /api/v1/jobs/{job}/steps` |
 | `qarig dispatch` | `dispatch_job` | `POST /api/v1/jobs` |
-| `qarig wait [--any \| --all] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
+| `qarig wait [--any \| --all] [--attention[=CURSOR]] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
 | `qarig stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
 | `qarig report <job>` or `--task <task>` (`--out <dir>` writes Markdown and the evidence) | `get_report` | `GET /api/v1/jobs/{job}/report`, `GET /api/v1/tasks/{task}/report` |
 | `qarig review <job> <check> <result> --reason <text>` | `review_check` | `POST /api/v1/jobs/{job}/checks/{check}/review` |
+| `qarig answer <job> <text> [--question N]`, `qarig message <job> <text>` | `send_message` | `POST /api/v1/jobs/{job}/messages`; exit code 1 when it did not arrive |
+| `qarig continue <job> --prompt <text> [--ref R] [--only unfinished] [--fresh [--agent A]]` | `continue_job` | `POST /api/v1/jobs/{job}/continue` |
 | `qarig cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
 | `qarig node add <name> --token-file <file>` | (none: managing nodes is for the owner) | `POST /api/v1/nodes` |
 | `qarig node drain <name> [--wait]`, `node resume <name>`, `node forget <name>` | (none) | `POST /api/v1/nodes/{name}/drain`, `/resume`, `/forget` |

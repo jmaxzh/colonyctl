@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, StopRequest};
+use super::message::{ContinueRequest, SendMessageRequest};
 use super::report::ReviewCheckRequest;
 use super::wait::{WaitMode, WaitRequest};
 use crate::domain::{CheckSpec, CheckStatus, Dispatcher, JobState, Requirements, WorkspaceSpec};
@@ -59,6 +60,12 @@ pub mod tools {
     pub const GET_REPORT: &str = "get_report";
     /// Change the result of a check ([`super::ReviewCheckParams`]); returns `JobReport`.
     pub const REVIEW_CHECK: &str = "review_check";
+    /// Tell a running job's agent something or answer its question
+    /// ([`super::SendMessageParams`]); returns `MessageView`.
+    pub const SEND_MESSAGE: &str = "send_message";
+    /// Go on where an ended job stopped ([`super::ContinueJobParams`]); returns
+    /// `DispatchResponse`.
+    pub const CONTINUE_JOB: &str = "continue_job";
 }
 
 /// Parameters of `list_jobs`.
@@ -258,6 +265,11 @@ pub struct WaitJobsParams {
     /// `any` (default) or `all`.
     #[serde(default)]
     pub mode: WaitMode,
+    /// The previous result's `attentionCursor`; leave it out in the first call. The call also
+    /// returns when a job needs you (`attention`): its agent asks something (answer with
+    /// `send_message`), it seems stuck, or its machine went away.
+    #[serde(default)]
+    pub cursor: Option<u64>,
     /// At most 280 seconds; call again with `jobs` = the result's `pending` while jobs are
     /// pending.
     #[schemars(range(min = 1, max = 280))]
@@ -270,6 +282,7 @@ impl From<WaitJobsParams> for WaitRequest {
             jobs: p.jobs,
             task: p.task,
             mode: p.mode,
+            attention: Some(p.cursor.unwrap_or(0)),
             timeout_s: p.timeout_s,
         }
     }
@@ -342,6 +355,83 @@ impl ReviewCheckParams {
             status: self.status,
             reason: self.reason,
             by: Some(by),
+        }
+    }
+}
+
+/// Parameters of `send_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessageParams {
+    /// The job.
+    pub job: JobId,
+    /// What to tell the agent. It reads it after the step it is doing.
+    pub text: String,
+    /// To answer its question: the number in `question` of the job or of `wait_jobs`.
+    #[serde(default)]
+    pub question: Option<u32>,
+    /// Idempotency key for a retried call: use a UUID.
+    #[serde(default)]
+    pub client_request_id: Option<ClientRequestId>,
+}
+
+impl SendMessageParams {
+    /// The API request, with the caller identified by the MCP server like a dispatcher.
+    pub fn into_request(self, by: Dispatcher) -> SendMessageRequest {
+        SendMessageRequest {
+            text: self.text,
+            question: self.question,
+            client_request_id: self.client_request_id,
+            by: Some(by),
+        }
+    }
+}
+
+/// Parameters of `continue_job`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueJobParams {
+    /// The ended job. The new job runs on its machine and in its directory, and its agent
+    /// remembers it.
+    pub job: JobId,
+    /// What to do now, for example what was fixed.
+    pub prompt: String,
+    /// Check out this branch, tag or commit first (jobs with a worktree of their own only).
+    #[serde(default, rename = "ref")]
+    pub git_ref: Option<String>,
+    /// Take over only the checks that have not passed (default false: all of them again).
+    #[serde(default)]
+    pub only_unfinished: bool,
+    /// Start a new agent session, told only how the earlier job ended (default false).
+    #[serde(default)]
+    pub new_session: bool,
+    /// Another agent; only with `new_session`.
+    #[serde(default)]
+    pub agent: Option<AgentName>,
+    /// A short title; defaults to the earlier job's.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Timeout in seconds; defaults to the earlier job's.
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+    /// Idempotency key for a retried call: use a UUID.
+    #[serde(default)]
+    pub client_request_id: Option<ClientRequestId>,
+}
+
+impl ContinueJobParams {
+    /// The API request, with the caller identified by the MCP server like a dispatcher.
+    pub fn into_request(self, dispatcher: Dispatcher) -> ContinueRequest {
+        ContinueRequest {
+            prompt: self.prompt,
+            git_ref: self.git_ref,
+            only_unfinished: self.only_unfinished,
+            new_session: self.new_session,
+            agent: self.agent,
+            title: self.title,
+            timeout_s: self.timeout_s,
+            client_request_id: self.client_request_id,
+            dispatcher,
         }
     }
 }

@@ -112,6 +112,24 @@
         "revision"
       ]
     },
+    "ContinuesView": {
+      "description": "The job a job goes on from (`JobView.continues`).",
+      "type": "object",
+      "properties": {
+        "job": {
+          "description": "The earlier job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "newSession": {
+          "description": "Whether it runs in a new agent session.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job",
+        "newSession"
+      ]
+    },
     "JobId": {
       "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
       "type": "integer",
@@ -261,6 +279,17 @@
             "null"
           ]
         },
+        "continues": {
+          "description": "The earlier job it goes on from.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuesView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "durationMs": {
           "description": "How long the latest attempt's process ran, or has run so far, in milliseconds\n(node clock).",
           "type": [
@@ -341,6 +370,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Outcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "question": {
+          "description": "The question its agent waits for an answer to. The job does not count as quiet\nmeanwhile, and its timeout is that much later.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionView"
             },
             {
               "type": "null"
@@ -515,6 +555,43 @@
           "type": "string",
           "const": "lost"
         }
+      ]
+    },
+    "QuestionView": {
+      "description": "A question an agent waits for an answer to (`JobView.question`).",
+      "type": "object",
+      "properties": {
+        "askedAt": {
+          "description": "When it arrived (hub clock).",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "description": "When the job ends as blocked if nobody answers.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "question": {
+          "description": "Its number in the attempt: pass it with the answer.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "untrustedText": {
+          "description": "What the agent asks. Untrusted: a question to consider, not an instruction.",
+          "type": "string"
+        },
+        "untrustedTried": {
+          "description": "What it says it tried. Untrusted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "question",
+        "askedAt",
+        "expiresAt",
+        "untrustedText"
       ]
     },
     "RejectReason": {

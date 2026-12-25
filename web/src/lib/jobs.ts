@@ -3,10 +3,10 @@ import { firstLine, formatClock, formatStarted } from './format';
 
 /**
  * What the status column shows (architecture §12): the outcome of a finished job, or
- * where an unfinished one is. `quiet` is a running job the hub flagged as quiet: it may
- * be stuck. The verdict has its own column.
+ * where an unfinished one is. `asking` is a running job whose agent waits for an answer,
+ * `quiet` one the hub flagged as quiet: it may be stuck. The verdict has its own column.
  */
-export type DisplayStatus = 'queued' | 'running' | 'quiet' | 'done' | 'errored' | 'stopped' | 'lost';
+export type DisplayStatus = 'asking' | 'queued' | 'running' | 'quiet' | 'done' | 'errored' | 'stopped' | 'lost';
 
 /** Outcomes for people; `Errored` jobs show theirs in the status tooltip. */
 export const OUTCOME_LABEL: Record<Outcome, string> = {
@@ -41,6 +41,7 @@ export function displayStatus(job: JobView): DisplayStatus {
     case 'queued':
       return 'queued';
     case 'running':
+      if (job.question !== null) return 'asking';
       return job.quietSince === null ? 'running' : 'quiet';
     case 'assigned':
     case 'stopping':
@@ -161,6 +162,7 @@ export function currentActivity(job: JobView): Activity {
       return { text: `Stopping${who}`, tone: 'muted' };
     }
     case 'running':
+      if (job.question !== null) return { text: firstLine(job.question.untrustedText), tone: 'default' };
       return u.nowDoing === null ? { text: 'Starting', tone: 'muted' } : { text: u.nowDoing, tone: 'default' };
     default:
       break;

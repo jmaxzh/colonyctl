@@ -27,17 +27,17 @@ use qarig_protocol::domain::{
     VerdictMode, WorkspaceSpec,
 };
 use qarig_protocol::ids::{
-    AgentName, ArtifactName, AttemptNo, InstanceId, JobId, LeaseEpoch, NodeName, Seq, SessionId,
-    TaskId,
+    AgentName, ArtifactName, AttemptNo, InstanceId, JobId, LeaseEpoch, MessageId, NodeName, Seq,
+    SessionId, TaskId,
 };
 use qarig_protocol::node::auth::{
     AuthRole, AuthTranscript, BlobToken, NodeAuthKey, NodeToken, Nonce,
 };
 use qarig_protocol::node::blob::{BlobRef, BlobState, BlobStatus};
 use qarig_protocol::node::{
-    Ack, ArtifactKind, Authenticate, Challenge, ExitInfo, Hello, HubFrame, PROTOCOL_VERSION,
-    ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected, RuntimeCapabilities,
-    StartJob, StopJob, StopReason, Welcome,
+    Ack, ArtifactKind, Authenticate, Challenge, ExitInfo, Hello, HubFrame, JobMessage,
+    PROTOCOL_VERSION, ProcessEnd, ProcessIdentity, ProtocolVersion, RejectCode, Rejected,
+    RuntimeCapabilities, StartJob, StopJob, StopReason, Welcome,
 };
 use qarig_protocol::steps::StepPayload;
 use qarig_protocol::{Sha256Digest, Timestamp};
@@ -555,15 +555,6 @@ impl Runtime for FakeRuntime {
         }))
     }
 
-    async fn resume(
-        &self,
-        _plan: LaunchPlan,
-        _previous: &SessionRef,
-        _io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("resume"))
-    }
-
     /// `rollout.jsonl` in the job directory, once a test wrote it.
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
         let path = session.job_dir.join(ROLLOUT_FILE_NAME);
@@ -791,6 +782,8 @@ fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Val
         bundles,
         resources: vec![],
         timeout_s: None,
+        question_wait_s: None,
+        continues: None,
     };
     let mut value = serde_json::to_value(command).unwrap_or_default();
     value["type"] = "start_job".into();
@@ -1061,6 +1054,55 @@ async fn a_repeated_start_job_never_runs_twice() -> TestResult {
     assert_eq!(finished[0]["event"], finished[1]["event"]);
     assert_eq!(finished[0]["event"]["outcome"], "stopped");
     assert_eq!(setup.runtime.starts.load(Ordering::SeqCst), 1);
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// The hub never sends a message twice; should it come twice all the same, the agent gets it
+/// once. One for an attempt that does not run fails.
+#[tokio::test]
+async fn a_message_is_taken_once() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Hang, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_started")).await;
+    let message = |epoch: u64, id: u128| {
+        HubFrame::Message(JobMessage {
+            job: JobId::new(1),
+            attempt: AttemptNo::FIRST,
+            lease_epoch: LeaseEpoch::new(epoch),
+            message: MessageId::from_uuid(uuid::Uuid::from_u128(id)),
+            question: None,
+            text: "hello".into(),
+        })
+    };
+    conn.send(&message(1, 7));
+    conn.send(&message(1, 7));
+    conn.send(&message(9, 8));
+    let events = conn
+        .events_until(|e| count_kind(e, "message_result") >= 4)
+        .await;
+    let states: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "message_result")
+        .map(|e| {
+            let text = |key: &str| e["event"][key].as_str().unwrap_or_default().to_owned();
+            (text("message")[35..].to_owned(), text("state"))
+        })
+        .collect();
+    let of = |id: &str| -> Vec<&str> {
+        states
+            .iter()
+            .filter(|(message, _)| message == id)
+            .map(|(_, state)| state.as_str())
+            .collect()
+    };
+    // This runtime cannot give its agent messages.
+    assert_eq!(of("7"), ["received", "failed"]);
+    assert_eq!(of("8"), ["received", "failed"]);
     node.shutdown().await?;
     Ok(())
 }

@@ -412,6 +412,11 @@
           "const": "checks"
         },
         {
+          "description": "Continuing an earlier job (its node runs a version that cannot).",
+          "type": "string",
+          "const": "continue"
+        },
+        {
           "description": "A kind this version does not know. Read only; the hub never produces it.",
           "type": "string",
           "const": "other"

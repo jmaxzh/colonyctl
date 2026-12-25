@@ -2,7 +2,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::message::QuestionView;
 use super::views::JobView;
+use crate::Timestamp;
 use crate::ids::{JobId, TaskId};
 
 /// The longest a single wait may last, in seconds. Codex's default MCP tool timeout is
@@ -29,6 +31,12 @@ pub struct WaitRequest {
     /// Return when any or when all of them have finished.
     #[serde(default)]
     pub mode: WaitMode,
+    /// Also return when a job needs attention: its agent asks something, it has been quiet for
+    /// long, or its node went away. Give 0 first, then each time the `attentionCursor` of the
+    /// previous response, so that nothing wakes you twice. `null` (the default): only return
+    /// for finished jobs.
+    #[serde(default)]
+    pub attention: Option<u64>,
     /// How long to wait at most, in seconds (1 to 280).
     #[schemars(range(min = 1, max = 280))]
     pub timeout_s: u32,
@@ -82,6 +90,39 @@ pub struct WaitResponse {
     pub timed_out: bool,
     /// When `pending` is not empty: how many seconds to wait before calling again.
     pub retry_after_s: Option<u32>,
+    /// What awaited jobs need attention for now, if `attention` was given: also what an earlier
+    /// response said and still holds.
+    #[serde(default)]
+    pub attention: Vec<AttentionView>,
+    /// Pass it as `attention` in the next call.
+    #[serde(default)]
+    pub attention_cursor: u64,
+}
+
+/// Why a running job needs whoever dispatched it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionView {
+    /// The job.
+    pub job: JobId,
+    /// Why.
+    pub kind: AttentionKind,
+    /// Since when (hub clock).
+    pub at: Timestamp,
+    /// The question, for `question`.
+    pub question: Option<QuestionView>,
+}
+
+/// Why a job needs attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// Its agent waits for an answer.
+    Question,
+    /// Its agent has done nothing for long (`[hub] quiet_after_s`); it may be stuck.
+    Quiet,
+    /// Its node has been offline for a minute or more.
+    Offline,
 }
 
 #[cfg(test)]
@@ -94,6 +135,7 @@ mod tests {
             jobs: vec![JobId::new(1)],
             task: None,
             mode: WaitMode::Any,
+            attention: None,
             timeout_s: 280,
         };
         assert_eq!(ok.validate(), Ok(()));

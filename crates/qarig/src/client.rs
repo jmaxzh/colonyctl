@@ -27,6 +27,10 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// gives up on it.
 pub const WAIT_MARGIN: Duration = Duration::from_secs(30);
 
+/// How long sending a message to an agent may take: the hub waits up to 20 seconds for it to
+/// arrive.
+pub const MESSAGE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// How long the check of the hub before a request may take.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 

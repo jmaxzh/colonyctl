@@ -12,7 +12,7 @@ use qarig_protocol::config::{RepoDef, ResourceDef};
 use qarig_protocol::ids::{NodeName, RepoName, ResourceName};
 use qarig_testkit::{
     NodeProcess, TEST_AGENT, TestCluster, TestResult, eventually, fake_codex, hub_config,
-    node_config, test_node,
+    node_config, test_node, write_fake_codex_script,
 };
 use serde_json::{Value, json};
 
@@ -448,4 +448,190 @@ async fn the_worktree_of_a_job_lost_in_a_restore_stays_until_it_may_go() -> Test
     eventually(PATIENCE, || async { (!dir.exists()).then_some(()) }).await?;
     node.stop(stop)?;
     f.cluster.shutdown().await
+}
+
+/// Reports of two checks, the first failed, and what the agent leaves behind.
+fn first_round() -> Value {
+    json!([[
+        { "tool": "report_check", "args": { "id": "A1", "status": "failed", "baseline": "passed", "observation": "signed out" } },
+        { "tool": "report_check", "args": { "id": "A2", "status": "passed", "observation": "fine" } },
+        { "write": "notes.txt", "text": "left behind" },
+        { "final": "A1 fails" }
+    ]])
+}
+
+fn second_round() -> Value {
+    json!([[
+        { "tool": "report_check", "args": { "id": "A1", "status": "passed", "observation": "still signed in" } },
+        { "final": "fixed" }
+    ]])
+}
+
+impl Fixture {
+    /// A job with two checks that ended, in a worktree of its own.
+    async fn first_job(&self) -> TestResult<Value> {
+        write_fake_codex_script(&self.cluster.codex_home(), first_round())?;
+        let checks = json!([{ "id": "A1", "title": "Signed in" }, { "id": "A2", "title": "Fast" }]);
+        let job = self
+            .dispatch(json!({ "task": "mr-1", "checks": checks }))
+            .await?;
+        let view = self.finished(job).await?;
+        assert_eq!(view["verdict"], "failed", "{view}");
+        Ok(view)
+    }
+
+    async fn go_on(&self, job: &Value, more: Value) -> TestResult<(u16, Value)> {
+        let mut body = json!({
+            "prompt": "The cookie is kept now.",
+            "dispatcher": { "kind": "other", "sessionId": null, "turnId": null },
+        });
+        if let (Some(body), Some(more)) = (body.as_object_mut(), more.as_object()) {
+            body.extend(more.clone());
+        }
+        let path = format!("/api/v1/jobs/{}/continue", job["id"]);
+        self.cluster.api()?.post(&path, &body).await
+    }
+
+    fn fix(&self) -> TestResult<String> {
+        let seed = self.base.join("seed");
+        self.commit(&seed, "fix.txt", "fixed\n")?;
+        self.git(&seed, &["push", "--quiet", "origin", "HEAD:refs/heads/fix"])?;
+        self.git(&seed, &["rev-parse", "HEAD"])
+    }
+}
+
+/// After a fix the same agent checks again: in its directory, with the fixed version checked
+/// out, only what had not passed, and the tokens of the first job are not counted again.
+#[tokio::test]
+async fn a_job_goes_on_where_another_stopped() -> TestResult {
+    let fixture = Fixture::start(|_, _| Ok(())).await?;
+    let mut node = fixture.spawn_node()?;
+    fixture.cluster.node_online().await?;
+    let first = fixture.first_job().await?;
+    let fixed = fixture.fix()?;
+    write_fake_codex_script(&fixture.cluster.codex_home(), second_round())?;
+    let request = json!({ "ref": "fix", "onlyUnfinished": true, "clientRequestId": "c1" });
+    let (status, body) = fixture.go_on(&first, request.clone()).await?;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["task"], "mr-1");
+    let (status, repeated) = fixture.go_on(&first, request).await?;
+    assert_eq!(
+        (status, &repeated["job"]),
+        (200, &body["job"]),
+        "{repeated}"
+    );
+    let job = body["job"].as_u64().ok_or("no job")?;
+    let view = fixture.finished(job).await?;
+    assert_eq!(
+        (&view["outcome"], &view["verdict"], &view["checks"]["total"]),
+        (&json!("completed"), &json!("passed"), &json!(1)),
+        "{view}"
+    );
+    assert_eq!(view["workingDirectory"], first["workingDirectory"]);
+    assert_eq!(
+        view["continues"],
+        json!({ "job": first["id"], "newSession": false })
+    );
+    assert_eq!(view["commit"], json!(fixed));
+    let dir = PathBuf::from(view["workingDirectory"].as_str().unwrap_or_default());
+    assert_eq!(fixture.git(&dir, &["rev-parse", "HEAD"])?, fixed);
+    assert!(dir.join("notes.txt").exists() && dir.join("fix.txt").exists());
+
+    let log = fixture.cluster.fake_codex_log();
+    let fork = log.iter().find(|e| e["recv"]["method"] == "thread/fork");
+    assert!(fork.is_some(), "a copy of the session");
+    let tokens = |view: &Value| view["tokens"].clone();
+    assert_eq!(tokens(&view), tokens(&first), "each job counts its own");
+    fixture
+        .cluster
+        .api()?
+        .job_until_within(job, PATIENCE, |view| view["usage"]["reconciled"] == true)
+        .await?;
+
+    // Both rounds of the task, side by side.
+    let report = fixture
+        .cluster
+        .api()?
+        .get("/api/v1/tasks/mr-1/report")
+        .await?;
+    assert_eq!(report["jobs"].as_array().map(Vec::len), Some(2), "{report}");
+    assert_eq!(report["latestCommit"], json!(fixed));
+    node.stop(Duration::from_secs(30))?;
+    fixture.cluster.shutdown().await
+}
+
+/// Changes nobody committed are somebody's work: no other version is checked out over them. A
+/// new session is told how the earlier job ended, and works where it did.
+#[tokio::test]
+async fn changed_files_are_not_overwritten_and_a_new_session_is_told_what_happened() -> TestResult {
+    let fixture = Fixture::start(|_, _| Ok(())).await?;
+    let mut node = fixture.spawn_node()?;
+    fixture.cluster.node_online().await?;
+    let first = fixture.first_job().await?;
+    fixture.fix()?;
+    let dir = PathBuf::from(first["workingDirectory"].as_str().unwrap_or_default());
+    std::fs::write(dir.join("a.txt"), "changed\n")?;
+    let (status, body) = fixture.go_on(&first, json!({ "ref": "fix" })).await?;
+    assert_eq!(status, 201, "{body}");
+    let refused = fixture
+        .finished(body["job"].as_u64().unwrap_or_default())
+        .await?;
+    assert_eq!(refused["outcome"], "infra_error", "{refused}");
+    let error = refused["untrusted"]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("a.txt") && error.contains("not committed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt"))?, "changed\n");
+
+    // Nor in what an agent made of the worktree: git would run what that configuration names.
+    fixture.git(&dir, &["checkout", "--quiet", "--", "a.txt"])?;
+    let dot_git = std::fs::read(dir.join(".git"))?;
+    let other = fixture.base.join("other");
+    fixture.git(&fixture.base, &["init", "--quiet", &plain(&other)])?;
+    let link = format!("gitdir: {}\n", plain(&other.join(".git")));
+    std::fs::write(dir.join(".git"), link)?;
+    let (_, body) = fixture.go_on(&first, json!({ "ref": "fix" })).await?;
+    let job = body["job"].as_u64().unwrap_or_default();
+    let refused = fixture.finished(job).await?;
+    assert_eq!(refused["outcome"], "infra_error", "{refused}");
+    std::fs::write(dir.join(".git"), dot_git)?;
+
+    write_fake_codex_script(&fixture.cluster.codex_home(), second_round())?;
+    let (_, body) = fixture
+        .go_on(
+            &first,
+            json!({ "newSession": true, "onlyUnfinished": true }),
+        )
+        .await?;
+    let view = fixture
+        .finished(body["job"].as_u64().unwrap_or_default())
+        .await?;
+    assert_eq!(view["verdict"], "passed", "{view}");
+    assert_eq!(view["workingDirectory"], first["workingDirectory"]);
+    let log = fixture.cluster.fake_codex_log();
+    assert!(!log.iter().any(|e| e["recv"]["method"] == "thread/fork"));
+    let prompt = log
+        .iter()
+        .rfind(|e| e["recv"]["method"] == "turn/start")
+        .and_then(|e| e["recv"]["params"]["input"][0]["text"].as_str())
+        .unwrap_or_default();
+    for part in [
+        "The cookie is kept now.",
+        "> - A1 Signed in: failed",
+        ">   signed out",
+        "> A1 fails",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+
+    // What cannot be continued is said at once.
+    let (status, body) = fixture
+        .go_on(&view, json!({ "onlyUnfinished": true }))
+        .await?;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = fixture.go_on(&view, json!({ "agent": "judge" })).await?;
+    assert_eq!(status, 400, "{body}");
+    node.stop(Duration::from_secs(30))?;
+    fixture.cluster.shutdown().await
 }

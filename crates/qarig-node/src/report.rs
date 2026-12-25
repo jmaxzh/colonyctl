@@ -21,6 +21,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -35,10 +36,10 @@ use qarig_protocol::domain::{
 use qarig_protocol::ids::{ArtifactName, CheckId};
 use qarig_protocol::node::blob::BlobRef;
 use qarig_protocol::node::limits::{
-    MAX_EVIDENCE_BYTES, MAX_EVIDENCE_BYTES_PER_ATTEMPT, MAX_EVIDENCE_PER_RESULT,
+    MAX_EVIDENCE_BYTES, MAX_EVIDENCE_BYTES_PER_ATTEMPT, MAX_EVIDENCE_PER_RESULT, MAX_MESSAGE_BYTES,
     MAX_OBSERVATION_BYTES,
 };
-use qarig_protocol::node::{CheckEvidence, CheckResultEvent, KnownEvent};
+use qarig_protocol::node::{CheckEvidence, CheckResultEvent, KnownEvent, QuestionEvent};
 use qarig_runtimes::Redactor;
 use rusqlite::params;
 use serde::Deserialize;
@@ -77,7 +78,7 @@ const MCP_VERSIONS: [&str; 3] = ["2025-06-18", "2025-11-25", "2025-03-26"];
 /// line, so it names the tools.
 const INSTRUCTIONS: &str = "Report the result of each check as soon as you have it: \
 report_check {id, status, observation, evidence}. list_checks {} names the checks that have \
-no result yet.";
+no result yet. ask {question, tried}, where offered, asks whoever gave you the job.";
 
 /// The running service.
 pub(crate) struct Server {
@@ -181,6 +182,8 @@ pub(crate) struct Setup {
     /// Whether evidence may lie outside the working directory (`full-access` jobs, which can
     /// read everything anyway).
     pub anywhere: bool,
+    /// How long the agent may wait for an answer; `None`: it cannot ask.
+    pub question_wait: Option<Duration>,
 }
 
 /// An attempt's side of the service.
@@ -203,6 +206,12 @@ struct Reported {
     reports: u32,
     /// The bytes of evidence taken so far.
     bytes: u64,
+    /// How many questions the agent asked.
+    questions: u32,
+    /// The question without an answer.
+    question: Option<u32>,
+    /// No question is taken any more: only results are left to report.
+    finishing: bool,
     /// The attempt is ending: nothing is taken any more.
     closed: bool,
 }
@@ -237,6 +246,21 @@ impl Registration {
     /// Whether the agent has asked for the tools.
     pub fn is_connected(&self) -> bool {
         *self.session.connected.borrow()
+    }
+
+    /// The question the agent waits for an answer to.
+    pub async fn question(&self) -> Option<u32> {
+        self.session.state.lock().await.question
+    }
+
+    /// The agent got the answer; it may ask again.
+    pub async fn answered(&self) {
+        self.session.state.lock().await.question = None;
+    }
+
+    /// From now on the agent can only report results.
+    pub async fn finish(&self) {
+        self.session.state.lock().await.finishing = true;
     }
 
     /// The checks without a result.
@@ -276,7 +300,7 @@ impl Drop for Registration {
 
 /// What the agent is told about reporting, added to the job's prompt. `evidence_dir` is
 /// where its files should go, when qarig made a place for them.
-pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>) -> String {
+pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>, ask: bool) -> String {
     let mut text = String::from(
         "\n\n---\n# Checks\n\nFind out whether each of these holds, and report every result as soon as you have it, \
          before you go on to the next one:\n\n",
@@ -298,6 +322,14 @@ pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>) ->
          earlier one. `list_checks` names the checks without a result. Checks you do not report count as not tested, \
          whatever your final message says.\n",
     );
+    if ask {
+        text.push_str(
+            "\nIf you cannot go on without a decision or something only the one who gave you this job has, use the tool \
+             `ask {question, tried}` of the same server (`tools.mcp__qarig_report__ask`) and end your turn: the answer is \
+             your next message. No other tool for asking or messaging a user reaches anybody. What you can find out or \
+             decide yourself, do not ask.\n",
+        );
+    }
     if let Some(dir) = evidence_dir {
         text.push_str(&format!(
             "\nSave screenshots and other evidence in `{}`; git ignores that directory.\n",
@@ -363,7 +395,7 @@ async fn serve(
         "ping" => Ok(json!({})),
         "tools/list" => {
             session.connected.send_replace(true);
-            Ok(json!({ "tools": tools() }))
+            Ok(json!({ "tools": tools(session.setup.question_wait.is_some()) }))
         }
         "tools/call" => session
             .call(params["name"].as_str().unwrap_or_default(), &params["arguments"])
@@ -386,8 +418,8 @@ fn answer(id: &Value, result: Result<Value, (i32, String)>) -> Response {
     axum::Json(body).into_response()
 }
 
-fn tools() -> Value {
-    json!([
+fn tools(ask: bool) -> Value {
+    let mut tools = json!([
         {
             "name": "report_check",
             "title": "Report the result of a check",
@@ -426,7 +458,24 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true },
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
         }
-    ])
+    ]);
+    if let Some(list) = tools.as_array_mut().filter(|_| ask) {
+        list.push(json!({
+            "name": "ask",
+            "title": "Ask whoever gave you this job",
+            "description": "Ask when you cannot go on without a decision or something only they have. End your turn right after: the answer is your next message.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["question", "tried"],
+                "properties": {
+                    "question": { "type": "string", "description": "What you need to know, with the choices you see." },
+                    "tried": { "type": "string", "description": "What you found out and tried already." }
+                }
+            }
+        }));
+    }
+    tools
 }
 
 /// The arguments of `report_check`.
@@ -449,6 +498,14 @@ struct ReportArgs {
 struct EvidenceArgs {
     path: String,
     description: String,
+}
+
+/// The arguments of `ask`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskArgs {
+    question: String,
+    tried: String,
 }
 
 /// A copied file.
@@ -475,6 +532,10 @@ impl Session {
                 Err(problem) => (problem, true),
             }),
             "list_checks" => Ok((self.list().await, false)),
+            "ask" if self.setup.question_wait.is_some() => Ok(match self.ask(args).await {
+                Ok(text) => (text, false),
+                Err(problem) => (problem, true),
+            }),
             _ => Err((-32602, format!("no tool `{tool}`"))),
         }
     }
@@ -497,6 +558,60 @@ impl Session {
                 format!("{id}: {result}. {title}\n")
             })
             .collect()
+    }
+
+    /// Takes a question. The agent waits only once its turn is over, so that no tool call has
+    /// to stay open for half an hour.
+    async fn ask(&self, args: &Value) -> Result<String, String> {
+        let args: AskArgs =
+            serde_json::from_value(args.clone()).map_err(|e| format!("Not asked: {e}."))?;
+        let (question, tried) = (args.question.trim(), args.tried.trim());
+        if question.is_empty()
+            || question.len() > MAX_MESSAGE_BYTES
+            || tried.len() > MAX_MESSAGE_BYTES
+        {
+            return Err(format!(
+                "Not asked: `question` must have 1 to {MAX_MESSAGE_BYTES} bytes, `tried` at most as many."
+            ));
+        }
+        let ids = self.setup.ids;
+        let ctx = &self.setup.ctx;
+        let mut state = self.state.lock().await;
+        if state.closed || state.finishing {
+            return Err("Not asked: the job is ending. Report what you have.".to_owned());
+        }
+        if state.question.is_some() {
+            return Err(
+                "Not asked: your earlier question has no answer yet. End your turn now; the answer is your next message."
+                    .to_owned(),
+            );
+        }
+        let number = state.questions + 1;
+        let event = KnownEvent::Question(QuestionEvent {
+            job: ids.job,
+            attempt: ids.attempt,
+            lease_epoch: ids.epoch,
+            question: number,
+            text: question.to_owned(),
+            tried: (!tried.is_empty()).then(|| tried.to_owned()),
+        });
+        ctx.events.flush().await;
+        if let Err(e) = ctx.store.append(vec![event.into()]) {
+            tracing::error!(error = %e, "cannot record a question");
+            return Err("Not asked: the machine could not save it. Try again.".to_owned());
+        }
+        state.questions = number;
+        state.question = Some(number);
+        let minutes = self
+            .setup
+            .question_wait
+            .unwrap_or_default()
+            .as_secs()
+            .div_ceil(60);
+        Ok(format!(
+            "Asked. End your turn now, without doing anything else: the answer is your next message. \
+             If nobody answers within {minutes} minutes, the job ends."
+        ))
     }
 
     /// Checks a report, copies its evidence, commits it. The error is for the agent.

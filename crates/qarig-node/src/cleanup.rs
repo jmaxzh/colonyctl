@@ -243,6 +243,83 @@ async fn examine(
     Ok(paths::plain(&owner.common_dir))
 }
 
+/// Whether another version may be checked out in a worktree an agent used, before git reads a
+/// file there: it is still the worktree it was made as (an agent can rewrite its `.git` file, and
+/// a repository of the agent's could name a filter that would run as the node), nobody holds it,
+/// and no file git knows is changed, not even one git was told not to look at. The error says
+/// why not. The caller holds its lock.
+pub(crate) async fn check_switch(ctx: &Context, row: &Worktree) -> Result<(), String> {
+    let checked: Result<(), Stays> = async {
+        let look = owned_look(ctx, row).await?;
+        let files = look
+            .git
+            .run(
+                look.command(&["ls-files", "-v", "--stage", "-z"])
+                    .limit(LIST_LIMIT),
+            )
+            .await?;
+        if let Some(reason) = hidden_file(&files, &row.path) {
+            return Err(keep(reason));
+        }
+        let status = look
+            .git
+            .output(look.command(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+                "--no-renames",
+            ]))
+            .await?;
+        if !status.success || !status.stderr.is_empty() {
+            return Err(keep(format!("`git status` says: {}", status.stderr)));
+        }
+        let changed: Vec<&str> = status.stdout.lines().map(str::trim).collect();
+        if !changed.is_empty() {
+            let shown = changed[..changed.len().min(MAX_LISTED_CHANGES)].join(", ");
+            let more = changed.len().saturating_sub(MAX_LISTED_CHANGES);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Err(keep(format!(
+                "it has changes that are not committed: {shown}{more}"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    said(checked)
+}
+
+/// Whether a worktree an agent used is still the one it was made as.
+pub(crate) async fn check_own(ctx: &Context, row: &Worktree) -> Result<(), String> {
+    said(owned_look(ctx, row).await.map(|_| ()))
+}
+
+fn said(checked: Result<(), Stays>) -> Result<(), String> {
+    checked.map_err(|stays| match stays {
+        Stays::Because(reason) => reason,
+        Stays::Gone => "it is gone".to_owned(),
+        Stays::InTime => "a job uses it".to_owned(),
+    })
+}
+
+async fn owned_look<'a>(ctx: &'a Context, row: &'a Worktree) -> Result<Look<'a>, Stays> {
+    let place = check_place(&row.path)?;
+    let look = Look {
+        git: &ctx.worktrees.git,
+        path: &row.path,
+    };
+    let owner = check_owner(ctx, &look, row, &place).await?;
+    check_registration(&look, &place, &owner).await?;
+    Ok(look)
+}
+
+/// How many changed files a refusal names.
+const MAX_LISTED_CHANGES: usize = 10;
+
 /// Runs git in a worktree without changing anything there.
 struct Look<'a> {
     git: &'a Git,

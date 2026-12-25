@@ -470,6 +470,11 @@ string_id! {
 }
 
 uuid_id! {
+    /// A message for the agent of a running job, given by the hub. The node takes each only once.
+    MessageId
+}
+
+uuid_id! {
     /// A node's event stream. Created together with the node's outbox; replaced when the
     /// outbox is recreated or found to have been restored from a copy.
     StreamId

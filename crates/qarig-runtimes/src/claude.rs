@@ -493,15 +493,6 @@ impl Runtime for ClaudeCodeRuntime {
         ))
     }
 
-    async fn resume(
-        &self,
-        _plan: LaunchPlan,
-        _previous: &SessionRef,
-        _io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("ClaudeCodeRuntime::resume"))
-    }
-
     /// The session's transcript and its subagents' transcripts, found by session id under
     /// the configuration directory's `projects/` (the directory name encodes the working
     /// directory, and long names are cut and hashed in a way the documentation does not
@@ -715,6 +706,7 @@ mod tests {
             telemetry: None,
             timeout: None,
             marker: AttemptMarker::new("n", 2),
+            fork: None,
         };
         let inputs = runtime.fingerprint_inputs(&job);
         assert_eq!(inputs.len(), 12);

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MessageView",
+  "description": "A message to an agent.",
+  "type": "object",
+  "properties": {
+    "detail": {
+      "description": "Why it failed.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "id": {
+      "description": "Its id.",
+      "$ref": "#/$defs/MessageId"
+    },
+    "job": {
+      "description": "The job.",
+      "$ref": "#/$defs/JobId"
+    },
+    "question": {
+      "description": "The question it answers.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "sentAt": {
+      "description": "When it was sent (hub clock).",
+      "$ref": "#/$defs/Timestamp"
+    },
+    "state": {
+      "description": "Where it is. `failed`: it did not reach the agent, send it again if it still matters.",
+      "$ref": "#/$defs/MessageState"
+    }
+  },
+  "required": [
+    "id",
+    "job",
+    "state",
+    "sentAt"
+  ],
+  "$defs": {
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "MessageId": {
+      "description": "A message for the agent of a running job, given by the hub. The node takes each only once.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "MessageState": {
+      "description": "Where a message to an agent is. It is delivered at most once and never sent again by itself.",
+      "oneOf": [
+        {
+          "description": "On its way to the node.",
+          "type": "string",
+          "const": "sent"
+        },
+        {
+          "description": "The node has it.",
+          "type": "string",
+          "const": "received"
+        },
+        {
+          "description": "The agent has it.",
+          "type": "string",
+          "const": "delivered"
+        },
+        {
+          "description": "It did not reach the agent, and will not: it may be sent again.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "It may have reached the agent or not: the job ended, or the agent never said.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "An RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

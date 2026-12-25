@@ -12,6 +12,7 @@
 # max_unfinished_jobs_per_task = 20
 # max_unfinished_jobs = 100
 # quiet_after_s = 600                # a running job without activity this long is "quiet"
+# question_wait_s = 1800             # how long an agent may wait for an answer (0: it cannot ask)
 # lost_after_s = 900                 # a node offline this long loses its running jobs
 # stop_grace_s = 30                  # how long a stopped agent may take to exit
 # keep_files_days = 30               # raw output, transcripts and telemetry of finished jobs (0: for good)

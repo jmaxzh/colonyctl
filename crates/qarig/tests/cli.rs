@@ -432,6 +432,8 @@ fn wait_continues_with_the_pending_jobs() {
                 pending: vec![JobId::new(1), JobId::new(2)],
                 timed_out: true,
                 retry_after_s: None,
+                attention: Vec::new(),
+                attention_cursor: 0,
             }
         } else if jobs == 2 {
             WaitResponse {
@@ -439,6 +441,8 @@ fn wait_continues_with_the_pending_jobs() {
                 pending: vec![JobId::new(2)],
                 timed_out: false,
                 retry_after_s: Some(0),
+                attention: Vec::new(),
+                attention_cursor: 0,
             }
         } else {
             WaitResponse {
@@ -446,6 +450,8 @@ fn wait_continues_with_the_pending_jobs() {
                 pending: vec![],
                 timed_out: false,
                 retry_after_s: None,
+                attention: Vec::new(),
+                attention_cursor: 0,
             }
         };
         (200, to_value(&response))
@@ -480,6 +486,8 @@ fn wait_that_times_out_exits_with_9() {
             pending: vec![JobId::new(4)],
             timed_out: true,
             retry_after_s: Some(1),
+            attention: Vec::new(),
+            attention_cursor: 0,
         };
         (200, to_value(&response))
     });

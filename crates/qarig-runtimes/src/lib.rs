@@ -77,10 +77,10 @@ pub use info::{BillingMode, LoginState, QuotaSnapshot, RuntimeInfo};
 pub use io::{
     EventSink, SessionDetails, SessionEvent, SessionExit, SessionIo, StepDraft, TurnEnd, TurnStatus,
 };
-pub use job::{JobDir, JobSpec, TelemetryEndpoint};
+pub use job::{Fork, JobDir, JobSpec, TelemetryEndpoint};
 pub use plan::{EnvValue, LaunchPlan, PlannedCopy, PlannedFile, SecretSource};
 pub use qarig_protocol::domain::RuntimeId;
 pub use redact::Redactor;
 pub use registry::{RuntimeRegistry, claude_options, codex_options, default_registry};
-pub use runtime::{AgentSession, Artifact, Runtime, SessionRef, TranscriptUsage};
+pub use runtime::{AgentSession, Artifact, Runtime, SessionRef, Steered, TranscriptUsage};
 pub use telemetry::{TelemetryMapper, TelemetryMapping, TelemetryRecord};

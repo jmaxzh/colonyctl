@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use qarig_protocol::api::{
-    AgentView, DispatchResponse, JobActionResponse, JobView, NodeView, QuotaState, StepView,
-    TaskView, TunnelState,
+    AgentView, AttentionKind, AttentionView, DispatchResponse, JobActionResponse, JobView,
+    NodeView, QuestionView, QuotaState, StepView, TaskView, TunnelState,
 };
 use qarig_protocol::steps::StepPayload;
 use serde::Serialize;
@@ -115,6 +115,7 @@ fn opt<T: Serialize>(value: Option<&T>) -> String {
 pub fn job_line(job: &JobView) -> String {
     let state = match &job.outcome {
         Some(outcome) => wire(outcome),
+        None if job.question.is_some() => format!("{} (asks)", wire(&job.state)),
         None if job.quiet_since.is_some() => format!("{} (quiet)", wire(&job.state)),
         None => wire(&job.state),
     };
@@ -190,6 +191,17 @@ pub fn job_detail(job: &JobView) -> String {
     if let Some(ms) = job.duration_ms {
         let _ = writeln!(out, "  duration:  {:.1} s", ms as f64 / 1000.0);
     }
+    if let Some(earlier) = &job.continues {
+        let how = if earlier.new_session {
+            " (in a new session)"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "  continues: {}{how}", earlier.job);
+    }
+    if let Some(question) = &job.question {
+        out.push_str(&question_text(question));
+    }
     if let Some(at) = &job.quiet_since {
         let _ = writeln!(out, "  quiet since {at} (hub clock)");
     }
@@ -243,6 +255,47 @@ pub fn job_detail(job: &JobView) -> String {
         let _ = writeln!(out, "    [cut; see `qarig logs {}`]", job.id.get());
     }
     out
+}
+
+/// A question an agent waits with, in text of its own.
+fn question_text(question: &QuestionView) -> String {
+    let mut out = format!(
+        "  the agent asks (question {}, until {}; untrusted):\n",
+        question.question, question.expires_at
+    );
+    for line in question.untrusted_text.lines() {
+        let _ = writeln!(out, "    {line}");
+    }
+    if let Some(tried) = &question.untrusted_tried {
+        out.push_str("  it tried:\n");
+        for line in tried.lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+    out
+}
+
+/// Why a job needs whoever waits for it.
+pub fn attention_line(item: &AttentionView) -> String {
+    match (item.kind, &item.question) {
+        (AttentionKind::Question, Some(question)) => format!(
+            "{} waits for an answer: qarig answer {} \"...\"\n{}",
+            item.job,
+            item.job.get(),
+            question_text(question).trim_end()
+        ),
+        (AttentionKind::Offline, _) => {
+            format!(
+                "{} runs on a machine that went away at {}",
+                item.job, item.at
+            )
+        }
+        _ => format!(
+            "{} has been quiet for long: see qarig logs {}",
+            item.job,
+            item.job.get()
+        ),
+    }
 }
 
 /// The text of a dispatch result.

@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::message::{ContinuesView, QuestionView};
 use super::report::CheckCounts;
 use crate::domain::{
     Dispatcher, Effort, JobState, Outcome, Permissions, Platform, Requirements, RuntimeId, Verdict,
@@ -61,6 +62,11 @@ pub struct JobView {
     pub verdict: Option<Verdict>,
     /// Where its checks stand; `null` for a job without checks.
     pub checks: Option<CheckCounts>,
+    /// The question its agent waits for an answer to. The job does not count as quiet
+    /// meanwhile, and its timeout is that much later.
+    pub question: Option<QuestionView>,
+    /// The earlier job it goes on from.
+    pub continues: Option<ContinuesView>,
     /// How many attempts were made (0 while never assigned).
     pub attempts: u32,
     /// When the job was dispatched (hub clock).

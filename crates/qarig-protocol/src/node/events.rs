@@ -19,10 +19,10 @@ use super::ProtocolVersion;
 use super::auth::AccountHmac;
 use super::blob::BlobRef;
 use super::heartbeat::ProcessIdentity;
-use crate::domain::{Baseline, CheckOutcome, CheckStatus, Outcome, VerdictReport};
+use crate::domain::{Baseline, CheckOutcome, CheckStatus, MessageState, Outcome, VerdictReport};
 use crate::ids::{
-    ArtifactName, AttemptNo, BootId, CheckId, Generation, JobId, LeaseEpoch, Seq, SessionId,
-    StreamId, TurnId,
+    ArtifactName, AttemptNo, BootId, CheckId, Generation, JobId, LeaseEpoch, MessageId, Seq,
+    SessionId, StreamId, TurnId,
 };
 use crate::steps::Step;
 use crate::usage::{BillingMode, CumulativeUsage, RateLimitSnapshot, UsageRecord, UsageSource};
@@ -263,6 +263,12 @@ pub enum KnownEvent {
     UsageSummary(UsageSummaryEvent),
     /// The agent reported the result of a check (protocol 1.3).
     CheckResult(CheckResultEvent),
+    /// The agent asked something (protocol 1.4).
+    Question(QuestionEvent),
+    /// The agent got the answer to its question (protocol 1.4).
+    QuestionAnswered(QuestionAnsweredEvent),
+    /// What became of a message for the agent (protocol 1.4).
+    MessageResult(MessageResultEvent),
 }
 
 impl KnownEvent {
@@ -284,6 +290,9 @@ impl KnownEvent {
         "session_info",
         "usage_summary",
         "check_result",
+        "question",
+        "question_answered",
+        "message_result",
     ];
 
     /// The event's `kind`.
@@ -305,6 +314,9 @@ impl KnownEvent {
             Self::SessionInfo(_) => "session_info",
             Self::UsageSummary(_) => "usage_summary",
             Self::CheckResult(_) => "check_result",
+            Self::Question(_) => "question",
+            Self::QuestionAnswered(_) => "question_answered",
+            Self::MessageResult(_) => "message_result",
         }
     }
 
@@ -319,7 +331,10 @@ impl KnownEvent {
             | Self::Dropped(_)
             | Self::SessionInfo(_)
             | Self::UsageSummary(_)
-            | Self::CheckResult(_) => EventClass::Lifecycle,
+            | Self::CheckResult(_)
+            | Self::Question(_)
+            | Self::QuestionAnswered(_)
+            | Self::MessageResult(_) => EventClass::Lifecycle,
             Self::Usage(_)
             | Self::UsageTotals(_)
             | Self::RateLimit(_)
@@ -333,9 +348,8 @@ impl KnownEvent {
     pub fn class_of(kind: &str) -> Option<EventClass> {
         Some(match kind {
             "job_accepted" | "job_rejected" | "job_started" | "artifact" | "job_finished"
-            | "dropped" | "session_info" | "usage_summary" | "check_result" => {
-                EventClass::Lifecycle
-            }
+            | "dropped" | "session_info" | "usage_summary" | "check_result" | "question"
+            | "question_answered" | "message_result" => EventClass::Lifecycle,
             "usage" | "usage_totals" | "rate_limit" | "otel" | "notice" => EventClass::Telemetry,
             "step" | "turn_ended" => EventClass::Output,
             _ => return None,
@@ -345,6 +359,7 @@ impl KnownEvent {
     /// The lowest protocol version that defines `kind` in the form this crate writes, or
     /// `None` for a kind this version does not know: 1.1 for `session_info`,
     /// `usage_summary` and `otel` (whose 1.0 form was a placeholder), 1.3 for `check_result`,
+    /// 1.4 for `question`, `question_answered` and `message_result`,
     /// 1.0 for the others.
     /// A node commits an event only when the version it negotiated last defines its kind
     /// (`docs/protocol.md` §5); events already in the outbox are sent as they are.
@@ -352,6 +367,7 @@ impl KnownEvent {
         match kind {
             "session_info" | "usage_summary" | "otel" => Some(ProtocolVersion::new(1, 1)),
             "check_result" => Some(ProtocolVersion::new(1, 3)),
+            "question" | "question_answered" | "message_result" => Some(ProtocolVersion::new(1, 4)),
             _ if Self::KINDS.contains(&kind) => Some(ProtocolVersion::new(1, 0)),
             _ => None,
         }
@@ -751,6 +767,62 @@ pub struct JobFinished {
     /// ([`crate::domain::verdict_of`]) and not from what the agent said.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<CheckOutcome>,
+}
+
+/// The agent asked something it cannot decide (protocol 1.4). From the end of its turn on the
+/// attempt waits, at most `StartJob.questionWaitS`; that time does not count towards the job's
+/// timeout. An attempt has one open question at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionEvent {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch.
+    pub lease_epoch: LeaseEpoch,
+    /// The question's number in the attempt, from 1.
+    pub question: u32,
+    /// What the agent asks. Untrusted.
+    pub text: String,
+    /// What it tried before it asked. Untrusted.
+    #[serde(default)]
+    pub tried: Option<String>,
+}
+
+/// The agent got the answer and works again (protocol 1.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAnsweredEvent {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch.
+    pub lease_epoch: LeaseEpoch,
+    /// The question.
+    pub question: u32,
+    /// How long the attempt waited, in milliseconds: its timeout is that much later.
+    pub waited_ms: u64,
+}
+
+/// What became of a message for the agent (protocol 1.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageResultEvent {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// The lease epoch.
+    pub lease_epoch: LeaseEpoch,
+    /// The message.
+    pub message: MessageId,
+    /// Where it is now.
+    pub state: MessageState,
+    /// Why it did not reach the agent.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// The agent reported the result of a check. A check may be reported again: the latest

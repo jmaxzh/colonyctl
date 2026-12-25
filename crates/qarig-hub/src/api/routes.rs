@@ -11,9 +11,10 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use qarig_protocol::Sha256Digest;
 use qarig_protocol::api::{
-    AddNodeRequest, DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM, HubChallenge, JobList,
-    ListJobsQuery, ListTasksQuery, NodeActionRequest, ReviewCheckRequest, StepList, StepsQuery,
-    StopRequest, TaskList, WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
+    AddNodeRequest, ContinueRequest, DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM,
+    HubChallenge, JobList, ListJobsQuery, ListTasksQuery, NodeActionRequest, ReviewCheckRequest,
+    SendMessageRequest, StepList, StepsQuery, StopRequest, TaskList, WaitMode, WaitRequest,
+    WaitRequestError, WaitResponse, hub_proof,
 };
 use qarig_protocol::domain::JobState;
 use qarig_protocol::ids::JobId;
@@ -246,13 +247,16 @@ pub(crate) async fn dispatch(
 ) -> ApiResult<Response> {
     token_only(caller, "dispatch")?;
     let request: DispatchRequest = parse_body(&body)?;
-    let dispatched = jobs::dispatch(&core, request)?;
+    Ok(dispatched(jobs::dispatch(&core, request)?))
+}
+
+fn dispatched(dispatched: jobs::Dispatched) -> Response {
     let status = if dispatched.created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(dispatched.response)).into_response())
+    (status, Json(dispatched.response)).into_response()
 }
 
 /// `GET /api/v1/jobs/{job}`.
@@ -341,6 +345,45 @@ pub(crate) async fn review_check(
     let id = job_id(&id)?;
     let request: ReviewCheckRequest = parse_body(&body)?;
     Ok(Json(reports::review(&core, id, &check, &request)?).into_response())
+}
+
+/// How long `POST .../messages` waits for what became of the message.
+const MESSAGE_WAIT: Duration = Duration::from_secs(20);
+
+/// `POST /api/v1/jobs/{job}/messages`.
+pub(crate) async fn send_message(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    token_only(caller, "send messages to agents")?;
+    let id = job_id(&id)?;
+    let request: SendMessageRequest = parse_body(&body)?;
+    let mut message = crate::messages::send(&core, id, &request)?;
+    let deadline = tokio::time::Instant::now() + MESSAGE_WAIT;
+    while !message.state.is_final()
+        && tokio::time::Instant::now() < deadline
+        && !core.shutting_down()
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        message = core.read(|conn| crate::messages::message(conn, &message.id))?;
+    }
+    Ok(Json(message).into_response())
+}
+
+/// `POST /api/v1/jobs/{job}/continue`.
+pub(crate) async fn continue_job(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    token_only(caller, "continue jobs")?;
+    let id = job_id(&id)?;
+    let request: ContinueRequest = parse_body(&body)?;
+    let created = jobs::continue_job(&core, id, &request)?;
+    Ok(dispatched(created))
 }
 
 /// `GET /api/v1/files/{sha256}`: with the board's cookie only files shown as evidence, with
@@ -442,7 +485,7 @@ pub(crate) async fn board(State(core): State<Arc<Core>>) -> ApiResult<Response> 
     Ok(Json(snapshot).into_response())
 }
 
-/// `POST /api/v1/wait`: long-poll until any or all of the jobs finished, at most 280 s.
+/// `POST /api/v1/wait`: long-poll until any or all of the jobs finished or one needs attention, at most 280 s.
 pub(crate) async fn wait(
     State(core): State<Arc<Core>>,
     caller: Option<Extension<Caller>>,
@@ -494,6 +537,8 @@ pub(crate) async fn wait(
             pending: Vec::new(),
             timed_out: false,
             retry_after_s: None,
+            attention: Vec::new(),
+            attention_cursor: request.attention.unwrap_or(0),
         })
         .into_response());
     }
@@ -502,7 +547,7 @@ pub(crate) async fn wait(
     let shutdown = core.shutdown_rx();
     loop {
         finished_rx.borrow_and_update();
-        let (finished, pending) = core.read(|conn| {
+        let (finished, pending, attention) = core.read(|conn| {
             let mut finished = Vec::new();
             let mut pending = Vec::new();
             for id in &ids {
@@ -511,12 +556,17 @@ pub(crate) async fn wait(
                     _ => pending.push(JobId::new(*id)),
                 }
             }
-            Ok((finished, pending))
+            let attention = match request.attention {
+                Some(cursor) => crate::messages::attention(&core, conn, &pending, cursor)?,
+                None => (Vec::new(), 0, false),
+            };
+            Ok((finished, pending, attention))
         })?;
+        let (attention, attention_cursor, needed) = attention;
         let done = match request.mode {
             WaitMode::Any => !finished.is_empty(),
             WaitMode::All => pending.is_empty(),
-        };
+        } || needed;
         let timed_out = tokio::time::Instant::now() >= deadline;
         if done || timed_out || core.shutting_down() {
             let retry_after_s = (!pending.is_empty()).then_some(1);
@@ -525,6 +575,8 @@ pub(crate) async fn wait(
                 pending,
                 timed_out: timed_out && !done,
                 retry_after_s,
+                attention,
+                attention_cursor,
             })
             .into_response());
         }

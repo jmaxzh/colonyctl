@@ -7,17 +7,23 @@ use std::time::Duration;
 use qarig_protocol::api::EXIT_WAIT_TIMED_OUT;
 use qarig_protocol::api::ErrorDetail;
 use qarig_protocol::api::{
-    AgentView, DispatchRequest, DispatchResponse, JobActionResponse, JobList, JobReport, JobView,
-    ListJobsQuery, ListTasksQuery, MAX_WAIT_TIMEOUT_S, NodeView, ReviewCheckRequest, StepList,
+    AgentView, AttentionView, ContinueRequest, DispatchRequest, DispatchResponse,
+    JobActionResponse, JobList, JobReport, JobView, ListJobsQuery, ListTasksQuery,
+    MAX_WAIT_TIMEOUT_S, MessageView, NodeView, ReviewCheckRequest, SendMessageRequest, StepList,
     StepsQuery, StopRequest, TaskList, TaskReport, WaitMode, WaitRequest, WaitResponse,
 };
-use qarig_protocol::domain::{Requirements, WorkspaceSpec};
+use qarig_protocol::domain::{MessageState, Requirements, WorkspaceSpec};
 use qarig_protocol::ids::{JobId, TaskId};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::cli::{DispatchArgs, LogsArgs, ReportArgs, ReviewArgs, StatusArgs, StopArgs, WaitArgs};
-use crate::client::{ApiClient, REQUEST_TIMEOUT, WAIT_MARGIN, decode, query_pairs};
+use crate::cli::{
+    AnswerArgs, ContinueArgs, DispatchArgs, LogsArgs, MessageArgs, ReportArgs, ReviewArgs,
+    StatusArgs, StopArgs, WaitArgs,
+};
+use crate::client::{
+    ApiClient, MESSAGE_TIMEOUT, REQUEST_TIMEOUT, WAIT_MARGIN, decode, query_pairs,
+};
 use crate::failure::Failure;
 use crate::identity::Environment;
 use crate::output::{self, Output};
@@ -165,23 +171,7 @@ pub async fn dispatch(
 
 /// The dispatch request of `qarig dispatch`.
 pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<DispatchRequest, Failure> {
-    let prompt = match (args.prompt, args.prompt_file) {
-        (Some(prompt), _) => prompt,
-        (None, Some(path)) if path.as_os_str() == "-" => {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|e| Failure::invalid(Some("prompt"), format!("cannot read stdin: {e}")))?;
-            text
-        }
-        (None, Some(path)) => std::fs::read_to_string(&path).map_err(|e| {
-            Failure::invalid(
-                Some("prompt"),
-                format!("cannot read {}: {e}", path.display()),
-            )
-        })?,
-        (None, None) => return Err(Failure::invalid(Some("prompt"), "a prompt is required")),
-    };
+    let prompt = read_prompt(args.prompt, args.prompt_file)?;
     let workspace = match args.repo {
         Some(repo) => WorkspaceSpec::of_repo(repo, args.git_ref, args.no_worktree)
             .ok_or_else(|| Failure::invalid(Some("ref"), "--ref does not go with --no-worktree"))?,
@@ -205,6 +195,32 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         timeout_s: args.timeout_s,
         checks: args.checks,
     })
+}
+
+/// The prompt given, or the content of the file (`-`: stdin).
+fn read_prompt(
+    prompt: Option<String>,
+    file: Option<std::path::PathBuf>,
+) -> Result<String, Failure> {
+    match (prompt, file) {
+        (Some(prompt), _) => Ok(prompt),
+        (None, Some(path)) if path.as_os_str() == "-" => read_stdin("prompt"),
+        (None, Some(path)) => std::fs::read_to_string(&path).map_err(|e| {
+            Failure::invalid(
+                Some("prompt"),
+                format!("cannot read {}: {e}", path.display()),
+            )
+        }),
+        (None, None) => Err(Failure::invalid(Some("prompt"), "a prompt is required")),
+    }
+}
+
+fn read_stdin(what: &str) -> Result<String, Failure> {
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|e| Failure::invalid(Some(what), format!("cannot read stdin: {e}")))?;
+    Ok(text)
 }
 
 /// The directory workspace at `path`, or at the current directory.
@@ -342,6 +358,102 @@ pub async fn review(
     print(out, value, |report: JobReport| reports::text(&report))
 }
 
+/// `qarig answer`: to the question given, or the one the agent waits with now.
+pub async fn answer(
+    client: &ApiClient,
+    env: &Environment,
+    args: AnswerArgs,
+    out: Output,
+) -> Result<u8, Failure> {
+    let question = match args.question {
+        Some(question) => question,
+        None => {
+            let job: JobView = decode(client.get(&job_path(args.job), &[]).await?)?;
+            job.question.map(|q| q.question).ok_or_else(|| {
+                Failure::invalid(None, format!("the agent of job {} asks nothing", args.job))
+            })?
+        }
+    };
+    send(client, env, args.job, args.text, Some(question), out).await
+}
+
+/// `qarig message`.
+pub async fn message(
+    client: &ApiClient,
+    env: &Environment,
+    args: MessageArgs,
+    out: Output,
+) -> Result<u8, Failure> {
+    send(client, env, args.job, args.text, None, out).await
+}
+
+/// Sends a message to a job's agent. Exits with 1 when it did not arrive.
+async fn send(
+    client: &ApiClient,
+    env: &Environment,
+    job: JobId,
+    text: String,
+    question: Option<u32>,
+    out: Output,
+) -> Result<u8, Failure> {
+    let request = SendMessageRequest {
+        text: if text == "-" {
+            read_stdin("text")?
+        } else {
+            text
+        },
+        question,
+        client_request_id: None,
+        by: Some(env.cli_dispatcher()),
+    };
+    let mut path = job_path(job);
+    path.push("messages".to_owned());
+    let value = client.post(&path, &request, MESSAGE_TIMEOUT).await?;
+    let sent: MessageView = decode(value.clone())?;
+    print(out, value, |sent: MessageView| {
+        let detail = sent.detail.map(|d| format!(": {d}")).unwrap_or_default();
+        let said = match sent.state {
+            MessageState::Delivered => "the agent has the message",
+            MessageState::Failed => "the message did not reach the agent",
+            MessageState::Unknown => "whether the message reached the agent is not known",
+            MessageState::Received => "the message is on the node, the agent has not read it yet",
+            MessageState::Sent => "the message is on its way",
+        };
+        format!("{said}{detail}\n")
+    })?;
+    Ok(u8::from(matches!(
+        sent.state,
+        MessageState::Failed | MessageState::Unknown
+    )))
+}
+
+/// `qarig continue`.
+pub async fn continue_job(
+    client: &ApiClient,
+    env: &Environment,
+    args: ContinueArgs,
+    out: Output,
+) -> Result<u8, Failure> {
+    let request = ContinueRequest {
+        prompt: read_prompt(args.prompt, args.prompt_file)?,
+        git_ref: args.git_ref,
+        only_unfinished: args.only.is_some(),
+        new_session: args.fresh,
+        agent: args.agent,
+        title: args.title,
+        timeout_s: args.timeout_s,
+        client_request_id: args.client_request_id,
+        dispatcher: env.cli_dispatcher(),
+    };
+    crate::client::check_prompt(&request.prompt)?;
+    let mut path = job_path(args.job);
+    path.push("continue".to_owned());
+    let value = client.post(&path, &request, REQUEST_TIMEOUT).await?;
+    print(out, value, |response: DispatchResponse| {
+        output::dispatch_line(&response) + "\n"
+    })
+}
+
 /// `qarig board`: asks the hub for a new one-time board login link and prints it.
 pub async fn board_link(client: &ApiClient, out: Output) -> Result<u8, Failure> {
     let value = client
@@ -375,6 +487,8 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
     let mut pending: Vec<JobId> = jobs.clone();
     let mut retry_after_s = None;
     let mut answered = false;
+    let mut attention: Vec<Value> = Vec::new();
+    let mut cursor = args.attention;
     let mut backoff = Duration::from_secs(1);
     let timed_out = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -388,6 +502,7 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
             jobs: jobs.clone(),
             task: task.clone(),
             mode,
+            attention: cursor,
             timeout_s,
         };
         let budget = Duration::from_secs(u64::from(timeout_s)) + WAIT_MARGIN;
@@ -411,7 +526,16 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
         }
         pending = response.pending;
         retry_after_s = response.retry_after_s;
-        let done = pending.is_empty() || (mode == WaitMode::Any && !finished.is_empty());
+        // Something new: the hub's cursor is ahead of the one it was given.
+        let needed = cursor.is_some_and(|cursor| response.attention_cursor > cursor);
+        if cursor.is_some() {
+            cursor = Some(response.attention_cursor);
+            attention = match value.get("attention") {
+                Some(Value::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+        }
+        let done = needed || pending.is_empty() || (mode == WaitMode::Any && !finished.is_empty());
         if done {
             break false;
         }
@@ -429,6 +553,8 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
         "pending": pending,
         "timedOut": timed_out,
         "retryAfterS": if pending.is_empty() { None } else { retry_after_s },
+        "attention": attention,
+        "attentionCursor": cursor.unwrap_or(0),
     });
     if out.json {
         out.print_json(&result);
@@ -436,6 +562,13 @@ pub async fn wait(client: &ApiClient, args: WaitArgs, out: Output) -> Result<u8,
         let finished: Vec<JobView> = decode(Value::Array(finished))?;
         for job in &finished {
             println!("{}", output::job_line(job));
+        }
+        let attention: Vec<AttentionView> = decode(Value::Array(attention))?;
+        for item in &attention {
+            println!("{}", output::attention_line(item));
+        }
+        if let Some(cursor) = cursor.filter(|_| !attention.is_empty()) {
+            println!("to go on waiting: --attention={cursor}");
         }
         if !pending.is_empty() {
             let ids: Vec<String> = pending.iter().map(ToString::to_string).collect();
@@ -513,6 +646,7 @@ mod tests {
             task: None,
             any: false,
             all: false,
+            attention: None,
             timeout: Duration::from_secs(20),
         };
         let code = wait(&client, args, Output { json: true }).await;
@@ -541,6 +675,7 @@ mod tests {
             task: None,
             any: false,
             all: false,
+            attention: None,
             timeout: Duration::from_secs(20),
         };
         let started = Instant::now();

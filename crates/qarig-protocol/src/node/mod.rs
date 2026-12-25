@@ -36,15 +36,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use commands::{
-    Collect, CollectItem, JobKey, NodeSettings, Probe, StartJob, StopJob, StopReason,
+    Collect, CollectItem, ContinueFrom, JobKey, JobMessage, NodeSettings, Probe, StartJob, StopJob,
+    StopReason,
 };
 pub use events::{
     Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, CheckEvidence, CheckResultEvent,
     DroppedEvent, ENV_FINGERPRINT_DOMAIN, EventBatch, EventClass, EventEnvelope, ExitInfo,
-    InvalidEvent, JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent,
-    NoticeEvent, NoticeLevel, OtelEvent, OtelRecord, OtelSignal, ProcessEnd, RateLimitEvent,
-    RejectHandling, RejectReason, SessionInfoEvent, StepEvent, StreamPosition, TurnEndedEvent,
-    TurnStatus, UnknownEvent, UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
+    InvalidEvent, JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent,
+    MessageResultEvent, NodeEvent, NoticeEvent, NoticeLevel, OtelEvent, OtelRecord, OtelSignal,
+    ProcessEnd, QuestionAnsweredEvent, QuestionEvent, RateLimitEvent, RejectHandling, RejectReason,
+    SessionInfoEvent, StepEvent, StreamPosition, TurnEndedEvent, TurnStatus, UnknownEvent,
+    UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
 pub use handshake::{
     Authenticate, Challenge, Hello, NodeInfo, OsInfo, PauseReason, RejectCode, Rejected, RepoInfo,
@@ -63,7 +65,7 @@ pub const NODE_WS_PATH: &str = "/v1/node";
 pub const DEFAULT_NODE_PORT: u16 = 7601;
 
 /// The protocol version this crate implements.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 3);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
 
 /// Byte and count limits of the node protocol (`docs/protocol.md` §10).
 pub mod limits {
@@ -108,6 +110,8 @@ pub mod limits {
     pub const MAX_SKILL_BUNDLE_FILES: usize = 4096;
     /// The largest body of one blob upload request.
     pub const MAX_BLOB_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+    /// The longest message to an agent, and the longest question of an agent.
+    pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
     /// The longest `observation` of a check result and `description` of its evidence.
     pub const MAX_OBSERVATION_BYTES: usize = 4 * 1024;
     /// The most files shown as evidence for one result.
@@ -224,6 +228,8 @@ pub enum HubFrame {
     StopJob(StopJob),
     /// Upload attachments of an attempt.
     Collect(Collect),
+    /// Tell the agent of a running attempt something (protocol 1.4).
+    Message(JobMessage),
     /// Re-probe resources and runtimes now.
     Probe(Probe),
     /// Changed settings for this node.

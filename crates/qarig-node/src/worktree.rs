@@ -10,6 +10,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use qarig_platform::{ProcessIdentity, RecordedLaunch, RecordedTree, paths};
@@ -17,6 +18,9 @@ use qarig_protocol::ids::{LeaseEpoch, RepoName};
 use qarig_protocol::node::{RejectReason, StartJob};
 use rusqlite::{OptionalExtension, Row as SqlRow, params};
 
+use tokio::sync::OwnedMutexGuard;
+
+use crate::cleanup;
 use crate::context::Context;
 use crate::db::DbError;
 use crate::policy::{self, Rejection};
@@ -274,6 +278,102 @@ pub(crate) async fn create(
             CREATE_TIMEOUT.as_secs() / 60
         ))),
     }
+}
+
+/// Checks out `git_ref`, detached, in a worktree an earlier job used, and returns the commit
+/// checked out; without one everything stays as it is. `using` is the worktree's lock. Refused
+/// while files git knows are changed: they are somebody's work ([`cleanup::check_switch`]).
+///
+/// A checkout that began is carried through, also when the future is dropped: one broken off
+/// would leave a worktree that looks changed.
+pub(crate) async fn switch(
+    ctx: &Arc<Context>,
+    command: &StartJob,
+    worktree: &Worktree,
+    using: OwnedMutexGuard<()>,
+    git_ref: Option<&str>,
+) -> Result<String, Rejection> {
+    let path = worktree.path.clone();
+    let lasting = |detail: String| {
+        let detail = format!("worktree `{}`: {detail}", path.display());
+        Rejection::new(RejectReason::WorkspaceUnavailable, detail)
+    };
+    let Some(git_ref) = git_ref else {
+        let checked = cleanup::check_own(ctx, worktree).await;
+        checked.map_err(lasting)?;
+        return head(ctx, &path).await;
+    };
+    let checked = cleanup::check_switch(ctx, worktree).await;
+    checked.map_err(|why| lasting(format!("`{git_ref}` is not checked out: {why}")))?;
+    let checkout = repos::registered(&ctx.config, &worktree.repo)?;
+    let marker = ctx.store.marker(command.lease_epoch);
+    let repo = ctx
+        .worktrees
+        .repos
+        .lock(&paths::resolve(&checkout).unwrap_or_else(|_| checkout.clone()))
+        .await;
+    let owner = GitOwner {
+        marker: &marker,
+        on_spawn: &|_| {},
+    };
+    let git = &ctx.worktrees.git;
+    let fetch = repos::fetch(git, &worktree.repo, &checkout, Some(git_ref), &owner);
+    let commit = tokio::time::timeout(CREATE_TIMEOUT, fetch)
+        .await
+        .map_err(|_| {
+            temporary(format!(
+                "repository `{}`: fetching took longer than {} minutes",
+                worktree.repo,
+                CREATE_TIMEOUT.as_secs() / 60
+            ))
+        })??;
+    drop(repo);
+    let ctx = Arc::clone(ctx);
+    let switching = tokio::spawn(async move {
+        let _using = using;
+        let owner = GitOwner {
+            marker: &marker,
+            on_spawn: &|_| {},
+        };
+        let checkout = GitCommand::new(
+            &path,
+            // An ignored file may be the only copy of something.
+            ["checkout", "--quiet", "--detach", "--no-overwrite-ignore"],
+        )
+        .arg(&commit)
+        .arg("--")
+        .timeout(CREATE_TIMEOUT)
+        .for_attempt(&owner);
+        match ctx.worktrees.git.run(checkout).await {
+            Ok(_) => head(&ctx, &path).await,
+            Err(e) => {
+                let detail = format!(
+                    "worktree `{}`: cannot check out the commit: {e}",
+                    path.display()
+                );
+                Err(
+                    if ctx.disk_low(&ctx.worktrees.root) || add_may_work_later(&e) {
+                        temporary(detail)
+                    } else {
+                        Rejection::new(RejectReason::WorkspaceUnavailable, detail)
+                    },
+                )
+            }
+        }
+    });
+    switching
+        .await
+        .unwrap_or_else(|e| Err(temporary(format!("the checkout was broken off: {e}"))))
+}
+
+/// The commit checked out in a worktree whose owner was checked.
+async fn head(ctx: &Context, path: &Path) -> Result<String, Rejection> {
+    let head = GitCommand::new(path, ["rev-parse", "HEAD"]);
+    let head = ctx.worktrees.git.run(head).await.map_err(|e| {
+        let detail = format!("worktree `{}`: cannot read its commit: {e}", path.display());
+        Rejection::new(RejectReason::WorkspaceUnavailable, detail)
+    })?;
+    Ok(head.trim().to_owned())
 }
 
 async fn create_locked(

@@ -107,12 +107,14 @@ fn the_agent_is_told_what_to_report_and_how() {
     let text = instructions(
         &[check("A1"), check("A2")],
         Some(Path::new("/w/.qarig/evidence/57")),
+        true,
     );
     for part in [
         "- A1: A1 holds\n- A2: A2 holds",
         "tools.mcp__qarig_report__report_check",
         "/w/.qarig/evidence/57",
         "`baseline`",
+        "tools.mcp__qarig_report__ask",
     ] {
         assert!(text.contains(part), "{part}");
     }

@@ -82,6 +82,8 @@ pub(crate) struct Needs {
     pub node: Option<String>,
     /// Whether the job has checks to report on.
     pub checks: bool,
+    /// Whether the job goes on from an earlier one.
+    pub continues: bool,
 }
 
 impl Needs {
@@ -134,6 +136,7 @@ impl Needs {
             repo: workspace.repo().map(ToString::to_string),
             node: node.map(str::to_owned),
             checks: false,
+            continues: false,
         }
     }
 
@@ -177,6 +180,9 @@ impl Needs {
         }
         if self.checks {
             all.push((RequirementKind::Checks, "reported".to_owned()));
+        }
+        if self.continues {
+            all.push((RequirementKind::Continue, "earlier job".to_owned()));
         }
         all
     }
@@ -226,6 +232,8 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         RequirementKind::UserPlugins => info.user_plugins,
         // A node of protocol 1.2 would ignore them and report nothing.
         RequirementKind::Checks => info.checks,
+        // A node of protocol 1.3 would start the job afresh.
+        RequirementKind::Continue => info.continues,
         // A node of protocol 1.1 reports none.
         RequirementKind::Repo => info.repos.iter().any(|repo| repo.name.as_str() == value),
         RequirementKind::Workspace => {
@@ -693,6 +701,7 @@ pub(crate) fn job_needs(conn: &Connection, job: &JobCore) -> Result<Option<Needs
     };
     let mut needs = Needs::new(&def, job.requires(), &workspace, job.target_node.as_deref());
     needs.checks = !crate::reports::specs(conn, job.id)?.is_empty();
+    needs.continues = job.continues.is_some();
     Ok(Some(needs))
 }
 
@@ -862,7 +871,7 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
                 waiting.insert(job.id, waiting_for(&blocks, needs.node.as_ref()));
                 continue;
             };
-            assign_to(tx, fx, &job, &chosen, now)?;
+            assign_to(core, tx, fx, &job, &chosen, now)?;
             if let Some(state) = states.get_mut(&chosen) {
                 state.running += 1;
                 for resource in &needs.requires.resources {
@@ -932,6 +941,7 @@ fn waiting_for(blocks: &[(String, Block)], target: Option<&String>) -> WaitingFo
 /// Creates the next attempt of `job` on `node` with a new lease epoch and its leases,
 /// and queues `start_job`.
 pub(crate) fn assign_to(
+    core: &Core,
     tx: &Connection,
     fx: &mut Effects,
     job: &JobCore,
@@ -972,7 +982,7 @@ pub(crate) fn assign_to(
         Some(serde_json::json!({ "node": node, "leaseEpoch": epoch })),
         now,
     )?;
-    let frame = store::start_job_frame(tx, job, attempt, epoch)?;
+    let frame = store::start_job_frame(tx, job, attempt, epoch, core.config.hub.question_wait_s)?;
     fx.send(node, frame);
     fx.nodes.insert(node.to_owned());
     Ok(())
@@ -1091,6 +1101,7 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
                 );
             }
         }
+        crate::messages::note_offline(core, tx, fx, now)?;
         quiet(core, tx, fx, now)?;
         timeouts(core, tx, fx, now)?;
         Ok(())
@@ -1104,7 +1115,8 @@ pub(crate) fn tick(core: &Core) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Marks running jobs whose agent has written nothing for `quiet_after_s`. This runs every
+/// Marks running jobs whose agent has written nothing for `quiet_after_s`, not counting the
+/// time it waits for an answer. This runs every
 /// second with the database locked, so it reads each attempt's last step only, not the
 /// latest `received_at_ms` of all of them. (`state <> 'finished'` lets SQLite use the
 /// index `jobs_unfinished`; it does not infer it from `state = 'running'`.)
@@ -1113,14 +1125,30 @@ fn quiet(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(),
     let mut stmt = tx.prepare(
         "SELECT j.id, j.quiet_since_ms, a.node, a.accepted_at_ms,
                 (SELECT received_at_ms FROM steps s WHERE s.job = j.id AND s.attempt = a.attempt
-                  ORDER BY s.seq DESC LIMIT 1)
+                  ORDER BY s.seq DESC LIMIT 1),
+                (SELECT max(coalesce(closed_at_ms, ?1)) FROM job_questions q
+                  WHERE q.job = j.id AND q.attempt = a.attempt)
          FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
          WHERE j.state = 'running' AND j.state <> 'finished'",
     )?;
-    type QuietRow = (i64, Option<i64>, String, Option<i64>, Option<i64>);
+    type QuietRow = (
+        i64,
+        Option<i64>,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
     let rows: Vec<QuietRow> = stmt
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        .query_map([now], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
         })?
         .collect::<Result<_, _>>()?;
     drop(stmt);
@@ -1129,11 +1157,12 @@ fn quiet(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(),
         .iter()
         .filter_map(|(name, n)| n.conn.as_ref().map(|c| (name.clone(), c.online_since_ms)))
         .collect();
-    for (job, quiet_since, node, accepted, last_step) in rows {
+    for (job, quiet_since, node, accepted, last_step, waited_until) in rows {
         let desired = online_since.get(&node).and_then(|since| {
             let activity = last_step
                 .unwrap_or(0)
                 .max(accepted.unwrap_or(0))
+                .max(waited_until.unwrap_or(0))
                 .max(*since);
             (now - activity >= quiet_ms).then_some(activity + quiet_ms)
         });
@@ -1142,18 +1171,32 @@ fn quiet(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(),
                 "UPDATE jobs SET quiet_since_ms = ?2 WHERE id = ?1",
                 params![job, desired],
             )?;
+            if desired.is_some() {
+                crate::messages::note_attention(
+                    tx,
+                    fx,
+                    u64_of(job),
+                    qarig_protocol::api::AttentionKind::Quiet,
+                    now,
+                )?;
+            }
             fx.job(u64_of(job));
         }
     }
     Ok(())
 }
 
+/// Stops jobs past their timeout, for a node that did not. The time an agent waited for answers
+/// does not count, and while it waits the node alone ends it.
 fn timeouts(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(), Fail> {
     let mut stmt = tx.prepare(
-        "SELECT j.id, j.timeout_s, a.attempt, a.node, a.lease_epoch, a.accepted_at_ms
+        "SELECT j.id, j.timeout_s, a.attempt, a.node, a.lease_epoch,
+                a.accepted_at_ms + (SELECT coalesce(sum(waited_ms), 0) FROM job_questions q
+                                     WHERE q.job = j.id AND q.attempt = a.attempt)
          FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
          WHERE j.state = 'running' AND j.state <> 'finished' AND j.timeout_s IS NOT NULL AND a.accepted_at_ms IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM stop_requests s WHERE s.job = j.id AND s.resolved_at_ms IS NULL)",
+           AND NOT EXISTS (SELECT 1 FROM stop_requests s WHERE s.job = j.id AND s.resolved_at_ms IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM job_questions q WHERE q.job = j.id AND q.closed_at_ms IS NULL)",
     )?;
     let rows: Vec<(i64, i64, u32, String, i64, i64)> = stmt
         .query_map([], |r| {
@@ -1273,6 +1316,7 @@ mod tests {
             repos: vec![],
             user_plugins: false,
             checks: false,
+            continues: true,
         }
     }
 

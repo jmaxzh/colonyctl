@@ -23,7 +23,7 @@ import type {
 } from '../api/types';
 import type { StopInfo } from '../generated/StopInfo';
 import { firstLine } from '../lib/format';
-import { demoCommit, demoCounts } from './report';
+import { demoCommit, demoContinues, demoCounts, demoQuestion } from './report';
 
 /**
  * `at('15:15:02')` → ISO timestamp for that wall-clock time on the demo day, in the
@@ -199,6 +199,8 @@ function job(input: AuthoredJob): DemoJob {
     nodeOutcome: input.nodeOutcome ?? null,
     verdict: input.verdict,
     checks: demoCounts(input.id, input.state === 'finished'),
+    question: demoQuestion(input.id),
+    continues: demoContinues(input.id),
     attempts: input.state === 'queued' ? 0 : 1,
     queuedAt: input.queuedAt,
     startedAt: input.startedAt,

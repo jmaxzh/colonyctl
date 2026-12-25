@@ -39,6 +39,10 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
   in"`). The agent reports each result while it works, with screenshots and logs, and says whether the old version fails
   too. They come to your machine: look at them on the board, or `qarig report 57 --out report/`. The verdict follows
   from the results, so "everything passed" with two checks left out does not count as passed.
+- **It asks before it gives up.** An agent that lacks an account or a decision asks you or the agent that dispatched it, and
+  goes on with the answer (`qarig answer 57 "Use the test account"`). You can tell it something while it works (`qarig message`).
+- **Fix, then check again.** `qarig continue 57 --ref fix/login --only unfinished --prompt "The cookie is kept now"` runs on the same
+  machine, in the same directory, with an agent that remembers the last round, for just the checks that had not passed.
 - **No lost events, no double runs.** Nodes store events before they send them, and the hub acknowledges only what it
   has committed. Each execution is attempted at most once; after a crash you see `lost`, never a silent rerun.
 - **Keeps the record.** For every job: the agent's raw output, every step, usage per API request, its own telemetry
@@ -380,8 +384,8 @@ From each project's documentation on 2026-12-24; we have not run them.
 
 Done: one machine (M1a, M1b) and several machines (M2). Next, in this order:
 
-1. **A complete acceptance run.** Done: a result per check, with the evidence on your machine. Next: the agent can ask
-   instead of giving up, take a message while it works, and go on where the last round ended; changes you have not pushed.
+1. **A complete acceptance run.** Done: a result per check, with the evidence on your machine; questions, messages, and going on
+   where the last round ended. Next: changes you have not pushed.
 2. **Fewer blocked runs.** Another agent when the first is out of quota; dispatching from any of your machines; preparing
    the environment; noticing that you are using the screen.
 3. **For more people.** More agents through [ACP](https://agentclientprotocol.com), phones by model, prebuilt binaries,

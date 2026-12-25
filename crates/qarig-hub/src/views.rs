@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 
 use qarig_protocol::api::{
-    AgentView, BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardSnapshot, HubPause,
-    JobUntrusted, JobUsage, JobUsageSource, JobView, MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection,
-    ResourceView, RuntimeView, StepView, StopInfo, TaskCounts, TaskView,
+    AgentView, BOARD_FINISHED_JOBS_PER_TASK, BOARD_TASK_DAYS, BoardCounts, BoardSnapshot,
+    ContinuesView, HubPause, JobUntrusted, JobUsage, JobUsageSource, JobView,
+    MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView, RuntimeView, StepView, StopInfo,
+    TaskCounts, TaskView,
 };
 use qarig_protocol::domain::{Dispatcher, DispatcherKind, JobState, Outcome, RuntimeId, Verdict};
 use qarig_protocol::ids::{
@@ -32,7 +33,8 @@ const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.mo
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
         (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled,
-        a.working_directory, j.target_node, a.git_commit, j.reviewed_verdict
+        a.working_directory, j.target_node, a.git_commit, j.reviewed_verdict,
+        j.continues_job, j.continues_new_session
     FROM jobs j LEFT JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts";
 
 struct JobRow {
@@ -64,6 +66,7 @@ struct JobRow {
     target_node: Option<String>,
     git_commit: Option<String>,
     reviewed_verdict: Option<Verdict>,
+    continues: Option<ContinuesView>,
 }
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -97,6 +100,13 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         target_node: row.get(25)?,
         git_commit: row.get(26)?,
         reviewed_verdict: opt_enum(27)?.and_then(|s| parse_enum(&s)),
+        continues: match row.get::<_, Option<i64>>(28)? {
+            Some(job) => Some(ContinuesView {
+                job: JobId::new(u64_of(job)),
+                new_session: row.get::<_, Option<bool>>(29)?.unwrap_or(false),
+            }),
+            None => None,
+        },
     })
 }
 
@@ -165,6 +175,12 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
                 verdict: r.reviewed_verdict.or(r.verdict),
             },
         )?,
+        question: if finished {
+            None
+        } else {
+            crate::messages::open_question(core, conn, r.id)?
+        },
+        continues: r.continues,
         attempts: r.attempts,
         queued_at: ts(r.queued_at_ms),
         started_at: r.node_started_ms.map(ts),

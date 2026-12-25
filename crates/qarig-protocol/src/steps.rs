@@ -247,6 +247,10 @@ pub mod lifecycle {
     pub const PROCESS_TREE_KILLED: &str = "process_tree_killed";
     /// The agent process exited.
     pub const PROCESS_EXITED: &str = "process_exited";
+    /// The agent asked something (`text`).
+    pub const QUESTION_ASKED: &str = "question_asked";
+    /// The agent got a message, or the answer to its question (`text`).
+    pub const MESSAGE_RECEIVED: &str = "message_received";
 }
 
 /// The kind of tool a tool call used.

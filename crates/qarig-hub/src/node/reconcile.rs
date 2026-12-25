@@ -13,6 +13,7 @@ use rusqlite::{Connection, params};
 
 use crate::blobs;
 use crate::core::{Core, Effects, Fail};
+use crate::messages;
 use crate::sched;
 use crate::store::{self, AttemptCore};
 use crate::util::{i64_of, now_ms};
@@ -88,7 +89,16 @@ pub(crate) fn reconcile(
             {
                 None => {
                     let restored = restored.is_some_and(|cutoff| h.job <= cutoff);
-                    not_reported(tx, fx, node, h, new_connection, restored, now)?;
+                    not_reported(
+                        tx,
+                        fx,
+                        node,
+                        h,
+                        new_connection,
+                        restored,
+                        core.config.hub.question_wait_s,
+                        now,
+                    )?;
                 }
                 Some(r) => {
                     matched.insert(h.lease_epoch);
@@ -133,6 +143,7 @@ pub(crate) fn reconcile(
             // Commands are not queued: ask again for the files that have not arrived
             // (the hub may have stopped before it sent `collect`, or the node before it
             // uploaded).
+            messages::connection_replaced(tx, node, now)?;
             blobs::collect_missing(core, tx, fx, node, &collect_items, now)?;
         }
         Ok(revoked)
@@ -150,6 +161,7 @@ pub(crate) fn reconcile(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "one caller, one place")]
 /// The hub has a live attempt the node does not report. `restored`: the hub is reconciling
 /// after a restore from a backup and the job is from before it.
 fn not_reported(
@@ -159,6 +171,7 @@ fn not_reported(
     h: &AttemptCore,
     new_connection: bool,
     restored: bool,
+    question_wait_s: u32,
     now: i64,
 ) -> Result<(), Fail> {
     if restored && new_connection {
@@ -171,7 +184,7 @@ fn not_reported(
         if new_connection && let Some(job) = store::job(tx, h.job)? {
             fx.send(
                 node,
-                store::start_job_frame(tx, &job, h.attempt, h.lease_epoch)?,
+                store::start_job_frame(tx, &job, h.attempt, h.lease_epoch, question_wait_s)?,
             );
         }
         return Ok(());

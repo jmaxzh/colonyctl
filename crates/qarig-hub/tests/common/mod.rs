@@ -325,6 +325,7 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
         repos: vec![],
         user_plugins: false,
         checks: true,
+        continues: true,
     }
 }
 

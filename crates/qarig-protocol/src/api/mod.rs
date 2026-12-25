@@ -10,6 +10,7 @@ mod board;
 mod dispatch;
 mod error;
 pub mod mcp;
+mod message;
 mod nodes;
 mod proof;
 mod report;
@@ -25,6 +26,7 @@ pub use dispatch::{
     ListJobsQuery, ListTasksQuery, StepKindList, StepList, StepsQuery, StopRequest, TaskList,
 };
 pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
+pub use message::{ContinueRequest, ContinuesView, MessageView, QuestionView, SendMessageRequest};
 pub use nodes::{
     AddNodeRequest, AddNodeResponse, ForgetNodeResponse, NodeActionRequest, NodeActionResponse,
 };
@@ -38,7 +40,10 @@ pub use views::{
     QuotaState, QuotaView, Rejection, ResourceView, RuntimeView, StepView, StopInfo, TaskCounts,
     TaskView, TunnelState, TunnelView, WaitReason, WaitingFor,
 };
-pub use wait::{MAX_WAIT_TIMEOUT_S, WaitMode, WaitRequest, WaitRequestError, WaitResponse};
+pub use wait::{
+    AttentionKind, AttentionView, MAX_WAIT_TIMEOUT_S, WaitMode, WaitRequest, WaitRequestError,
+    WaitResponse,
+};
 
 /// The default API port. The API listens on loopback only.
 pub const DEFAULT_API_PORT: u16 = 7600;
@@ -73,6 +78,12 @@ pub mod routes {
     /// `POST` (API token only): change the result of a check ([`super::ReviewCheckRequest`]);
     /// returns [`super::JobReport`].
     pub const CHECK_REVIEW: &str = "/api/v1/jobs/{job}/checks/{check}/review";
+    /// `POST` (API token only): tell the agent something, or answer its question
+    /// ([`super::SendMessageRequest`]); returns [`super::MessageView`].
+    pub const JOB_MESSAGES: &str = "/api/v1/jobs/{job}/messages";
+    /// `POST` (API token only): a new job that goes on where an ended one stopped
+    /// ([`super::ContinueRequest`]); returns [`super::DispatchResponse`].
+    pub const JOB_CONTINUE: &str = "/api/v1/jobs/{job}/continue";
     /// `GET`: a file shown as evidence, by its SHA-256.
     pub const FILE: &str = "/api/v1/files/{sha256}";
     /// `POST`: stop a job ([`super::StopRequest`]).

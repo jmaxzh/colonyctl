@@ -998,13 +998,23 @@ impl Run {
             }
         };
         let cwd = self.cwd.clone();
+        let mut deaf = false;
         for (n, action) in actions.into_iter().enumerate() {
+            if let Action::Deaf(name) = &action {
+                deaf = true;
+                while !self.settings.home.join(name).exists() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             let deadline = match &action {
                 Action::Sleep(time) => Some(std::time::Instant::now() + *time),
                 _ => None,
             };
             let mut arrived = 0;
             loop {
+                if deaf {
+                    break;
+                }
                 let waiting = match &action {
                     Action::WaitMessage => arrived == 0,
                     Action::WaitFile(name) => !self.settings.home.join(name).exists(),
@@ -1067,7 +1077,7 @@ impl Run {
                         );
                     }
                 }
-                Action::Sleep(_) | Action::WaitMessage | Action::WaitFile(_) => {}
+                Action::Sleep(_) | Action::Deaf(_) | Action::WaitMessage | Action::WaitFile(_) => {}
                 Action::Crash => return Some(ExitCode::from(3)),
                 Action::Final { text, verdict } => {
                     self.assistant(json!([{ "type": "text", "text": text }]), None);

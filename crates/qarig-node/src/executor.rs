@@ -45,28 +45,31 @@ use std::time::Duration;
 
 use qarig_platform::{PlatformError, RecordedLaunch, RecordedTree};
 use qarig_protocol::domain::{
-    AgentDefSnapshot, CheckOutcome, Outcome, Permissions, RuntimeId, SnapshotMcpServer,
-    VerdictReport, WorkspaceSpec, verdict_report_of,
+    AgentDefSnapshot, CheckOutcome, MessageState, Outcome, Permissions, RuntimeId,
+    SnapshotMcpServer, VerdictReport, WorkspaceSpec, verdict_report_of,
 };
-use qarig_protocol::ids::{ArtifactName, AttemptNo, JobId, LeaseEpoch, ResourceName, SessionId};
+use qarig_protocol::ids::{
+    ArtifactName, AttemptNo, JobId, LeaseEpoch, MessageId, ResourceName, SessionId,
+};
 use qarig_protocol::node::auth::AccountHmac;
 use qarig_protocol::node::blob::BlobRef;
 use qarig_protocol::node::limits::MAX_PATH_BYTES;
 use qarig_protocol::node::{
-    ArtifactEvent, ArtifactKind, AttemptPhase, Collect, CollectItem, ExitInfo, JobAccepted,
-    JobFinished, JobKey, JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel,
-    ProcessEnd, ProcessIdentity, RateLimitEvent, RejectReason, RunningAttempt, SessionInfoEvent,
+    ArtifactEvent, ArtifactKind, AttemptPhase, Collect, CollectItem, ContinueFrom, ExitInfo,
+    JobAccepted, JobFinished, JobKey, JobMessage, JobRejected, JobStarted, KnownEvent,
+    MessageResultEvent, NodeEvent, NoticeEvent, NoticeLevel, ProcessEnd, ProcessIdentity,
+    QuestionAnsweredEvent, RateLimitEvent, RejectReason, RunningAttempt, SessionInfoEvent,
     StartJob, StepEvent, StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus,
     UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
-use qarig_protocol::steps::{StepPayload, truncate_text};
+use qarig_protocol::steps::{StepPayload, lifecycle, truncate_text};
 use qarig_protocol::usage::{BillingMode as WireBillingMode, RateLimitSnapshot};
 use qarig_protocol::{Sha256Digest, Timestamp};
 use qarig_runtimes::io::{VerdictOutcome, limit_event_text, limit_raw_usage};
 use qarig_runtimes::{
-    AgentSession, ApprovalPolicy, BillingMode, EventSink, JobDir, JobSpec, LaunchPlan, LoginState,
-    RawArchive, RawHeader, Runtime, RuntimeError, SessionDetails, SessionEvent, SessionIo,
-    SessionRef, TranscriptUsage, TurnStatus,
+    AgentSession, ApprovalPolicy, BillingMode, EventSink, Fork, JobDir, JobSpec, LaunchPlan,
+    LoginState, RawArchive, RawHeader, Runtime, RuntimeError, SessionDetails, SessionEvent,
+    SessionIo, SessionRef, Steered, TranscriptUsage, TurnStatus,
 };
 use rusqlite::params;
 use serde_json::{Map, Value};
@@ -121,6 +124,16 @@ const CLAUDE_CONNECT_FIRST: Duration = Duration::from_secs(5);
 const NO_REPORTS: &str =
     "the agent did not connect to the node's report service, so results could not be reported";
 
+/// How long an agent may take to be given a message.
+const STEER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the node waits after a turn for the agent to begin another for a message it has not
+/// read yet.
+const UNREAD_GRACE: Duration = Duration::from_secs(60);
+
+/// The parser version of the steps the node itself makes for messages.
+const MESSAGE_PARSER: &str = "qarig-messages/1";
+
 /// How long the turn may take in which the agent reports what it left out.
 const REMINDER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -155,6 +168,8 @@ struct Attempt {
     working_dir: Option<PathBuf>,
     finished_seq: Option<u64>,
     pending_collect: Vec<Collect>,
+    /// Messages for the agent, once it runs.
+    messages: mpsc::UnboundedSender<JobMessage>,
 }
 
 impl Attempt {
@@ -239,6 +254,26 @@ enum Signal {
         error: Option<String>,
     },
     Exited(ExitInfo),
+    /// The agent read a message written to it.
+    MessageRead(String),
+    /// The agent started another turn by itself, for a message.
+    TurnResumed,
+}
+
+/// An agent that waits for the answer to its question.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    question: u32,
+    since: Instant,
+}
+
+/// What is needed to give a running agent something.
+struct Talk<'a> {
+    ids: AttemptIds,
+    session: &'a mut dyn AgentSession,
+    /// Where the steps the node makes itself go.
+    steps: &'a EventSink,
+    stop: &'a mut watch::Receiver<Option<StopRequest>>,
 }
 
 /// What the event pump collected.
@@ -343,6 +378,24 @@ fn wire_name<T: serde::Serialize>(value: &T) -> Option<String> {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
+}
+
+/// A `message_result` event.
+fn message_event(
+    ids: AttemptIds,
+    message: MessageId,
+    state: MessageState,
+    detail: Option<&str>,
+) -> NewEvent {
+    KnownEvent::MessageResult(MessageResultEvent {
+        job: ids.job,
+        attempt: ids.attempt,
+        lease_epoch: ids.epoch,
+        message,
+        state,
+        detail: detail.map(str::to_owned),
+    })
+    .into()
 }
 
 /// Waits until a stop is requested (never returns if the sender is gone without one).
@@ -727,6 +780,7 @@ impl Executor {
             return;
         }
         let (stop, stop_rx) = watch::channel(None);
+        let (messages, messages_rx) = mpsc::unbounded_channel();
         let attempt = Attempt {
             ids,
             job_key: command.job_key,
@@ -738,6 +792,7 @@ impl Executor {
             working_dir: None,
             finished_seq: None,
             pending_collect: Vec::new(),
+            messages,
         };
         if !self.take(attempt) {
             let rejection =
@@ -747,7 +802,7 @@ impl Executor {
             return;
         }
         let this = Arc::clone(self);
-        self.spawn(async move { this.run_attempt(command, stop_rx).await });
+        self.spawn(async move { this.run_attempt(command, stop_rx, messages_rx).await });
     }
 
     /// Records a new attempt, unless the program takes none any more.
@@ -804,6 +859,7 @@ impl Executor {
         self: Arc<Self>,
         command: StartJob,
         mut stop: watch::Receiver<Option<StopRequest>>,
+        mut messages: mpsc::UnboundedReceiver<JobMessage>,
     ) {
         let ids = AttemptIds {
             job: command.job,
@@ -843,7 +899,20 @@ impl Executor {
             return;
         }
         let link = telemetry.as_ref().map(Registration::session_link);
-        let end = self.run_launched(ids, *prepared, link, stop).await;
+        let end = self
+            .run_launched(ids, *prepared, link, stop, &mut messages)
+            .await;
+        // What came too late.
+        messages.close();
+        while let Ok(message) = messages.try_recv() {
+            self.message_result(
+                ids,
+                message.message,
+                MessageState::Failed,
+                Some("the job was ending"),
+            )
+            .await;
+        }
         let started = end
             .exit
             .as_ref()
@@ -875,6 +944,7 @@ impl Executor {
         prepared: Prepared,
         telemetry: Option<SessionLink>,
         mut stop: watch::Receiver<Option<StopRequest>>,
+        messages: &mut mpsc::UnboundedReceiver<JobMessage>,
     ) -> End {
         let Prepared {
             runtime,
@@ -884,6 +954,7 @@ impl Executor {
             commit,
             telemetry: _,
             mut reports,
+            question_wait,
         } = prepared;
         let stop_requested_now =
             |stop: &watch::Receiver<Option<StopRequest>>| stop.borrow().is_some();
@@ -927,6 +998,8 @@ impl Executor {
             only_results: only_results.clone(),
         };
         let pump = tokio::spawn(Arc::clone(self).pump(setup, receiver, signals));
+        // Dropped before the session is, or its events would never end.
+        let steps = sink.clone();
         let io = SessionIo {
             events: sink,
             archive: archive.clone(),
@@ -937,6 +1010,7 @@ impl Executor {
         let mut session = match runtime.start(plan, io).await {
             Ok(session) => session,
             Err(e) => {
+                drop(steps);
                 let mut pump = pump;
                 if tokio::time::timeout(PUMP_DRAIN_TIMEOUT, &mut pump)
                     .await
@@ -1004,12 +1078,20 @@ impl Executor {
             Err(_) if unreachable => errors.push(NO_REPORTS.to_owned()),
             Err(e) => errors.push(format!("the prompt could not be sent: {e}")),
             Ok(()) => {
-                let timeout_at = spec.timeout.map(|t| started + t);
+                let mut timeout_at = spec.timeout.map(|t| started + t);
                 let mut grace_until: Option<Instant> = None;
                 let mut reminded_at: Option<Instant> = None;
                 let connect_by = reports.as_ref().map(|_| started + REPORTS_CONNECT_LATE);
                 let mut connected = false;
+                let mut waiting: Option<Waiting> = None;
+                // An answer that came before the agent ended the turn it asked in.
+                let mut early: Option<JobMessage> = None;
+                // Written to the agent, not known to be read.
+                let mut unread: Vec<JobMessage> = Vec::new();
+                let mut unread_until: Option<Instant> = None;
                 loop {
+                    // The turn is over, and nothing written to the agent opens another.
+                    let mut turn_over = false;
                     tokio::select! {
                         signal = signal_rx.recv() => match signal {
                             Some(Signal::TurnEnded { status, error }) => {
@@ -1024,21 +1106,25 @@ impl Executor {
                                     unreachable = true;
                                     break;
                                 }
-                                let missing = match &reports {
-                                    Some(reports) if completed && stopped.is_none() => {
-                                        reports.missing().await
-                                    }
-                                    _ => Vec::new(),
-                                };
-                                if missing.is_empty() {
-                                    break;
+                                if completed && !unread.is_empty() && stopped.is_none() {
+                                    // The agent reads them in a turn of its own, right after.
+                                    unread_until = Some(Instant::now() + UNREAD_GRACE);
+                                } else {
+                                    turn_over = true;
                                 }
-                                only_results.store(true, Ordering::Relaxed);
-                                if let Err(e) = session.send(&report::reminder(&missing)).await {
-                                    tracing::warn!(error = %e, "the agent cannot be asked for the missing results");
-                                    break;
+                            }
+                            Some(Signal::TurnResumed) => {
+                                unread_until = None;
+                                turn = None;
+                            }
+                            Some(Signal::MessageRead(id)) => {
+                                if let Some(i) = unread.iter().position(|m| m.message.to_string() == id) {
+                                    let read = unread.remove(i);
+                                    self.message_delivered(ids, &steps, &read).await;
                                 }
-                                reminded_at = Some(Instant::now());
+                                if unread.is_empty() && unread_until.take().is_some() {
+                                    turn_over = true;
+                                }
                             }
                             Some(Signal::Exited(exit)) => {
                                 exited = Some(exit);
@@ -1053,8 +1139,54 @@ impl Executor {
                             break;
                         }
                         () = sleep_until_opt(reminded_at.map(|at| at + REMINDER_TIMEOUT)) => break,
+                        () = sleep_until_opt(unread_until) => {
+                            unread_until = None;
+                            turn_over = true;
+                        }
+                        Some(message) = messages.recv() => {
+                            let open = match &reports {
+                                Some(reports) => reports.question().await,
+                                None => None,
+                            };
+                            let refused = match (message.question, open, waiting) {
+                                (Some(asked), Some(open), _) if asked == open && stopped.is_none() => {
+                                    if waiting.is_none() {
+                                        early = Some(message.clone());
+                                        None
+                                    } else if let Err(e) = self
+                                        .answer(Talk { ids, session: session.as_mut(), steps: &steps, stop: &mut stop }, reports.as_ref(), &message, waiting.take(), &mut timeout_at)
+                                        .await
+                                    {
+                                        errors.push(format!("the answer could not be sent to the agent: {e}"));
+                                        break;
+                                    } else {
+                                        None
+                                    }
+                                }
+                                (Some(_), ..) => Some("the agent does not wait for an answer to this question"),
+                                (None, Some(_), _) | (None, _, Some(_)) => Some("the agent waits for the answer to its question"),
+                                (None, ..) if stopped.is_some() || turn.is_some() => Some("the job was ending"),
+                                (None, ..) => {
+                                    self.steer(Talk { ids, session: session.as_mut(), steps: &steps, stop: &mut stop }, message.clone(), &mut unread).await;
+                                    None
+                                }
+                            };
+                            if let Some(why) = refused {
+                                self.message_result(ids, message.message, MessageState::Failed, Some(why)).await;
+                            }
+                        }
+                        () = sleep_until_opt(waiting.zip(question_wait).map(|(w, wait)| w.since + wait)) => {
+                            let minutes = question_wait.unwrap_or_default().as_secs().div_ceil(60);
+                            errors.push(format!("nobody answered the agent's question within {minutes} minutes"));
+                            // The agent's work ended well; what it could not test counts as such.
+                            turn = Some((TurnStatus::Completed, None));
+                            break;
+                        }
                         request = stop_requested(&mut stop), if stopped.is_none() => {
                             stopped = Some(request);
+                            if waiting.is_some() {
+                                break; // no turn runs
+                            }
                             grace_until = Some(Instant::now() + request.grace);
                             // The grace period also bounds the request itself.
                             let _ = tokio::time::timeout(
@@ -1066,7 +1198,7 @@ impl Executor {
                         // Whatever happens to the turn that only adds results, the job's end
                         // is decided.
                         () = sleep_until_opt(timeout_at), if reminded_at.is_some() => break,
-                        () = sleep_until_opt(timeout_at), if stopped.is_none() => {
+                        () = sleep_until_opt(timeout_at), if stopped.is_none() && waiting.is_none() && unread_until.is_none() => {
                             timed_out = true;
                             let request = StopRequest { reason: StopReason::Timeout, grace: DEFAULT_STOP_GRACE };
                             stopped = Some(request);
@@ -1080,9 +1212,81 @@ impl Executor {
                         }
                         () = sleep_until_opt(grace_until) => break,
                     }
+                    if !turn_over {
+                        continue;
+                    }
+                    let completed = matches!(turn, Some((TurnStatus::Completed, _)));
+                    let Some(reports) = reports.as_ref().filter(|_| completed && stopped.is_none())
+                    else {
+                        break;
+                    };
+                    if let Some(question) = reports.question().await {
+                        // Not how the job ends: it goes on with the answer.
+                        turn = None;
+                        let now = Waiting {
+                            question,
+                            since: Instant::now(),
+                        };
+                        match early.take() {
+                            Some(answer) => {
+                                if let Err(e) = self
+                                    .answer(
+                                        Talk {
+                                            ids,
+                                            session: session.as_mut(),
+                                            steps: &steps,
+                                            stop: &mut stop,
+                                        },
+                                        Some(reports),
+                                        &answer,
+                                        Some(now),
+                                        &mut timeout_at,
+                                    )
+                                    .await
+                                {
+                                    errors.push(format!(
+                                        "the answer could not be sent to the agent: {e}"
+                                    ));
+                                    break;
+                                }
+                            }
+                            None => waiting = Some(now),
+                        }
+                        continue;
+                    }
+                    reports.finish().await;
+                    let missing = reports.missing().await;
+                    if missing.is_empty() {
+                        break;
+                    }
+                    only_results.store(true, Ordering::Relaxed);
+                    if let Err(e) = session.send(&report::reminder(&missing)).await {
+                        tracing::warn!(error = %e, "the agent cannot be asked for the missing results");
+                        break;
+                    }
+                    reminded_at = Some(Instant::now());
+                }
+                if let Some(answer) = early {
+                    self.message_result(
+                        ids,
+                        answer.message,
+                        MessageState::Failed,
+                        Some("the job was ending"),
+                    )
+                    .await;
+                }
+                for message in unread {
+                    self.message_result(
+                        ids,
+                        message.message,
+                        MessageState::Unknown,
+                        Some("the agent did not say that it read it"),
+                    )
+                    .await;
                 }
             }
         }
+        drop(steps);
         let grace = if stopped.is_some() && turn.is_none() {
             Duration::from_secs(1)
         } else {
@@ -1188,6 +1392,159 @@ impl Executor {
             error: (!errors.is_empty()).then(|| errors.join("; ")),
             tree_gone,
             quota_end: self.ctx.rate_limits_of(&runtime_id),
+        }
+    }
+
+    /// Gives the agent the answer to its question: its next turn.
+    /// A stop does not wait for the agent to take it.
+    async fn answer(
+        &self,
+        talk: Talk<'_>,
+        reports: Option<&report::Registration>,
+        message: &JobMessage,
+        waiting: Option<Waiting>,
+        timeout_at: &mut Option<Instant>,
+    ) -> Result<(), RuntimeError> {
+        let Some(waiting) = waiting else {
+            return Ok(());
+        };
+        let prompt = format!(
+            "The answer to your question:\n\n{}\n\nGo on with your work.",
+            message.text
+        );
+        let ids = talk.ids;
+        let sent = tokio::select! {
+            sent = talk.session.send(&prompt) => sent.map(|()| true),
+            _ = stop_requested(talk.stop) => Ok(false),
+        };
+        if !matches!(sent, Ok(true)) {
+            let why = Some("the agent did not take it");
+            self.message_result(ids, message.message, MessageState::Unknown, why)
+                .await;
+            return sent.map(|_| ());
+        }
+        let waited = waiting.since.elapsed();
+        *timeout_at = timeout_at.map(|at| at + waited);
+        if let Some(reports) = reports {
+            reports.answered().await;
+        }
+        let answered = KnownEvent::QuestionAnswered(QuestionAnsweredEvent {
+            job: ids.job,
+            attempt: ids.attempt,
+            lease_epoch: ids.epoch,
+            question: waiting.question,
+            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+        });
+        self.ctx.events.push(answered.into()).await;
+        self.message_delivered(ids, talk.steps, message).await;
+        Ok(())
+    }
+
+    /// Gives a message to the agent while its turn runs. A stop does not wait for its answer.
+    async fn steer(&self, talk: Talk<'_>, message: JobMessage, unread: &mut Vec<JobMessage>) {
+        let id = message.message;
+        let (ids, text_id) = (talk.ids, id.to_string());
+        let steered = tokio::select! {
+            steered = tokio::time::timeout(
+                STEER_TIMEOUT,
+                talk.session.steer(&text_id, &message.text),
+            ) => steered.unwrap_or_else(|_| {
+                Err(RuntimeError::Agent("the agent did not answer in time".to_owned()))
+            }),
+            _ = stop_requested(talk.stop) => {
+                Err(RuntimeError::Agent("the job was stopped meanwhile".to_owned()))
+            }
+        };
+        let (state, detail) = match steered {
+            Ok(Steered::Delivered) => {
+                return self.message_delivered(ids, talk.steps, &message).await;
+            }
+            Ok(Steered::Written) => {
+                unread.push(message);
+                return;
+            }
+            Ok(Steered::TooLate) => (
+                MessageState::Failed,
+                "the agent had just ended its turn".to_owned(),
+            ),
+            Err(e @ RuntimeError::NotImplemented(_)) => (MessageState::Failed, e.to_string()),
+            Err(e) => (MessageState::Unknown, e.to_string()),
+        };
+        self.message_result(ids, id, state, Some(&detail)).await;
+    }
+
+    /// The agent has a message: tells the hub, and shows it among the steps.
+    async fn message_delivered(&self, ids: AttemptIds, steps: &EventSink, message: &JobMessage) {
+        let payload = StepPayload::Lifecycle {
+            event: lifecycle::MESSAGE_RECEIVED.to_owned(),
+            text: Some(message.text.clone()),
+        };
+        if let Err(e) = steps.step(None, MESSAGE_PARSER, payload).await {
+            tracing::warn!(error = %e, "cannot record a message as a step");
+        }
+        self.message_result(ids, message.message, MessageState::Delivered, None)
+            .await;
+    }
+
+    async fn message_result(
+        &self,
+        ids: AttemptIds,
+        message: MessageId,
+        state: MessageState,
+        detail: Option<&str>,
+    ) {
+        self.ctx
+            .events
+            .push(message_event(ids, message, state, detail))
+            .await;
+    }
+
+    /// Handles a `message` frame. Its id is recorded together with the event that says the
+    /// node has it, so it is taken once, whatever happens.
+    pub async fn message(&self, command: JobMessage) {
+        let ids = AttemptIds {
+            job: command.job,
+            attempt: command.attempt,
+            epoch: command.lease_epoch,
+        };
+        let id = command.message.to_string();
+        let known: Result<bool, _> = self.ctx.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)",
+                [&id],
+                |row| row.get(0),
+            )
+        });
+        if !matches!(known, Ok(false)) {
+            return;
+        }
+        let target = self
+            .attempts()
+            .get(&ids.epoch.get())
+            .filter(|a| a.ids == ids && a.is_active())
+            .map(|a| a.messages.clone());
+        self.ctx.events.flush().await;
+        let received = message_event(ids, command.message, MessageState::Received, None);
+        let taken = self.ctx.store.commit(vec![received], |tx, _| {
+            tx.execute(
+                "INSERT INTO messages (id, lease_epoch, received_at_ms) VALUES (?1, ?2, ?3)",
+                params![id, epoch_i64(ids.epoch), now_ms()],
+            )
+        });
+        if let Err(e) = taken {
+            // Not given to the agent: the hub hears nothing of it and reports it as failed.
+            tracing::error!(error = %e, "cannot record a message for an agent");
+            return;
+        }
+        let message = command.message;
+        if target.is_none_or(|target| target.send(command).is_err()) {
+            self.message_result(
+                ids,
+                message,
+                MessageState::Failed,
+                Some("the job's agent does not run any more"),
+            )
+            .await;
         }
     }
 
@@ -1359,7 +1716,21 @@ impl Executor {
                 {
                     continue;
                 }
+                SessionEvent::MessageRead { id } => {
+                    let _ = signals.send(Signal::MessageRead(id));
+                    continue;
+                }
+                SessionEvent::TurnResumed => {
+                    let _ = signals.send(Signal::TurnResumed);
+                    continue;
+                }
                 SessionEvent::Step(draft) => {
+                    // The verdict is the last turn's, not that of a turn that asked something.
+                    if !only_results.load(Ordering::Relaxed)
+                        && matches!(&draft.payload, StepPayload::Lifecycle { event, .. } if event == lifecycle::TURN_STARTED)
+                    {
+                        result.verdict = None;
+                    }
                     step_seq += 1;
                     KnownEvent::Step(StepEvent {
                         job: ids.job,

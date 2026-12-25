@@ -4,6 +4,16 @@
   "description": "Parameters of `wait_jobs`.",
   "type": "object",
   "properties": {
+    "cursor": {
+      "description": "The previous result's `attentionCursor`; leave it out in the first call. The call also\nreturns when a job needs you (`attention`): its agent asks something (answer with\n`send_message`), it seems stuck, or its machine went away.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
     "jobs": {
       "description": "The jobs to wait for; or give `task`. To keep waiting, pass the previous result's\n`pending` here.",
       "type": "array",

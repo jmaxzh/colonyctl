@@ -34,7 +34,7 @@ use crate::io::{
     SessionDetails, SessionEvent, SessionExit, SessionIo, StepDraft, exit_info, process_identity,
 };
 use crate::plan::LaunchPlan;
-use crate::runtime::{AgentSession, SessionRef};
+use crate::runtime::{AgentSession, SessionRef, Steered};
 use crate::stderr::Stderr;
 use qarig_protocol::Timestamp;
 use qarig_protocol::domain::RuntimeId;
@@ -44,6 +44,8 @@ use qarig_protocol::steps::RawSpan;
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `turn/start` and `turn/interrupt` may take to be accepted.
 const TURN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `turn/steer` may take to be answered (0.2 s when tried).
+const STEER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long short-lived app-server calls may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long ending a process tree may take before it is reported as still running.
@@ -202,7 +204,8 @@ pub(crate) async fn start(plan: LaunchPlan, io: SessionIo) -> Result<CodexSessio
             settings.cwd.clone(),
             established.model.clone().or_else(|| settings.model.clone()),
             settings.output_schema.is_some(),
-        ),
+        )
+        .copied(settings.fork.is_some(), settings.fork_usage),
     };
     let pump = tokio::spawn(pump.run(incoming));
     Ok(CodexSession {
@@ -276,7 +279,7 @@ async fn establish(
         .await?;
     let started = client
         .request(
-            "thread/start",
+            settings.thread_method(),
             settings.thread_start_params(),
             START_TIMEOUT,
         )
@@ -285,7 +288,12 @@ async fn establish(
     let thread_id = thread["id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| RuntimeError::Protocol("`thread/start` returned no thread id".to_owned()))?;
+        .ok_or_else(|| {
+            RuntimeError::Protocol(format!(
+                "`{}` returned no thread id",
+                settings.thread_method()
+            ))
+        })?;
     check_sandbox(&started["sandbox"], &settings.sandbox, &settings.cwd)?;
     let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     Ok(Established {
@@ -572,6 +580,33 @@ impl AgentSession for CodexSession {
             }
         }
         Ok(())
+    }
+
+    async fn steer(&mut self, id: &str, text: &str) -> Result<Steered, RuntimeError> {
+        let Some(turn) = lock(&self.state).current_turn.clone() else {
+            return Ok(Steered::TooLate);
+        };
+        let answer = self
+            .client
+            .request(
+                "turn/steer",
+                json!({
+                    "threadId": self.thread_id,
+                    "expectedTurnId": turn,
+                    "input": [{ "type": "text", "text": text }],
+                    "clientUserMessageId": id,
+                }),
+                STEER_TIMEOUT,
+            )
+            .await;
+        match answer {
+            Ok(_) => Ok(Steered::Delivered),
+            // Codex 0.180: `no active turn to steer`, or another turn's id than expected.
+            Err(RuntimeError::Agent(message)) if message.contains("active turn") => {
+                Ok(Steered::TooLate)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn interrupt(&mut self) -> Result<(), RuntimeError> {

@@ -499,7 +499,8 @@ async fn wait_any_all_and_timeout() -> TestResult {
         .await?;
     assert_eq!(
         body,
-        json!({"finished": [], "pending": [], "timedOut": false, "retryAfterS": null})
+        json!({"finished": [], "pending": [], "timedOut": false, "retryAfterS": null,
+               "attention": [], "attentionCursor": 0})
     );
 
     let (status, body) = hub

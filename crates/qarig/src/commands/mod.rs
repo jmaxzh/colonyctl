@@ -81,6 +81,19 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
             let client = Home::locate()?.api_client()?;
             jobs::review(&client, &env, args, out).await
         }
+        Command::Answer(args) => {
+            let client = Home::locate()?.api_client()?;
+            jobs::answer(&client, &env, args, out).await
+        }
+        Command::Message(args) => {
+            let client = Home::locate()?.api_client()?;
+            jobs::message(&client, &env, args, out).await
+        }
+        Command::Continue(args) => {
+            env.refuse_inside_job()?;
+            let client = Home::locate()?.api_client()?;
+            jobs::continue_job(&client, &env, *args, out).await
+        }
         Command::Label(_) => Err(not_yet("label", "planned")),
         Command::Exp(_) => Err(not_yet("exp", "planned")),
         Command::Reprocess(_) => Err(not_yet("reprocess", "planned")),

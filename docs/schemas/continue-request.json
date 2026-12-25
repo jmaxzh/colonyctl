@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ContinueRequest",
+  "description": "`POST /api/v1/jobs/{job}/continue`: a new job that goes on where an ended one stopped, on the\nsame node, in the same directory, with a copy of its agent's session. Returns\n`DispatchResponse`.",
+  "type": "object",
+  "properties": {
+    "agent": {
+      "description": "Another agent than the earlier job's; only with `newSession`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "clientRequestId": {
+      "description": "Idempotency key, as for a dispatch.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientRequestId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "dispatcher": {
+      "description": "Who continues it.",
+      "$ref": "#/$defs/Dispatcher"
+    },
+    "newSession": {
+      "description": "Start a new agent session in the same directory; it is told how the earlier job ended.",
+      "type": "boolean",
+      "default": false
+    },
+    "onlyUnfinished": {
+      "description": "Take over only the checks that have not passed.",
+      "type": "boolean",
+      "default": false
+    },
+    "prompt": {
+      "description": "What to do now.",
+      "type": "string"
+    },
+    "ref": {
+      "description": "Check out this branch, tag or commit first. Only for a job with a worktree of its own.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "timeoutS": {
+      "description": "Timeout in seconds; defaults to the earlier job's.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "title": {
+      "description": "A short title; defaults to the earlier job's.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "prompt",
+    "dispatcher"
+  ],
+  "$defs": {
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `qarig.toml`).",
+      "type": "string"
+    },
+    "ClientRequestId": {
+      "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "Dispatcher": {
+      "description": "Who dispatched a job. See `docs/api.md` for how the CLI and the MCP server determine\nit.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of dispatching program.",
+          "$ref": "#/$defs/DispatcherKind"
+        },
+        "sessionId": {
+          "description": "The dispatching agent session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turnId": {
+          "description": "The turn inside that session, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "DispatcherKind": {
+      "description": "The kind of program that dispatched a job.",
+      "oneOf": [
+        {
+          "description": "A Claude Code session (through the CLI or the MCP server).",
+          "type": "string",
+          "const": "claude-code"
+        },
+        {
+          "description": "A Codex session (through the MCP server).",
+          "type": "string",
+          "const": "codex"
+        },
+        {
+          "description": "The `qarig` CLI used outside a known agent session (for example by a person).",
+          "type": "string",
+          "const": "cli"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "SessionId": {
+      "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
+      "type": "string"
+    },
+    "TurnId": {
+      "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",
+      "type": "string"
+    }
+  }
+}

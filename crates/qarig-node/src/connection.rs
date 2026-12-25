@@ -449,6 +449,7 @@ impl Connector {
                 Err(e) => tracing::error!(error = %e, "cannot apply an acknowledgement"),
             },
             HubFrame::StopJob(stop) if compatible => self.executor.stop_job(&stop).await,
+            HubFrame::Message(message) if compatible => self.executor.message(message).await,
             HubFrame::Collect(collect) if compatible => self.executor.collect(collect).await,
             HubFrame::Probe(probe) => {
                 let (result, changed) = info::probe(&self.ctx, &self.executor, &probe).await;
