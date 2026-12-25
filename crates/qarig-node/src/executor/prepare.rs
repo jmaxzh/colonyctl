@@ -635,8 +635,7 @@ impl Executor {
                     RejectReason::Capacity,
                     format!("the node could not record the launch: {e}"),
                 );
-                let event = self.rejected(ids, &rejection);
-                self.commit_now(vec![event]).await;
+                self.reject(ids, &rejection).await;
                 self.attempts().remove(&ids.epoch.get());
                 false
             }

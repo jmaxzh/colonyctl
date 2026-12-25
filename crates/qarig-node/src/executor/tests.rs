@@ -1276,9 +1276,7 @@ async fn resources_of_a_tree_left_by_an_earlier_run_stay_busy() {
 /// that is full, or heartbeats, acknowledgements (which make room) and stops would wait too.
 #[tokio::test]
 async fn commands_do_not_wait_for_a_full_disk() {
-    let h = harness_with(FakeRuntime::new(Script::Hang), |config| {
-        config.node.max_parallel = 1;
-    });
+    let h = harness(Script::Hang);
     h.send(&h.start_job(1, 1)).await;
     h.wait_for_phase(1, AttemptPhase::Running).await;
     h.ctx.events.flush().await;
@@ -1303,12 +1301,16 @@ async fn commands_do_not_wait_for_a_full_disk() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let soon = Duration::from_secs(5);
-    // Rejected: the node runs all it may.
+    let two = LeaseEpoch::new(2);
+    h.executor.closed.store(true, Ordering::Relaxed);
     tokio::time::timeout(soon, h.send(&h.start_job(2, 2)))
         .await
         .unwrap_or_else(|_| panic!("start_job waits for the disk"));
-    // Sent again after a new connection, when the node could run it.
+    // Sent again after a new connection. The node could run it now, but the hub is about to
+    // hear that it was rejected.
+    h.executor.closed.store(false, Ordering::Relaxed);
     h.send(&h.start_job(2, 2)).await;
+    assert!(!h.executor.is_active(two));
     let message = JobMessage {
         job: JobId::new(1),
         attempt: AttemptNo::FIRST,
@@ -1334,6 +1336,14 @@ async fn commands_do_not_wait_for_a_full_disk() {
     let rejected = h.of_kind("job_rejected");
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0]["leaseEpoch"], 2);
+    // Committed, but the hub may not have read it when it sends the job once more.
+    h.send(&h.start_job(2, 2)).await;
+    assert!(!h.executor.is_active(two));
+    assert_eq!(h.of_kind("job_rejected").len(), 1);
+    let position = h.ctx.store.position().unwrap_or_else(|e| panic!("{e}"));
+    let seq = position.highest_seq.map_or(0, |seq| seq.get());
+    h.executor.on_ack(seq);
+    assert!(h.executor.rejecting().is_empty());
     h.executor.shutdown();
 }
 

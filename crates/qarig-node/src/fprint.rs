@@ -375,11 +375,10 @@ async fn git_counts(place: &Place, repo: &repo::Repo) -> Option<(u64, u64)> {
         "status",
         "--porcelain=v2",
         "--untracked-files=all",
+        // Not into submodules: git would run there with their own configuration.
+        "--ignore-submodules=dirty",
         "-z",
     ]);
-    if place.worktree {
-        command.arg("--ignore-submodules=dirty");
-    }
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")

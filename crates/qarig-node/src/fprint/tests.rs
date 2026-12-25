@@ -222,6 +222,11 @@ async fn an_agent_does_not_choose_the_repository_of_its_worktree() {
         Some(json!({ "commit": commit, "changed": 0, "untracked": 0 }))
     );
 
+    // Nor for the next job in a directory of the owner's.
+    trap(&repo.join("sub"), &ran);
+    assert!(git_state(&repo).await.is_some());
+    assert!(!ran.exists(), "git ran the command of a submodule");
+
     trap(&tree.join("sub"), &ran);
     let state = super::git_state(&place, true).await;
     assert!(!ran.exists(), "git ran the command of a submodule");

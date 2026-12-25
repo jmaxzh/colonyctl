@@ -200,9 +200,10 @@ pub(crate) struct Executor {
     /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
     /// epoch: their resources stay busy until the remaining processes are gone.
     lingering: Mutex<BTreeMap<u64, Lingering>>,
-    /// Lease epochs whose rejection is not committed yet: a repeated `start_job` must not
-    /// start what the hub is about to hear was rejected.
-    rejecting: Mutex<HashSet<u64>>,
+    /// Lease epochs whose rejection the hub has not acknowledged, with its sequence number once
+    /// it is committed. The hub may send the `start_job` again until it knows: that must not
+    /// start what it is about to hear was rejected.
+    rejecting: Mutex<BTreeMap<u64, Option<u64>>>,
     /// Held while evidence is uploaded.
     uploading_evidence: tokio::sync::Mutex<()>,
 }
@@ -447,7 +448,7 @@ impl Executor {
             collecting: Mutex::new(HashMap::new()),
             noticed: Mutex::new(HashSet::new()),
             lingering: Mutex::new(BTreeMap::new()),
-            rejecting: Mutex::new(HashSet::new()),
+            rejecting: Mutex::new(BTreeMap::new()),
             uploading_evidence: tokio::sync::Mutex::new(()),
         })
     }
@@ -458,7 +459,7 @@ impl Executor {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn rejecting(&self) -> MutexGuard<'_, HashSet<u64>> {
+    fn rejecting(&self) -> MutexGuard<'_, BTreeMap<u64, Option<u64>>> {
         self.rejecting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -615,12 +616,13 @@ impl Executor {
     /// Commits events directly (outside the batch writer), after what is queued. A
     /// transient failure (a full disk, an I/O error) is retried until the commit
     /// succeeds: these are lifecycle events, which are never dropped.
-    async fn commit_now(&self, events: Vec<NewEvent>) {
+    /// Returns the last event's sequence number, or `None` if they could not be committed.
+    async fn commit_now(&self, events: Vec<NewEvent>) -> Option<u64> {
         self.ctx.events.flush().await;
         let mut failures = 0u32;
         loop {
             match self.ctx.store.append(events.clone()) {
-                Ok(_) => return,
+                Ok(seqs) => return seqs.last().map(|seq| seq.get()),
                 Err(e) if e.is_transient() => {
                     tracing::error!(error = %e, failures, "cannot commit events; retrying");
                     tokio::time::sleep(crate::db::retry_delay(failures)).await;
@@ -628,7 +630,7 @@ impl Executor {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "cannot commit events");
-                    return;
+                    return None;
                 }
             }
         }
@@ -638,21 +640,28 @@ impl Executor {
     /// it does, no heartbeat leaves, and no acknowledgement (which makes room) or stop is read.
     fn commit_later(self: &Arc<Self>, event: NewEvent) {
         let this = Arc::clone(self);
-        self.spawn(async move { this.commit_now(vec![event]).await });
-    }
-
-    /// Rejects an attempt, as [`Self::commit_later`] does. If the node ends before that is
-    /// committed, the hub sends the `start_job` again.
-    fn reject_later(self: &Arc<Self>, ids: AttemptIds, rejection: &Rejection) {
-        if !self.rejecting().insert(ids.epoch.get()) {
-            return;
-        }
-        let event = self.rejected(ids, rejection);
-        let this = Arc::clone(self);
         self.spawn(async move {
             this.commit_now(vec![event]).await;
-            this.rejecting().remove(&ids.epoch.get());
         });
+    }
+
+    /// Rejects an attempt; from now on its `start_job` is ignored.
+    async fn reject(&self, ids: AttemptIds, rejection: &Rejection) {
+        let epoch = ids.epoch.get();
+        self.rejecting().insert(epoch, None);
+        let committed = self.commit_now(vec![self.rejected(ids, rejection)]).await;
+        match committed {
+            Some(seq) => self.rejecting().insert(epoch, Some(seq)),
+            None => self.rejecting().remove(&epoch),
+        };
+    }
+
+    /// [`Self::reject`], as [`Self::commit_later`] does. If the node ends before that is
+    /// committed, the hub sends the `start_job` again.
+    fn reject_later(self: &Arc<Self>, ids: AttemptIds, rejection: Rejection) {
+        self.rejecting().insert(ids.epoch.get(), None);
+        let this = Arc::clone(self);
+        self.spawn(async move { this.reject(ids, &rejection).await });
     }
 
     /// A notice, about an attempt if it names one.
@@ -715,7 +724,7 @@ impl Executor {
                 RejectReason::InvalidRequest,
                 "the definition snapshot's hash does not match its content",
             );
-            self.reject_unless_known(ids, &rejection);
+            self.reject_unless_known(ids, rejection);
             return;
         }
         match serde_json::from_value::<StartJob>(raw.clone()) {
@@ -725,15 +734,16 @@ impl Executor {
                     RejectReason::InvalidRequest,
                     format!("invalid start_job: {e}"),
                 );
-                self.reject_unless_known(ids, &rejection);
+                self.reject_unless_known(ids, rejection);
             }
         }
     }
 
     /// Rejects an attempt the node has not seen yet (a known one is never rejected: it
     /// is being prepared, runs, or has ended).
-    fn reject_unless_known(self: &Arc<Self>, ids: AttemptIds, rejection: &Rejection) {
-        let known = self.attempts().contains_key(&ids.epoch.get())
+    fn reject_unless_known(self: &Arc<Self>, ids: AttemptIds, rejection: Rejection) {
+        let known = self.rejecting().contains_key(&ids.epoch.get())
+            || self.attempts().contains_key(&ids.epoch.get())
             || matches!(self.ctx.store.launch(ids.epoch), Ok(Some(_)));
         if !known {
             self.reject_later(ids, rejection);
@@ -756,7 +766,7 @@ impl Executor {
             tracing::debug!(job = %ids.job, epoch = ids.epoch.get(), "repeated start_job ignored");
             return;
         }
-        if self.rejecting().contains(&ids.epoch.get()) {
+        if self.rejecting().contains_key(&ids.epoch.get()) {
             return;
         }
         match self.ctx.store.launch(ids.epoch) {
@@ -801,14 +811,14 @@ impl Executor {
                 RejectReason::StaleEpoch,
                 "this node knows a higher lease epoch for the job",
             );
-            self.reject_later(ids, &rejection);
+            self.reject_later(ids, rejection);
             return;
         }
         if let Err(e) = self.ctx.store.note_start_job(ids.job, ids.epoch) {
             tracing::error!(error = %e, "cannot record the start_job");
         }
         if let Some(rejection) = self.admission() {
-            self.reject_later(ids, &rejection);
+            self.reject_later(ids, rejection);
             return;
         }
         let (stop, stop_rx) = watch::channel(None);
@@ -829,7 +839,7 @@ impl Executor {
         if !self.take(attempt) {
             let rejection =
                 Rejection::new(RejectReason::Draining, "the node program is about to stop");
-            self.reject_later(ids, &rejection);
+            self.reject_later(ids, rejection);
             return;
         }
         let this = Arc::clone(self);
@@ -908,8 +918,7 @@ impl Executor {
         let mut prepared = match end {
             PrepareEnd::Rejected(rejection) => {
                 tracing::info!(job = %ids.job, reason = ?rejection.reason, "attempt rejected");
-                let event = self.rejected(ids, &rejection);
-                self.commit_now(vec![event]).await;
+                self.reject(ids, &rejection).await;
                 self.attempts().remove(&ids.epoch.get());
                 self.discard_unstarted(ids.epoch).await;
                 return;
@@ -2142,8 +2151,11 @@ impl Executor {
         running
     }
 
-    /// Forgets ended attempts whose `job_finished` is acknowledged.
+    /// Forgets ended attempts whose `job_finished`, and rejected ones whose `job_rejected`, is
+    /// acknowledged.
     pub fn on_ack(&self, upto: u64) {
+        self.rejecting()
+            .retain(|_, seq| seq.is_none_or(|seq| seq > upto));
         self.attempts()
             .retain(|_, a| a.is_active() || a.finished_seq.is_none_or(|seq| seq > upto));
     }
