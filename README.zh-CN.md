@@ -4,7 +4,18 @@
 
 [English](README.md)
 
-> **状态：预发布（M2）。** 支持 Codex 和 Claude Code，可以用一台或多台机器。M1a 时在 Windows 和 macOS 上用真的 Codex 手工验证过快速上手；多台机器要用到的安装、隧道和 worktree，目前只用替身程序测过；Claude Code 的支持没有用真命令行测过（[怎么测的](#claude-code-的支持和测试方式)）。打算做、但还没有的，写在[路线图](#路线图)里。项目在 2026-12-24 之前叫 colonyctl（[ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)）。
+> **状态：预发布。** 下面写的功能都已实现，并用替身程序（假的 agent）自动测试过，但不少还没有用真的 agent 在真机上试过：
+>
+> | | 用真的 Codex 试过吗 |
+> |---|---|
+> | 一台机器：派任务、沙箱、停止、恢复 | 试过，Windows 和 macOS 上手工验证（M1a） |
+> | 技能、遥测、用量 | macOS 上试过；Windows 上模型接口用的是替身 |
+> | 多台机器：安装、隧道、worktree | **还没有** |
+> | 逐项结论和证据、提问、补话、`continue`、`--local`、`--file` | **还没有** |
+> | Claude Code | **还没有**用真命令行试过（[原因](#claude-code-的支持和测试方式)） |
+> | Linux | **还没有** |
+>
+> 详见[验证记录](docs/validation.md)。打算做、但还没有的，写在[路线图](#路线图)里。项目在 2026-12-24 之前叫 colonyctl（[ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)）。
 
 ![看板（虚构数据）](docs/assets/board-design-mock.png)
 
@@ -28,12 +39,12 @@
 - **先问你，不直接放弃**：agent 缺账号或者拿不准时，会问你或者派活的 agent，拿到答复接着做（`qarig answer 57 "用测试账号"`）。任务在跑时也可以补一句话（`qarig message`）。
 - **改完接着验**：`qarig continue 57 --ref fix/login --only unfinished --prompt "cookie 现在会保留了"`，在同一台机器、同一个目录里，由记得上一轮的 agent 只验上次没通过的几项。
 - **不丢事件，不重复执行**：节点先把事件存到本地再发送，调度端写进数据库后才回确认。每次执行最多跑一次，崩溃后你会看到"丢失"，不会被悄悄重跑。
-- **记录都在**：每个任务的原始输出、每一步操作、每次 API 请求的用量、agent 自带的遥测和会话记录，以及运行时的具体定义，都以文件和 SQLite 数据库的形式存在你自己的机器上。
+- **记录都在**：每个任务的原始输出、每一步操作、每次 API 请求的用量、agent 自带的遥测和会话记录，以及运行时的具体定义，都以文件和 SQLite 数据库的形式存在你自己的机器上。agent 打印出来的密钥也会留在里面：qarig 只遮掉它知道的（`secrets.toml` 里的）。文件 30 天后删除，数据库里的步骤一直保留。
 
 ## 它不是什么
 
 - 不是 IDE 或聊天界面，不替代 Codex、Claude Code 自己的界面。
-- 不是托管服务。所有东西都跑在你自己的机器上，数据也留在那里；qarig 不为自己收集任何遥测。
+- 不是托管服务。qarig 跑在你自己的机器上，记录也留在那里，不为自己收集任何遥测。但 agent 仍会像平时一样，把提示词、代码和看到的内容（包括截图）发给它的模型厂商。
 - 不经手登录。qarig 启动的是你自己装好、登录好的 agent 命令行，从不接触你的登录凭据。
 
 ## Claude Code 的支持和测试方式
@@ -41,6 +52,7 @@
 qarig 启动的是你自己装好、登录好的 `claude` 命令行（无界面的 stream-json 模式，`claude -p`），不用 Agent SDK（[ADR 0007](docs/adr/0007-launch-users-claude-cli.md)）。每个任务有自己的 MCP（`--mcp-config` 加 `--strict-mcp-config`）、打包成插件的技能、事先定好的会话 id，权限按定义收窄。
 
 - **原生 Windows**：Claude Code 的沙箱不支持原生 Windows，所以 `workspace-write` 任务能改文件，但没有命令行工具。请装原生版（`claude.exe`）：npm 装的 `claude.cmd` 要经过 `cmd.exe`，`qarig doctor` 会提醒。
+- **仓库里的 Claude Code 设置**：`read-only` 和 `workspace-write` 任务只加载你自己的设置，不加载仓库的，因为仓库设置里的 hooks 不管任务权限多小都会执行（[ADR 0030](docs/adr/0030-review-findings.md)）。项目的 `CLAUDE.md` 改由 agent 自己去读。
 - **你自己的 Claude Code 设置**：如果它会让 `workspace-write` 任务改到工作区外面，节点会拒绝这个任务，并说明要改哪个文件、哪个键。`qarig doctor` 会查你自己的设置和 `workspace_roots` 里列出的目录，但不查这些目录下面的各个仓库。涉及的设置有：
   - `permissions.additionalDirectories`；
   - 不带路径，或者路径是绝对路径、`~`、含 `..` 的 `Edit`、`Write` 允许规则；
@@ -52,7 +64,7 @@ qarig 的测试从不运行真的 `claude` 命令行（[ADR 0018](docs/adr/0018-
 
 > **qarig 还是预发布版本。** 先在一台机器上跑起来，再[添加别的机器](#添加另一台机器)。端到端测试驱动的是真实的调度端、节点程序和运行时，但 agent 本身换成了替身程序：讲 Codex `app-server` 协议的 `fake-codex`，和 `fake-claude`。M1a 时用真的 Codex 手工验证过快速上手的步骤（0.180.0-alpha.5，Windows 11 上的 Codex 应用和 macOS 上 ChatGPT.app 里带的那份）：只读和写入任务、沙箱、停止任务、`up` 被强行结束后的恢复。M1b 给 Codex 新加的部分（技能、遥测、每次请求的用量）用同一个版本验证过：macOS 上用真的模型，Windows 上模型接口换成了替身（[验证记录](docs/validation.md)）。Linux 上还没有用真的 Codex 验证过。可能有不少毛糙的地方，数据目录请和重要的东西分开。
 
-需要：[Rust](https://rustup.rs)（stable）、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)；要跑 Claude Code 任务，还需要装好并已登录的 [Claude Code](https://code.claude.com/docs)（见[下文](#运行-claude-code-任务)）。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
+需要：[Rust](https://rustup.rs)（stable；Windows 上还要 Visual C++ 生成工具，rustup 会提示安装）、git、[Node.js](https://nodejs.org) 22 及以上和 [pnpm](https://pnpm.io) 10（构建看板用），以及装好并已登录（`codex login`）的 [Codex 命令行](https://github.com/openai/codex)；要跑 Claude Code 任务，还需要装好并已登录的 [Claude Code](https://code.claude.com/docs)（见[下文](#运行-claude-code-任务)）。下面以 Windows 为主，macOS 和 Linux 只在不同之处注明。
 
 **1. 从源码构建并安装。** 看板在构建时嵌入二进制，所以先构建看板：
 
@@ -101,6 +113,19 @@ qarig logs 1 --tail 20
 ```
 
 `dispatch` 打印任务编号（第一个任务是 `#1`）；`wait` 在任务结束后返回；加 `--json` 时各命令打印 API 的 JSON。`qarig stop 1` 可以停止任务。
+
+想让任务在单独的代码目录里跑，先在 `node.toml` 里登记仓库，派任务时写仓库名，不写路径：
+
+```toml
+[repos.my-repo]
+path = 'C:\src\my-repo'
+```
+
+```powershell
+qarig dispatch --agent coder --repo my-repo --ref feature/login --prompt "Fix the failing login test."
+```
+
+节点从 `origin` 拉取这个分支（也可以是标签或提交；不写 `--ref` 就用远端的默认分支），在新建的 git worktree 里运行任务，不动你自己的代码目录。最后一个任务结束一周后，节点会删掉这个 worktree；里面还有改动、未跟踪的文件，或者别处都没有的提交时不删，`qarig doctor` 会列出来。加 `--no-worktree` 则直接在你的代码目录里运行。
 
 **6. 让编排 agent 来派任务。** `qarig mcp` 向本机调度端提供 MCP 工具（`dispatch_job`、`wait_jobs`、`get_job`、`get_job_steps`、`stop_job` 等，见 [docs/api.md §7](docs/api.md#7-mcp-tools)）。
 
@@ -163,7 +188,7 @@ permissions = "workspace-write"
 
    先手工连一次（`ssh me@mac-mini`），让本机记住对方的主机密钥。之后调度端会一直维护一条 SSH 隧道，节点从隧道连回来，两边都不用向网络开放端口。如果你的 `~/.ssh/config` 给这个目标还配了别的端口转发（`LocalForward` 等），调度端会拒绝建隧道：请为它单独写一个 `Host`。要经过跳板机（`ProxyJump`）时，在配置里给跳板机加上 `BatchMode yes`，免得它的 `ssh` 一直等人输入。
 
-2. 把 qarig（Windows 上还有 `qarig-background.exe`）和令牌文件拷到那台机器。程序可以在那台机器上编译，也可以从 CI 的产物里下载（macOS 上要 `chmod +x qarig`）。
+2. 把 qarig（Windows 上还有 `qarig-background.exe`）和令牌文件拷到那台机器。程序可以在那台机器上编译，也可以从 CI 的产物里下载（只保留 7 天，没有签名；macOS 上要 `chmod +x qarig`）。
 
 3. 在那台机器上写配置，按快速上手第 3 步修改，再安装节点：
 
@@ -213,8 +238,10 @@ verdict = "structured"
 ```
 
 ```powershell
-qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature/login --prompt-file accept.md
+qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature/login --prompt-file accept.md --check "A1=关掉标签页再打开，不用重新登录"
 ```
+
+之后用 `qarig report <任务编号> --out 报告` 把逐项结论和证据导出到一个目录。要用那台机器上的 Codex 插件（包括 computer use），agent 定义里要写 `user_plugins = true`，节点的 `[policy]` 里要写 `allow_user_plugins = true`。
 
 `full-access` 的 agent 在那台机器上能做你能做的一切，只在你愿意交给它用的机器上放行。
 
@@ -224,14 +251,16 @@ qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature
 
 ## 和其他项目比
 
-根据各项目 2026-12-24 的文档整理，没有实际运行过它们。
+根据各项目 2026-12-24、25 的文档整理，没有实际运行过它们。
 
 | 项目 | 做什么 | 差别 |
 |---|---|---|
 | [Devin Outposts](https://docs.devin.ai/cloud/outposts/overview)、[Cursor 自有机器](https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/computer-use) | 操作你自己的 Windows、Mac 桌面 | 它们的 agent 跑在自己的云上，向你的机器发命令；qarig 运行的是你装在那台机器上的 Codex 或 Claude Code，记录留在你这里 |
-| [Orca](https://github.com/stablyai/orca)、[agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | 并行跑很多 agent，有界面可以查看和指挥 | 它们适合并行写代码；qarig 适合把结果拿到别的机器上试，没有聊天界面 |
+| [GOAT](https://github.com/goat-si/goat) | 用一个桌面或手机应用，在你自己的多台机器上运行 Codex、Claude Code 等；能操作桌面应用和真手机 | 最接近，范围也更广，是和 agent 一起工作的地方。它的 README 没提给屏幕排队，也没提逐项结论 |
+| [ChatGPT 远程连接](https://learn.chatgpt.com/docs/remote-connections) | 在你的另一台 Mac 或 Windows 上使用 Codex，包括那台机器的 computer use | 由你来指挥对话；文档里没有由 agent 派任务，也没有给屏幕排队 |
+| [Orca](https://github.com/stablyai/orca)、[agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | 并行跑很多 agent，有界面可以查看和指挥；Orca 还能用远程机器、操作桌面（测试版） | 它们适合并行写代码；qarig 适合把结果拿到别的机器上试，没有聊天界面 |
 | [lobehub/acceptance](https://github.com/lobehub/acceptance) | 一套技能，把需求变成检查项和报告 | 只在 agent 所在的机器上跑，不管别的机器，也不给设备排队 |
-| [agent-device](https://github.com/callstack/agent-device) | 让 agent 操作手机、模拟器、网页和桌面应用 | 是给 agent 用的操作工具，不派任务；qarig 的任务里可以用它 |
+| [agent-device](https://github.com/callstack/agent-device) | 让 agent 操作手机、模拟器、网页，以及 macOS、Linux 的桌面应用 | 是给 agent 用的操作工具，不派任务；qarig 的任务里可以用它 |
 | [Simlock](https://github.com/callstackincubator/simlock) | 跨机器出租手机和模拟器 | 不管电脑屏幕，也不派 agent 任务 |
 | 自己架的 CI runner | 在你的机器上跑脚本 | 脚本要自己写；在 Windows 上一般以服务方式运行，没有桌面 |
 

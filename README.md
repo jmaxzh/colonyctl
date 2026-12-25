@@ -5,10 +5,19 @@ jobs never get the same screen or phone, and you use the subscriptions you alrea
 
 [简体中文](README.zh-CN.md)
 
-> **Status: pre-release (M2).** Codex and Claude Code, on one or several machines. The quickstart was checked by hand
-> with a real Codex on Windows and macOS for M1a; what several machines need (installation, tunnels, worktrees) is only
-> tested with test doubles so far; Claude Code support is tested without the real CLI
-> ([how](#claude-code-support-and-how-it-is-tested)). What is planned but not there yet is under [Roadmap](#roadmap).
+> **Status: pre-release.** Everything below is implemented and tested automatically with stand-ins for the agents. Much of it
+> has not been tried with a real agent on a real machine yet:
+>
+> | | Tried with a real Codex |
+> |---|---|
+> | One machine: dispatch, sandbox, stop, recovery | yes, by hand, on Windows and macOS (M1a) |
+> | Skills, telemetry, usage | yes, on macOS; on Windows with a stand-in for the model |
+> | Several machines: installation, tunnels, worktrees | **not yet** |
+> | Checks with evidence, questions, messages, `continue`, `--local`, `--file` | **not yet** |
+> | Claude Code | **not yet** with the real CLI ([why](#claude-code-support-and-how-it-is-tested)) |
+> | Linux | **not yet** |
+>
+> Details: [validation log](docs/validation.md). What is planned but not there is under [Roadmap](#roadmap).
 > The project was called colonyctl until 2026-12-24 ([ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)).
 
 ![The board with fictional data](docs/assets/board-design-mock.png)
@@ -50,13 +59,14 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 - **No lost events, no double runs.** Nodes store events before they send them, and the hub acknowledges only what it
   has committed. Each execution is attempted at most once; after a crash you see `lost`, never a silent rerun.
 - **Keeps the record.** For every job: the agent's raw output, every step, usage per API request, its own telemetry
-  and transcript, and the exact definition it ran with. It stays on your machine, in files and a SQLite database.
+  and transcript, and the exact definition it ran with. It stays on your machine, in files and a SQLite database. That
+  includes secrets the agent printed: qarig masks only those it knows (`secrets.toml`). Files go after 30 days, the steps in the database stay.
 
 ## What it is not
 
 - Not an IDE or chat UI, and not a replacement for the interfaces of Codex or Claude Code.
-- Not a hosted service. Everything runs on your machines and your data stays there; qarig collects no telemetry
-  for itself.
+- Not a hosted service. qarig runs on your machines, keeps its records there and collects no telemetry for itself. The
+  agents still send prompts, code and what they see, screenshots included, to their providers, as they do without qarig.
 - Not a login broker. qarig launches the agent CLIs you installed and logged in to; it never handles your
   credentials.
 
@@ -65,7 +75,9 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
 qarig drives the `claude` CLI you installed and logged in to, in headless stream-json mode (`claude -p`); it does
 not use the Agent SDK ([ADR 0007](docs/adr/0007-launch-users-claude-cli.md)). Each job gets its own MCP servers
 (`--mcp-config` with `--strict-mcp-config`), its skills as a plugin, a session id chosen up front, and permissions
-narrowed to its definition. Claude Code's sandbox does not run on native Windows, so there `workspace-write` jobs can
+narrowed to its definition. `read-only` and `workspace-write` jobs load your own Claude Code settings but none of the
+repository's, whose hooks would run whatever the job may do ([ADR 0030](docs/adr/0030-review-findings.md)); the agent is told to read
+the project's `CLAUDE.md` itself. Claude Code's sandbox does not run on native Windows, so there `workspace-write` jobs can
 edit files but get no shell tool. If your Claude Code settings would let a `workspace-write` job edit outside its
 workspace, the node refuses such jobs and says which file and key to change. That is `permissions.additionalDirectories`;
 an allow rule for `Edit` or `Write` without a path, or with an absolute path, `~` or `..`; and on macOS and Linux also
@@ -92,7 +104,7 @@ checks. If a job misbehaves, its raw output archive shows exactly what Claude Co
 > the same version: on macOS with a real model, on Windows with a stand-in for the model API
 > ([validation log](docs/validation.md)). Nothing has been checked with a real Codex on Linux. Expect rough edges, and keep the data directory separate from anything you care about.
 
-You need [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 22 or later with
+You need [Rust](https://rustup.rs) (stable; on Windows with the Visual C++ build tools, which rustup offers to install), git, [Node.js](https://nodejs.org) 22 or later with
 [pnpm](https://pnpm.io) 10 (for the board), and the [Codex CLI](https://github.com/openai/codex), installed and logged
 in (`codex login`); to run Claude Code jobs, also [Claude Code](https://code.claude.com/docs), installed and logged in
 ([below](#run-claude-code-jobs)). Windows comes first below; macOS and Linux differ only where noted.
@@ -245,8 +257,11 @@ verdict = "structured"
 ```
 
 ```powershell
-qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature/login --prompt-file accept.md
+qarig dispatch --agent accept-gui --platform windows --repo my-app --ref feature/login --prompt-file accept.md --check "A1=Reopen the tab: still signed in"
 ```
+
+`qarig report <job> --out report/` then writes the results and their evidence to a directory. To use the Codex plugins of that
+machine, computer use among them, the agent needs `user_plugins = true` and the node `allow_user_plugins = true` under `[policy]`.
 
 An agent with `full-access` can do on that machine what you can. Offer it only on machines you would let it use.
 
@@ -296,7 +311,7 @@ desktop of the other machine: agents run in that session.
    an answer.
 
 2. Copy qarig (on Windows also `qarig-background.exe`) and the token file to the machine. Both programs can be
-   built there, or taken from a CI run's artifacts (`chmod +x qarig` on macOS).
+   built there, or taken from a CI run's artifacts (kept for 7 days, not signed; `chmod +x qarig` on macOS).
 
 3. On the machine, write the configuration, edit it as in step 3 of the quickstart, and install the node:
 
@@ -373,14 +388,16 @@ it. Details: [docs/architecture.md](docs/architecture.md).
 
 ## How it compares
 
-From each project's documentation on 2026-12-24; we have not run them.
+From each project's documentation on 2026-12-24 and 25; we have not run them.
 
 | Project | What it does | The difference |
 |---|---|---|
 | [Devin Outposts](https://docs.devin.ai/cloud/outposts/overview), [Cursor on your own machines](https://docs.grok.com/build/agents-window/cloud-agent/self-hosted/computer-use) | operate the desktop of your own Windows and Mac machines | their agent runs in their cloud and sends commands to your machine; qarig runs the Codex or Claude Code you installed there and keeps the records with you |
-| [Orca](https://github.com/stablyai/orca), [agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | many agents in parallel, with an app to watch and steer them | made for writing code side by side; qarig is made for trying the result on other machines, and has no chat interface |
+| [GOAT](https://github.com/goat-si/goat) | runs Codex, Claude Code and others on your own machines from one desktop or mobile app; operates desktop apps and physical phones | the closest one, and broader: a place to work with agents. Its README names no queue for a screen and no result per check |
+| [ChatGPT remote connections](https://learn.chatgpt.com/docs/remote-connections) | work with Codex on another Mac or Windows PC of yours, with its computer use | you steer chats; no jobs an agent dispatches and no queue for the screen in its documentation |
+| [Orca](https://github.com/stablyai/orca), [agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) | many agents in parallel, with an app to watch and steer them; Orca also on remote machines and with desktop control (beta) | made for writing code side by side; qarig is made for trying the result on other machines, and has no chat interface |
 | [lobehub/acceptance](https://github.com/lobehub/acceptance) | skills that turn requirements into checks and a report | works on the machine the agent runs on; no other machines, no queue for devices |
-| [agent-device](https://github.com/callstack/agent-device) | lets an agent operate phones, simulators, web pages and desktop apps | a tool for the agent, not a dispatcher; a job in qarig can use it |
+| [agent-device](https://github.com/callstack/agent-device) | lets an agent operate phones, simulators, web pages and macOS and Linux desktop apps | a tool for the agent, not a dispatcher; a job in qarig can use it |
 | [Simlock](https://github.com/callstackincubator/simlock) | leases phones and simulators across machines | no desktop screens and no agent jobs |
 | Self-hosted CI runners | run scripts on your machines | you write the script; on Windows they usually run as a service, without a desktop |
 
