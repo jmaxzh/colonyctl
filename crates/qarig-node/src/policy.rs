@@ -165,6 +165,14 @@ fn overlaps_protected(node_dir: &Path, path: &Path) -> bool {
         .any(|protected| paths::resolve(protected).is_ok_and(|p| paths::overlaps(path, &p)))
 }
 
+/// Whether the file at `path` (resolved) lies where qarig or an agent keeps its configuration
+/// and credentials. The jobs' worktrees do not count, wherever they are.
+pub(crate) fn is_protected(node_dir: &Path, worktree_root: &Path, path: &Path) -> bool {
+    let in_worktrees =
+        paths::resolve(worktree_root).is_ok_and(|root| paths::is_within(path, &root));
+    !in_worktrees && overlaps_protected(node_dir, path)
+}
+
 /// Refuses a new worktree at `path` (resolved) in a directory qarig or an agent keeps
 /// its configuration in, except in `worktrees/` of the node's data directory.
 pub(crate) fn check_worktree_place(node_dir: &Path, path: &Path) -> Result<(), Rejection> {

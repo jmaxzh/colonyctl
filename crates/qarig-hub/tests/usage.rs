@@ -146,6 +146,7 @@ fn finished(start: &StartJob) -> KnownEvent {
         tree_gone: true,
         truncated: false,
         quota_end: None,
+        checks: vec![],
     })
 }
 

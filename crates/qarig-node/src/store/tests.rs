@@ -74,6 +74,7 @@ fn finished(error: &str) -> NewEvent {
         tree_gone: true,
         truncated: false,
         quota_end: None,
+        checks: vec![],
     })
     .into()
 }

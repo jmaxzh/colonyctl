@@ -7,20 +7,21 @@ use std::time::Duration;
 use qarig_protocol::api::EXIT_WAIT_TIMED_OUT;
 use qarig_protocol::api::ErrorDetail;
 use qarig_protocol::api::{
-    AgentView, DispatchRequest, DispatchResponse, JobActionResponse, JobList, JobView,
-    ListJobsQuery, ListTasksQuery, MAX_WAIT_TIMEOUT_S, NodeView, StepList, StepsQuery, StopRequest,
-    TaskList, WaitMode, WaitRequest, WaitResponse,
+    AgentView, DispatchRequest, DispatchResponse, JobActionResponse, JobList, JobReport, JobView,
+    ListJobsQuery, ListTasksQuery, MAX_WAIT_TIMEOUT_S, NodeView, ReviewCheckRequest, StepList,
+    StepsQuery, StopRequest, TaskList, TaskReport, WaitMode, WaitRequest, WaitResponse,
 };
 use qarig_protocol::domain::{Requirements, WorkspaceSpec};
 use qarig_protocol::ids::{JobId, TaskId};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::cli::{DispatchArgs, LogsArgs, StatusArgs, StopArgs, WaitArgs};
+use crate::cli::{DispatchArgs, LogsArgs, ReportArgs, ReviewArgs, StatusArgs, StopArgs, WaitArgs};
 use crate::client::{ApiClient, REQUEST_TIMEOUT, WAIT_MARGIN, decode, query_pairs};
 use crate::failure::Failure;
 use crate::identity::Environment;
 use crate::output::{self, Output};
+use crate::reports;
 
 /// The longest pause between retries of a wait after the hub went away.
 const MAX_WAIT_BACKOFF: Duration = Duration::from_secs(30);
@@ -202,6 +203,7 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
             labels: args.labels,
         },
         timeout_s: args.timeout_s,
+        checks: args.checks,
     })
 }
 
@@ -251,6 +253,89 @@ pub async fn stop_or_cancel(
     print(out, value, |response: JobActionResponse| {
         output::action_line(&response) + "\n"
     })
+}
+
+/// `qarig report`.
+pub async fn report(client: &ApiClient, args: ReportArgs, out: Output) -> Result<u8, Failure> {
+    let (value, of_task) = match (args.job, &args.task) {
+        (Some(job), _) => {
+            let mut path = job_path(job);
+            path.push("report".to_owned());
+            (client.get(&path, &[]).await?, false)
+        }
+        (None, Some(task)) => {
+            let path = ["api", "v1", "tasks", task.as_str(), "report"];
+            (client.get(&path, &[]).await?, true)
+        }
+        (None, None) => return Err(Failure::invalid(Some("job"), "give a job or a task")),
+    };
+    let report = if of_task {
+        decode::<TaskReport>(value.clone())?
+    } else {
+        let job: JobReport = decode(value.clone())?;
+        TaskReport {
+            task: job.task.clone(),
+            title: Some(job.title.clone()),
+            latest_commit: job.commit.clone(),
+            jobs: vec![job],
+        }
+    };
+    let Some(dir) = args.out else {
+        return print(out, value, |_: Value| {
+            if report.jobs.iter().all(|job| job.checks.is_empty()) {
+                return "no checks\n".to_owned();
+            }
+            report.jobs.iter().map(reports::text).collect()
+        });
+    };
+    let checks = report.jobs.iter().flat_map(|job| &job.checks);
+    let (fetched, _) = reports::fetch(client, checks, &dir.join("evidence"), u64::MAX).await?;
+    let files = fetched
+        .iter()
+        .filter_map(|(sha256, path)| {
+            Some((*sha256, format!("evidence/{}", path.file_name()?.to_str()?)))
+        })
+        .collect();
+    let text = if of_task {
+        reports::task_markdown(&report, &files)
+    } else {
+        report
+            .jobs
+            .iter()
+            .map(|job| reports::markdown(job, &files))
+            .collect()
+    };
+    let path = dir.join("report.md");
+    std::fs::write(&path, text)
+        .map_err(|e| Failure::internal(format!("cannot write {}: {e}", path.display())))?;
+    if out.json {
+        out.print_json(&json!({ "report": path, "files": fetched.len() }));
+    } else {
+        println!("{} ({} files)", path.display(), fetched.len());
+    }
+    Ok(0)
+}
+
+/// `qarig review`.
+pub async fn review(
+    client: &ApiClient,
+    env: &Environment,
+    args: ReviewArgs,
+    out: Output,
+) -> Result<u8, Failure> {
+    let request = ReviewCheckRequest {
+        status: args.status,
+        reason: args.reason,
+        by: Some(env.cli_dispatcher()),
+    };
+    let mut path = job_path(args.job);
+    path.extend([
+        "checks".to_owned(),
+        args.check.to_string(),
+        "review".to_owned(),
+    ]);
+    let value = client.post(&path, &request, REQUEST_TIMEOUT).await?;
+    print(out, value, |report: JobReport| reports::text(&report))
 }
 
 /// `qarig board`: asks the hub for a new one-time board login link and prints it.

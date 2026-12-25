@@ -848,7 +848,7 @@ struct JobDirRow {
 }
 
 const JOB_DIRS: &str = "SELECT d.path, d.lease_epoch, d.job, d.attempt, d.raw_output_state,
-        d.transcript_state, d.otel_state,
+        d.transcript_state, d.otel_state, d.evidence_state,
         l.accepted_at_ms IS NOT NULL AND coalesce(l.process_end, '') <> 'not_started',
         l.ended_at_ms, coalesce(l.foreign_attempt, 0)
    FROM job_dirs d LEFT JOIN launches l ON l.lease_epoch = d.lease_epoch
@@ -856,7 +856,12 @@ const JOB_DIRS: &str = "SELECT d.path, d.lease_epoch, d.job, d.attempt, d.raw_ou
 
 fn job_dir_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDirRow> {
     let mut pending = Vec::new();
-    for (column, what) in [(4, "raw output"), (5, "transcript"), (6, "telemetry")] {
+    for (column, what) in [
+        (4, "raw output"),
+        (5, "transcript"),
+        (6, "telemetry"),
+        (7, "evidence"),
+    ] {
         if row.get::<_, String>(column)? == "pending" {
             pending.push(what);
         }
@@ -870,9 +875,9 @@ fn job_dir_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobDirRow> {
             attempt: AttemptNo::new(row.get(3)?),
         },
         pending,
-        started: row.get(7)?,
-        ended_at: row.get(8)?,
-        foreign: row.get(9)?,
+        started: row.get(8)?,
+        ended_at: row.get(9)?,
+        foreign: row.get(10)?,
     })
 }
 

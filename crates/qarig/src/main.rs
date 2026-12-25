@@ -19,6 +19,7 @@ mod identity;
 mod mcp;
 mod output;
 mod program;
+mod reports;
 
 use std::process::ExitCode;
 use std::sync::Mutex;

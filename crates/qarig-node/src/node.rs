@@ -26,6 +26,7 @@ use crate::context::Context;
 use crate::db;
 use crate::executor::Executor;
 use crate::otlp;
+use crate::report;
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{OutboxLimits, Store};
 use crate::worktree;
@@ -105,7 +106,8 @@ impl Node {
     ///    reported `lost`; git processes of unfinished worktrees are ended), and removes
     ///    cached skill bundles no job directory uses;
     /// 3. starts the telemetry receiver on `127.0.0.1` unless `[node] telemetry = false`
-    ///    (if it cannot bind, jobs run without telemetry);
+    ///    (if it cannot bind, jobs run without telemetry), and the service agents report
+    ///    the results of checks to (if it cannot bind, the node takes no job with checks);
     /// 4. detects the runtimes and starts, in background tasks on the current Tokio
     ///    runtime, the hub connection (handshake, outbox, heartbeats, reconnects with
     ///    backoff), job execution and, at once and every hour, the removal of worktrees and
@@ -177,6 +179,11 @@ impl Node {
                 // Jobs run without telemetry, as with `telemetry = false`.
                 Err(e) => tracing::warn!(error = %e, "the telemetry receiver cannot start"),
             }
+        }
+        match report::Server::start().await {
+            Ok(reports) => ctx = ctx.with_reports(reports),
+            // The hub then gives this node no job with checks.
+            Err(e) => tracing::warn!(error = %e, "the report service cannot start"),
         }
         let ctx = Arc::new(ctx);
         let executor = Executor::new(ctx.clone());
@@ -262,6 +269,9 @@ impl NodeHandle {
         if let Some(ctx) = self.ctx.take() {
             if let Some(telemetry) = &ctx.telemetry {
                 telemetry.shutdown();
+            }
+            if let Some(reports) = &ctx.reports {
+                reports.shutdown();
             }
             ctx.events.flush().await;
             store = Some(ctx.store.clone());

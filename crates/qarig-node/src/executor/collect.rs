@@ -10,7 +10,7 @@ const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// What is known of an attempt's files of one kind (`job_dirs.*_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileState {
+pub(super) enum FileState {
     /// The hub does not have them, or not all of them.
     Pending,
     /// The hub has them.
@@ -86,11 +86,12 @@ impl Executor {
 
     /// Records what became of an attempt's files of one kind. What the hub once had stays
     /// uploaded.
-    fn note_files(&self, ids: AttemptIds, item: CollectItem, state: FileState) {
+    pub(super) fn note_files(&self, ids: AttemptIds, item: CollectItem, state: FileState) {
         let column = match item {
             CollectItem::RawOutput => "raw_output_state",
             CollectItem::Transcript => "transcript_state",
             CollectItem::Otel => "otel_state",
+            CollectItem::Files => "evidence_state",
             _ => return,
         };
         let state = match state {
@@ -152,6 +153,7 @@ impl Executor {
                 }
                 CollectItem::Transcript => self.collect_transcripts(ids, &dir).await,
                 CollectItem::Otel => self.collect_telemetry(ids, &dir).await,
+                CollectItem::Files => self.upload_evidence(ids, &dir).await,
                 // An item of a later version: the others are still uploaded.
                 _ => {
                     tracing::debug!(job = %ids.job, ?item, "unknown collect item skipped");
@@ -160,6 +162,72 @@ impl Executor {
             };
             self.note_files(ids, item, state);
         }
+    }
+
+    /// Uploads the evidence of an attempt that the hub does not have, also while the attempt
+    /// runs, and reports each file with an `artifact` event. One at a time: `collect` can ask
+    /// for them while the attempt's own upload is still going on.
+    pub(super) async fn upload_evidence(&self, ids: AttemptIds, dir: &JobDir) -> FileState {
+        let _alone = self.uploading_evidence.lock().await;
+        type Row = (String, String, Option<String>);
+        let rows = self.ctx.store.with_conn(|conn| {
+            conn.prepare(
+                "SELECT sha256, name, media_type FROM evidence
+                  WHERE lease_epoch = ?1 AND uploaded = 0 ORDER BY name, sha256",
+            )?
+            .query_map([epoch_i64(ids.epoch)], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<Row>, _>>()
+        });
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read the recorded evidence");
+                return FileState::Pending;
+            }
+        };
+        let mut state = FileState::Uploaded;
+        for (sha256, name, media_type) in rows {
+            let copy = dir
+                .path()
+                .join(crate::report::EVIDENCE_DIR_NAME)
+                .join(&sha256);
+            let uploaded = self
+                .upload_artifact(
+                    ids,
+                    &copy,
+                    ArtifactKind::File,
+                    ArtifactName::new(name.clone()),
+                    media_type,
+                )
+                .await;
+            if uploaded != FileState::Uploaded {
+                state = FileState::Pending;
+                continue;
+            }
+            let noted = self.ctx.store.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE evidence SET uploaded = 1
+                      WHERE lease_epoch = ?1 AND sha256 = ?2 AND name = ?3",
+                    params![epoch_i64(ids.epoch), sha256, name],
+                )
+            });
+            if let Err(e) = noted {
+                tracing::error!(error = %e, "cannot record that evidence was uploaded");
+            }
+        }
+        let any: Result<bool, _> = self.ctx.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM evidence WHERE lease_epoch = ?1)",
+                [epoch_i64(ids.epoch)],
+                |row| row.get(0),
+            )
+        });
+        if matches!(any, Ok(false)) {
+            return FileState::Nothing;
+        }
+        state
     }
 
     /// Uploads the files the runtime returns for the attempt's session, as masked copies,

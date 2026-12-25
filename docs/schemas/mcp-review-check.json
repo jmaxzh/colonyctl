@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewCheckParams",
+  "description": "Parameters of `review_check`: change a result after you found out that the agent was\nwrong, for example because its script or the environment failed. The agent's own result\nstays recorded.",
+  "type": "object",
+  "properties": {
+    "check": {
+      "description": "The check.",
+      "$ref": "#/$defs/CheckId"
+    },
+    "job": {
+      "description": "The job.",
+      "$ref": "#/$defs/JobId"
+    },
+    "reason": {
+      "description": "What you found out.",
+      "type": "string"
+    },
+    "status": {
+      "description": "The result it should have.",
+      "$ref": "#/$defs/CheckStatus"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "job",
+    "check",
+    "status",
+    "reason"
+  ],
+  "$defs": {
+    "CheckId": {
+      "description": "The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "CheckStatus": {
+      "description": "What came out of a check.",
+      "oneOf": [
+        {
+          "description": "It holds.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "It does not hold.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "It could not be tested because of the environment (missing access, a broken setup).",
+          "type": "string",
+          "const": "blocked"
+        },
+        {
+          "description": "It was left out.",
+          "type": "string",
+          "const": "not_tested"
+        }
+      ]
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  }
+}

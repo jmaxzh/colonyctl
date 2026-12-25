@@ -250,6 +250,7 @@ fn start_job(working_dir: &str) -> StartJob {
             path: working_dir.to_owned(),
         },
         prompt: "Check the login page.".into(),
+        checks: vec![],
         bundles: vec![],
         resources: vec![],
         timeout_s: Some(600),

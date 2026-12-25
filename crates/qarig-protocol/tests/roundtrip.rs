@@ -16,13 +16,15 @@ use qarig_protocol::api::{
 };
 use qarig_protocol::config::McpCommandRule;
 use qarig_protocol::domain::{
-    AgentDefSnapshot, Dispatcher, DispatcherKind, Effort, JobState, Outcome, ParseRuntimeIdError,
-    Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer,
-    SnapshotRequirements, Verdict, VerdictMode, VerdictReport, WorkspaceSpec,
+    AgentDefSnapshot, Baseline, CheckOutcome, CheckSpec, CheckStatus, Dispatcher, DispatcherKind,
+    Effort, JobState, Outcome, ParseRuntimeIdError, Permissions, Platform, Requirements,
+    ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer, SnapshotRequirements, Verdict,
+    VerdictMode, VerdictReport, WorkspaceSpec,
 };
 use qarig_protocol::ids::{
-    AgentName, ArtifactName, AttemptNo, BootId, ClientRequestId, Generation, InstanceId, JobId,
-    Label, LeaseEpoch, NodeName, RepoName, ResourceName, Seq, SessionId, StreamId, TaskId, TurnId,
+    AgentName, ArtifactName, AttemptNo, BootId, CheckId, ClientRequestId, Generation, InstanceId,
+    JobId, Label, LeaseEpoch, NodeName, RepoName, ResourceName, Seq, SessionId, StreamId, TaskId,
+    TurnId,
 };
 use qarig_protocol::node::auth::{
     AccountHmac, AccountHmacKey, AuthProof, BlobToken, NodeToken, Nonce, TokenId,
@@ -32,15 +34,15 @@ use qarig_protocol::node::blob::{
 };
 use qarig_protocol::node::{
     Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, AttemptPhase, Authenticate, Challenge,
-    Collect, CollectItem, DroppedEvent, EventBatch, EventClass, EventEnvelope, ExitInfo, Heartbeat,
-    Hello, HubFrame, JobAccepted, JobFinished, JobKey, JobRejected, JobStarted, KnownEvent,
-    NodeEvent, NodeFrame, NodeInfo, NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent,
-    OtelRecord, OtelSignal, OutboxStats, PROTOCOL_VERSION, PauseReason, Probe, ProbeResult,
-    ProcessEnd, ProcessIdentity, ProtocolVersion, RateLimitEvent, RejectCode, RejectHandling,
-    RejectReason, Rejected, RepoInfo, ResourceInfo, ResourceState, ResourceStatus, RunningAttempt,
-    RuntimeCapabilities, RuntimeInfo, SessionInfoEvent, Software, StartJob, StepEvent, StopJob,
-    StopReason, StreamPosition, TurnEndedEvent, TurnStatus, UsageEvent, UsageSummaryEvent,
-    UsageTotalsEvent, Welcome, decode_frame, encode_frame, limits,
+    CheckEvidence, CheckResultEvent, Collect, CollectItem, DroppedEvent, EventBatch, EventClass,
+    EventEnvelope, ExitInfo, Heartbeat, Hello, HubFrame, JobAccepted, JobFinished, JobKey,
+    JobRejected, JobStarted, KnownEvent, NodeEvent, NodeFrame, NodeInfo, NodeSettings, NoticeEvent,
+    NoticeLevel, OsInfo, OtelEvent, OtelRecord, OtelSignal, OutboxStats, PROTOCOL_VERSION,
+    PauseReason, Probe, ProbeResult, ProcessEnd, ProcessIdentity, ProtocolVersion, RateLimitEvent,
+    RejectCode, RejectHandling, RejectReason, Rejected, RepoInfo, ResourceInfo, ResourceState,
+    ResourceStatus, RunningAttempt, RuntimeCapabilities, RuntimeInfo, SessionInfoEvent, Software,
+    StartJob, StepEvent, StopJob, StopReason, StreamPosition, TurnEndedEvent, TurnStatus,
+    UsageEvent, UsageSummaryEvent, UsageTotalsEvent, Welcome, decode_frame, encode_frame, limits,
 };
 use qarig_protocol::steps::{
     FileChangeKind, PlanEntry, PlanEntryStatus, RawSpan, Step, StepKind, StepPayload, ToolKind,
@@ -219,6 +221,7 @@ fn node_info() -> NodeInfo {
             name: RepoName::new("app"),
         }],
         user_plugins: true,
+        checks: true,
     }
 }
 
@@ -395,6 +398,33 @@ fn every_known_event() -> Vec<KnownEvent> {
             tree_gone: true,
             truncated: false,
             quota_end: Some(vec![rate_limit()]),
+            checks: vec![CheckOutcome {
+                id: CheckId::new("A1"),
+                status: CheckStatus::Failed,
+                baseline: Some(Baseline::Passed),
+            }],
+        }),
+        KnownEvent::CheckResult(CheckResultEvent {
+            job,
+            attempt,
+            lease_epoch,
+            report: 1,
+            check: CheckId::new("A1"),
+            title: None,
+            status: CheckStatus::Failed,
+            baseline: Some(Baseline::Passed),
+            observation: "The sign-in page comes back".into(),
+            evidence: vec![CheckEvidence {
+                name: ArtifactName::new("a1.png"),
+                description: "After reopening the tab".into(),
+                blob: BlobRef {
+                    sha256: Sha256Digest::of(b"png"),
+                    size: 3,
+                    media_type: Some("image/png".into()),
+                },
+            }],
+            commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            changed_files: Some(false),
         }),
         KnownEvent::Notice(NoticeEvent {
             level: NoticeLevel::Warning,
@@ -633,6 +663,10 @@ fn hub_frames_round_trip() {
                 path: "C:/work/app".into(),
             },
             prompt: "Bisect the coupon crash on the phone.".into(),
+            checks: vec![CheckSpec {
+                id: CheckId::new("A1"),
+                title: "The coupon applies".into(),
+            }],
             bundles: vec![BlobRef {
                 sha256: Sha256Digest::of(b"bundle"),
                 size: 4096,
@@ -883,18 +917,23 @@ fn mcp_command_entries_match_commands_and_argument_prefixes() {
 
 #[test]
 fn version_gating() {
-    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 2));
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 3));
     let v1_0 = ProtocolVersion::new(1, 0);
     let v1_1 = ProtocolVersion::new(1, 1);
     for kind in ["session_info", "usage_summary", "otel"] {
         assert_eq!(KnownEvent::version_of(kind), Some(v1_1), "{kind}");
     }
-    for kind in KnownEvent::KINDS
-        .iter()
-        .filter(|k| !matches!(**k, "session_info" | "usage_summary" | "otel"))
-    {
+    for kind in KnownEvent::KINDS.iter().filter(|k| {
+        !matches!(
+            **k,
+            "session_info" | "usage_summary" | "otel" | "check_result"
+        )
+    }) {
         assert_eq!(KnownEvent::version_of(kind), Some(v1_0), "{kind}");
     }
+    let v1_3 = ProtocolVersion::new(1, 3);
+    assert_eq!(KnownEvent::version_of("check_result"), Some(v1_3));
+    assert_eq!(CollectItem::Files.introduced_in(), v1_3);
     assert_eq!(KnownEvent::version_of("transcript_chunk"), None);
     assert_eq!(CollectItem::RawOutput.introduced_in(), v1_0);
     assert_eq!(CollectItem::Transcript.introduced_in(), v1_0);
@@ -1162,6 +1201,7 @@ fn job_view() -> JobView {
         outcome: Some(Outcome::Completed),
         node_outcome: None,
         verdict: Some(Verdict::Failed),
+        checks: None,
         attempts: 1,
         queued_at: ts("2026-12-22T14:58:00Z"),
         started_at: Some(ts("2026-12-22T14:58:05Z")),
@@ -1324,6 +1364,7 @@ fn api_types_round_trip() {
             labels: vec![],
         },
         timeout_s: Some(3_600),
+        checks: vec![],
     };
     let value = round_trip(&request);
     assert_eq!(value["clientRequestId"], "req-1");

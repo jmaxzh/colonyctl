@@ -11,7 +11,7 @@ import {
   IconTickCircle,
 } from '@douyinfe/semi-icons';
 import type { JobView, Verdict } from '../api/types';
-import { displayStatus, type DisplayStatus } from '../lib/jobs';
+import { displayStatus, shownVerdict, type DisplayStatus } from '../lib/jobs';
 
 export type TagColor = NonNullable<ComponentProps<typeof Tag>['color']>;
 
@@ -106,6 +106,7 @@ export const VERDICT_META: Record<Verdict, StateMeta> = {
 /** A job's progress segment: the verdict once a finished job has one, otherwise its status. */
 export function segmentMeta(job: JobView): StateMeta {
   const status = displayStatus(job);
-  if (status === 'done' && job.verdict !== null) return VERDICT_META[job.verdict];
+  const verdict = shownVerdict(job);
+  if (status === 'done' && verdict !== null) return VERDICT_META[verdict];
   return STATUS_META[status];
 }

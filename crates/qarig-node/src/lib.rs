@@ -30,6 +30,7 @@ mod node;
 mod otlp;
 mod policy;
 mod quota;
+mod report;
 mod repos;
 pub mod secrets;
 mod store;

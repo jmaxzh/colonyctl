@@ -53,6 +53,13 @@ const clockSecondsFormat = new Intl.DateTimeFormat('en-GB', {
   hour12: false,
 });
 
+/** `12 KB`, `1.4 MB`. */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1_000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${Math.round(bytes / 1_000)} KB`;
+  return `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
 /** Local wall-clock time, `15:42`. */
 export function formatClock(iso: string | number): string {
   return clockFormat.format(new Date(iso));

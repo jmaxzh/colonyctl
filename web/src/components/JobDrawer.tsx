@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { Banner, Button, Descriptions, SideSheet, Spin, Typography } from '@douyinfe/semi-ui-19';
 import { IconArrowDown } from '@douyinfe/semi-icons';
+import type { BoardApi } from '../api/client';
 import type { JobView, NodeView, StepView, TaskView } from '../api/types';
+import { useLoaded } from '../hooks/useReport';
 import type { JobSteps } from '../hooks/useJobSteps';
 import {
   displayStatus,
@@ -14,16 +16,18 @@ import {
 } from '../lib/jobs';
 import { buildLog, latestMessage } from '../lib/steps';
 import { formatClock, formatClockSeconds, formatDuration, formatSpan } from '../lib/format';
+import { ChecksCard } from './ChecksCard';
 import { JobActionButton, type JobAction } from './JobActionButton';
 import { Markdown } from './Markdown';
 import { NodeLabel } from './NodeLabel';
 import { StatusTag } from './StatusTag';
 import { StepLog } from './StepLog';
 import { UsageSummary } from './UsageSummary';
-import { VerdictLabel } from './VerdictLabel';
+import { ResultLabel } from './ResultLabel';
 import styles from './JobDrawer.module.css';
 
 export interface JobDrawerProps {
+  api: BoardApi;
   visible: boolean;
   /** The job to show. Stays set while the drawer animates closed. */
   job: JobView | null;
@@ -147,7 +151,7 @@ function ConclusionCard({ job, steps }: { job: JobView; steps: readonly StepView
           <span className={styles.cardMeta}>
             {finished ? (
               <>
-                Verdict <VerdictLabel verdict={job.verdict} />
+                Result <ResultLabel job={job} />
               </>
             ) : (
               <>
@@ -257,6 +261,7 @@ function DrawerHeader({ job, task, nodes, now, quietAfterS, receivedAt, onAction
 }
 
 export default function JobDrawer({
+  api,
   visible,
   job,
   task,
@@ -270,6 +275,12 @@ export default function JobDrawer({
   onAction,
 }: JobDrawerProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const checks = job?.checks ?? null;
+  const report = useLoaded(
+    job === null ? null : String(job.id),
+    job === null || checks === null ? null : `${job.id} ${job.state} ${checks.revision}`,
+    () => api.getJobReport(job?.id ?? 0),
+  );
   const items = useMemo(() => buildLog(steps.steps), [steps.steps]);
 
   useEffect(() => {
@@ -306,6 +317,7 @@ export default function JobDrawer({
       {job !== null && (
         <div ref={scrollRef} className={styles.scroll}>
           <StateBanner job={job} now={now} quietAfterS={quietAfterS} steps={steps.steps} />
+          {checks !== null && <ChecksCard key={job.id} report={report.value} error={report.error} fileUrl={api.fileUrl} />}
           <ConclusionCard job={job} steps={steps.steps} />
           {job.tokens !== null && (
             <section className={styles.section} aria-labelledby="usage-heading">

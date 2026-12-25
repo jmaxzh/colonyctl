@@ -1,4 +1,4 @@
-import type { JobUsage, JobView, Outcome, WaitingFor } from '../api/types';
+import type { JobUsage, JobView, Outcome, Verdict, WaitingFor } from '../api/types';
 import { firstLine, formatClock, formatStarted } from './format';
 
 /**
@@ -52,13 +52,16 @@ export function displayStatus(job: JobView): DisplayStatus {
   }
 }
 
+/** The verdict to show: with results changed afterwards, if any were. */
+export const shownVerdict = (job: JobView): Verdict | null => job.checks?.verdict ?? job.verdict;
+
 /**
  * Whether a finished job counts as failed for the top bar and for sorting tasks: an
  * outcome other than `completed` and `stopped`, or the verdict `failed` (api.md §5).
  */
 export function isFailure(job: JobView): boolean {
   if (job.state !== 'finished') return false;
-  if (job.verdict === 'failed') return true;
+  if (shownVerdict(job) === 'failed') return true;
   return job.outcome !== null && job.outcome !== 'completed' && job.outcome !== 'stopped';
 }
 

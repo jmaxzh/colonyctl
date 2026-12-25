@@ -18,6 +18,7 @@ use crate::bundle::BundleCache;
 use crate::layout::WORKTREES_DIR_NAME;
 use crate::otlp;
 use crate::quota;
+use crate::report;
 use crate::repos::Git;
 use crate::store::Store;
 use crate::worktree::Worktrees;
@@ -40,6 +41,8 @@ pub(crate) struct Context {
     pub blobs: BlobClient,
     /// The telemetry receiver, unless `[node] telemetry = false` or it could not start.
     pub telemetry: Option<Arc<otlp::Receiver>>,
+    /// The service agents report the results of checks to, unless it could not start.
+    pub reports: Option<Arc<report::Server>>,
     /// The hub's key for account HMACs (`welcome.accountHmacKey`), shared with the
     /// telemetry receiver; `None` until a hub of protocol 1.1 sent one.
     pub account_hmac_key: Arc<RwLock<Option<AccountHmacKey>>>,
@@ -81,6 +84,7 @@ impl Context {
             runtimes,
             blobs,
             telemetry: None,
+            reports: None,
             account_hmac_key: Arc::new(RwLock::new(None)),
             detected: RwLock::new(Vec::new()),
             rate_limits: Mutex::new(BTreeMap::new()),
@@ -92,6 +96,12 @@ impl Context {
     /// Uses `receiver` for the attempts' telemetry; it shares `account_hmac_key`.
     pub fn with_telemetry(mut self, receiver: Arc<otlp::Receiver>) -> Self {
         self.telemetry = Some(receiver);
+        self
+    }
+
+    /// Uses `reports` for jobs with checks.
+    pub fn with_reports(mut self, reports: Arc<report::Server>) -> Self {
+        self.reports = Some(reports);
         self
     }
 

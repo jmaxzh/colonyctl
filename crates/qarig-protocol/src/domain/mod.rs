@@ -4,6 +4,7 @@
 //! semantics).
 
 mod agent;
+mod check;
 mod job;
 mod runtime;
 mod secret;
@@ -12,6 +13,10 @@ pub use agent::{
     AGENT_DEF_HASH_DOMAIN, AgentDef, AgentDefSnapshot, DefinitionError, Effort, McpServerDef,
     Permissions, Platform, RequirementConflict, Requirements, ResolvedAgentDef, SkillRef,
     SnapshotMcpServer, SnapshotRequirements, VerdictMode,
+};
+pub use check::{
+    Baseline, CheckOutcome, CheckSpec, CheckStatus, MAX_CHECK_TITLE_BYTES, MAX_CHECKS, verdict_of,
+    verdict_report_of,
 };
 pub use job::{
     Dispatcher, DispatcherKind, JobState, Outcome, Verdict, VerdictReport, WorkspaceSpec,

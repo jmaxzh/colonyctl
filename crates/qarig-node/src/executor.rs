@@ -18,6 +18,12 @@
 //! sends the usage the runtime reads from them as `usage` events and a `usage_summary`
 //! per source, also for attempts that ended before this version ran.
 //!
+//! For a job with checks, preparing opens the attempt's URL of the report service
+//! ([`crate::report`]). The agent has to have asked it for its tools before it works: a job
+//! whose results cannot arrive ends as `infra_error`, not as "nothing tested". When the agent
+//! completes its turn with checks unreported, it is asked for them once; that turn only adds
+//! results. The verdict then follows from the results. Evidence is uploaded while the job runs.
+//!
 //! While the agent starts, the node gathers the environment fingerprint's parts
 //! ([`crate::fprint`]); when the session reports itself (`SessionEvent::SessionInfo`) it
 //! sends `session_info` with them, and tells the telemetry endpoint the session id once
@@ -38,7 +44,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use qarig_platform::{PlatformError, RecordedLaunch, RecordedTree};
-use qarig_protocol::domain::{AgentDefSnapshot, Outcome, RuntimeId, VerdictReport, WorkspaceSpec};
+use qarig_protocol::domain::{
+    AgentDefSnapshot, CheckOutcome, Outcome, Permissions, RuntimeId, SnapshotMcpServer,
+    VerdictReport, WorkspaceSpec, verdict_report_of,
+};
 use qarig_protocol::ids::{ArtifactName, AttemptNo, JobId, LeaseEpoch, ResourceName, SessionId};
 use qarig_protocol::node::auth::AccountHmac;
 use qarig_protocol::node::blob::BlobRef;
@@ -50,7 +59,7 @@ use qarig_protocol::node::{
     StartJob, StepEvent, StopJob, StopReason, TurnEndedEvent, TurnStatus as WireTurnStatus,
     UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
-use qarig_protocol::steps::truncate_text;
+use qarig_protocol::steps::{StepPayload, truncate_text};
 use qarig_protocol::usage::{BillingMode as WireBillingMode, RateLimitSnapshot};
 use qarig_protocol::{Sha256Digest, Timestamp};
 use qarig_runtimes::io::{VerdictOutcome, limit_event_text, limit_raw_usage};
@@ -72,6 +81,7 @@ use crate::context::Context;
 use crate::fprint;
 use crate::otlp::{self, Registration, SessionLink};
 use crate::policy::{self, Rejection};
+use crate::report;
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
 use crate::store::{LaunchRow, NewEvent, epoch_i64, now_ms};
 use crate::worktree;
@@ -95,6 +105,24 @@ const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Capacity of a session's event channel.
 const SESSION_EVENT_CAPACITY: usize = 256;
+
+/// How long an agent may take to ask the report service for its tools, before the prompt is
+/// sent. Claude Code's documentation does not say whether it connects before the first
+/// prompt, so it gets [`REPORTS_CONNECT_LATE`] after the prompt as well.
+const REPORTS_CONNECT: Duration = Duration::from_secs(30);
+
+/// See [`REPORTS_CONNECT`].
+const REPORTS_CONNECT_LATE: Duration = Duration::from_secs(90);
+
+/// How long Claude Code gets to ask for the tools before the prompt is sent anyway.
+const CLAUDE_CONNECT_FIRST: Duration = Duration::from_secs(5);
+
+/// Why a job with checks ends when the agent never asked for the tools.
+const NO_REPORTS: &str =
+    "the agent did not connect to the node's report service, so results could not be reported";
+
+/// How long the turn may take in which the agent reports what it left out.
+const REMINDER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// How long the node waits for the fingerprint's parts when the session reports itself.
 const FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -157,6 +185,8 @@ pub(crate) struct Executor {
     /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
     /// epoch: their resources stay busy until the remaining processes are gone.
     lingering: Mutex<BTreeMap<u64, Lingering>>,
+    /// Held while evidence is uploaded.
+    uploading_evidence: tokio::sync::Mutex<()>,
 }
 
 /// An ended attempt whose process tree may still run.
@@ -228,6 +258,8 @@ struct End {
     tree_gone: bool,
     /// The quota the node held for the runtime's account when the attempt ended.
     quota_end: Option<Vec<RateLimitSnapshot>>,
+    /// Where the job's checks stand.
+    checks: Vec<CheckOutcome>,
 }
 
 impl End {
@@ -245,6 +277,7 @@ impl End {
             error,
             tree_gone: true,
             quota_end: None,
+            checks: Vec::new(),
         }
     }
 }
@@ -261,6 +294,9 @@ struct PumpSetup {
     fingerprint: JoinHandle<Map<String, Value>>,
     /// Tells the attempt's telemetry endpoint the session id.
     telemetry: Option<SessionLink>,
+    /// Set for the turn in which the agent only adds results: its message and verdict do not
+    /// replace those of the turn before.
+    only_results: Arc<AtomicBool>,
 }
 
 /// The fingerprint's parts that do not depend on the agent: being gathered, or gathered
@@ -321,6 +357,14 @@ async fn stop_requested(stop: &mut watch::Receiver<Option<StopRequest>>) -> Stop
     }
 }
 
+/// Returns once the agent has asked the report service for its tools; never without one.
+async fn wait_connected(reports: Option<&report::Registration>) {
+    match reports {
+        Some(reports) => reports.connected().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -347,6 +391,7 @@ impl Executor {
             collecting: Mutex::new(HashMap::new()),
             noticed: Mutex::new(HashSet::new()),
             lingering: Mutex::new(BTreeMap::new()),
+            uploading_evidence: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -838,6 +883,7 @@ impl Executor {
             plan,
             commit,
             telemetry: _,
+            mut reports,
         } = prepared;
         let stop_requested_now =
             |stop: &watch::Receiver<Option<StopRequest>>| stop.borrow().is_some();
@@ -869,6 +915,7 @@ impl Executor {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner),
         }));
+        let only_results = Arc::new(AtomicBool::new(false));
         let setup = PumpSetup {
             ids,
             runtime: runtime_id.clone(),
@@ -877,6 +924,7 @@ impl Executor {
             commit,
             fingerprint,
             telemetry,
+            only_results: only_results.clone(),
         };
         let pump = tokio::spawn(Arc::clone(self).pump(setup, receiver, signals));
         let io = SessionIo {
@@ -916,22 +964,76 @@ impl Executor {
         let session_ref = session.session_ref();
         write_session_file(&dir, &session_ref);
 
+        if let Some(mut files) = reports.as_mut().and_then(report::Registration::new_files) {
+            let this = Arc::clone(self);
+            let dir = dir.clone();
+            self.spawn(async move {
+                while files.recv().await.is_some() {
+                    let state = this.upload_evidence(ids, &dir).await;
+                    this.note_files(ids, CollectItem::Files, state);
+                }
+            });
+        }
         let mut errors: Vec<String> = Vec::new();
+        // Codex has connected to its MCP servers when the session starts, so a prompt is only
+        // sent to it once the tools are there.
+        let connects_first = runtime_id == RuntimeId::Codex;
+        let mut unreachable = false;
+        if let Some(reports) = &reports {
+            let wait = if connects_first {
+                REPORTS_CONNECT
+            } else {
+                CLAUDE_CONNECT_FIRST
+            };
+            tokio::select! {
+                () = reports.connected() => {}
+                () = tokio::time::sleep(wait) => unreachable = connects_first,
+                _ = stop_requested(&mut stop) => {}
+            }
+        }
         let mut turn: Option<(TurnStatus, Option<String>)> = None;
         let mut exited: Option<ExitInfo> = None;
         let mut stopped: Option<StopRequest> = None;
         let mut timed_out = false;
-        match session.send(&spec.prompt).await {
+        let sent = if unreachable {
+            Err(RuntimeError::Agent(NO_REPORTS.to_owned()))
+        } else {
+            session.send(&spec.prompt).await
+        };
+        match sent {
+            Err(_) if unreachable => errors.push(NO_REPORTS.to_owned()),
             Err(e) => errors.push(format!("the prompt could not be sent: {e}")),
             Ok(()) => {
                 let timeout_at = spec.timeout.map(|t| started + t);
                 let mut grace_until: Option<Instant> = None;
+                let mut reminded_at: Option<Instant> = None;
+                let connect_by = reports.as_ref().map(|_| started + REPORTS_CONNECT_LATE);
+                let mut connected = false;
                 loop {
                     tokio::select! {
                         signal = signal_rx.recv() => match signal {
                             Some(Signal::TurnEnded { status, error }) => {
+                                // The turn that only added results changes nothing else.
+                                if reminded_at.is_some() {
+                                    break;
+                                }
+                                let completed = status == TurnStatus::Completed;
                                 turn = Some((status, error));
-                                break;
+                                let missing = match &reports {
+                                    Some(reports) if completed && stopped.is_none() => {
+                                        reports.missing().await
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                if missing.is_empty() {
+                                    break;
+                                }
+                                only_results.store(true, Ordering::Relaxed);
+                                if let Err(e) = session.send(&report::reminder(&missing)).await {
+                                    tracing::warn!(error = %e, "the agent cannot be asked for the missing results");
+                                    break;
+                                }
+                                reminded_at = Some(Instant::now());
                             }
                             Some(Signal::Exited(exit)) => {
                                 exited = Some(exit);
@@ -939,6 +1041,13 @@ impl Executor {
                             }
                             None => break,
                         },
+                        () = wait_connected(reports.as_ref()), if !connected => connected = true,
+                        () = sleep_until_opt(connect_by), if !connected && stopped.is_none() => {
+                            errors.push(NO_REPORTS.to_owned());
+                            unreachable = true;
+                            break;
+                        }
+                        () = sleep_until_opt(reminded_at.map(|at| at + REMINDER_TIMEOUT)) => break,
                         request = stop_requested(&mut stop), if stopped.is_none() => {
                             stopped = Some(request);
                             grace_until = Some(Instant::now() + request.grace);
@@ -949,6 +1058,9 @@ impl Executor {
                             )
                             .await;
                         }
+                        // Whatever happens to the turn that only adds results, the job's end
+                        // is decided.
+                        () = sleep_until_opt(timeout_at), if reminded_at.is_some() => break,
                         () = sleep_until_opt(timeout_at), if stopped.is_none() => {
                             timed_out = true;
                             let request = StopRequest { reason: StopReason::Timeout, grace: DEFAULT_STOP_GRACE };
@@ -1015,6 +1127,8 @@ impl Executor {
         let stop_requested = stopped.is_some() || stop_requested_now(&stop);
         let outcome = if timed_out {
             Outcome::Timeout
+        } else if unreachable && !stop_requested {
+            Outcome::InfraError
         } else {
             match &turn {
                 Some((TurnStatus::Completed, _)) => Outcome::Completed,
@@ -1049,9 +1163,20 @@ impl Executor {
         {
             exit.end = ProcessEnd::Interrupted;
         }
+        let checks = match reports {
+            Some(reports) => reports.close().await,
+            None => Vec::new(),
+        };
+        let verdict = if checks.is_empty() {
+            collected.verdict
+        } else {
+            self.verdict_of_checks(ids, outcome, &checks, collected.verdict)
+                .await
+        };
         End {
             outcome,
-            verdict: collected.verdict,
+            verdict,
+            checks,
             exit,
             stop_requested,
             duration_ms,
@@ -1059,6 +1184,38 @@ impl Executor {
             tree_gone,
             quota_end: self.ctx.rate_limits_of(&runtime_id),
         }
+    }
+
+    /// The verdict of a job with checks: what follows from them when the agent completed its
+    /// work, with the agent's own summary when it gave one that agrees; none otherwise. A
+    /// verdict of the agent's that differs is said in a notice.
+    async fn verdict_of_checks(
+        &self,
+        ids: AttemptIds,
+        outcome: Outcome,
+        checks: &[CheckOutcome],
+        said: Option<VerdictReport>,
+    ) -> Option<VerdictReport> {
+        if outcome != Outcome::Completed {
+            return None;
+        }
+        let mut report = verdict_report_of(checks)?;
+        if let Some(said) = said {
+            if said.verdict != report.verdict {
+                let message = format!(
+                    "the agent's verdict was `{}`; its checks say `{}` ({})",
+                    wire_name(&said.verdict).unwrap_or_default(),
+                    wire_name(&report.verdict).unwrap_or_default(),
+                    report.summary
+                );
+                let notice =
+                    self.notice(NoticeLevel::Warning, "verdict_differs", &message, Some(ids));
+                self.ctx.events.push(notice).await;
+            } else if !said.summary.trim().is_empty() {
+                report.summary = format!("{}. {}", report.summary, said.summary);
+            }
+        }
+        Some(report)
     }
 
     async fn interrupt(&self, ids: AttemptIds, session: &mut dyn AgentSession) {
@@ -1108,6 +1265,7 @@ impl Executor {
             commit,
             fingerprint,
             telemetry,
+            only_results,
         } = setup;
         let redactor = self.ctx.redactor().clone();
         let mut result = PumpResult::default();
@@ -1190,6 +1348,12 @@ impl Executor {
                     last_info = Some(info.clone());
                     KnownEvent::SessionInfo(info)
                 }
+                SessionEvent::Step(draft)
+                    if only_results.load(Ordering::Relaxed)
+                        && matches!(draft.payload, StepPayload::Message { .. }) =>
+                {
+                    continue;
+                }
                 SessionEvent::Step(draft) => {
                     step_seq += 1;
                     KnownEvent::Step(StepEvent {
@@ -1225,6 +1389,7 @@ impl Executor {
                         snapshot,
                     })
                 }
+                SessionEvent::Verdict(_) if only_results.load(Ordering::Relaxed) => continue,
                 SessionEvent::Verdict(outcome) => match outcome {
                     VerdictOutcome::Reported(report) => {
                         result.verdict = Some(report);
@@ -1405,6 +1570,7 @@ impl Executor {
             tree_gone: end.tree_gone,
             truncated,
             quota_end: end.quota_end.clone(),
+            checks: end.checks.clone(),
         };
         let event = KnownEvent::JobFinished(finished);
         let mut finished_value = serde_json::to_value(&event).unwrap_or(Value::Null);

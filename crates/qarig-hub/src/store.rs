@@ -563,6 +563,7 @@ pub(crate) fn start_job_frame(
         },
         workspace,
         prompt: job.prompt.clone(),
+        checks: crate::reports::specs(conn, job.id)?,
         bundles,
         resources: job.requires().resources,
         timeout_s: job.timeout_s,
@@ -649,6 +650,17 @@ pub(crate) fn uncollected_attempts(
     let mut missing: std::collections::BTreeMap<u64, (u64, u32, Vec<CollectItem>)> =
         std::collections::BTreeMap::new();
     for item in items {
+        // Evidence is named by the results; what of it has not arrived is missing.
+        if *item == CollectItem::Files {
+            for (job, attempt, epoch) in attempts_without_evidence(conn, node, now)? {
+                missing
+                    .entry(epoch)
+                    .or_insert_with(|| (job, attempt, Vec::new()))
+                    .2
+                    .push(*item);
+            }
+            continue;
+        }
         let kind = enum_str(&item.artifact_kind());
         let rows = stmt
             .query_map(
@@ -679,6 +691,45 @@ pub(crate) fn uncollected_attempts(
             items,
         })
         .collect())
+}
+
+/// The ended attempts of `node` with evidence that has not arrived: job, attempt and lease
+/// epoch.
+fn attempts_without_evidence(
+    conn: &Connection,
+    node: &str,
+    now: i64,
+) -> Result<Vec<(u64, u32, u64)>, Fail> {
+    let mut stmt = conn.prepare(
+        "SELECT a.job, a.attempt, a.lease_epoch FROM attempts a
+          WHERE a.node = ?1 AND a.node_outcome IS NOT NULL
+            AND coalesce(a.ended_at_ms, a.assigned_at_ms) >= ?2
+            AND EXISTS (SELECT 1 FROM check_evidence e
+                         WHERE e.job = a.job AND e.attempt = a.attempt
+                           AND NOT EXISTS (SELECT 1 FROM artifacts f
+                                            WHERE f.job = a.job AND f.attempt = a.attempt AND f.kind = 'file'
+                                              AND f.sha256 = e.sha256))
+          ORDER BY a.lease_epoch DESC LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![node, now - COLLECT_WINDOW_MS, UNCOLLECTED_PER_ITEM],
+            |r| {
+                Ok((
+                    u64_of(r.get::<_, i64>(0)?),
+                    u32_of(r.get::<_, i64>(1)?),
+                    u64_of(r.get::<_, i64>(2)?),
+                ))
+            },
+        )?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Whether `text` is a full git object id (SHA-1 or SHA-256): the board shows it and people
+/// paste it into commands.
+pub(crate) fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The latest stored snapshot of every quota window that has not reset at `now`, by node:

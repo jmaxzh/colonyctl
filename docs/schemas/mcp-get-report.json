@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GetReportParams",
+  "description": "Parameters of `get_report`. Give `job` or `task`.",
+  "type": "object",
+  "properties": {
+    "files": {
+      "description": "Whether to fetch the evidence to this machine (default true). Each file then has a\n`localPath` you can open.",
+      "type": "boolean",
+      "default": true
+    },
+    "job": {
+      "description": "The job.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JobId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "not_passed": {
+      "description": "Only checks that did not pass (default false).",
+      "type": "boolean",
+      "default": false
+    },
+    "task": {
+      "description": "Every job of this task that has checks: all rounds and machines.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    }
+  }
+}

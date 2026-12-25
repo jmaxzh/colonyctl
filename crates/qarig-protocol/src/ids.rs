@@ -2,7 +2,8 @@
 //!
 //! Every identifier serialises as its inner value (`serde(transparent)`): integers as
 //! JSON numbers, strings and UUIDs as JSON strings. Names that end up in configuration,
-//! file systems or scheduling ([`ResourceName`], [`RepoName`], [`Label`], [`ArtifactName`]) are checked
+//! file systems or scheduling ([`ResourceName`], [`RepoName`], [`Label`], [`ArtifactName`], [`CheckId`])
+//! are checked
 //! when they are deserialised.
 
 use std::borrow::Cow;
@@ -174,6 +175,14 @@ fn is_artifact_name(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// `[A-Za-z0-9._-]{1,32}`: ids of checks.
+fn is_check_id(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 macro_rules! int_id {
@@ -422,6 +431,17 @@ checked_name! {
         "maxLength": 255,
         "pattern": "^[^/\\\\:\\u0000]+$",
         "not": { "enum": [".", ".."] }
+    }
+}
+
+checked_name! {
+    /// The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.
+    CheckId,
+    check = is_check_id,
+    schema = {
+        "description": "The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]{1,32}$"
     }
 }
 

@@ -169,6 +169,16 @@ pub fn job_detail(job: &JobView) -> String {
         let _ = writeln!(out, "  node says: {}", wire(node_outcome));
     }
     let _ = writeln!(out, "  verdict:   {}", opt(job.verdict.as_ref()));
+    if let Some(checks) = &job.checks {
+        let _ = writeln!(
+            out,
+            "  checks:    {} of {} passed, {} reported (qarig report {})",
+            checks.passed,
+            checks.total,
+            checks.reported,
+            job.id.get()
+        );
+    }
     let _ = writeln!(out, "  attempts:  {}", job.attempts);
     let _ = writeln!(out, "  queued:    {} (hub clock)", job.queued_at);
     if let Some(at) = &job.started_at {

@@ -70,6 +70,7 @@ fn finished(start: &StartJob, outcome: Outcome, end: ProcessEnd) -> KnownEvent {
         tree_gone: true,
         truncated: false,
         quota_end: None,
+        checks: vec![],
     })
 }
 
@@ -696,7 +697,8 @@ async fn the_raw_output_is_collected_after_the_end() -> TestResult {
     let HubFrame::Collect(repeated) = again.command().await? else {
         return Err("expected collect again".into());
     };
-    assert_eq!(repeated, collect);
+    // Not for evidence: no result named any.
+    assert_eq!(repeated.items, CollectItem::ALL[..3].to_vec());
     // The raw output arrived: only the other items are asked for.
     artifact_arrived(&hub, &start, "raw_output")?;
     let mut third = reconnect(&hub, again).await?;
@@ -1062,6 +1064,7 @@ fn stray(job: u64, attempt: u32, epoch: u64) -> TestResult<StartJob> {
             path: "/work".into(),
         },
         prompt: String::new(),
+        checks: vec![],
         bundles: vec![],
         resources: vec![],
         timeout_s: None,

@@ -15,7 +15,7 @@ use super::ProtocolVersion;
 use super::auth::ParseAuthError;
 use super::blob::BlobRef;
 use super::handshake::PauseReason;
-use crate::domain::{AgentDefSnapshot, WorkspaceSpec};
+use crate::domain::{AgentDefSnapshot, CheckSpec, WorkspaceSpec};
 use crate::ids::{AttemptNo, JobId, LeaseEpoch, ResourceName, TaskId};
 
 /// Start an attempt. The node prepares it (phase `preparing`: re-probes the listed
@@ -52,6 +52,11 @@ pub struct StartJob {
     /// The prompt, passed to the agent on stdin (at most
     /// [`super::limits::MAX_PROMPT_BYTES`]).
     pub prompt: String,
+    /// What the job has to find out, one by one (protocol 1.3). The node gives the agent a
+    /// tool to report each result. Only nodes that say they do (`NodeInfo.checks`) get such a
+    /// job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckSpec>,
     /// Blobs the node must have before starting (skill bundles), fetched from the blob
     /// endpoint.
     pub bundles: Vec<BlobRef>,
@@ -196,6 +201,9 @@ pub enum CollectItem {
     /// The raw OpenTelemetry requests the node's receiver archived for the attempt
     /// (protocol 1.1), uploaded as an `otel` artifact.
     Otel,
+    /// The files the agent showed as evidence that the hub does not have (protocol 1.3),
+    /// uploaded as `file` artifacts.
+    Files,
     /// An item of a later version. Only received, never sent: the node skips it and
     /// still uploads the items it knows.
     #[serde(other)]
@@ -204,7 +212,7 @@ pub enum CollectItem {
 
 impl CollectItem {
     /// Every item, in the order the hub asks for them.
-    pub const ALL: [CollectItem; 3] = [Self::RawOutput, Self::Transcript, Self::Otel];
+    pub const ALL: [CollectItem; 4] = [Self::RawOutput, Self::Transcript, Self::Otel, Self::Files];
 
     /// The protocol version that introduced the item. The hub asks a node only for items
     /// the negotiated version defines. [`CollectItem::Unknown`], which is never sent, gets
@@ -213,6 +221,7 @@ impl CollectItem {
         match self {
             Self::RawOutput | Self::Transcript => ProtocolVersion::new(1, 0),
             Self::Otel => ProtocolVersion::new(1, 1),
+            Self::Files => ProtocolVersion::new(1, 3),
             Self::Unknown => ProtocolVersion::new(u16::MAX, u16::MAX),
         }
     }
@@ -225,7 +234,7 @@ impl CollectItem {
             Self::RawOutput => super::ArtifactKind::RawOutput,
             Self::Transcript => super::ArtifactKind::Transcript,
             Self::Otel => super::ArtifactKind::Otel,
-            Self::Unknown => super::ArtifactKind::File,
+            Self::Files | Self::Unknown => super::ArtifactKind::File,
         }
     }
 }

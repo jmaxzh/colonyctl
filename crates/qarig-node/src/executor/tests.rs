@@ -480,6 +480,7 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
             path: work.to_string_lossy().into_owned(),
         },
         prompt: "Check the login page.".into(),
+        checks: vec![],
         bundles: vec![],
         resources: vec![],
         timeout_s: None,

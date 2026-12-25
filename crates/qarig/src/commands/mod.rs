@@ -76,6 +76,11 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
         Command::Down(args) => {
             install::uninstall(&Home::locate()?, BackgroundProgram::Hub, args.force, out).await
         }
+        Command::Report(args) => jobs::report(&Home::locate()?.api_client()?, args, out).await,
+        Command::Review(args) => {
+            let client = Home::locate()?.api_client()?;
+            jobs::review(&client, &env, args, out).await
+        }
         Command::Label(_) => Err(not_yet("label", "planned")),
         Command::Exp(_) => Err(not_yet("exp", "planned")),
         Command::Reprocess(_) => Err(not_yet("reprocess", "planned")),
@@ -95,7 +100,10 @@ pub fn not_yet(command: &str, when: &str) -> Failure {
 /// `qarig mcp`: serves the tools on stdin and stdout until the client disconnects.
 async fn serve_mcp(env: Environment) -> Result<u8, Failure> {
     let clients: ClientSource = Arc::new(|| Home::locate()?.api_client());
-    let server = QarigMcp::new(clients, env);
+    let mut server = QarigMcp::new(clients, env);
+    if let Ok(home) = Home::locate() {
+        server = server.with_downloads(home.dir.join(crate::reports::DOWNLOADS_DIR_NAME));
+    }
     let service = server
         .serve(rmcp::transport::stdio())
         .await

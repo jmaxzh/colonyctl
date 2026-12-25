@@ -8,14 +8,14 @@ import { jobHref } from '../lib/url';
 import { ActivityText } from './ActivityText';
 import { JobActionButton, type JobAction } from './JobActionButton';
 import { NodeLabel } from './NodeLabel';
+import { ResultLabel } from './ResultLabel';
 import { StatusTag } from './StatusTag';
 import { TaskSectionHeader } from './TaskSectionHeader';
-import { VerdictLabel } from './VerdictLabel';
 import styles from './JobsTable.module.css';
 
 type Column = NonNullable<ComponentProps<typeof Table<JobView>>['columns']>[number];
 
-/** `wide`: every column. `medium`: drops verdict and tokens. `compact`: two-line rows for phones. */
+/** `wide`: every column. `medium`: drops result and tokens. `compact`: two-line rows for phones. */
 export type TableLayout = 'wide' | 'medium' | 'compact';
 
 /** A row or task header to point at (top-bar counts, deep links). */
@@ -36,6 +36,7 @@ interface JobsTableProps {
   highlight: Highlight;
   onOpenJob: (id: JobId) => void;
   onAction: (job: JobView, action: JobAction) => void;
+  onShowRounds: (id: TaskId) => void;
 }
 
 function agentDetail(job: JobView): string {
@@ -100,6 +101,7 @@ export function JobsTable({
   highlight,
   onOpenJob,
   onAction,
+  onShowRounds,
 }: JobsTableProps) {
   // Rows follow the task order; within a task, the order the jobs were dispatched in.
   const rows = useMemo(() => groups.flatMap((group) => group.jobs), [groups]);
@@ -123,7 +125,7 @@ export function JobsTable({
               </div>
               <div className={styles.compactMeta}>
                 <span className={styles.compactFacts}>
-                  {job.agent} · <NodeLabel name={job.node} /> · <VerdictLabel verdict={job.verdict} />
+                  {job.agent} · <NodeLabel name={job.node} /> · <ResultLabel job={job} />
                 </span>
                 <ActivityText activity={currentActivity(job)} />
               </div>
@@ -143,7 +145,7 @@ export function JobsTable({
       {
         title: 'Job',
         key: 'title',
-        width: '27%',
+        width: '25%',
         render: (_: unknown, job: JobView) => <JobTitle job={job} onOpen={onOpenJob} />,
       },
       {
@@ -159,11 +161,11 @@ export function JobsTable({
         render: (_: unknown, job: JobView) => <NodeLabel name={job.node} />,
       },
       {
-        title: 'Verdict',
-        key: 'verdict',
-        width: 80,
+        title: 'Result',
+        key: 'result',
+        width: 112,
         hideWhenMedium: true,
-        render: (_: unknown, job: JobView) => <VerdictLabel verdict={job.verdict} />,
+        render: (_: unknown, job: JobView) => <ResultLabel job={job} />,
       },
       {
         title: 'Elapsed',
@@ -222,6 +224,7 @@ export function JobsTable({
             jobs={group.jobs}
             now={now}
             highlighted={highlight.task === group.task.id}
+            onShowRounds={onShowRounds}
           />
         );
       }}

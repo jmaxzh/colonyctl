@@ -67,6 +67,7 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
             .map(|name| RepoInfo { name: name.clone() })
             .collect(),
         user_plugins: config.policy.allow_user_plugins,
+        checks: ctx.reports.is_some(),
     }
 }
 

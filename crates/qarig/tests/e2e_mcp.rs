@@ -214,3 +214,112 @@ async fn the_claude_code_session_that_started_the_server_is_the_task() -> TestRe
 
     cluster.shutdown().await
 }
+
+/// Checks through MCP: the evidence comes to the caller's machine, a result can be changed,
+/// and `qarig report` writes it all down.
+#[tokio::test]
+async fn an_orchestrator_reads_the_checks_and_their_evidence() -> TestResult {
+    let fake_codex = workspace_binary(&qarig(), "fake-codex")?;
+    let cluster = TestCluster::start(&fake_codex).await?;
+    qarig_testkit::write_fake_codex_script(
+        &cluster.codex_home(),
+        json!([[
+            { "write": "shot.png", "hex": "89504e470d0a1a0a00" },
+            { "tool": "report_check", "args": { "id": "A1", "status": "passed", "observation": "opens" } },
+            { "tool": "report_check", "args": {
+                "id": "A2", "status": "failed", "baseline": "passed", "observation": "<b>does not close</b>",
+                "evidence": [{ "path": "shot.png", "description": "Still [open](x)" }]
+            } },
+            { "final": "done" }
+        ]]),
+    )?;
+    cluster.write_client_config()?;
+    cluster.node_online().await?;
+    let home = cluster.data_dir();
+    let client = connect(&home, &[]).await?;
+    let (dispatched, error) = call(
+        &client,
+        tools::DISPATCH_JOB,
+        json!({
+            "agent": TEST_AGENT, "prompt": "Accept it.", "task": "mr-1",
+            "workspace": { "kind": "directory", "path": cluster.workspace() },
+            "checks": [{ "id": "A1", "title": "It opens" }, { "id": "A2", "title": "It closes" }]
+        }),
+        None,
+    )
+    .await?;
+    assert!(!error, "{dispatched}");
+    let job = dispatched["job"].clone();
+    call(
+        &client,
+        tools::WAIT_JOBS,
+        json!({ "jobs": [job], "timeout_s": 60 }),
+        None,
+    )
+    .await?;
+
+    // The file may still be on its way when the job ends.
+    let mut report = Value::Null;
+    for _ in 0..100 {
+        (report, _) = call(
+            &client,
+            tools::GET_REPORT,
+            json!({ "job": job, "not_passed": true }),
+            None,
+        )
+        .await?;
+        if report["checks"][0]["evidence"][0]["localPath"].is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        report["checks"].as_array().map(Vec::len),
+        Some(1),
+        "{report}"
+    );
+    let path = report["checks"][0]["evidence"][0]["localPath"]
+        .as_str()
+        .ok_or("no local path")?;
+    assert!(Path::new(path).starts_with(home.join("downloads")) && path.ends_with(".png"));
+    assert!(std::fs::read(path)?.starts_with(b"\x89PNG"));
+
+    let (error_text, error) = call(&client, tools::GET_REPORT, json!({}), None).await?;
+    assert!(error, "{error_text}");
+    let (changed, error) = call(
+        &client,
+        tools::REVIEW_CHECK,
+        json!({ "job": job, "check": "A2", "status": "passed", "reason": "wrong window" }),
+        None,
+    )
+    .await?;
+    assert!(
+        !error && changed["counts"]["verdict"] == "passed",
+        "{changed}"
+    );
+
+    let out = home.join("report");
+    let output = tokio::process::Command::new(qarig())
+        .env("QARIG_HOME", &home)
+        .env_remove("QARIG_JOB_ID")
+        .args(["report", "--task", "mr-1", "--out"])
+        .arg(&out)
+        .output()
+        .await?;
+    assert!(output.status.success(), "{output:?}");
+    let text = std::fs::read_to_string(out.join("report.md"))?;
+    for part in [
+        "| A2 It closes | passed (changed) |",
+        "wrong window",
+        "&lt;b>does not close",
+        "(evidence/",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(
+        !text.contains("[open](x)"),
+        "an agent's text makes no links: {text}"
+    );
+    client.cancel().await?;
+    cluster.shutdown().await
+}

@@ -7,7 +7,7 @@ use ts_rs::TS;
 
 use super::views::{JobView, StepView, TaskView};
 use crate::Sha256Digest;
-use crate::domain::{Dispatcher, JobState, Requirements, WorkspaceSpec};
+use crate::domain::{CheckSpec, Dispatcher, JobState, Requirements, WorkspaceSpec};
 use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, SessionId, TaskId};
 use crate::steps::StepKind;
 
@@ -52,6 +52,10 @@ pub struct DispatchRequest {
     /// Timeout in seconds; `None` uses the hub's default.
     #[serde(default)]
     pub timeout_s: Option<u64>,
+    /// What the job has to find out, one by one (at most 200, ids unique). The agent reports
+    /// each result with its evidence, and the job's verdict follows from them.
+    #[serde(default)]
+    pub checks: Vec<CheckSpec>,
 }
 
 impl DispatchRequest {

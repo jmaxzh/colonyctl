@@ -832,6 +832,10 @@ impl Fake {
             "status": { "type": "idle" },
             "turns": []
         });
+        // Codex connects to the thread's MCP servers and lists their tools when it starts.
+        for (_, url) in self.job_servers() {
+            let _ = McpClient::connect(&url).and_then(|mut client| client.tools());
+        }
         self.notify("thread/started", json!({ "thread": thread }));
         self.respond(
             id,

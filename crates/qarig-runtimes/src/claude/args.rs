@@ -19,7 +19,7 @@
 //!   a stream-json user message.
 //! - `--mcp-config` with `--strict-mcp-config` is always passed, an empty table when the
 //!   job has no MCP servers, so the user's, the project's and plugins' MCP servers are not
-//!   loaded. A secret in a server's `env` or `headers` is written as a `${CCTL_<SERVER>_<VAR>}`
+//!   loaded. A secret in a server's `env` or `headers` is written as a `${QARIG_MCP_<SERVER>_<VAR>}`
 //!   reference, which Claude Code expands from its environment; the value goes into
 //!   [`LaunchPlan::mcp_env`], so it never reaches a file or an argument. Any other value
 //!   holding `$` is passed the same way, as literal text, so that Claude Code's expansion
@@ -558,7 +558,7 @@ pub(crate) type McpEnv = BTreeMap<String, BTreeMap<String, EnvValue>>;
 /// servers' variables included. Therefore:
 ///
 /// - an `env` or `headers` value holding a `${node:NAME}` secret, or any `$` at all,
-///   becomes a `${CCTL_<SERVER>_<VAR>}` reference whose value goes into `mcp_env`: the
+///   becomes a `${QARIG_MCP_<SERVER>_<VAR>}` reference whose value goes into `mcp_env`: the
 ///   template with its secrets still as references, or the literal text. Claude Code
 ///   expands the reference once, so the text it gets stays literal;
 /// - `${` in `command`, `args` or `url` is refused ([`RuntimeError::UnsupportedOption`]):
@@ -674,7 +674,7 @@ pub(crate) fn is_server_name(name: &str) -> bool {
 }
 
 /// The variable that carries `key` (an environment variable or header) of `server`:
-/// `CCTL_<SERVER>_<KEY>`, upper case, other characters as `_`.
+/// `QARIG_MCP_<SERVER>_<KEY>`, upper case, other characters as `_`.
 pub(crate) fn env_ref(server: &str, key: &str) -> String {
     let clean = |text: &str| -> String {
         text.chars()
@@ -687,7 +687,7 @@ pub(crate) fn env_ref(server: &str, key: &str) -> String {
             })
             .collect()
     };
-    format!("CCTL_{}_{}", clean(server), clean(key))
+    format!("QARIG_MCP_{}_{}", clean(server), clean(key))
 }
 
 fn pretty(value: &Value) -> Result<String, RuntimeError> {
@@ -1003,7 +1003,7 @@ mod tests {
                 "args": ["--port", "7"],
                 "env": {
                     "MOBILE_MODE": "fast",
-                    "MOBILE_TOKEN": "${CCTL_MOBILE_MOBILE_TOKEN}",
+                    "MOBILE_TOKEN": "${QARIG_MCP_MOBILE_MOBILE_TOKEN}",
                     "QARIG_JOB_ID": "${QARIG_JOB_ID}",
                     "QARIG_ATTEMPT": "${QARIG_ATTEMPT}"
                 }
@@ -1014,18 +1014,18 @@ mod tests {
             json!({
                 "type": "http",
                 "url": "https://mcp.example.test/v1",
-                "headers": { "Authorization": "${CCTL_ISSUES_AUTHORIZATION}", "X-Team": "qa" }
+                "headers": { "Authorization": "${QARIG_MCP_ISSUES_AUTHORIZATION}", "X-Team": "qa" }
             })
         );
         let text = file(&plan, MCP_CONFIG_FILE);
         assert!(!text.contains("${node:"), "{text}");
         assert!(!plan.args.iter().any(|a| a.contains("${node:")));
         assert_eq!(
-            plan.mcp_env["mobile"]["CCTL_MOBILE_MOBILE_TOKEN"],
+            plan.mcp_env["mobile"]["QARIG_MCP_MOBILE_MOBILE_TOKEN"],
             EnvValue::WithSecrets("${node:MOBILE_TOKEN}".into())
         );
         assert_eq!(
-            plan.mcp_env["issues"]["CCTL_ISSUES_AUTHORIZATION"],
+            plan.mcp_env["issues"]["QARIG_MCP_ISSUES_AUTHORIZATION"],
             EnvValue::WithSecrets("Bearer ${node:ISSUES_TOKEN}".into())
         );
         assert_eq!(
@@ -1191,7 +1191,7 @@ mod tests {
                 command: Some("mobile-mcp".into()),
                 env: BTreeMap::from([(
                     "MIXED".into(),
-                    "${node:MOBILE_TOKEN}:${CCTL_ISSUES_X_TOKEN}".into(),
+                    "${node:MOBILE_TOKEN}:${QARIG_MCP_ISSUES_X_TOKEN}".into(),
                 )]),
                 ..SnapshotMcpServer::default()
             },
@@ -1201,26 +1201,26 @@ mod tests {
         assert_eq!(
             mcp["mcpServers"]["issues"]["headers"],
             json!({
-                "X-Token": "${CCTL_ISSUES_X_TOKEN}",
-                "X-Price": "${CCTL_ISSUES_X_PRICE}",
+                "X-Token": "${QARIG_MCP_ISSUES_X_TOKEN}",
+                "X-Price": "${QARIG_MCP_ISSUES_X_PRICE}",
                 "X-Team": "qa"
             })
         );
         assert_eq!(
-            plan.mcp_env["issues"]["CCTL_ISSUES_X_TOKEN"],
+            plan.mcp_env["issues"]["QARIG_MCP_ISSUES_X_TOKEN"],
             EnvValue::Literal("${GITHUB_TOKEN}".into())
         );
         assert_eq!(
-            plan.mcp_env["issues"]["CCTL_ISSUES_X_PRICE"],
+            plan.mcp_env["issues"]["QARIG_MCP_ISSUES_X_PRICE"],
             EnvValue::Literal("5$".into())
         );
         assert_eq!(
             mcp["mcpServers"]["mobile"]["env"]["MIXED"],
-            "${CCTL_MOBILE_MIXED}"
+            "${QARIG_MCP_MOBILE_MIXED}"
         );
         assert_eq!(
-            plan.mcp_env["mobile"]["CCTL_MOBILE_MIXED"],
-            EnvValue::WithSecrets("${node:MOBILE_TOKEN}:${CCTL_ISSUES_X_TOKEN}".into())
+            plan.mcp_env["mobile"]["QARIG_MCP_MOBILE_MIXED"],
+            EnvValue::WithSecrets("${node:MOBILE_TOKEN}:${QARIG_MCP_ISSUES_X_TOKEN}".into())
         );
         // No `${` of the definition is left in the file for Claude Code to expand.
         let text = file(&plan, MCP_CONFIG_FILE);
@@ -1313,6 +1313,6 @@ mod tests {
         codex.runtime = RuntimeId::Codex;
         assert!(build(codex, Host::Unix).is_err());
         assert!(is_server_name("mobile-2_x"));
-        assert_eq!(env_ref("a-b", "x.y"), "CCTL_A_B_X_Y");
+        assert_eq!(env_ref("a-b", "x.y"), "QARIG_MCP_A_B_X_Y");
     }
 }

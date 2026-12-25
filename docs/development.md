@@ -127,6 +127,7 @@ subdirectory, on the hub's machine and elsewhere.
 ├─ upgrade.json, upgrade-*/  an upgrade that is not decided yet; databases backed up by the latest one
 ├─ tunnels.json              the `ssh` processes of the tunnels, while they run
 ├─ install.lock              only one `install` or `uninstall` at a time
+├─ downloads/                evidence `qarig mcp` fetched for its caller, for a week
 ├─ skills/<name>/            skill directories named by agents' `skills`; packed into bundles (below)
 └─ node/                     the node (qarig_node::layout)
    ├─ node.toml              node configuration: policy, resources, limits
@@ -138,6 +139,7 @@ subdirectory, on the hub's machine and elsewhere.
    ├─ secrets.toml           user-only: values of ${node:NAME} secrets (§4.1)
    ├─ bundles/<sha256>.tar   skill bundles fetched from the hub, verified (below)
    ├─ jobs/<job>-<attempt>-<epoch>/   attempt directories (qarig_runtimes::JobDir)
+   │  ├─ evidence/<sha256>   copies of the files the agent showed for its checks
    │  ├─ skills/<name>/      the attempt's skills, unpacked from their bundles
    │  └─ bundles.txt         digests of the bundles the attempt used, one per line
    └─ worktrees/             git worktrees for jobs, unless `[node] worktree_root` names another place
@@ -336,7 +338,7 @@ requests the runtime must answer), `until-interrupted`, `until-released` (a thin
 `"stepsPerTick": n` of them, until the file `release` appears in `CODEX_HOME`, then it ends like `success`),
 `long-message` (a 10,000-character message), `crash` (exits mid-turn), `extra-mcp` (an MCP server that is not the
 job's is active), `chatgpt-apps` (the server of ChatGPT apps is active), `ignore-stdin` (keeps running when its input closes and leaves a grandchild behind), `config-error`
-(exits at once), `rollout-mismatch` (like `success`, but its rollout does not add up to the totals it reports). `"rateLimits": {...}` in `fake-codex.json` is what it answers to `account/rateLimits/read`. `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
+(exits at once), `script` (plays the `turns` of `fake-codex.json`, `qarig_testkit::script`: calls the tools of the job's MCP servers, writes files, waits for `turn/steer`; `write_fake_codex_script` writes it), `rollout-mismatch` (like `success`, but its rollout does not add up to the totals it reports). `"rateLimits": {...}` in `fake-codex.json` is what it answers to `account/rateLimits/read`. `"grandchild": true` in `fake-codex.json` leaves a grandchild behind in any scenario (its pid and
 start time in `grandchild.pid`). Like Codex it refuses quoted `-c` keys; like Codex 0.180 it lists every MCP server of
 its `-c` overrides and configuration files in `mcpServerStatus/list`, switched-off ones included, and reports the
 overrides in `config/read`. When `-c otel.exporter` names an `otlp-http` endpoint it sends OTLP logs there at the end
@@ -415,6 +417,7 @@ The M1a acceptance criteria are tested end to end, with `fake-codex` in place of
 | Test | What it shows |
 |---|---|
 | `qarig-testkit/tests/e2e.rs` | a job dispatched through the API completes with steps of every kind, final message, token use, a structured verdict and its raw archive uploaded as a blob; a stopped job leaves no process behind (agent and grandchild) 10 s later; a job of an agent with skills runs with the skill unpacked in its job directory, which fake-codex receives in `skills/extraRoots/set` and as a `skill` input item, and the bundle stays cached on the node; a node in Windows session 0 (acted out) refuses `read-only` and `workspace-write` Codex jobs with `runtime_unavailable` and runs `full-access` ones |
+| `qarig-testkit/tests/checks.rs` | an agent reports checks with evidence in Chinese paths, the verdict follows from them and not from what it says, the files are served harmlessly; wrong reports are answered, gaps asked for once and then `blocked`; a changed result changes the verdict; a task's report keeps checks with the same id and another title apart; results and evidence survive a hard-killed node; the same with Claude Code's double |
 | `qarig-testkit/tests/telemetry.rs` | a Codex job's telemetry reaches the hub through the attempt's endpoint: `otel_events` rows without the e-mail address or account id, `usage_requests` rows of source `otel` with derived ids, the `usage_sources` row once the endpoint closed, the `otel` artifact without personal values, and `sessions.account_hmac` set to the account's HMAC; the attempt's environment fingerprint (labels and digests of `CODEX_HOME`'s files, fake-codex's report, the new repository's git state) without the test machine's paths or the configuration's secret, the session's CLI version, model and billing mode, the quota at the end, `concurrent_jobs` once the account is known, and the next job's quota at the start |
 | `qarig-testkit/tests/e2e_claude.rs` | a Claude Code job (`TestCluster::start_with_claude`, its runtime running `fake-claude`) completes with steps of every kind (a subagent's with `parent_call_id`), the final message, token totals from `modelUsage`, a structured verdict, its raw archive, and its transcript and the subagent's as `transcript` artifacts (`tools`); its `api_request` telemetry becomes authoritative `otel` rows keyed by request id that reconcile with `modelUsage` (`usage_reconciled = 1`), with `sessions.account_hmac`, `billing_mode` and the CLI version, and the attempt's environment fingerprint with the agent's report, without the test machine's paths or the account's e-mail address (`success`); `otel-mismatch` ends with `usage_reconciled = 0`, `otel-missing` with `totals_only` and unreconciled; a job of an agent with skills runs with `--plugin-dir` and the skill's `SKILL.md` in the plugin directory (`TestCluster::start_with_claude_prepared`); a stopped one sends the interrupt control request and leaves no process behind (agent and grandchild); one whose `system/init` lists an MCP server that is not the job's ends as `infra_error` |
 | `qarig-testkit/tests/quota.rs` | a node whose account is used up gets no job, and the job waits for `quota` with the reset time; one at 100 % with credits runs jobs; the quota is read before the node connects and again after the job, without a turn; an agent with `user_plugins` runs only on a node that allows it, with the active servers in its `session_info` |

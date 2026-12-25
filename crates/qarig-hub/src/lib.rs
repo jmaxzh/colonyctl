@@ -27,6 +27,7 @@ pub mod layout;
 mod node;
 mod nodes;
 mod quota;
+mod reports;
 mod sched;
 mod startup;
 mod store;

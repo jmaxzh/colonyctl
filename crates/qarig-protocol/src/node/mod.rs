@@ -39,12 +39,12 @@ pub use commands::{
     Collect, CollectItem, JobKey, NodeSettings, Probe, StartJob, StopJob, StopReason,
 };
 pub use events::{
-    Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, DroppedEvent, ENV_FINGERPRINT_DOMAIN,
-    EventBatch, EventClass, EventEnvelope, ExitInfo, InvalidEvent, JobAccepted, JobFinished,
-    JobRejected, JobStarted, KnownEvent, NodeEvent, NoticeEvent, NoticeLevel, OtelEvent,
-    OtelRecord, OtelSignal, ProcessEnd, RateLimitEvent, RejectHandling, RejectReason,
-    SessionInfoEvent, StepEvent, StreamPosition, TurnEndedEvent, TurnStatus, UnknownEvent,
-    UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
+    Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, CheckEvidence, CheckResultEvent,
+    DroppedEvent, ENV_FINGERPRINT_DOMAIN, EventBatch, EventClass, EventEnvelope, ExitInfo,
+    InvalidEvent, JobAccepted, JobFinished, JobRejected, JobStarted, KnownEvent, NodeEvent,
+    NoticeEvent, NoticeLevel, OtelEvent, OtelRecord, OtelSignal, ProcessEnd, RateLimitEvent,
+    RejectHandling, RejectReason, SessionInfoEvent, StepEvent, StreamPosition, TurnEndedEvent,
+    TurnStatus, UnknownEvent, UsageEvent, UsageSummaryEvent, UsageTotalsEvent,
 };
 pub use handshake::{
     Authenticate, Challenge, Hello, NodeInfo, OsInfo, PauseReason, RejectCode, Rejected, RepoInfo,
@@ -63,7 +63,7 @@ pub const NODE_WS_PATH: &str = "/v1/node";
 pub const DEFAULT_NODE_PORT: u16 = 7601;
 
 /// The protocol version this crate implements.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 2);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 3);
 
 /// Byte and count limits of the node protocol (`docs/protocol.md` §10).
 pub mod limits {
@@ -108,6 +108,14 @@ pub mod limits {
     pub const MAX_SKILL_BUNDLE_FILES: usize = 4096;
     /// The largest body of one blob upload request.
     pub const MAX_BLOB_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+    /// The longest `observation` of a check result and `description` of its evidence.
+    pub const MAX_OBSERVATION_BYTES: usize = 4 * 1024;
+    /// The most files shown as evidence for one result.
+    pub const MAX_EVIDENCE_PER_RESULT: usize = 20;
+    /// The largest file shown as evidence.
+    pub const MAX_EVIDENCE_BYTES: u64 = 256 * 1024 * 1024;
+    /// The most evidence of one attempt, all files together.
+    pub const MAX_EVIDENCE_BYTES_PER_ATTEMPT: u64 = 512 * 1024 * 1024;
     /// How long either side waits for the next handshake frame, in seconds.
     pub const HANDSHAKE_TIMEOUT_S: u64 = 10;
     /// The most connections the hub keeps open before they authenticated; further ones

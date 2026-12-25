@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use qarig_protocol::api::StepKindList;
-use qarig_protocol::domain::{JobState, Platform};
+use qarig_protocol::domain::{CheckSpec, CheckStatus, JobState, Platform};
 use qarig_protocol::ids::{
-    AgentName, AttemptNo, ClientRequestId, JobId, Label, NodeName, RepoName, ResourceName, TaskId,
+    AgentName, AttemptNo, CheckId, ClientRequestId, JobId, Label, NodeName, RepoName, ResourceName,
+    TaskId,
 };
 use serde::de::DeserializeOwned;
 
@@ -62,6 +63,10 @@ pub enum Command {
     Status(StatusArgs),
     /// Show a job's steps.
     Logs(LogsArgs),
+    /// Show what a job, or every job of a task, found out check by check.
+    Report(ReportArgs),
+    /// Change the result of a check, with the reason; the agent's own result stays recorded.
+    Review(ReviewArgs),
     /// Record a human evaluation of a job (not available yet).
     Label(LaterArgs),
     /// Experiments (not available yet).
@@ -271,6 +276,43 @@ pub struct DispatchArgs {
     /// Timeout in seconds (default: `[hub] default_timeout_s`).
     #[arg(long, value_name = "SECONDS")]
     pub timeout_s: Option<u64>,
+    /// Something to find out, as `ID=TITLE`, for example `A1=Close the tab and open it again:
+    /// still signed in` (repeatable). The agent reports each result with its evidence; see
+    /// `report`.
+    #[arg(long = "check", value_name = "ID=TITLE", value_parser = parse_check)]
+    pub checks: Vec<CheckSpec>,
+}
+
+/// `report`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("of").required(true).args(["job", "task"]))]
+pub struct ReportArgs {
+    /// The job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: Option<JobId>,
+    /// Every job of this task that has checks.
+    #[arg(long)]
+    pub task: Option<TaskId>,
+    /// Write `report.md` and the evidence into this directory.
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+}
+
+/// `review`.
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// The job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: JobId,
+    /// The check's id.
+    #[arg(value_name = "CHECK", value_parser = parse_checked::<CheckId>)]
+    pub check: CheckId,
+    /// The result it should have: passed, failed, blocked or not_tested.
+    #[arg(value_name = "RESULT", value_parser = parse_enum::<CheckStatus>)]
+    pub status: CheckStatus,
+    /// Why.
+    #[arg(long)]
+    pub reason: String,
 }
 
 /// `wait`.
@@ -376,6 +418,17 @@ where
     T::Err: std::fmt::Display,
 {
     text.parse().map_err(|e: T::Err| e.to_string())
+}
+
+/// Parses `ID=TITLE`.
+fn parse_check(text: &str) -> Result<CheckSpec, String> {
+    let (id, title) = text
+        .split_once('=')
+        .ok_or("expected ID=TITLE, for example `A1=The page opens`")?;
+    Ok(CheckSpec {
+        id: id.trim().parse().map_err(|e| format!("{e}"))?,
+        title: title.trim().to_owned(),
+    })
 }
 
 fn parse_attempt(text: &str) -> Result<AttemptNo, String> {

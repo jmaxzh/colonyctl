@@ -324,6 +324,26 @@
         "running"
       ]
     },
+    "Baseline": {
+      "description": "How the version before the change does on a check that failed.",
+      "oneOf": [
+        {
+          "description": "It passes there: the change broke it.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "It fails there too: an old problem.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Nobody looked.",
+          "type": "string",
+          "const": "not_compared"
+        }
+      ]
+    },
     "BillingMode": {
       "description": "How an agent account is billed. Receivers treat values they do not know as unknown.",
       "type": "string",
@@ -342,6 +362,188 @@
     "BootId": {
       "description": "The operating system's boot identifier on a node. Changes on every reboot; process\nidentities are only comparable within one boot.",
       "type": "string"
+    },
+    "CheckEvidence": {
+      "description": "A file shown as evidence.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "What it shows, at most [`super::limits::MAX_OBSERVATION_BYTES`].",
+          "type": "string"
+        },
+        "mediaType": {
+          "description": "The media type, if known (for example `application/x-ndjson`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The file's name.",
+          "$ref": "#/$defs/ArtifactName"
+        },
+        "sha256": {
+          "description": "SHA-256 of the content.",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "Size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "sha256",
+        "size"
+      ]
+    },
+    "CheckId": {
+      "description": "The id of a check in its job, for example `A1`: `[A-Za-z0-9._-]{1,32}`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,32}$"
+    },
+    "CheckOutcome": {
+      "description": "Where a check stood when the job ended.",
+      "type": "object",
+      "properties": {
+        "baseline": {
+          "description": "For a failed check, how the old version does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Baseline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "id": {
+          "description": "The check.",
+          "$ref": "#/$defs/CheckId"
+        },
+        "status": {
+          "description": "Its latest result; `not_tested` when none was reported.",
+          "$ref": "#/$defs/CheckStatus"
+        }
+      },
+      "required": [
+        "id",
+        "status"
+      ]
+    },
+    "CheckResultEvent": {
+      "description": "The agent reported the result of a check. A check may be reported again: the latest\nreport counts.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "baseline": {
+          "description": "For a failed check, how the old version does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Baseline"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "changedFiles": {
+          "description": "Whether it had changes that are not committed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "check": {
+          "description": "The check.",
+          "$ref": "#/$defs/CheckId"
+        },
+        "commit": {
+          "description": "The commit checked out in the working directory at the time, if it is a repository.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "description": "The files that show it, at most [`super::limits::MAX_EVIDENCE_PER_RESULT`]. The node\nhas a copy of each and uploads it as a `file` artifact.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckEvidence"
+          }
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch of the attempt.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "observation": {
+          "description": "What the agent saw, at most [`super::limits::MAX_OBSERVATION_BYTES`].",
+          "type": "string"
+        },
+        "report": {
+          "description": "The number of the report in the attempt, from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "description": "The result.",
+          "$ref": "#/$defs/CheckStatus"
+        },
+        "title": {
+          "description": "Its title, for a check the agent added (at most\n[`crate::domain::MAX_CHECK_TITLE_BYTES`]).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "report",
+        "check",
+        "status",
+        "observation",
+        "evidence"
+      ]
+    },
+    "CheckStatus": {
+      "description": "What came out of a check.",
+      "oneOf": [
+        {
+          "description": "It holds.",
+          "type": "string",
+          "const": "passed"
+        },
+        {
+          "description": "It does not hold.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "It could not be tested because of the environment (missing access, a broken setup).",
+          "type": "string",
+          "const": "blocked"
+        },
+        {
+          "description": "It was left out.",
+          "type": "string",
+          "const": "not_tested"
+        }
+      ]
     },
     "CreditsSnapshot": {
       "description": "Credits an agent account can use beyond its plan (protocol 1.2).",
@@ -744,6 +946,13 @@
         "attempt": {
           "description": "The attempt.",
           "$ref": "#/$defs/AttemptNo"
+        },
+        "checks": {
+          "description": "Where each of the job's checks stood at the end (protocol 1.3), those the agent added\nincluded. When the agent completed its work, `verdict` follows from them\n([`crate::domain::verdict_of`]) and not from what the agent said.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CheckOutcome"
+          }
         },
         "durationMs": {
           "description": "Duration from process start to end on the node clock, in milliseconds.",
@@ -1178,6 +1387,20 @@
           "required": [
             "kind"
           ]
+        },
+        {
+          "description": "The agent reported the result of a check (protocol 1.3).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "check_result"
+            }
+          },
+          "$ref": "#/$defs/CheckResultEvent",
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
@@ -1236,7 +1459,8 @@
                   "dropped",
                   "turn_ended",
                   "session_info",
-                  "usage_summary"
+                  "usage_summary",
+                  "check_result"
                 ]
               }
             }
@@ -1261,6 +1485,11 @@
           "items": {
             "$ref": "#/$defs/RuntimeId"
           }
+        },
+        "checks": {
+          "description": "Whether agents on this node can report the results of checks one by one (protocol\n1.3). `false` for an older node, which gets no job with checks.",
+          "type": "boolean",
+          "default": false
         },
         "interactiveSession": {
           "description": "Whether the node runs in an interactive desktop session (on Windows: session id\nother than 0), if that can be told.",
