@@ -17,7 +17,7 @@ jobs never get the same screen or phone, and you use the subscriptions you alrea
 > | Claude Code | **not yet** with the real CLI ([why](#claude-code-support-and-how-it-is-tested)) |
 > | Linux | **not yet** |
 >
-> Details: [validation log](docs/validation.md). What is planned but not there is under [Roadmap](#roadmap).
+> What was checked since M1b: [validation log](docs/validation.md). What is planned but not there is under [Roadmap](#roadmap).
 > The project was called colonyctl until 2026-12-24 ([ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)).
 
 ![The board with fictional data](docs/assets/board-design-mock.png)

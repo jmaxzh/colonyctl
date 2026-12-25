@@ -15,7 +15,7 @@
 > | Claude Code | **还没有**用真命令行试过（[原因](#claude-code-的支持和测试方式)） |
 > | Linux | **还没有** |
 >
-> 详见[验证记录](docs/validation.md)。打算做、但还没有的，写在[路线图](#路线图)里。项目在 2026-12-24 之前叫 colonyctl（[ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)）。
+> M1b 起验证过什么，见[验证记录](docs/validation.md)。打算做、但还没有的，写在[路线图](#路线图)里。项目在 2026-12-24 之前叫 colonyctl（[ADR 0026](docs/adr/0026-qarig-real-device-acceptance.md)）。
 
 ![看板（虚构数据）](docs/assets/board-design-mock.png)
 

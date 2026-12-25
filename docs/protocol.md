@@ -535,7 +535,8 @@ gets a `start_job` with an epoch it knows, but with another key, does not take i
   `launching`, `running` or `stopping` is ended (its recorded process tree killed; without a recorded pid, the
   processes carrying its marker) and reported `lost` once its process tree is confirmed gone. Nothing is retried
   automatically; a retry is a new attempt with a new epoch.
-- **Repeated `start_job`** (same job, attempt and epoch): while the attempt is preparing or runs, the node ignores it;
+- **Repeated `start_job`** (same job, attempt and epoch): while the attempt is preparing or runs, and while the hub has not
+  acknowledged its `job_rejected`, the node ignores it;
   once it ended, the node sends its `job_finished` again with a new sequence number. It never starts an attempt twice.
 - **`stop_job` while preparing**: the node cancels the preparation and sends `job_finished` with outcome `stopped`
   and `exit.end = not_started` (never `job_rejected`, which would requeue the job).

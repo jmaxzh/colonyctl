@@ -22,7 +22,8 @@ slept, a full disk.
   skills, commands and subagents are not loaded either. The agent is told to read the instructions itself, so they count as
   what they are, text of the repository. `full-access` jobs load everything.
 - **The node settles a job's repository before the agent runs** and reads the commit there. In a worktree it made it names the git directory to git.
-  In the owner's directories it runs no git once an agent without `full-access` works there; `changedFiles` is `null` then.
+  In the owner's directories a job without `full-access` runs git only for the fingerprint, while its agent starts, and not when it reports a
+  check; `changedFiles` is `null` then. git never looks into submodules, whose configuration is their own.
 - **A check an agent added is not taken over by `continue`.** Checks are instructions, and a continued job can have another agent with more
   permissions. The same agent remembers it; a new one reads it in the quoted report.
 
@@ -32,8 +33,8 @@ slept, a full disk.
 - **`lost_after_s` counts only time the hub ran.** While its machine sleeps no node can come back, and at the moment it wakes none has yet.
 - **A commit that succeeded is reported as one**, also when reducing the backlog afterwards fails. Otherwise a job is rejected that the hub hears
   was accepted.
-- **The node's connection loop does not wait for the disk.** Rejections are committed in the background; until then a repeated `start_job` of that
-  attempt is ignored, or it could run although the hub is about to hear that it was rejected. A message that cannot be recorded closes the
+- **The node's connection loop does not wait for the disk.** Rejections are committed in the background. A repeated `start_job` of that
+  attempt is ignored until the hub has acknowledged the rejection, or it could run although the hub is about to hear that it was rejected. A message that cannot be recorded closes the
   connection: only then does the hub tell the sender that it failed and take another answer.
 
 ## Consequences
@@ -43,4 +44,4 @@ slept, a full disk.
 - That the real CLI leaves the settings out rests on its documentation (ADR 0018); the test double does what that says.
 - Job timeouts still follow the clock, also while the hub sleeps: the agent goes on working then.
 - A confined agent that managed to write a `.git` into one of the owner's directories would still choose what git runs for the next job there. The agents'
-  sandboxes protect `.git`; the node does not check it.
+  sandboxes are what keeps it from that; the node does not check it.

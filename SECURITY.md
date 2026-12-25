@@ -23,5 +23,5 @@ their vendors.
 - The API listens on loopback only and requires a token; only the node protocol is ever exposed, with mutual
   authentication.
 - Nodes enforce their own limits (allowed runtimes, maximum permissions, MCP command allow-list).
-- qarig never handles agent login credentials and sends nothing to anyone but your own machines. The agents it starts do: Codex and
-  Claude Code send prompts, code and what they see, screenshots included, to their providers.
+- qarig never handles agent login credentials and talks only to your own machines and to the remotes of the repositories you
+  register. The agents it starts do more: Codex and Claude Code send prompts, code and what they see, screenshots included, to their providers.
