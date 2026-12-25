@@ -29,19 +29,11 @@ async fn dispatch_in(
     checks: Value,
     task: &str,
 ) -> TestResult<u64> {
-    let (status, body) = cluster
+    let extra = json!({ "task": task, "checks": checks });
+    cluster
         .api()?
-        .post(
-            "/api/v1/jobs",
-            &json!({
-                "agent": agent, "prompt": "Accept it.", "task": task, "checks": checks,
-                "dispatcher": { "kind": "other", "sessionId": null, "turnId": null },
-                "workspace": { "kind": "directory", "path": cluster.workspace() },
-            }),
-        )
-        .await?;
-    assert_eq!(status, 201, "{body}");
-    body["job"].as_u64().ok_or_else(|| "no job".into())
+        .dispatch(agent, "Accept it.", &cluster.workspace(), extra)
+        .await
 }
 
 async fn report(cluster: &TestCluster, job: u64) -> TestResult<Value> {
