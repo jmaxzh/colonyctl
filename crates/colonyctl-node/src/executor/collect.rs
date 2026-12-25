@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// How long after a failed upload it is tried again, unless the node connects again before:
+/// doubled every time, up to [`MAX_RETRY`].
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const MAX_RETRY: Duration = Duration::from_secs(5 * 60);
+
 /// What is known of an attempt's files of one kind (`job_dirs.*_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileState {
@@ -51,7 +56,7 @@ impl Executor {
     }
 
     pub(super) async fn collect_now(&self, command: Collect) {
-        let Some(_collecting) = self.begin_collect(command.lease_epoch) else {
+        let Some(mut collecting) = self.begin_collect(command.lease_epoch, &command.items) else {
             return;
         };
         // Looked up now that cleaning up cannot remove it any more. An error reading it is
@@ -68,7 +73,15 @@ impl Executor {
             tracing::debug!(job = %command.job, "files asked for of a job directory that was removed");
             return;
         }
-        self.collect_items(command).await;
+        let mut items = command.items.clone();
+        while !items.is_empty() {
+            let command = Collect {
+                items,
+                ..command.clone()
+            };
+            self.collect_items(command).await;
+            items = collecting.asked_meanwhile();
+        }
     }
 
     /// Records what became of an attempt's files of one kind. What the hub once had stays
@@ -405,15 +418,21 @@ impl Executor {
             kind,
         };
         let mut connections = self.ctx.blobs.connections();
+        let mut delay = FIRST_RETRY;
         loop {
             connections.borrow_and_update();
             match self.ctx.blobs.upload(path, &sha256, size, owner).await {
                 Ok(()) => return Upload::Done(sha256, size),
                 Err(e) if e.is_retryable() => {
-                    tracing::info!(error = %e, "upload deferred to the next connection");
-                    if connections.changed().await.is_err() {
-                        return Upload::Abandoned;
+                    tracing::info!(error = %e, "the upload is tried again later");
+                    // The request may fail while the connection to the hub stays up.
+                    tokio::select! {
+                        changed = connections.changed() => if changed.is_err() {
+                            return Upload::Abandoned;
+                        },
+                        () = tokio::time::sleep(delay) => {}
                     }
+                    delay = (delay * 2).min(MAX_RETRY);
                 }
                 Err(e) => {
                     self.collect_notice(

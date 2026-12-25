@@ -66,6 +66,10 @@ struct Blobs {
     served: HashMap<String, Vec<u8>>,
     /// How many downloads were answered.
     downloads: usize,
+    /// How many uploads fail before one works.
+    failing_uploads: usize,
+    /// How many uploads failed.
+    failed_uploads: usize,
 }
 
 struct Shared {
@@ -361,6 +365,11 @@ async fn blob_put(
     let offset: u64 = query["offset"].parse().unwrap_or(u64::MAX);
     let size: u64 = query["size"].parse().unwrap_or_default();
     let mut blobs = shared.blobs.lock().unwrap_or_else(|e| e.into_inner());
+    if blobs.failing_uploads > 0 {
+        blobs.failing_uploads -= 1;
+        blobs.failed_uploads += 1;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let data = blobs.data.entry(sha.clone()).or_default();
     if offset != data.len() as u64 {
         return StatusCode::CONFLICT.into_response();
@@ -1209,6 +1218,53 @@ async fn collect_uploads_the_raw_archive() -> TestResult {
     };
     assert_eq!(complete, Some(true));
     assert_eq!(stored, Some(archive));
+    node.shutdown().await?;
+    Ok(())
+}
+
+/// An upload that fails while the connection stays up is tried again without a new
+/// connection, and what the hub asks for meanwhile follows.
+#[tokio::test]
+async fn a_failed_upload_is_tried_again_and_holds_nothing_back() -> TestResult {
+    let mut hub = FakeHub::start().await?;
+    let setup = Setup::new(Script::Complete, None)?;
+    let node = setup.start(&hub).await?;
+    let mut conn = hub.connection().await;
+    hub.accept(&mut conn, &setup.key(), |_, _| {}).await;
+    conn.send_value(&setup.start_job(1, 1));
+    conn.events_until(|e| has_kind(e, "job_finished")).await;
+    let dir = JobDir::for_attempt(
+        &setup.node_dir(),
+        JobId::new(1),
+        AttemptNo::FIRST,
+        LeaseEpoch::new(1),
+    );
+    std::fs::write(dir.path().join(ROLLOUT_FILE_NAME), "{}")?;
+    let blobs = || hub.shared.blobs.lock().unwrap_or_else(|e| e.into_inner());
+    let collect = |item: &str| {
+        conn.send_value(&serde_json::json!({
+            "type": "collect", "job": 1, "attempt": 1, "leaseEpoch": 1, "items": [item],
+        }));
+    };
+
+    blobs().failing_uploads = 1;
+    collect("raw_output");
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while blobs().failed_uploads == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "nothing uploaded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    collect("transcript");
+
+    // Heartbeats keep coming, so waiting for the next frame does not end by itself.
+    let events =
+        tokio::time::timeout(WAIT, conn.events_until(|e| count_kind(e, "artifact") == 2)).await?;
+    let kinds: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"]["kind"] == "artifact")
+        .map(|e| &e["event"]["artifactKind"])
+        .collect();
+    assert_eq!(kinds, ["raw_output", "transcript"]);
     node.shutdown().await?;
     Ok(())
 }

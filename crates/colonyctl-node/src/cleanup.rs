@@ -928,7 +928,7 @@ async fn clean_job_dir(ctx: &Context, executor: &Executor, row: &JobDirRow, now:
         return;
     }
     // No upload reads from it meanwhile.
-    let Some(_collecting) = executor.begin_collect(row.ids.epoch) else {
+    let Some(_collecting) = executor.begin_collect(row.ids.epoch, &[]) else {
         return;
     };
     let _using = ctx.worktrees.dirs.lock(&row.path).await;

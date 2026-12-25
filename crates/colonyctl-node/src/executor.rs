@@ -31,7 +31,7 @@
 //! After a crash, attempts found in `launching`, `running` or `stopping` are never run
 //! again: their recorded process tree is ended and they are reported `lost`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -152,10 +152,10 @@ pub(crate) struct Executor {
     /// taken, read under the lock of `attempts`.
     closed: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Lease epochs whose `collect` is being carried out; a repeated `collect` for one of
-    /// them (the hub asks again on every new connection until the artifact arrives) is
-    /// ignored rather than uploading the same file twice at once.
-    collecting: Mutex<HashSet<u64>>,
+    /// Lease epochs whose `collect` is being carried out, with the items asked for
+    /// meanwhile (the hub asks again on every new connection until the artifact arrives):
+    /// they follow afterwards, rather than uploading the same file twice at once.
+    collecting: Mutex<HashMap<u64, Vec<CollectItem>>>,
     /// Notices about collecting files sent during this run, by lease epoch.
     noticed: Mutex<HashSet<(u64, String)>>,
     /// Ended attempts whose process tree could not be ended (`treeGone: false`), by lease
@@ -177,15 +177,32 @@ struct Lingering {
 pub(crate) struct Collecting<'a> {
     executor: &'a Executor,
     epoch: u64,
+    /// Whether it is over already, and the attempt perhaps collected by another.
+    over: bool,
+}
+
+impl Collecting<'_> {
+    /// Takes the items asked for meanwhile. Without any the collecting is over: whoever
+    /// asks from then on collects them.
+    fn asked_meanwhile(&mut self) -> Vec<CollectItem> {
+        let mut collecting = self.executor.collecting();
+        let items = collecting
+            .get_mut(&self.epoch)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        if items.is_empty() {
+            collecting.remove(&self.epoch);
+            self.over = true;
+        }
+        items
+    }
 }
 
 impl Drop for Collecting<'_> {
     fn drop(&mut self) {
-        self.executor
-            .collecting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.epoch);
+        if !self.over {
+            self.executor.collecting().remove(&self.epoch);
+        }
     }
 }
 
@@ -331,7 +348,7 @@ impl Executor {
             attempts: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
-            collecting: Mutex::new(HashSet::new()),
+            collecting: Mutex::new(HashMap::new()),
             noticed: Mutex::new(HashSet::new()),
             lingering: Mutex::new(BTreeMap::new()),
         })
@@ -416,16 +433,34 @@ impl Executor {
         })
     }
 
-    /// Keeps others from collecting the attempt's files; `None` while someone does.
-    pub fn begin_collect(&self, epoch: LeaseEpoch) -> Option<Collecting<'_>> {
+    fn collecting(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Vec<CollectItem>>> {
         self.collecting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(epoch.get())
-            .then(|| Collecting {
-                executor: self,
-                epoch: epoch.get(),
-            })
+    }
+
+    /// Keeps others from collecting the attempt's files. `None` while someone does, who
+    /// then goes on with `items`.
+    pub fn begin_collect(
+        &self,
+        epoch: LeaseEpoch,
+        items: &[CollectItem],
+    ) -> Option<Collecting<'_>> {
+        let mut collecting = self.collecting();
+        if let Some(asked) = collecting.get_mut(&epoch.get()) {
+            for item in items {
+                if !asked.contains(item) {
+                    asked.push(*item);
+                }
+            }
+            return None;
+        }
+        collecting.insert(epoch.get(), Vec::new());
+        Some(Collecting {
+            executor: self,
+            epoch: epoch.get(),
+            over: false,
+        })
     }
 
     /// Removes what preparing left of an attempt that was never accepted or whose agent
