@@ -239,6 +239,8 @@ fn start_job(working_dir: &str) -> StartJob {
         timeout_s: Some(600),
         question_wait_s: None,
         continues: None,
+        code: None,
+        files: vec![],
     }
 }
 

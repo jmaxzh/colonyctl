@@ -3,6 +3,8 @@ import type { AgentName } from "./AgentName";
 import type { CheckSpec } from "./CheckSpec";
 import type { ClientRequestId } from "./ClientRequestId";
 import type { Dispatcher } from "./Dispatcher";
+import type { JobFile } from "./JobFile";
+import type { LocalCode } from "./LocalCode";
 import type { NodeName } from "./NodeName";
 import type { Requirements } from "./Requirements";
 import type { TaskId } from "./TaskId";
@@ -64,4 +66,14 @@ timeoutS: number | null,
  * What the job has to find out, one by one (at most 200, ids unique). The agent reports
  * each result with its evidence, and the job's verdict follows from them.
  */
-checks: Array<CheckSpec>, };
+checks: Array<CheckSpec>, 
+/**
+ * The code to test instead of a `ref`: a working directory of the dispatching machine.
+ * Only for a `git_worktree` workspace without `ref`.
+ */
+local?: LocalCode | null, 
+/**
+ * Files and directories of the dispatching machine the agent gets, at most 32, each
+ * uploaded before (`PUT /api/v1/uploads/{sha256}`). Only for a `git_worktree` workspace.
+ */
+files?: Array<JobFile>, };

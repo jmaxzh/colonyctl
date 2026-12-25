@@ -388,6 +388,7 @@ pub(crate) fn job_report(conn: &Connection, job: u64, now: i64) -> Result<JobRep
         title: facts.title,
         node: facts.node.map(NodeName::new),
         commit: facts.commit,
+        local: crate::files::changes(conn, job)?,
         state: facts.state,
         outcome: facts.outcome,
         counts,

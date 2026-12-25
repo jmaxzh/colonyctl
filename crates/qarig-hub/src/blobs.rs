@@ -6,8 +6,12 @@
 //! attempt they belong to, which must be assigned to the uploading node, and count
 //! against the job's and the node's byte budgets.
 //!
-//! Files nodes uploaded are removed `[hub] keep_files_days` after the last attempt they
-//! belong to ended ([`Housekeeping`]); their rows stay with `removed_at_ms`, because
+//! The dispatching machine sends files the same way on the API port, before it dispatches a
+//! job with them (`docs/api.md` §3.7).
+//!
+//! Files nodes and dispatching machines uploaded are removed `[hub] keep_files_days` after the
+//! last attempt or job they belong to ended ([`Housekeeping`]), those no job was dispatched with
+//! after a day; their rows stay with `removed_at_ms`, because
 //! `artifacts` refers to them. A removed blob counts against no budget and reads as
 //! missing, so it can be uploaded again. Files the hub had no room for are asked for again
 //! once it has ([`collect_missing`]).
@@ -25,6 +29,7 @@ use futures_util::StreamExt;
 use qarig_platform::AgeClock;
 use qarig_protocol::Sha256Digest;
 use qarig_protocol::api::{StorageWarning, StorageWarningKind};
+use qarig_protocol::domain::MAX_JOB_FILE_BYTES;
 use qarig_protocol::ids::NodeName;
 use qarig_protocol::node::CollectItem;
 use qarig_protocol::node::auth::BlobToken;
@@ -117,7 +122,8 @@ fn exceeds(core: &Core, conn: &Connection, limit: &Limit, size: u64) -> Result<b
 /// What unfinished uploads still have to send.
 fn pending_bytes(conn: &Connection) -> Result<u64, Fail> {
     let pending: i64 = conn.query_row(
-        "SELECT coalesce(sum(size - received), 0) FROM blob_uploads",
+        "SELECT (SELECT coalesce(sum(size - received), 0) FROM blob_uploads)
+              + (SELECT coalesce(sum(size - received), 0) FROM client_uploads)",
         [],
         |r| r.get(0),
     )?;
@@ -321,24 +327,29 @@ fn ask_again(core: &Core, now: i64) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Removes the next expired files after the digest `after`: those nodes uploaded whose
-/// every attempt ended more than `[hub] keep_files_days` ago, unless a node was told within
-/// [`HOLD_MS`] that the hub has them. The hub's own blobs (skill bundles) have no node and
-/// never expire. Returns where to go on, `None` when there are no more.
+/// Removes the next expired files after the digest `after`: those whose every attempt, and
+/// every job dispatched with them, ended more than `[hub] keep_files_days` ago, unless whoever
+/// sent them was told within [`HOLD_MS`] that the hub has them. So a file the dispatching
+/// machine sent goes after a day when no job was dispatched with it, also when files are kept
+/// for good. The hub's own blobs (skill bundles) never expire. Returns where to go on, `None`
+/// when there are no more.
 ///
 /// The files are deleted in the transaction that marks them, so no upload or status in
 /// between relies on them. Should the hub stop before it commits, the next round finds them
 /// gone and marks them.
 fn remove_expired(core: &Core, after: &str, now: i64) -> Result<Option<String>, Fail> {
     let days = i64::from(core.config.hub.keep_files_days);
-    if days == 0 {
-        return Ok(None);
-    }
-    let cutoff = now - days * 24 * 3600 * 1000;
+    // Kept for good: every end is recent.
+    let cutoff = if days == 0 {
+        i64::MIN
+    } else {
+        now - days * 24 * 3600 * 1000
+    };
     core.write(|tx, _| {
         let mut stmt = tx.prepare(
             "SELECT b.sha256 FROM blobs b
-              WHERE b.removed_at_ms IS NULL AND b.node IS NOT NULL AND b.sha256 > ?1
+              WHERE b.removed_at_ms IS NULL AND b.sha256 > ?1
+                AND (b.from_client = 1 OR (b.node IS NOT NULL AND ?5))
                 AND coalesce(b.held_at_ms, b.created_at_ms) < ?2
                 AND NOT EXISTS (
                     SELECT 1 FROM attempts a
@@ -349,6 +360,10 @@ fn remove_expired(core: &Core, after: &str, now: i64) -> Result<Option<String>, 
                       JOIN attempts a ON a.job = f.job AND a.attempt = f.attempt
                      WHERE f.sha256 = b.sha256
                        AND (a.ended_at_ms IS NULL OR a.ended_at_ms >= ?3))
+                AND NOT EXISTS (
+                    SELECT 1 FROM job_files f JOIN jobs j ON j.id = f.job
+                     WHERE f.sha256 = b.sha256
+                       AND (j.finished_at_ms IS NULL OR j.finished_at_ms >= ?3))
               ORDER BY b.sha256 LIMIT ?4",
         )?;
         let expired: Vec<String> = stmt
@@ -357,7 +372,8 @@ fn remove_expired(core: &Core, after: &str, now: i64) -> Result<Option<String>, 
                     after,
                     now - HOLD_MS,
                     cutoff,
-                    i64::try_from(REMOVED_PER_BATCH).unwrap_or(i64::MAX)
+                    i64::try_from(REMOVED_PER_BATCH).unwrap_or(i64::MAX),
+                    days > 0
                 ],
                 |r| r.get(0),
             )?
@@ -423,6 +439,9 @@ async fn blob_lock(
 
 const PARTIAL_DIR: &str = "partial";
 
+/// What stands for the dispatching machine where files are kept by node.
+const CLIENT_KEY: &str = "";
+
 /// The directory of complete blobs.
 pub(crate) fn blobs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(BLOBS_DIR_NAME)
@@ -461,7 +480,8 @@ pub(crate) fn store_own(
         // Also when a node uploaded the same bytes: from now on they are the hub's own, which
         // are never removed.
         "INSERT INTO blobs (sha256, size, created_at_ms) VALUES (?1, ?2, ?3)
-         ON CONFLICT (sha256) DO UPDATE SET node = NULL, job = NULL, attempt = NULL, removed_at_ms = NULL",
+         ON CONFLICT (sha256) DO UPDATE
+            SET node = NULL, job = NULL, attempt = NULL, removed_at_ms = NULL, from_client = 0",
         params![sha.to_hex(), i64_of(bytes.len() as u64), now_ms()],
     )?;
     Ok(())
@@ -482,6 +502,143 @@ fn error(
         }),
     )
         .into_response()
+}
+
+/// Why a file or a chunk of it is not taken.
+pub(crate) enum Refusal {
+    /// Something about the request or the limits.
+    Because {
+        /// The HTTP status.
+        status: StatusCode,
+        code: BlobErrorCode,
+        message: String,
+        /// How much the hub has, when that helps the sender to go on.
+        current: Option<BlobStatus>,
+    },
+    /// The hub failed.
+    Internal(String),
+}
+
+impl Refusal {
+    fn new(
+        status: StatusCode,
+        code: BlobErrorCode,
+        message: impl Into<String>,
+        current: Option<BlobStatus>,
+    ) -> Self {
+        Self::Because {
+            status,
+            code,
+            message: message.into(),
+            current,
+        }
+    }
+
+    fn internal(e: impl std::fmt::Display) -> Self {
+        Self::Internal(e.to_string())
+    }
+}
+
+/// Who sends a file, which says where its progress is kept and what it counts against.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Sender<'a> {
+    /// A node, for one of its attempts.
+    Node(&'a str, &'a BlobUploadQuery),
+    /// The dispatching machine.
+    Client,
+}
+
+impl Sender<'_> {
+    /// Its key among the partial files; no node has an empty name.
+    fn key(&self) -> &str {
+        match self {
+            Self::Node(name, _) => name,
+            Self::Client => CLIENT_KEY,
+        }
+    }
+
+    fn limits(&self) -> Vec<(Limit, &'static str)> {
+        let mut limits = Vec::new();
+        if let Self::Node(name, query) = self {
+            limits.push((
+                Limit::Job(query.job.get()),
+                "the job's blob budget is used up",
+            ));
+            limits.push((
+                Limit::Node((*name).to_owned()),
+                "the node's blob budget is used up",
+            ));
+        }
+        limits.push((Limit::Disk, "the hub's disk is almost full"));
+        limits
+    }
+
+    fn begin(&self, tx: &Connection, sha: &Sha256Digest, size: u64) -> Result<(), Fail> {
+        let now = now_ms();
+        match self {
+            Self::Node(name, query) => tx.execute(
+                "INSERT INTO blob_uploads (node, sha256, job, attempt, lease_epoch, size, received, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
+                params![name, sha.to_hex(), i64_of(query.job.get()), query.attempt.get(), i64_of(query.lease_epoch.get()), i64_of(size), now],
+            )?,
+            Self::Client => tx.execute(
+                "INSERT INTO client_uploads (sha256, size, received, created_at_ms, updated_at_ms) VALUES (?1, ?2, 0, ?3, ?3)",
+                params![sha.to_hex(), i64_of(size), now],
+            )?,
+        };
+        Ok(())
+    }
+
+    fn advance(&self, tx: &Connection, sha: &Sha256Digest, received: u64) -> Result<(), Fail> {
+        let (received, now) = (i64_of(received), now_ms());
+        match self {
+            Self::Node(name, _) => tx.execute(
+                "UPDATE blob_uploads SET received = ?3, updated_at_ms = ?4 WHERE node = ?1 AND sha256 = ?2",
+                params![name, sha.to_hex(), received, now],
+            )?,
+            Self::Client => tx.execute(
+                "UPDATE client_uploads SET received = ?2, updated_at_ms = ?3 WHERE sha256 = ?1",
+                params![sha.to_hex(), received, now],
+            )?,
+        };
+        Ok(())
+    }
+
+    fn forget(&self, tx: &Connection, sha: &Sha256Digest) -> Result<(), Fail> {
+        match self {
+            Self::Node(name, _) => tx.execute(
+                "DELETE FROM blob_uploads WHERE node = ?1 AND sha256 = ?2",
+                params![name, sha.to_hex()],
+            )?,
+            Self::Client => tx.execute(
+                "DELETE FROM client_uploads WHERE sha256 = ?1",
+                [sha.to_hex()],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Records the complete file. Uploaded again after its file was removed: stored, and
+    /// counted for this upload. A stored one stays as it is.
+    fn store(&self, tx: &Connection, sha: &Sha256Digest, size: u64) -> Result<(), Fail> {
+        let (node, job, attempt) = match self {
+            Self::Node(name, query) => (
+                Some(*name),
+                Some(i64_of(query.job.get())),
+                Some(query.attempt.get()),
+            ),
+            Self::Client => (None, None, None),
+        };
+        tx.execute(
+            "INSERT INTO blobs (sha256, size, node, job, attempt, created_at_ms, from_client) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (sha256) DO UPDATE
+                SET node = excluded.node, job = excluded.job, attempt = excluded.attempt,
+                    created_at_ms = excluded.created_at_ms, from_client = excluded.from_client, removed_at_ms = NULL
+              WHERE removed_at_ms IS NOT NULL",
+            params![sha.to_hex(), i64_of(size), node, job, attempt, now_ms(), node.is_none()],
+        )?;
+        Ok(())
+    }
 }
 
 fn unauthorized(message: &str) -> Response {
@@ -532,7 +689,8 @@ fn current_status(conn: &Connection, node: &str, sha: &Sha256Digest) -> Result<B
     }
     let partial: Option<(i64, i64)> = conn
         .query_row(
-            "SELECT received, size FROM blob_uploads WHERE node = ?1 AND sha256 = ?2",
+            "SELECT received, size FROM blob_uploads WHERE node = ?1 AND sha256 = ?2
+             UNION ALL SELECT received, size FROM client_uploads WHERE ?1 = '' AND sha256 = ?2",
             params![node, sha.to_hex()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -553,8 +711,8 @@ fn current_status(conn: &Connection, node: &str, sha: &Sha256Digest) -> Result<B
     })
 }
 
-/// [`current_status`] as an answer to a node: one that says "complete" keeps the file for
-/// a while ([`HOLD_MS`]).
+/// [`current_status`] as an answer to who sends it: one that says "complete" keeps the file
+/// for a while ([`HOLD_MS`]).
 fn answered_status(conn: &Connection, node: &str, sha: &Sha256Digest) -> Result<BlobStatus, Fail> {
     let status = current_status(conn, node, sha)?;
     if status.state == BlobState::Complete {
@@ -613,82 +771,137 @@ pub(crate) async fn upload(
             "an upload must name its attempt (job, attempt, leaseEpoch) and offset and size",
         );
     };
-    if query.size > MAX_BLOB_BYTES {
-        return error(
+    match core.read(|conn| assigned(conn, &node, &query)) {
+        Ok(true) => {}
+        Ok(false) => return unauthorized("the attempt is not assigned to this node"),
+        Err(e) => return internal(e),
+    }
+    let sender = Sender::Node(&node, &query);
+    match receive(&core, sender, &sha, query.offset, query.size, body).await {
+        Ok(status) => axum::Json(status).into_response(),
+        Err(Refusal::Because {
+            status,
+            code,
+            message,
+            current,
+        }) => error(status, code, message, current),
+        Err(Refusal::Internal(e)) => internal(e),
+    }
+}
+
+/// Whether the attempt an upload names is assigned to `node`.
+fn assigned(conn: &Connection, node: &str, query: &BlobUploadQuery) -> Result<bool, Fail> {
+    let owner: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT node, lease_epoch FROM attempts WHERE job = ?1 AND attempt = ?2",
+            params![i64_of(query.job.get()), query.attempt.get()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(owner.is_some_and(|(n, e)| n == node && u64_of(e) == query.lease_epoch.get()))
+}
+
+/// How much the hub has of a file the dispatching machine wants to send.
+pub(crate) fn client_status(core: &Core, sha: &Sha256Digest) -> Result<BlobStatus, Fail> {
+    core.write(|tx, _| answered_status(tx, CLIENT_KEY, sha))
+}
+
+/// Takes the chunk at `offset` of the file `sha`, which has `size` bytes. The last one makes
+/// it complete, once its digest was checked.
+pub(crate) async fn receive(
+    core: &Core,
+    sender: Sender<'_>,
+    sha: &Sha256Digest,
+    offset: u64,
+    size: u64,
+    body: Body,
+) -> Result<BlobStatus, Refusal> {
+    let most = match sender {
+        Sender::Node(..) => MAX_BLOB_BYTES,
+        Sender::Client => MAX_JOB_FILE_BYTES,
+    };
+    if size > most {
+        return Err(Refusal::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             BlobErrorCode::TooLarge,
-            format!("blobs are limited to {MAX_BLOB_BYTES} bytes"),
+            format!("files are limited to {most} bytes"),
             None,
-        );
+        ));
     }
-    let _serial = blob_lock(&core, &node, &sha).await;
-    let data_dir = core.data_dir.clone();
-    // Check ownership, state and budgets before reading the body.
-    let checked = core.write(|tx, _| {
-        let owner: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT node, lease_epoch FROM attempts WHERE job = ?1 AND attempt = ?2",
-                params![i64_of(query.job.get()), query.attempt.get()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if owner.as_ref().is_none_or(|(n, e)| *n != node || u64_of(*e) != query.lease_epoch.get()) {
-            return Ok(Err(unauthorized("the attempt is not assigned to this node")));
-        }
-        let current = answered_status(tx, &node, &sha)?;
-        match current.state {
-            BlobState::Complete => return Ok(Err(axum::Json(current).into_response())),
-            BlobState::Partial => {
-                if current.size != Some(query.size) {
-                    return Ok(Err(error(StatusCode::CONFLICT, BlobErrorCode::SizeMismatch, "size differs from earlier chunks", Some(current))));
-                }
-                if current.received != query.offset {
-                    return Ok(Err(error(StatusCode::CONFLICT, BlobErrorCode::OffsetMismatch, "offset is not the received byte count", Some(current))));
-                }
-            }
-            BlobState::Missing => {
-                if query.offset != 0 {
-                    return Ok(Err(error(StatusCode::CONFLICT, BlobErrorCode::OffsetMismatch, "offset is not the received byte count", Some(current))));
-                }
-                for (limit, why) in [
-                    (Limit::Job(query.job.get()), "the job's blob budget is used up"),
-                    (Limit::Node(node.clone()), "the node's blob budget is used up"),
-                    (Limit::Disk, "the hub's disk is almost full"),
-                ] {
-                    if exceeds(&core, tx, &limit, query.size)? {
-                        refuse(&core, limit, query.size, now_ms());
-                        return Ok(Err(error(StatusCode::PAYLOAD_TOO_LARGE, BlobErrorCode::TooLarge, why, Some(current))));
+    let key = sender.key();
+    let _serial = blob_lock(core, key, sha).await;
+    // Check state and budgets before reading the body.
+    let checked = core
+        .write(|tx, _| {
+            let current = answered_status(tx, key, sha)?;
+            let conflict = |code, why: &str, current| {
+                Ok(Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    code,
+                    why,
+                    Some(current),
+                )))
+            };
+            match current.state {
+                BlobState::Complete => return Ok(Ok(Some(current))),
+                BlobState::Partial => {
+                    if current.size != Some(size) {
+                        return conflict(
+                            BlobErrorCode::SizeMismatch,
+                            "size differs from earlier chunks",
+                            current,
+                        );
+                    }
+                    if current.received != offset {
+                        return conflict(
+                            BlobErrorCode::OffsetMismatch,
+                            "offset is not the received byte count",
+                            current,
+                        );
                     }
                 }
-                let now = now_ms();
-                tx.execute(
-                    "INSERT INTO blob_uploads (node, sha256, job, attempt, lease_epoch, size, received, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
-                    params![node, sha.to_hex(), i64_of(query.job.get()), query.attempt.get(), i64_of(query.lease_epoch.get()), i64_of(query.size), now],
-                )?;
+                BlobState::Missing => {
+                    if offset != 0 {
+                        return conflict(
+                            BlobErrorCode::OffsetMismatch,
+                            "offset is not the received byte count",
+                            current,
+                        );
+                    }
+                    for (limit, why) in sender.limits() {
+                        if exceeds(core, tx, &limit, size)? {
+                            refuse(core, limit, size, now_ms());
+                            return Ok(Err(Refusal::new(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                BlobErrorCode::TooLarge,
+                                why,
+                                Some(current),
+                            )));
+                        }
+                    }
+                    sender.begin(tx, sha, size)?;
+                }
             }
-        }
-        Ok(Ok(()))
-    });
-    match checked {
-        Ok(Ok(())) => {}
-        Ok(Err(response)) => return response,
-        Err(e) => return internal(e),
+            Ok(Ok(None))
+        })
+        .map_err(Refusal::internal)??;
+    if let Some(complete) = checked {
+        return Ok(complete);
     }
     let limit = usize::try_from(MAX_BLOB_CHUNK_BYTES).unwrap_or(usize::MAX);
     let bytes = match tokio::time::timeout(CHUNK_TIMEOUT, axum::body::to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => {
-            return error(
+            return Err(Refusal::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 BlobErrorCode::TooLarge,
                 format!("chunks are limited to {MAX_BLOB_CHUNK_BYTES} bytes"),
                 None,
-            );
+            ));
         }
         // A stalled sender (a half-open tunnel) gives the blob up for its retries.
         Err(_) => {
-            return error(
+            return Err(Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 BlobErrorCode::Timeout,
                 format!(
@@ -696,21 +909,20 @@ pub(crate) async fn upload(
                     CHUNK_TIMEOUT.as_secs()
                 ),
                 None,
-            );
+            ));
         }
     };
-    let end = query.offset + bytes.len() as u64;
-    if end > query.size {
-        return error(
+    let end = offset + bytes.len() as u64;
+    if end > size {
+        return Err(Refusal::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             BlobErrorCode::TooLarge,
             "the chunk goes beyond the declared size",
             None,
-        );
+        ));
     }
-    let partial = partial_path(&data_dir, &node, &sha);
-    let offset = query.offset;
-    let complete = end == query.size;
+    let partial = partial_path(&core.data_dir, key, sha);
+    let complete = end == size;
     let written = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Sha256Digest>> {
         if let Some(dir) = partial.parent() {
             std::fs::create_dir_all(dir)?;
@@ -743,64 +955,39 @@ pub(crate) async fn upload(
     .await;
     let digest = match written {
         Ok(Ok(digest)) => digest,
-        Ok(Err(e)) => return internal(e),
-        Err(e) => return internal(e),
+        Ok(Err(e)) => return Err(Refusal::internal(e)),
+        Err(e) => return Err(Refusal::internal(e)),
     };
-    let partial = partial_path(&data_dir, &node, &sha);
-    let result = core.write(|tx, _| {
-        let now = now_ms();
-        match digest {
-            None => {
-                tx.execute(
-                    "UPDATE blob_uploads SET received = ?3, updated_at_ms = ?4 WHERE node = ?1 AND sha256 = ?2",
-                    params![node, sha.to_hex(), i64_of(end), now],
-                )?;
-                Ok(Ok(current_status(tx, &node, &sha)?))
-            }
-            Some(actual) if actual != sha => {
-                tx.execute(
-                    "DELETE FROM blob_uploads WHERE node = ?1 AND sha256 = ?2",
-                    params![node, sha.to_hex()],
-                )?;
-                let _ = std::fs::remove_file(&partial);
-                Ok(Err(()))
-            }
-            Some(_) => {
-                let target = blob_path(&data_dir, &sha);
-                if target.exists() {
-                    let _ = std::fs::remove_file(&partial);
-                } else {
-                    std::fs::rename(&partial, &target)
-                        .map_err(|e| Fail::Other(format!("{}: {e}", target.display())))?;
-                }
-                tx.execute(
-                    // Uploaded again after its file was removed: stored, and counted for this
-                    // upload. A stored one stays as it is.
-                    "INSERT INTO blobs (sha256, size, node, job, attempt, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT (sha256) DO UPDATE
-                        SET node = excluded.node, job = excluded.job, attempt = excluded.attempt,
-                            created_at_ms = excluded.created_at_ms, removed_at_ms = NULL
-                      WHERE removed_at_ms IS NOT NULL",
-                    params![sha.to_hex(), i64_of(query.size), node, i64_of(query.job.get()), query.attempt.get(), now],
-                )?;
-                tx.execute(
-                    "DELETE FROM blob_uploads WHERE node = ?1 AND sha256 = ?2",
-                    params![node, sha.to_hex()],
-                )?;
-                Ok(Ok(answered_status(tx, &node, &sha)?))
-            }
+    let partial = partial_path(&core.data_dir, key, sha);
+    core.write(|tx, _| match digest {
+        None => {
+            sender.advance(tx, sha, end)?;
+            Ok(Ok(current_status(tx, key, sha)?))
         }
-    });
-    match result {
-        Ok(Ok(status)) => axum::Json(status).into_response(),
-        Ok(Err(())) => error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            BlobErrorCode::DigestMismatch,
-            "the bytes do not match the digest; the upload was discarded",
-            None,
-        ),
-        Err(e) => internal(e),
-    }
+        Some(actual) if actual != *sha => {
+            sender.forget(tx, sha)?;
+            let _ = std::fs::remove_file(&partial);
+            Ok(Err(Refusal::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                BlobErrorCode::DigestMismatch,
+                "the bytes do not match the digest; the upload was discarded",
+                None,
+            )))
+        }
+        Some(_) => {
+            let target = blob_path(&core.data_dir, sha);
+            if target.exists() {
+                let _ = std::fs::remove_file(&partial);
+            } else {
+                std::fs::rename(&partial, &target)
+                    .map_err(|e| Fail::Other(format!("{}: {e}", target.display())))?;
+            }
+            sender.store(tx, sha, size)?;
+            sender.forget(tx, sha)?;
+            Ok(Ok(answered_status(tx, key, sha)?))
+        }
+    })
+    .map_err(Refusal::internal)?
 }
 
 /// `GET /v1/blobs/{sha256}`, with `Range: bytes=a-b` support.
@@ -939,16 +1126,20 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
 fn cleanup(core: &Core) -> Result<(), Fail> {
     let cutoff = now_ms() - PARTIAL_UPLOAD_TTL_MS;
     let stale: Vec<(String, String)> = core.write(|tx, _| {
-        let mut stmt =
-            tx.prepare("SELECT node, sha256 FROM blob_uploads WHERE updated_at_ms < ?1")?;
+        let mut stmt = tx.prepare(
+            "SELECT node, sha256 FROM blob_uploads WHERE updated_at_ms < ?1
+             UNION ALL SELECT '', sha256 FROM client_uploads WHERE updated_at_ms < ?1",
+        )?;
         let rows = stmt
             .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<(String, String)>, _>>()?;
         drop(stmt);
-        tx.execute(
-            "DELETE FROM blob_uploads WHERE updated_at_ms < ?1",
-            [cutoff],
-        )?;
+        for table in ["blob_uploads", "client_uploads"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE updated_at_ms < ?1"),
+                [cutoff],
+            )?;
+        }
         Ok(rows)
     })?;
     for (node, sha) in stale {

@@ -130,6 +130,41 @@
         "newSession"
       ]
     },
+    "JobFile": {
+      "description": "A file or directory of the dispatching machine that goes with a job into the job's\nworktree. Its content was uploaded before the dispatch.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Whether it is a directory.",
+          "type": "boolean",
+          "default": false
+        },
+        "executable": {
+          "description": "Whether it is a program (Unix; the archive says so of the files of a directory).",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "Its name: one path component that means the same file on every platform.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The digest of the content; of a directory, of its archive (POSIX `ustar`).",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "The size of the content or the archive in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "sha256",
+        "size"
+      ]
+    },
     "JobId": {
       "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
       "type": "integer",
@@ -299,6 +334,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "files": {
+          "description": "The files it was dispatched with.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JobFile"
+          }
+        },
         "finishedAt": {
           "description": "When the job finished (hub clock).",
           "anyOf": [
@@ -330,6 +372,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Rejection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "local": {
+          "description": "How the code it was dispatched with differs from what was pushed; `null` for a job\nthat tests a branch, tag or commit of the remote.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalChanges"
             },
             {
               "type": "null"
@@ -506,11 +559,55 @@
         "title",
         "agent",
         "runtime",
+        "files",
         "state",
         "attempts",
         "queuedAt",
         "usage",
         "untrusted"
+      ]
+    },
+    "LocalChanges": {
+      "description": "How [`LocalCode`] differs from what is pushed.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The commit that was checked out.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Its branch, if it was one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changedCount": {
+          "description": "How many there are.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "changedFiles": {
+          "description": "The files with changes that were not committed, at most [`MAX_CHANGED_FILES`].",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unpushedCommits": {
+          "description": "How many commits up to `base` were not pushed.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "base",
+        "unpushedCommits",
+        "changedFiles",
+        "changedCount"
       ]
     },
     "NodeName": {
@@ -664,6 +761,11 @@
       "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
       "type": "string",
       "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "StopInfo": {
       "description": "A stop or cancel request.",

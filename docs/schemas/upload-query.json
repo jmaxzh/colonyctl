@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UploadQuery",
+  "description": "The query of `PUT /api/v1/uploads/{sha256}`.",
+  "type": "object",
+  "properties": {
+    "offset": {
+      "description": "Where the chunk starts; must be the hub's `received`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "size": {
+      "description": "The size of the whole file, the same for every chunk.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "offset",
+    "size"
+  ]
+}

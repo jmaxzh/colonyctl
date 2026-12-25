@@ -9,6 +9,7 @@
 mod board;
 mod dispatch;
 mod error;
+mod files;
 pub mod mcp;
 mod message;
 mod nodes;
@@ -26,6 +27,7 @@ pub use dispatch::{
     ListJobsQuery, ListTasksQuery, StepKindList, StepList, StepsQuery, StopRequest, TaskList,
 };
 pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
+pub use files::{MAX_UPLOAD_CHUNK_BYTES, UNUSED_UPLOAD_HOURS, UploadQuery, UploadStatus};
 pub use message::{ContinueRequest, ContinuesView, MessageView, QuestionView, SendMessageRequest};
 pub use nodes::{
     AddNodeRequest, AddNodeResponse, ForgetNodeResponse, NodeActionRequest, NodeActionResponse,
@@ -86,6 +88,10 @@ pub mod routes {
     pub const JOB_CONTINUE: &str = "/api/v1/jobs/{job}/continue";
     /// `GET`: a file shown as evidence, by its SHA-256.
     pub const FILE: &str = "/api/v1/files/{sha256}";
+    /// `GET` (API token only): how much of a file the hub has ([`super::UploadStatus`]);
+    /// `PUT` (API token only): append a chunk ([`super::UploadQuery`]), returns
+    /// [`super::UploadStatus`].
+    pub const UPLOAD: &str = "/api/v1/uploads/{sha256}";
     /// `POST`: stop a job ([`super::StopRequest`]).
     pub const JOB_STOP: &str = "/api/v1/jobs/{job}/stop";
     /// `POST`: cancel a queued job ([`super::StopRequest`]).

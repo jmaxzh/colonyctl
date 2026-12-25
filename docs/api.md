@@ -115,6 +115,8 @@ in the data directory and start the hub again; `qarig up` creates a new token.
 | `GET` | `/api/v1/tasks/{task}` | | `TaskView` | `not_found` |
 | `POST` | `/api/v1/jobs/{job}/messages` | `SendMessageRequest` | `MessageView` (§3.6) | `invalid_request`, `not_found`, `conflict` |
 | `POST` | `/api/v1/jobs/{job}/continue` | `ContinueRequest` | `DispatchResponse` (§3.6) | as for a dispatch, `not_found` |
+| `GET` | `/api/v1/uploads/{sha256}` | (API token only) | `UploadStatus` (§3.7) | `invalid_request` |
+| `PUT` | `/api/v1/uploads/{sha256}` | query `UploadQuery` (`offset`, `size`), the bytes, at most 8 MiB (API token only) | `UploadStatus` (§3.7) | `invalid_request`, `conflict`, `payload_too_large`, `unavailable` |
 | `POST` | `/api/v1/wait` | `WaitRequest` | `WaitResponse` | `invalid_request`, `not_found` |
 | `GET` | `/api/v1/board` | | `BoardSnapshot` | |
 | `GET` | `/api/v1/events` | query `job` (optional) | `text/event-stream` of `BoardEvent` | |
@@ -148,10 +150,11 @@ in the data directory and start the hub again; `qarig up` creates a new token.
 | `node` | the only node that may run the job, by the name it was registered under; the job waits while that node is offline, busy, draining or out of quota. A name that is not registered fails with `unsatisfiable_requirements` |
 | `requires` | additive overrides: resources and labels are united with the definition's; platforms must agree |
 | `timeoutS` | seconds; `null` uses `[hub] default_timeout_s` |
+| `local`, `files` | code to test instead of a `ref`, and files the agent gets, uploaded before (§3.7); only with a `git_worktree` workspace |
 
 "The same request" is decided by a hash: `SHA-256("qarig dispatch v1" || 0x00 || canonical JSON of the request
 as received)` ([protocol §1.1](protocol.md#11-canonical-json)), without `dispatcher.turnId` (which changes when an
-orchestrator retries in a later turn) and without filling in defaults (an omitted field and `null` are the same).
+orchestrator retries in a later turn), without `local.bundle` and `local.bundleSize` (git may pack the same commit differently) and without filling in defaults (an omitted field and `null` are the same).
 `dispatcher.kind` and `dispatcher.sessionId` are part of it, so another session that reuses a key gets a conflict
 rather than someone else's job.
 
@@ -294,6 +297,24 @@ Both need the API token; the board's cookie is not enough ([ADR 0028](adr/0028-q
   ended, never ran, or has nothing left to do. What only the node can see, such as a removed worktree, ends the new job as
   `infra_error`.
 
+### 3.7 Code and files of the dispatching machine
+
+A job can test code that is not pushed and get files ([ADR 0029](adr/0029-local-code-and-files.md)). The CLI (`--local`, `--file`) and the MCP
+server do all of this; another client uploads first and then names the digests.
+
+- **Uploads.** `GET /uploads/{sha256}` says how much the hub has: `{complete, received}`. `PUT /uploads/{sha256}?offset=N&size=S` appends a
+  chunk; `offset` must be `received`, else `conflict` (ask again and go on from there). With the last chunk the hub checks the digest;
+  bytes that do not match are discarded (`invalid_request`). `payload_too_large`: over 2 GiB, or the hub's disk is almost full. A file no job was
+  dispatched with is removed after a day, the others `[hub] keep_files_days` after the last job that needed them.
+- **`files`**: at most 32 of `{name, sha256, size, directory, executable}`. A directory is a POSIX `ustar` archive under the rules for skills
+  ([protocol §9](protocol.md#9-blob-endpoint)). The agent finds them in `.qarig/files/` in its worktree, and its prompt says so.
+- **`local`**: `{commit, requires, bundle, bundleSize, changes}`. The bundle is a git bundle that holds `commit` as `refs/qarig/snapshot` and
+  builds on the commits `requires`, which the nodes' remote must have. `changes` is for people: `{base, branch, unpushedCommits,
+  changedFiles, changedCount}`, at most 100 names.
+- `JobView.local` and `JobReport.local` are those `changes`, `null` for a job that tests what the remote has; `JobView.files` are the files.
+- `POST /jobs/{job}/continue` takes both too, `local` instead of `ref`. A file with the name of an earlier one replaces it.
+- The CLI and the MCP server send code the remote has as a `ref` with its commit.
+
 ## 4. Errors
 
 Every error has the body `ApiError`: `{"code": "...", "message": "...", ...details}`.
@@ -307,7 +328,7 @@ Every error has the body `ApiError`: `{"code": "...", "message": "...", ...detai
 | `unknown_agent` | 404 | `agent`, `known` |
 | `conflict` | 409 | `job` |
 | `payload_too_large` | 413 | `limit` |
-| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace \| skills \| mcp_url \| mcp_secret \| node \| repo \| user_plugins, value, nodesWithIt}]` (`skills`, `mcp_url` and `mcp_secret` from M1b, the last three from M2) |
+| `unsatisfiable_requirements` | 422 | `missing: [{requirement: runtime \| resource \| platform \| label \| permissions \| mcp_command \| workspace \| skills \| mcp_url \| mcp_secret \| node \| repo \| user_plugins \| checks \| continue \| files, value, nodesWithIt}]` (`skills`, `mcp_url` and `mcp_secret` from M1b, `node`, `repo` and `user_plugins` from M2, the last three from M3) |
 | `task_job_limit` | 429 | `task`, `limit` (`[hub] max_unfinished_jobs_per_task`) |
 | `job_limit` | 429 | `limit` (`[hub] max_unfinished_jobs`, all tasks together) |
 | `unavailable` | 503 | |
@@ -401,14 +422,14 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `list_jobs` | `task?`, `state?`, `limit?` (default 20), `before?` | `JobList`; each `untrusted` text cut to 1 KiB (`untrusted.truncated`, `finalMessageTruncated`); `get_job` has it whole |
 | `get_job` | `job` | `JobView` |
 | `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
-| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?`, `checks?` | `DispatchResponse` |
+| `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?`, `checks?`, with `repo` also `local?` instead of `ref`, and `files?` | `DispatchResponse`, with `local` (`changes`, §3.7) or the `commit` tested when `local` was given |
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `cursor?`, `timeout_s` (≤ 280) | `WaitResponse`; always with `attention` (§3.4) |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
 | `get_report` | `job` or `task`, `files?` (default true), `not_passed?` | `JobReport` or `TaskReport`; each fetched file has a `localPath` on this machine (`downloads/` in the data directory, kept for a week; at most 256 MiB per call; `filesLeftOut` counts those over that and those the hub did not send) |
 | `review_check` | `job`, `check`, `status`, `reason` | `JobReport` |
 | `send_message` | `job`, `text`, `question?`, `client_request_id?` | `MessageView` |
-| `continue_job` | `job`, `prompt`, `ref?`, `only_unfinished?`, `new_session?`, `agent?`, `title?`, `timeout_s?`, `client_request_id?` | `DispatchResponse` |
+| `continue_job` | `job`, `prompt`, `ref?`, `only_unfinished?`, `new_session?`, `agent?`, `title?`, `timeout_s?`, `client_request_id?`, `local?` instead of `ref`, `files?` | as `dispatch_job` |
 
 - A failed call returns a tool result with `isError: true` whose text is the `ApiError` JSON (§4), including the
   local codes `dispatch_inside_job`, `hub_unreachable` and `hub_unverified`; it is never a JSON-RPC error. With one
@@ -417,6 +438,7 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 - `dispatch_job` accepts named agents only; inline definitions need an explicit CLI flag and are never available
   through MCP. Unsatisfiable requirements fail immediately. The MCP server fills in `dispatcher` from the call (§6),
   and `by` of stop and cancel requests the same way.
+- `local` (a checkout) and `files` are absolute paths on the machine the MCP server runs on (§3.7).
 - `wait_jobs`: continue with `jobs` = the previous result's `pending` (§3.4). `hub_unreachable` and `unavailable` are
   temporary (a restarting hub): call again with the same jobs; retry `dispatch_job` with the same `client_request_id`.
 - For how a job ended, `get_job` (with `untrusted.finalMessage`) is usually enough; `get_job_steps` with `tail` and
@@ -448,13 +470,13 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 | `qarig status [--task T] [--state S]` | `list_jobs` | `GET /api/v1/jobs`, `GET /api/v1/tasks` |
 | `qarig status <job>` | `get_job` | `GET /api/v1/jobs/{job}` |
 | `qarig logs <job> [--tail N] [--kinds K]` | `get_job_steps` | `GET /api/v1/jobs/{job}/steps` |
-| `qarig dispatch` | `dispatch_job` | `POST /api/v1/jobs` |
+| `qarig dispatch` (`--repo R` with `--ref R`, or `--local[=DIR]`; `--file PATH`) | `dispatch_job` | `POST /api/v1/jobs`, before it `PUT /api/v1/uploads/{sha256}` |
 | `qarig wait [--any \| --all] [--attention[=CURSOR]] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
 | `qarig stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
 | `qarig report <job>` or `--task <task>` (`--out <dir>` writes Markdown and the evidence) | `get_report` | `GET /api/v1/jobs/{job}/report`, `GET /api/v1/tasks/{task}/report` |
 | `qarig review <job> <check> <result> --reason <text>` | `review_check` | `POST /api/v1/jobs/{job}/checks/{check}/review` |
 | `qarig answer <job> <text> [--question N]`, `qarig message <job> <text>` | `send_message` | `POST /api/v1/jobs/{job}/messages`; exit code 1 when it did not arrive |
-| `qarig continue <job> --prompt <text> [--ref R] [--only unfinished] [--fresh [--agent A]]` | `continue_job` | `POST /api/v1/jobs/{job}/continue` |
+| `qarig continue <job> --prompt <text> [--ref R \| --local[=DIR]] [--file PATH] [--only unfinished] [--fresh [--agent A]]` | `continue_job` | `POST /api/v1/jobs/{job}/continue` |
 | `qarig cancel <job>` | `cancel_job` | `POST /api/v1/jobs/{job}/cancel` |
 | `qarig node add <name> --token-file <file>` | (none: managing nodes is for the owner) | `POST /api/v1/nodes` |
 | `qarig node drain <name> [--wait]`, `node resume <name>`, `node forget <name>` | (none) | `POST /api/v1/nodes/{name}/drain`, `/resume`, `/forget` |

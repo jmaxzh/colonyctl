@@ -22,6 +22,7 @@ mod context;
 pub mod db;
 mod error;
 mod executor;
+mod files;
 mod fprint;
 mod info;
 pub mod inspect;

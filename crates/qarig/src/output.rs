@@ -7,6 +7,7 @@ use qarig_protocol::api::{
     AgentView, AttentionKind, AttentionView, DispatchResponse, JobActionResponse, JobView,
     NodeView, QuestionView, QuotaState, StepView, TaskView, TunnelState,
 };
+use qarig_protocol::domain::{JobFile, LocalChanges, LocalCode};
 use qarig_protocol::steps::StepPayload;
 use serde::Serialize;
 use serde_json::Value;
@@ -164,6 +165,15 @@ pub fn job_detail(job: &JobView) -> String {
     if let Some(commit) = &job.commit {
         let _ = writeln!(out, "  commit:    {commit}");
     }
+    if let Some(changes) = &job.local {
+        let _ = writeln!(out, "  code:      {}", local_code(changes));
+        for file in &changes.changed_files {
+            let _ = writeln!(out, "    {file}");
+        }
+    }
+    if !job.files.is_empty() {
+        let _ = writeln!(out, "  files:     {}", file_names(&job.files));
+    }
     let _ = writeln!(out, "  state:     {}", wire(&job.state));
     let _ = writeln!(out, "  outcome:   {}", opt(job.outcome.as_ref()));
     if let Some(node_outcome) = &job.node_outcome {
@@ -296,6 +306,52 @@ pub fn attention_line(item: &AttentionView) -> String {
             item.job.get()
         ),
     }
+}
+
+/// How code of the dispatching machine differs from what was pushed, in a line.
+pub fn local_code(changes: &LocalChanges) -> String {
+    let base = changes.base.get(..10).unwrap_or(&changes.base);
+    let branch = changes
+        .branch
+        .as_deref()
+        .map(|branch| format!(" ({branch})"))
+        .unwrap_or_default();
+    let mut text = format!("local, at {base}{branch}");
+    for (count, one, many) in [
+        (
+            changes.unpushed_commits,
+            "commit not pushed",
+            "commits not pushed",
+        ),
+        (
+            changes.changed_count,
+            "file not committed",
+            "files not committed",
+        ),
+    ] {
+        if count > 0 {
+            let what = if count == 1 { one } else { many };
+            let _ = write!(text, ", {count} {what}");
+        }
+    }
+    text
+}
+
+fn file_names(files: &[JobFile]) -> String {
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    names.join(", ")
+}
+
+/// What was sent along with a job, for whoever dispatched it.
+pub fn sent_along(local: Option<&LocalCode>, files: &[JobFile]) -> String {
+    let mut out = String::new();
+    if let Some(local) = local {
+        let _ = writeln!(out, "  code: {}", local_code(&local.changes));
+    }
+    if !files.is_empty() {
+        let _ = writeln!(out, "  files: {}", file_names(files));
+    }
+    out
 }
 
 /// The text of a dispatch result.

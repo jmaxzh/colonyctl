@@ -205,6 +205,8 @@ pub enum RequirementKind {
     Checks,
     /// Continuing an earlier job (its node runs a version that cannot).
     Continue,
+    /// Code or files of the dispatching machine (no node runs a version that takes them).
+    Files,
     /// A kind this version does not know. Read only; the hub never produces it.
     #[serde(other)]
     Other,

@@ -23,6 +23,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::cleanup;
 use crate::context::Context;
 use crate::db::DbError;
+use crate::files::Code;
 use crate::policy::{self, Rejection};
 use crate::repos::{self, Git, GitCommand, GitError, GitOwner, PathLocks, temporary};
 use crate::store::{Store, epoch_i64, now_ms};
@@ -183,15 +184,78 @@ pub(crate) fn of_epoch(store: &Store, epoch: LeaseEpoch) -> Result<Option<Worktr
     })
 }
 
-/// Deletes the record of a worktree that is gone.
-pub(crate) fn forget_row(store: &Store, epoch: LeaseEpoch) -> Result<(), DbError> {
-    store.with_conn(|conn| {
-        conn.execute(
-            "DELETE FROM worktrees WHERE lease_epoch = ?1",
-            [epoch_i64(epoch)],
-        )
-    })?;
+/// Deletes the refs that keep the local code checked out in a worktree that is gone, then its
+/// record, which stays when the refs do: they are found by it.
+pub(crate) async fn forget(ctx: &Context, worktree: &Worktree) -> Result<(), String> {
+    if let Some(repo) = ctx.config.repos.get(&worktree.repo)
+        && repo.path.is_dir()
+    {
+        let refs = repos::local_refs(&worktree.path, worktree.epoch);
+        repos::forget_local(&ctx.worktrees.git, &repo.path, &refs)
+            .await
+            .map_err(|e| format!("the refs of its code cannot be deleted: {e}"))?;
+    }
+    ctx.store
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM worktrees WHERE lease_epoch = ?1",
+                [epoch_i64(worktree.epoch)],
+            )
+        })
+        .map_err(|e| format!("its record cannot be deleted: {e}"))?;
     Ok(())
+}
+
+/// The version of the repository a job tests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Version<'a> {
+    /// The remote's default branch; in a worktree that is there already, what is checked out.
+    Default,
+    /// A branch of the remote, a tag or a commit.
+    Ref(&'a str),
+    /// The code that came along with the job.
+    Local(&'a Code),
+}
+
+impl<'a> Version<'a> {
+    pub fn new(git_ref: Option<&'a str>, code: Option<&'a Code>) -> Self {
+        match (code, git_ref) {
+            (Some(code), _) => Self::Local(code),
+            (None, Some(git_ref)) => Self::Ref(git_ref),
+            (None, None) => Self::Default,
+        }
+    }
+
+    /// Gets the version into the registered checkout and returns its commit. `refs` is where
+    /// the worktree at `path`, made for `epoch`, keeps local code; `attempt` asks for it.
+    async fn fetch(
+        self,
+        git: &Git,
+        repo: &RepoName,
+        checkout: &Path,
+        (path, epoch): (&Path, LeaseEpoch),
+        attempt: LeaseEpoch,
+        owner: &GitOwner<'_>,
+    ) -> Result<String, Rejection> {
+        match self {
+            Self::Default => repos::fetch(git, repo, checkout, None, owner).await,
+            Self::Ref(git_ref) => repos::fetch(git, repo, checkout, Some(git_ref), owner).await,
+            Self::Local(code) => {
+                let refs = repos::local_refs(path, epoch);
+                repos::fetch_local(git, repo, checkout, code, &refs, attempt, owner).await
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Version<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default => f.write_str("the default branch"),
+            Self::Ref(git_ref) => write!(f, "`{git_ref}`"),
+            Self::Local(_) => f.write_str("the code sent along"),
+        }
+    }
 }
 
 /// The recorded worktree `dir` lies in, if any. `dir` must be resolved
@@ -211,8 +275,7 @@ pub(crate) struct Created {
     pub commit: String,
 }
 
-/// Creates the worktree of an attempt: fetches `git_ref` (`None`: the remote's default
-/// branch) and checks it out detached in `<root>/<repo>-<job>-<lease epoch>`.
+/// Creates the worktree of an attempt: fetches `version` and checks it out detached in `<root>/<repo>-<job>-<lease epoch>`.
 /// `note_dir` learns the directory before anything exists there.
 ///
 /// On an error, and when the future is dropped, what exists by then stays, with its record:
@@ -221,7 +284,7 @@ pub(crate) async fn create(
     ctx: &Context,
     command: &StartJob,
     repo: &RepoName,
-    git_ref: Option<&str>,
+    version: Version<'_>,
     note_dir: impl Fn(&Path),
 ) -> Result<Created, Rejection> {
     let trees = &ctx.worktrees;
@@ -268,7 +331,7 @@ pub(crate) async fn create(
         .await;
     match tokio::time::timeout(
         CREATE_TIMEOUT,
-        create_locked(ctx, command, repo, &checkout, git_ref, &path),
+        create_locked(ctx, command, repo, &checkout, version, &path),
     )
     .await
     {
@@ -280,8 +343,8 @@ pub(crate) async fn create(
     }
 }
 
-/// Checks out `git_ref`, detached, in a worktree an earlier job used, and returns the commit
-/// checked out; without one everything stays as it is. `using` is the worktree's lock. Refused
+/// Checks out `version`, detached, in a worktree an earlier job used, and returns the commit
+/// checked out; with [`Version::Default`] everything stays as it is. `using` is the worktree's lock. Refused
 /// while files git knows are changed: they are somebody's work ([`cleanup::check_switch`]).
 ///
 /// A checkout that began is carried through, also when the future is dropped: one broken off
@@ -291,20 +354,20 @@ pub(crate) async fn switch(
     command: &StartJob,
     worktree: &Worktree,
     using: OwnedMutexGuard<()>,
-    git_ref: Option<&str>,
+    version: Version<'_>,
 ) -> Result<String, Rejection> {
     let path = worktree.path.clone();
     let lasting = |detail: String| {
         let detail = format!("worktree `{}`: {detail}", path.display());
         Rejection::new(RejectReason::WorkspaceUnavailable, detail)
     };
-    let Some(git_ref) = git_ref else {
+    if matches!(version, Version::Default) {
         let checked = cleanup::check_own(ctx, worktree).await;
         checked.map_err(lasting)?;
         return head(ctx, &path).await;
-    };
+    }
     let checked = cleanup::check_switch(ctx, worktree).await;
-    checked.map_err(|why| lasting(format!("`{git_ref}` is not checked out: {why}")))?;
+    checked.map_err(|why| lasting(format!("{version} is not checked out: {why}")))?;
     let checkout = repos::registered(&ctx.config, &worktree.repo)?;
     let marker = ctx.store.marker(command.lease_epoch);
     let repo = ctx
@@ -317,7 +380,9 @@ pub(crate) async fn switch(
         on_spawn: &|_| {},
     };
     let git = &ctx.worktrees.git;
-    let fetch = repos::fetch(git, &worktree.repo, &checkout, Some(git_ref), &owner);
+    let place = (worktree.path.as_path(), worktree.epoch);
+    let attempt = command.lease_epoch;
+    let fetch = version.fetch(git, &worktree.repo, &checkout, place, attempt, &owner);
     let commit = tokio::time::timeout(CREATE_TIMEOUT, fetch)
         .await
         .map_err(|_| {
@@ -381,7 +446,7 @@ async fn create_locked(
     command: &StartJob,
     repo: &RepoName,
     checkout: &Path,
-    git_ref: Option<&str>,
+    version: Version<'_>,
     path: &Path,
 ) -> Result<Created, Rejection> {
     let trees = &ctx.worktrees;
@@ -434,13 +499,17 @@ async fn create_locked(
         marker: &marker,
         on_spawn: &on_spawn,
     };
-    let commit = repos::fetch(&trees.git, repo, checkout, git_ref, &owner).await?;
+    let commit = version
+        .fetch(&trees.git, repo, checkout, (path, epoch), epoch, &owner)
+        .await?;
     // Created here, not by git: a directory someone else made meanwhile is an error, and
     // git accepts an empty one.
     if let Err(e) = std::fs::create_dir(path) {
         if e.kind() == io::ErrorKind::AlreadyExists {
             // Not qarig's: without a record it is never touched.
-            forget_row(&ctx.store, epoch).map_err(not_recorded)?;
+            if let Ok(Some(row)) = of_epoch(&ctx.store, epoch) {
+                forget(ctx, &row).await.map_err(temporary)?;
+            }
         }
         return Err(Rejection::new(
             RejectReason::WorkspaceUnavailable,
@@ -570,8 +639,8 @@ pub(crate) async fn discard_locked(ctx: &Context, epoch: LeaseEpoch) -> bool {
     if let Some(repo) = ctx.config.repos.get(&worktree.repo) {
         forget_in_git(&ctx.worktrees.git, &repo.path, &worktree.path).await;
     }
-    if let Err(e) = forget_row(&ctx.store, epoch) {
-        tracing::error!(error = %e, "cannot delete the record of a worktree");
+    if let Err(e) = forget(ctx, &worktree).await {
+        tracing::error!(error = %e, path = %worktree.path.display(), "an unused worktree is not forgotten yet");
         return false;
     }
     tracing::info!(path = %worktree.path.display(), "removed a worktree no agent used");

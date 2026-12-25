@@ -32,6 +32,10 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
   server, Codex's computer use.
 - **Tests the branch you name.** `--repo my-app --ref feature/login` fetches the branch on the other machine and gives
   the job a git worktree of its own. Your checkout there stays as it is.
+- **Or what you have not pushed.** `--local` tests your working directory as it is now, commits that are not pushed and changes that
+  are not committed included, and changes nothing in it. `--file setup.exe --file scripts/` sends along what the agent needs. The
+  result says which commit it is based on and which files were not committed. Untracked files go along unless git ignores them:
+  mind a `.env`.
 - **Never two jobs on one screen.** Jobs say what they need (`screen`, `phone`, `platform = "macos"`), and qarig queues
   them until it is free. A command of yours can tell the node that a device is in use by you
   ([how](#screens-and-phones)).
@@ -385,7 +389,7 @@ From each project's documentation on 2026-12-24; we have not run them.
 Done: one machine (M1a, M1b) and several machines (M2). Next, in this order:
 
 1. **A complete acceptance run.** Done: a result per check, with the evidence on your machine; questions, messages, and going on
-   where the last round ended. Next: changes you have not pushed.
+   where the last round ended; changes you have not pushed. Next: a real merge request, start to end.
 2. **Fewer blocked runs.** Another agent when the first is out of quota; dispatching from any of your machines; preparing
    the environment; noticing that you are using the screen.
 3. **For more people.** More agents through [ACP](https://agentclientprotocol.com), phones by model, prebuilt binaries,

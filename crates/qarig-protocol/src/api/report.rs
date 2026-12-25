@@ -2,7 +2,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::domain::{Baseline, CheckStatus, Dispatcher, JobState, Outcome, Verdict};
+use crate::domain::{Baseline, CheckStatus, Dispatcher, JobState, LocalChanges, Outcome, Verdict};
 use crate::ids::{ArtifactName, CheckId, JobId, NodeName, TaskId};
 use crate::{Sha256Digest, Timestamp};
 
@@ -46,6 +46,8 @@ pub struct JobReport {
     pub node: Option<NodeName>,
     /// The commit the job tested, for a `git_worktree` workspace.
     pub commit: Option<String>,
+    /// How that commit differs from what was pushed, if it came from the dispatching machine.
+    pub local: Option<LocalChanges>,
     /// The scheduler state.
     pub state: JobState,
     /// How the job ended.

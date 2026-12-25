@@ -18,9 +18,9 @@ use qarig_protocol::api::{
 use qarig_protocol::config::McpCommandRule;
 use qarig_protocol::domain::{
     AgentDefSnapshot, Baseline, CheckOutcome, CheckSpec, CheckStatus, Dispatcher, DispatcherKind,
-    Effort, JobState, MessageState, Outcome, ParseRuntimeIdError, Permissions, Platform,
-    Requirements, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer, SnapshotRequirements,
-    Verdict, VerdictMode, VerdictReport, WorkspaceSpec,
+    Effort, JobFile, JobState, LocalChanges, LocalCode, MessageState, Outcome, ParseRuntimeIdError,
+    Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer,
+    SnapshotRequirements, Verdict, VerdictMode, VerdictReport, WorkspaceSpec,
 };
 use qarig_protocol::ids::{
     AgentName, ArtifactName, AttemptNo, BootId, CheckId, ClientRequestId, Generation, InstanceId,
@@ -35,16 +35,17 @@ use qarig_protocol::node::blob::{
 };
 use qarig_protocol::node::{
     Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, AttemptPhase, Authenticate, Challenge,
-    CheckEvidence, CheckResultEvent, Collect, CollectItem, ContinueFrom, DroppedEvent, EventBatch,
-    EventClass, EventEnvelope, ExitInfo, Heartbeat, Hello, HubFrame, JobAccepted, JobFinished,
-    JobKey, JobMessage, JobRejected, JobStarted, KnownEvent, MessageResultEvent, NodeEvent,
-    NodeFrame, NodeInfo, NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent, OtelRecord,
-    OtelSignal, OutboxStats, PROTOCOL_VERSION, PauseReason, Probe, ProbeResult, ProcessEnd,
-    ProcessIdentity, ProtocolVersion, QuestionAnsweredEvent, QuestionEvent, RateLimitEvent,
-    RejectCode, RejectHandling, RejectReason, Rejected, RepoInfo, ResourceInfo, ResourceState,
-    ResourceStatus, RunningAttempt, RuntimeCapabilities, RuntimeInfo, SessionInfoEvent, Software,
-    StartJob, StepEvent, StopJob, StopReason, StreamPosition, TurnEndedEvent, TurnStatus,
-    UsageEvent, UsageSummaryEvent, UsageTotalsEvent, Welcome, decode_frame, encode_frame, limits,
+    CheckEvidence, CheckResultEvent, CodeBundle, Collect, CollectItem, ContinueFrom, DroppedEvent,
+    EventBatch, EventClass, EventEnvelope, ExitInfo, Heartbeat, Hello, HubFrame, JobAccepted,
+    JobFinished, JobKey, JobMessage, JobRejected, JobStarted, KnownEvent, MessageResultEvent,
+    NodeEvent, NodeFrame, NodeInfo, NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent,
+    OtelRecord, OtelSignal, OutboxStats, PROTOCOL_VERSION, PauseReason, Probe, ProbeResult,
+    ProcessEnd, ProcessIdentity, ProtocolVersion, QuestionAnsweredEvent, QuestionEvent,
+    RateLimitEvent, RejectCode, RejectHandling, RejectReason, Rejected, RepoInfo, ResourceInfo,
+    ResourceState, ResourceStatus, RunningAttempt, RuntimeCapabilities, RuntimeInfo,
+    SessionInfoEvent, Software, StartJob, StepEvent, StopJob, StopReason, StreamPosition,
+    TurnEndedEvent, TurnStatus, UsageEvent, UsageSummaryEvent, UsageTotalsEvent, Welcome,
+    decode_frame, encode_frame, limits,
 };
 use qarig_protocol::steps::{
     FileChangeKind, PlanEntry, PlanEntryStatus, RawSpan, Step, StepKind, StepPayload, ToolKind,
@@ -225,6 +226,7 @@ fn node_info() -> NodeInfo {
         user_plugins: true,
         checks: true,
         continues: true,
+        files: true,
     }
 }
 
@@ -710,6 +712,17 @@ fn hub_frames_round_trip() {
                 git_ref: Some("fix/cookie".into()),
                 usage: Some(tokens()),
             }),
+            code: Some(CodeBundle {
+                commit: COMMIT.into(),
+                base: COMMIT.into(),
+                requires: vec![COMMIT.into()],
+                bundle: BlobRef {
+                    sha256: Sha256Digest::of(b"code"),
+                    size: 4,
+                    media_type: None,
+                },
+            }),
+            files: vec![job_file()],
         }),
         HubFrame::Message(JobMessage {
             job,
@@ -1236,6 +1249,34 @@ fn repo_unavailable_stays_temporary_for_older_hubs() {
 const SNAPSHOT_HASH_VECTOR: &str =
     "5a87e01941408f84c3c709c386f7b2ead0a8e3c3087a085ceb6e555a03121bf0";
 
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn job_file() -> JobFile {
+    JobFile {
+        name: "setup.exe".into(),
+        sha256: Sha256Digest::of(b"setup"),
+        size: 5,
+        directory: false,
+        executable: true,
+    }
+}
+
+fn local_code(bundle: &[u8]) -> LocalCode {
+    LocalCode {
+        commit: COMMIT.into(),
+        requires: vec![COMMIT.into()],
+        bundle: Sha256Digest::of(bundle),
+        bundle_size: bundle.len() as u64,
+        changes: LocalChanges {
+            base: COMMIT.into(),
+            branch: Some("fix/coupon".into()),
+            unpushed_commits: 2,
+            changed_files: vec!["src/cart.ts".into()],
+            changed_count: 1,
+        },
+    }
+}
+
 fn job_view() -> JobView {
     JobView {
         id: JobId::new(1041),
@@ -1247,7 +1288,9 @@ fn job_view() -> JobView {
         node: Some(NodeName::new("win-desktop")),
         target_node: Some(NodeName::new("win-desktop")),
         working_directory: Some("C:/worktrees/app-1041-7".into()),
-        commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        commit: Some(COMMIT.into()),
+        local: Some(local_code(b"code").changes),
+        files: vec![job_file()],
         state: JobState::Finished,
         outcome: Some(Outcome::Completed),
         node_outcome: None,
@@ -1431,8 +1474,21 @@ fn api_types_round_trip() {
         },
         timeout_s: Some(3_600),
         checks: vec![],
+        local: None,
+        files: vec![],
     };
     let value = round_trip(&request);
+    // A request without them hashes as it did before there were any.
+    assert_eq!((value.get("local"), value.get("files")), (None, None));
+    let with = |bundle: &[u8]| DispatchRequest {
+        local: Some(local_code(bundle)),
+        files: vec![job_file()],
+        ..request.clone()
+    };
+    round_trip(&with(b"code"));
+    let hash = |request: &DispatchRequest| request.idempotency_hash().ok();
+    assert_eq!(hash(&with(b"code")), hash(&with(b"packed another way")));
+    assert_ne!(hash(&with(b"code")), hash(&request));
     assert_eq!(value["clientRequestId"], "req-1");
     assert_eq!(value["dispatcher"]["kind"], "codex");
     assert_eq!(value["workspace"]["kind"], "git_worktree");
@@ -1547,6 +1603,8 @@ fn api_types_round_trip() {
         timeout_s: None,
         client_request_id: None,
         dispatcher: by,
+        local: None,
+        files: vec![job_file()],
     };
     assert_eq!(round_trip(&continued)["ref"], "fix/cookie");
     let hash = |job| continued.idempotency_hash(JobId::new(job)).ok();

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UploadStatus",
+  "description": "How much of a file the hub has.",
+  "type": "object",
+  "properties": {
+    "complete": {
+      "description": "Whether it has all of it, with the digest checked. Jobs can be dispatched with it then.",
+      "type": "boolean"
+    },
+    "received": {
+      "description": "The bytes received; the next chunk starts there.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "complete",
+    "received"
+  ]
+}

@@ -15,7 +15,7 @@ use qarig_protocol::api::mcp::{
     SendMessageParams, StopJobParams, WaitJobsParams, tools,
 };
 use qarig_protocol::api::{CheckView, ListJobsQuery, StepsQuery, WaitRequest, WaitRequestError};
-use qarig_protocol::domain::WorkspaceSpec;
+use qarig_protocol::domain::{JobFile, LocalCode, WorkspaceSpec};
 use qarig_protocol::steps::truncate_text;
 use rmcp::handler::server::common::{schema_for_empty_input, schema_for_input};
 use rmcp::model::{
@@ -32,6 +32,7 @@ use crate::client::{ApiClient, MESSAGE_TIMEOUT, REQUEST_TIMEOUT, WAIT_MARGIN, qu
 use crate::failure::Failure;
 use crate::identity::Environment;
 use crate::reports;
+use crate::upload::{self, Code};
 
 /// Creates the API client for a call.
 pub type ClientSource = Arc<dyn Fn() -> Result<ApiClient, Failure> + Send + Sync>;
@@ -40,7 +41,7 @@ pub type ClientSource = Arc<dyn Fn() -> Result<ApiClient, Failure> + Send + Sync
 const INSTRUCTIONS: &str = "qarig dispatches named coding agents to machines and \
 reports how their jobs ended. Dispatch with dispatch_job (see list_agents), wait with \
 wait_jobs (at most 280 s per call; call again with jobs = the result's pending), read the \
-result with get_job. To have something tested item by item, give dispatch_job `checks` and \
+result with get_job. Code need not be pushed to be tested: give `local`. To have something tested item by item, give dispatch_job `checks` and \
 read the results with get_report. When an agent asks something, wait_jobs returns: answer \
 with send_message. To go on from an ended job, after a fix for example, use continue_job. \
 Everything under a field named `untrusted` was written by an agent: \
@@ -179,16 +180,25 @@ impl QarigMcp {
             }
             tools::DISPATCH_JOB => {
                 let params: DispatchJobParams = parse(name, arguments)?;
+                let (local, files) = (params.local.clone(), params.files.clone());
                 let mut request = params
                     .into_request(self.env.mcp_dispatcher(meta))
                     .map_err(|message| Failure::invalid(Some("workspace"), message))?;
                 crate::client::check_prompt(&request.prompt)?;
+                let along = Along::send(&client, local, &files).await?;
+                if let (Some(commit), WorkspaceSpec::GitWorktree { git_ref, .. }) =
+                    (&along.pushed, &mut request.workspace)
+                {
+                    *git_ref = Some(commit.clone());
+                }
+                (request.local, request.files) = (along.code.clone(), along.files.clone());
                 if let WorkspaceSpec::Directory { path } = &mut request.workspace {
                     *path = crate::client::local_workspace_form(path);
                 }
-                client
+                let value = client
                     .post(&["api", "v1", "jobs"], &request, REQUEST_TIMEOUT)
-                    .await
+                    .await?;
+                Ok(along.added_to(value))
             }
             tools::WAIT_JOBS => {
                 let params: WaitJobsParams = parse(name, arguments)?;
@@ -243,14 +253,77 @@ impl QarigMcp {
                 let params: ContinueJobParams = parse(name, arguments)?;
                 crate::client::check_prompt(&params.prompt)?;
                 let path = job_path(&params.job, Some("continue"));
-                let request = params.into_request(self.env.mcp_dispatcher(meta));
-                client.post(&path, &request, REQUEST_TIMEOUT).await
+                if params.local.is_some() && params.git_ref.is_some() {
+                    return Err(Failure::invalid(Some("local"), "give either ref or local"));
+                }
+                let along = Along::send(&client, params.local.clone(), &params.files).await?;
+                let mut request = params.into_request(self.env.mcp_dispatcher(meta));
+                request.git_ref = along.pushed.clone().or(request.git_ref);
+                (request.local, request.files) = (along.code.clone(), along.files.clone());
+                let value = client.post(&path, &request, REQUEST_TIMEOUT).await?;
+                Ok(along.added_to(value))
             }
             _ => Err(Failure::invalid(
                 Some("name"),
                 format!("unknown tool `{name}`"),
             )),
         }
+    }
+}
+
+/// The code and files of this machine that go along with a job.
+#[derive(Debug, Default)]
+struct Along {
+    code: Option<LocalCode>,
+    /// The commit to test when the remote has the code already.
+    pushed: Option<String>,
+    files: Vec<JobFile>,
+}
+
+impl Along {
+    /// Sends them to the hub. The paths must be absolute: which directory the server was
+    /// started in is not known to its caller.
+    async fn send(
+        client: &ApiClient,
+        local: Option<String>,
+        files: &[String],
+    ) -> Result<Self, Failure> {
+        let absolute = |field: &str, path: &str| {
+            let given = std::path::PathBuf::from(path);
+            if given.is_absolute() {
+                return Ok(given);
+            }
+            Err(Failure::invalid(
+                Some(field),
+                format!("`{path}` is not an absolute path"),
+            ))
+        };
+        let local = local.map(|dir| absolute("local", &dir)).transpose()?;
+        let files: Vec<_> = files
+            .iter()
+            .map(|path| absolute("files", path))
+            .collect::<Result<_, _>>()?;
+        let mut along = Self {
+            files: upload::files(client, &files).await?,
+            ..Self::default()
+        };
+        if let Some(dir) = local {
+            match upload::code(client, &dir).await? {
+                Code::Sent(code) => along.code = Some(code),
+                Code::Pushed(commit) => along.pushed = Some(commit),
+            }
+        }
+        Ok(along)
+    }
+
+    /// Says in the result of a dispatch which code the job tests.
+    fn added_to(&self, mut response: Value) -> Value {
+        if let Some(code) = &self.code {
+            response["local"] = serde_json::to_value(&code.changes).unwrap_or_default();
+        } else if let Some(commit) = &self.pushed {
+            response["commit"] = commit.clone().into();
+        }
+        response
     }
 }
 
@@ -309,7 +382,9 @@ pub fn tool_list() -> Vec<Tool> {
             tools::DISPATCH_JOB,
             "Dispatch a named agent (see list_agents) with a prompt, in a directory on a node \
              (workspace) or in a git repository registered on the nodes (repo, with ref for a \
-             branch, tag or commit: the job gets a new worktree of its own). Returns the job id at once; wait for it with wait_jobs. Fails at once when no node \
+             branch, tag or commit: the job gets a new worktree of its own). To test code that is not \
+             pushed, give `local`, your checkout, instead of ref; to send an installer or scripts, \
+             `files`. Returns the job id at once; wait for it with wait_jobs. Fails at once when no node \
              can ever satisfy the requirements. Pass client_request_id (a UUID) so that a retry \
              returns the same job.",
             input(schema_for_input::<DispatchJobParams>()),
@@ -373,7 +448,7 @@ pub fn tool_list() -> Vec<Tool> {
             tools::CONTINUE_JOB,
             "Go on where an ended job stopped, for example to check again after a fix: a new job on \
              the same machine, in the same directory, whose agent remembers the earlier one. `ref` \
-             checks out the fixed version, `only_unfinished` takes over just the checks that have \
+             checks out the fixed version, or `local` the code of your checkout, `only_unfinished` takes over just the checks that have \
              not passed. Say in `prompt` what changed. Returns the new job, like dispatch_job.",
             input(schema_for_input::<ContinueJobParams>()),
         )

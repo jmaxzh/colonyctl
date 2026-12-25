@@ -1,6 +1,6 @@
 # Node protocol
 
-> Version 1.4. The protocol between the hub and the node programs
+> Version 1.5. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
@@ -297,6 +297,23 @@ ignores an id it knows. When a node has connected again and the hub has applied 
 For a job that continues, the node looks up `leaseEpoch` in its launch records. It rejects the attempt with `capacity` while the earlier
 one has not ended, processes of it may still run, or another job works in its worktree; with `workspace_unavailable` when it has no
 record of it, the worktree or the session is gone, or `ref` is given and files git knows are changed.
+
+### 5.5 What 1.5 adds
+
+Version 1.5 ([ADR 0029](adr/0029-local-code-and-files.md)) adds code and files of the dispatching machine, optional for receivers of 1.4:
+
+| Where | What |
+|---|---|
+| `node_info` | `files`: whether the node takes them. The hub gives such a job only to such a node (`unsatisfiable_requirements`, `files`) |
+| `start_job` | `code`: `{commit, base, requires, bundle}`, what to check out instead of a `ref`, also in the worktree of an earlier job. `files`: `[{name, sha256, size, directory, executable}]`. Both only with a `git_worktree` workspace |
+
+- `code.bundle` is a git bundle that holds `commit` as `refs/qarig/snapshot` and builds on the commits `requires`. The node gets those from
+  the remote (`workspace_unavailable` when it does not have them), fetches from the bundle into a ref below `refs/qarig/local/` in the registered
+  repository, and refuses a bundle that holds another commit (`invalid_request`). It deletes the refs with the worktree.
+- Each file goes to `.qarig/files/<name>` in the worktree, replacing one of that name. A directory comes as an archive under the rules for skill
+  bundles (§9), without the need for a `SKILL.md`; its entries' modes say which files are programs. A `name` is one plain path component (§9).
+- The node downloads them while it prepares the attempt, goes on with `Range` where a connection broke, and checks size and digest. What the hub does
+  not have any more is `invalid_request`, too little room on the disk `disk_full`.
 
 ## 6. Node → hub: the outbox
 
@@ -665,6 +682,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 - The hub removes uploaded files some time after the last attempt they belong to ended (`[hub] keep_files_days`, found by
   two looks an hour apart), never within a day of answering `complete` for them. A removed blob counts against no budget, its status is `missing`, a
   download answers `410 expired`, and it can be uploaded again. Skill bundles are not removed.
+  Files the dispatching machine sent (`start_job.code`, `start_job.files`) are kept as long after the last job dispatched with them.
 - Uploads are resumable and kept per node until verified: ask for the status, then send chunks starting at
   `received`. `offset` must equal `received` (otherwise `409 offset_mismatch` with the current status) and `size` must
   be the same in every chunk (`409 size_mismatch`). One node's partial upload never affects another's.
@@ -705,6 +723,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Inline prompt | 512 KiB |
 | Blob | 4 GiB |
 | Skill bundle | 64 MiB packed and 4,096 files; the hub refuses to pack a larger skill (the agent's configuration fails at start and at dispatch), and the node refuses to unpack one |
+| Files that go along with a job | 32; 2 GiB per file and for the bundle of `code`, a directory as a skill bundle; `code` builds on at most 64 commits |
 | Blob chunk | 8 MiB |
 | Handshake step | 10 s |
 | Unauthenticated connections / handshakes per second | 16 / 10 |

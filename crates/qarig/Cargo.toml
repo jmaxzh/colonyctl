@@ -39,6 +39,7 @@ qarig-testkit = { path = "../qarig-testkit" }
 rusqlite.workspace = true
 rmcp = { workspace = true, default-features = false, features = ["server", "client", "transport-io", "transport-child-process"] }
 tempfile.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -53,7 +53,7 @@ const SKILL: (&str, u8, &[u8]) = ("SKILL.md", b'0', b"# Kit\n");
 fn refusal(archive: &[u8]) -> String {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let dest = dir.path().join("kit");
-    match unpack(archive, &dest, None) {
+    match unpack(archive, &dest, None, true) {
         Err(BundleError::Invalid(detail)) => {
             assert!(!dest.exists(), "something was written before the refusal");
             detail
@@ -76,7 +76,7 @@ fn unpacks_files_and_directories() {
         ("./docs/notes.md", b'0', b"notes"),
         ("empty/", b'5', b""),
     ]);
-    unpack(&archive, &dest, None).unwrap_or_else(|e| panic!("{e}"));
+    unpack(&archive, &dest, None, true).unwrap_or_else(|e| panic!("{e}"));
     let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(read(&dest.join("SKILL.md")), "# Kit\n");
     assert_eq!(read(&dest.join("scripts").join("run.sh")), "echo hi\n");
@@ -116,12 +116,12 @@ fn refuses_what_a_bundle_may_not_hold() {
         (
             "parent directory",
             tar(&[SKILL, ("../escape", b'0', b"x")]),
-            "leaves the skill's directory",
+            "leaves the directory",
         ),
         (
             "parent directory inside",
             tar(&[SKILL, ("a/../../escape", b'0', b"x")]),
-            "leaves the skill's directory",
+            "leaves the directory",
         ),
         (
             "backslash",
@@ -189,7 +189,7 @@ fn a_bundle_that_fails_halfway_leaves_no_partial_skill() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
     let dest = dir.path().join("skills").join("kit");
     let archive = tar(&[SKILL, ("a", b'0', b"file"), ("a/b", b'0', b"x")]);
-    match unpack(&archive, &dest, None) {
+    match unpack(&archive, &dest, None, true) {
         Err(BundleError::Invalid(detail)) => {
             assert!(detail.contains("`a/b` cannot be written"), "{detail}");
         }
@@ -209,7 +209,7 @@ fn refuses_more_than_4096_files() {
     // 4096 files in all are fine.
     entries.pop();
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-    unpack(&tar(&entries), &dir.path().join("kit"), None).unwrap_or_else(|e| panic!("{e}"));
+    unpack(&tar(&entries), &dir.path().join("kit"), None, true).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -255,10 +255,10 @@ fn refuses_paths_too_long_for_programs() {
     let base = dest.as_os_str().to_string_lossy().encode_utf16().count();
     // `<dest>/SKILL.md` exactly fits.
     let max = base + 1 + "SKILL.md".len();
-    unpack(&tar(&[SKILL]), &dest, Some(max)).unwrap_or_else(|e| panic!("{e}"));
+    unpack(&tar(&[SKILL]), &dest, Some(max), true).unwrap_or_else(|e| panic!("{e}"));
     let archive = tar(&[SKILL, ("scripts/run.sh", b'0', b"x")]);
     std::fs::remove_dir_all(&dest).unwrap_or_else(|e| panic!("{e}"));
-    match unpack(&archive, &dest, Some(max)) {
+    match unpack(&archive, &dest, Some(max), true) {
         Err(BundleError::Invalid(detail)) => {
             assert!(detail.contains("`scripts/run.sh`"), "{detail}");
             assert!(detail.contains("long path support"), "{detail}");

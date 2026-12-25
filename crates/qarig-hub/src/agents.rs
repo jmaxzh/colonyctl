@@ -17,7 +17,8 @@ use qarig_protocol::domain::{
 };
 use qarig_protocol::ids::AgentName;
 use qarig_protocol::node::blob::BlobRef;
-use qarig_protocol::node::limits;
+
+use crate::pack;
 
 /// The directory of skill bundles in the hub's data directory.
 pub(crate) const SKILLS_DIR_NAME: &str = "skills";
@@ -161,158 +162,16 @@ fn skill_name_problem(name: &str) -> Option<&'static str> {
     (name.len() > 100).then_some("is longer than 100 bytes")
 }
 
-/// Packs the regular files under `dir` into a deterministic ustar archive, refusing a
-/// bundle that nodes would refuse to unpack (protocol §10): more than
-/// [`limits::MAX_SKILL_BUNDLE_FILES`] files or more than [`limits::MAX_SKILL_BUNDLE_BYTES`]
-/// bytes packed. The agent's configuration then fails at start and at dispatch, instead of
-/// every job of the agent ending as `infra_error` on the node.
-pub(crate) fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
-    pack_dir_within(
-        dir,
-        limits::MAX_SKILL_BUNDLE_BYTES,
-        limits::MAX_SKILL_BUNDLE_FILES,
-    )
-}
-
-fn pack_dir_within(dir: &Path, max_bytes: u64, max_files: usize) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !meta.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    let mut files = Vec::new();
-    collect(dir, "", &mut files)?;
-    if files.len() > max_files {
-        return Err(format!(
-            "{} holds {} files; a skill may hold at most {max_files}",
-            dir.display(),
-            files.len()
-        ));
-    }
-    files.sort();
-    let mut out = Vec::new();
-    for relative in files {
-        let full = dir.join(&relative);
-        let data = std::fs::read(&full).map_err(|e| format!("{}: {e}", full.display()))?;
-        out.extend_from_slice(&ustar_header(&relative, data.len() as u64)?);
-        out.extend_from_slice(&data);
-        let pad = (512 - data.len() % 512) % 512;
-        out.extend(std::iter::repeat_n(0u8, pad));
-        if out.len() as u64 > max_bytes {
-            return Err(format!(
-                "{} packs to more than {max_bytes} bytes, the most a node unpacks",
-                dir.display()
-            ));
-        }
-    }
-    out.extend(std::iter::repeat_n(0u8, 1024));
-    if out.len() as u64 > max_bytes {
-        return Err(format!(
-            "{} packs to more than {max_bytes} bytes, the most a node unpacks",
-            dir.display()
-        ));
-    }
-    Ok(out)
-}
-
-fn collect(dir: &Path, prefix: &str, files: &mut Vec<String>) -> Result<(), String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| format!("{}: a file name is not valid UTF-8", dir.display()))?;
-        // Nodes refuse such a path in a bundle (protocol §9): refused here, at start.
-        if let Some(why) = portable_name_problem(&name) {
-            return Err(format!(
-                "{}: the name `{}` {why}, which a node refuses in a skill",
-                entry.path().display(),
-                name.escape_debug()
-            ));
-        }
-        let relative = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let kind = entry
-            .file_type()
-            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
-        if kind.is_dir() {
-            collect(&entry.path(), &relative, files)?;
-        } else if kind.is_file() {
-            files.push(relative);
-        } else {
-            return Err(format!(
-                "{}: skill bundles may only contain files and directories",
-                entry.path().display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn ustar_header(path: &str, size: u64) -> Result<[u8; 512], String> {
-    let mut header = [0u8; 512];
-    let bytes = path.as_bytes();
-    if bytes.len() <= 100 {
-        header[..bytes.len()].copy_from_slice(bytes);
-    } else {
-        // Split into prefix (at most 155 bytes) and name (at most 100 bytes) at a `/`.
-        let split = path
-            .char_indices()
-            .filter(|&(i, c)| c == '/' && i <= 155 && bytes.len() - i - 1 <= 100)
-            .map(|(i, _)| i)
-            .next()
-            .ok_or_else(|| format!("path too long for a skill bundle: {path}"))?;
-        let (prefix, name) = (&bytes[..split], &bytes[split + 1..]);
-        header[..name.len()].copy_from_slice(name);
-        header[345..345 + prefix.len()].copy_from_slice(prefix);
-    }
-    write_octal(&mut header[100..108], 0o644);
-    write_octal(&mut header[108..116], 0);
-    write_octal(&mut header[116..124], 0);
-    write_octal(&mut header[124..136], size);
-    write_octal(&mut header[136..148], 0);
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-    header[148..156].copy_from_slice(b"        ");
-    let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
-    write_octal(&mut header[148..155], sum);
-    header[155] = b' ';
-    Ok(header)
-}
-
-/// Writes `value` as zero-padded octal digits followed by NUL into `field`.
-fn write_octal(field: &mut [u8], value: u64) {
-    let digits = field.len() - 1;
-    let text = format!("{value:0digits$o}");
-    let text = text.as_bytes();
-    let start = text.len().saturating_sub(digits);
-    field[..digits].copy_from_slice(&text[start..]);
-    field[digits] = 0;
+/// Packs a skill's directory, refusing a bundle that nodes would refuse to unpack. The agent's
+/// configuration then fails at start and at dispatch, instead of every job of the agent ending
+/// as `infra_error` on the node.
+fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
+    pack::directory(dir, pack::Content::Skill)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bundles_nodes_would_refuse_are_not_packed() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
-        let skill = dir.path().join("s");
-        std::fs::create_dir_all(&skill).unwrap_or_else(|e| panic!("{e}"));
-        for i in 0..3 {
-            std::fs::write(skill.join(format!("f{i}.md")), "x".repeat(600))
-                .unwrap_or_else(|e| panic!("{e}"));
-        }
-        assert!(pack_dir_within(&skill, 1 << 20, 3).is_ok());
-        let files = pack_dir_within(&skill, 1 << 20, 2).unwrap_err();
-        assert!(files.contains("holds 3 files"), "{files}");
-        let bytes = pack_dir_within(&skill, 4096, 3).unwrap_err();
-        assert!(bytes.contains("more than 4096 bytes"), "{bytes}");
-    }
 
     /// Skill names a node would refuse, because they name another directory on Windows,
     /// fail when the agent is built (at start and at dispatch), on every platform.

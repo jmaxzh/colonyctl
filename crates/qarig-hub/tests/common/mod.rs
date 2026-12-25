@@ -326,6 +326,7 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
         user_plugins: false,
         checks: true,
         continues: true,
+        files: true,
     }
 }
 

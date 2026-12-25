@@ -417,6 +417,11 @@
           "const": "continue"
         },
         {
+          "description": "Code or files of the dispatching machine (no node runs a version that takes them).",
+          "type": "string",
+          "const": "files"
+        },
+        {
           "description": "A kind this version does not know. Read only; the hub never produces it.",
           "type": "string",
           "const": "other"

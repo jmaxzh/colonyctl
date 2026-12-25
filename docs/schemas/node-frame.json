@@ -1617,6 +1617,11 @@
           "type": "boolean",
           "default": false
         },
+        "files": {
+          "description": "Whether the node takes code and files of the dispatching machine (`StartJob.code`,\n`StartJob.files`; protocol 1.5).",
+          "type": "boolean",
+          "default": false
+        },
         "interactiveSession": {
           "description": "Whether the node runs in an interactive desktop session (on Windows: session id\nother than 0), if that can be told.",
           "type": [

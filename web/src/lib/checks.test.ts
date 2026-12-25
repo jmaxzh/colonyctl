@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { CheckView, JobReport, TaskReport } from '../api/types';
-import { countsText, roundRows, stateOf } from './checks';
+import { countsText, roundRows, stateOf, versionText } from './checks';
 
 const check = (id: string, title: string, more: Partial<CheckView> = {}): CheckView => ({
   id, title, added: false, status: 'passed', baseline: null, reportedAt: null, reports: 1, changedFiles: null,
   review: null, evidence: [], detailsMissing: false, untrustedObservation: null, ...more,
 });
 const report = (job: number, checks: CheckView[], more: Partial<JobReport> = {}): JobReport => ({
-  job, task: 't', title: '', node: null, commit: null, state: 'finished', outcome: 'completed', checks,
+  job, task: 't', title: '', node: null, commit: null, local: null, state: 'finished', outcome: 'completed', checks,
   counts: { total: 0, reported: 0, passed: 0, failed: 0, failedBefore: 0, blocked: 0, notTested: 0, verdict: null, revision: 0 },
   ...more,
 });
@@ -32,6 +32,14 @@ describe('checks', () => {
       ['It opens', [true, true]],
       ['It closes', [false, true]],
     ]);
+  });
+
+  it('names code that was not committed by what it was made from', () => {
+    const local = { base: 'aaaaaaaaaa', branch: null, unpushedCommits: 1, changedFiles: ['a'], changedCount: 1 };
+    expect(versionText('bbbbbbbbbb', local)).toBe('aaaaaaa + 1 changed file');
+    expect(versionText('bbbbbbbbbb', { ...local, changedFiles: [], changedCount: 0 })).toBe('bbbbbbb');
+    expect(versionText('bbbbbbbbbb', null)).toBe('bbbbbbb');
+    expect(versionText(null, null)).toBeNull();
   });
 
   it('says what is left only while the job runs', () => {

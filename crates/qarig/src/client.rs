@@ -122,6 +122,24 @@ impl ApiClient {
         Err(error_from_response(status.as_u16(), &body))
     }
 
+    /// `PUT` of bytes with the token, once the hub proved itself; it may take `timeout`.
+    pub async fn put<S: AsRef<str>>(
+        &self,
+        path: &[S],
+        query: &[(String, String)],
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
+        self.health().await?;
+        let request = self
+            .http
+            .put(self.url(path, query))
+            .bearer_auth(&self.token)
+            .body(body)
+            .timeout(timeout);
+        self.send(request).await
+    }
+
     /// `POST` of a JSON body with the token, once the hub proved itself
     /// ([`Self::health`]); the request may take `timeout`.
     pub async fn post<S: AsRef<str>, B: Serialize + ?Sized>(

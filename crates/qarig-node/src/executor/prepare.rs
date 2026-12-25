@@ -2,6 +2,8 @@
 //! ready before the agent may start, and the commit of `launching` with `job_accepted`.
 
 use super::*;
+use crate::files::{self, Code};
+use crate::worktree::Version;
 
 /// What preparing an attempt produced.
 pub(super) struct Prepared {
@@ -132,7 +134,15 @@ impl Executor {
             ));
         }
         let fork = self.earlier_session(command)?;
+        let own_worktree = matches!(command.workspace, WorkspaceSpec::GitWorktree { .. });
+        if !own_worktree && (command.code.is_some() || !command.files.is_empty()) {
+            return Err(Rejection::new(
+                RejectReason::InvalidRequest,
+                "code and files go only into a worktree of the job's own",
+            ));
+        }
         let (working_dir, commit) = self.workspace(command).await?;
+        let files = files::bring(&self.ctx, command, &working_dir).await?;
         let held = self.held_resources(Some(command.lease_epoch));
         policy::take_resources(config, &command.resources, &held).await?;
 
@@ -185,6 +195,8 @@ impl Executor {
             spec.prompt
                 .push_str(&place_of_work(&spec.working_dir, commit.as_deref()));
         }
+        spec.prompt
+            .push_str(&files::instructions(command, files.as_deref()));
         let reports = self.open_reports(command, &mut spec, &dir)?;
         let plan = runtime
             .prepare(&spec, &dir)
@@ -268,6 +280,16 @@ impl Executor {
         Ok(Some(registration))
     }
 
+    /// The code that came along with the job, fetched from the hub.
+    async fn code(&self, command: &StartJob) -> Result<Option<Code>, Rejection> {
+        match &command.code {
+            Some(code) => files::fetch_code(&self.ctx, command.lease_epoch, code)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The attempt's working directory, and the commit checked out for it if it gets a
     /// worktree of its own.
     async fn workspace(&self, command: &StartJob) -> Result<(PathBuf, Option<String>), Rejection> {
@@ -288,8 +310,9 @@ impl Executor {
             // Not minutes of fetching for a job whose device is in use.
             let held = self.held_resources(Some(command.lease_epoch));
             policy::check_resources(config, &command.resources, &held).await?;
-            let created =
-                worktree::create(&self.ctx, command, repo, git_ref.as_deref(), note_dir).await?;
+            let code = self.code(command).await?;
+            let version = Version::new(git_ref.as_deref(), code.as_ref());
+            let created = worktree::create(&self.ctx, command, repo, version, note_dir).await?;
             return Ok((created.path, Some(created.commit)));
         }
         let unreadable = |e: crate::db::DbError| {
@@ -502,8 +525,9 @@ impl Executor {
             )));
         }
         note_dir(&dir);
-        let git_ref = from.git_ref.as_deref();
-        let commit = worktree::switch(&self.ctx, command, &found, using, git_ref).await?;
+        let code = self.code(command).await?;
+        let version = Version::new(from.git_ref.as_deref(), code.as_ref());
+        let commit = worktree::switch(&self.ctx, command, &found, using, version).await?;
         Ok((dir, Some(commit)))
     }
 

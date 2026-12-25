@@ -385,6 +385,10 @@ pub struct NodeInfo {
     /// Whether the node can continue the work of an earlier job (protocol 1.4).
     #[serde(default)]
     pub continues: bool,
+    /// Whether the node takes code and files of the dispatching machine (`StartJob.code`,
+    /// `StartJob.files`; protocol 1.5).
+    #[serde(default)]
+    pub files: bool,
 }
 
 /// A repository registered on a node (protocol 1.2).

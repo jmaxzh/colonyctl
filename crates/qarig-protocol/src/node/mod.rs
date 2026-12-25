@@ -36,8 +36,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use commands::{
-    Collect, CollectItem, ContinueFrom, JobKey, JobMessage, NodeSettings, Probe, StartJob, StopJob,
-    StopReason,
+    CodeBundle, Collect, CollectItem, ContinueFrom, JobKey, JobMessage, NodeSettings, Probe,
+    StartJob, StopJob, StopReason,
 };
 pub use events::{
     Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, CheckEvidence, CheckResultEvent,
@@ -65,7 +65,7 @@ pub const NODE_WS_PATH: &str = "/v1/node";
 pub const DEFAULT_NODE_PORT: u16 = 7601;
 
 /// The protocol version this crate implements.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 5);
 
 /// Byte and count limits of the node protocol (`docs/protocol.md` §10).
 pub mod limits {

@@ -29,7 +29,8 @@ A decision is changed by adding a new ADR that supersedes the old one, never by 
 | [0022](0022-m1a-review-decisions.md) | M1a review decisions: rejection backoff, Windows session 0, killing the hub; adoption and hub checks in M1b | Amended by 0024 |
 | [0023](0023-m1b-claude-code-telemetry-and-usage.md) | M1b: Claude Code runtime, telemetry receiver and usage of record | Accepted |
 | [0024](0024-m1b-hub-hardening.md) | M1b hub hardening: adoption preconditions, pausing every node, a proof for API clients | Amended by 0025 |
-| [0025](0025-m2-multiple-machines.md) | M2: several machines — installing nodes, tunnels, repositories, quotas, restores, cleaning up | Accepted |
+| [0025](0025-m2-multiple-machines.md) | M2: several machines — installing nodes, tunnels, repositories, quotas, restores, cleaning up | Amended by 0029 |
 | [0026](0026-qarig-real-device-acceptance.md) | The project is called qarig and is made for acceptance on real machines | Accepted |
 | [0027](0027-checks-and-evidence.md) | Checks: results one by one, evidence on the hub, a verdict that follows from them | Accepted |
 | [0028](0028-questions-messages-and-continuing.md) | Questions, messages and continuing: an acceptance run is a conversation | Accepted |
+| [0029](0029-local-code-and-files.md) | Code that is not pushed, and files: what is tested is always a commit | Accepted |

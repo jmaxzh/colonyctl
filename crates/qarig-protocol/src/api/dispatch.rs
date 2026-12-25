@@ -7,7 +7,9 @@ use ts_rs::TS;
 
 use super::views::{JobView, StepView, TaskView};
 use crate::Sha256Digest;
-use crate::domain::{CheckSpec, Dispatcher, JobState, Requirements, WorkspaceSpec};
+use crate::domain::{
+    CheckSpec, Dispatcher, JobFile, JobState, LocalCode, Requirements, WorkspaceSpec,
+};
 use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, SessionId, TaskId};
 use crate::steps::StepKind;
 
@@ -56,6 +58,14 @@ pub struct DispatchRequest {
     /// each result with its evidence, and the job's verdict follows from them.
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
+    /// The code to test instead of a `ref`: a working directory of the dispatching machine.
+    /// Only for a `git_worktree` workspace without `ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalCode>,
+    /// Files and directories of the dispatching machine the agent gets, at most 32, each
+    /// uploaded before (`PUT /api/v1/uploads/{sha256}`). Only for a `git_worktree` workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<JobFile>,
 }
 
 impl DispatchRequest {
@@ -64,7 +74,8 @@ impl DispatchRequest {
     /// [`crate::canonical_json`], computed over the request as received (no defaults
     /// filled in) without `dispatcher.turnId`, which changes from turn to turn when an
     /// orchestrator retries. `dispatcher.kind` and `dispatcher.sessionId` are kept, so
-    /// another session that reuses a key gets a conflict instead of someone else's job.
+    /// another session that reuses a key gets a conflict instead of someone else's job. Of
+    /// `local`, the bundle is left out.
     pub fn idempotency_hash(&self) -> Result<Sha256Digest, serde_json::Error> {
         let mut value = serde_json::to_value(self)?;
         if let Some(dispatcher) = value
@@ -73,7 +84,20 @@ impl DispatchRequest {
         {
             dispatcher.remove("turnId");
         }
+        forget_bundle(&mut value);
         Ok(Sha256Digest::of_json(DISPATCH_HASH_DOMAIN, &value))
+    }
+}
+
+/// Leaves the bundle of `local` out of a request that is hashed: the commit says what the code
+/// is, and git may pack the same commit differently at another time.
+pub(super) fn forget_bundle(request: &mut serde_json::Value) {
+    if let Some(local) = request
+        .get_mut("local")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        local.remove("bundle");
+        local.remove("bundleSize");
     }
 }
 

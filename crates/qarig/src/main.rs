@@ -20,6 +20,8 @@ mod mcp;
 mod output;
 mod program;
 mod reports;
+mod snapshot;
+mod upload;
 
 use std::process::ExitCode;
 use std::sync::Mutex;

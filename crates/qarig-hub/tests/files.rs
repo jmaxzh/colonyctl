@@ -216,3 +216,173 @@ async fn a_job_in_a_repository_reaches_the_node_with_its_workspace() -> TestResu
     }
     hub.shutdown().await
 }
+
+/// `GET` or `PUT` of an upload on the API port.
+async fn upload(
+    hub: &TestHub,
+    sha: &str,
+    chunk: Option<(u64, u64, &[u8])>,
+) -> TestResult<(u16, Value)> {
+    let client = reqwest::Client::new();
+    let url = hub.api.url(&format!("/api/v1/uploads/{sha}"));
+    let request = match chunk {
+        Some((offset, size, bytes)) => client
+            .put(format!("{url}?offset={offset}&size={size}"))
+            .body(bytes.to_vec()),
+        None => client.get(url),
+    };
+    let token = std::fs::read_to_string(hub.data_dir().join("api-token"))?;
+    let response = request.bearer_auth(token.trim()).send().await?;
+    Ok((response.status().as_u16(), response.json().await?))
+}
+
+fn of_client(name: &str, data: &[u8]) -> Value {
+    json!({ "name": name, "sha256": Sha256Digest::of(data).to_hex(), "size": data.len() })
+}
+
+/// The dispatching machine sends a file in chunks, then dispatches a job with it. The file stays
+/// as long as the job needs it and `keep_files_days` after; one no job was dispatched with goes
+/// after a day.
+#[tokio::test]
+async fn files_of_the_dispatching_machine_go_with_a_job_and_expire() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut info = node_info(&[]);
+    info.repos = vec![RepoInfo {
+        name: RepoName::new("app"),
+    }];
+    let mut node = hub.node("win-laptop", info.clone()).await?;
+    let (data, unused) = (b"0123456789".as_slice(), b"unused".as_slice());
+    let (sha, unused_sha) = (
+        Sha256Digest::of(data).to_hex(),
+        Sha256Digest::of(unused).to_hex(),
+    );
+    let received = |status: u16, complete: bool, received: u64| {
+        (
+            status,
+            json!({ "complete": complete, "received": received }),
+        )
+    };
+    assert_eq!(upload(&hub, &sha, None).await?, received(200, false, 0));
+    let first = upload(&hub, &sha, Some((0, 10, &data[..4]))).await?;
+    assert_eq!(first, received(200, false, 4));
+    let (status, body) = upload(&hub, &sha, Some((0, 10, data))).await?;
+    assert_eq!((status, &body["code"]), (409, &json!("conflict")), "{body}");
+
+    let workspace = json!({ "kind": "git_worktree", "repo": "app" });
+    let request = json!({ "workspace": workspace, "files": [of_client("tool", data)] });
+    let (status, body) = hub.api.dispatch("tester", "x", request.clone()).await?;
+    assert_eq!(status, 400, "half of it is there: {body}");
+    let rest = upload(&hub, &sha, Some((4, 10, &data[4..]))).await?;
+    assert_eq!(rest, received(200, true, 10));
+    let wrong = upload(&hub, &unused_sha, Some((0, 6, b"xxxxxx"))).await?;
+    assert_eq!(
+        (wrong.0, &wrong.1["code"]),
+        (400, &json!("invalid_request"))
+    );
+    let other = upload(&hub, &unused_sha, Some((0, 6, unused))).await?;
+    assert_eq!(other, received(200, true, 6));
+
+    for (files, why) in [
+        (json!([of_client("a/b", data)]), "path separator"),
+        (
+            json!([of_client("Tool", data), of_client("tool", data)]),
+            "two files",
+        ),
+        (json!([of_client("tool", b"never sent")]), "upload it first"),
+    ] {
+        let request = json!({ "workspace": workspace, "files": files });
+        let (status, body) = hub.api.dispatch("tester", "x", request).await?;
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(status == 400 && message.contains(why), "{body}");
+    }
+    let (status, body) = hub.api.dispatch("tester", "x", request).await?;
+    assert_eq!(status, 201, "{body}");
+    let start = start_job(&mut node).await?;
+    assert_eq!(start.files.len(), 1);
+    assert_eq!(
+        (start.files[0].name.as_str(), start.files[0].size),
+        ("tool", 10)
+    );
+
+    // Two days later the job still runs, and 31 days after its end nobody needs the file.
+    let day = 24 * 3600 * 1000i64;
+    let later = |hub: TestHub| async {
+        hub.write_db(&format!(
+            "UPDATE blobs SET held_at_ms = held_at_ms - 2 * {day}, created_at_ms = 1"
+        ))?;
+        let TestHub { hub, dir, .. } = hub;
+        hub.shutdown().await?;
+        TestHub::start_changed(dir, DEFAULT_CONFIG, |options| {
+            options.files_interval = Duration::from_millis(100);
+        })
+        .await
+    };
+    let gone = |path: std::path::PathBuf| async move {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while path.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "the file stays");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let blobs = hub.data_dir().join("blobs");
+    let hub = later(hub).await?;
+    gone(blobs.join(&unused_sha)).await;
+    assert!(blobs.join(&sha).is_file());
+    hub.write_db("UPDATE attempts SET phase = 'ended', outcome = 'completed', ended_at_ms = 1")?;
+    hub.write_db(&format!(
+        "UPDATE jobs SET state = 'finished', outcome = 'completed', finished_at_ms = queued_at_ms - 31 * {day}"
+    ))?;
+    let hub = later(hub).await?;
+    gone(blobs.join(&sha)).await;
+    assert_eq!(upload(&hub, &sha, None).await?, received(200, false, 0));
+    hub.shutdown().await
+}
+
+/// A node that would not know what to do with them gets no such job, and they go nowhere but into
+/// a worktree of the job's own.
+#[tokio::test]
+async fn code_and_files_need_a_node_and_a_worktree() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut info = node_info(&[]);
+    info.repos = vec![RepoInfo {
+        name: RepoName::new("app"),
+    }];
+    info.files = false;
+    let _node = hub.node("old", info).await?;
+    let data = b"bundle";
+    upload(&hub, &Sha256Digest::of(data).to_hex(), Some((0, 6, data))).await?;
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let local = |commit: &str| {
+        json!({
+            "commit": commit, "requires": [commit], "bundle": Sha256Digest::of(data).to_hex(), "bundleSize": 6,
+            "changes": { "base": commit, "branch": null, "unpushedCommits": 1, "changedFiles": [], "changedCount": 0 },
+        })
+    };
+    let own = json!({ "kind": "git_worktree", "repo": "app" });
+    for (workspace, local, status, code) in [
+        (
+            own.clone(),
+            local(commit),
+            422,
+            "unsatisfiable_requirements",
+        ),
+        (own, local("main"), 400, "invalid_request"),
+        (
+            json!({ "kind": "git_worktree", "repo": "app", "ref": "main" }),
+            local(commit),
+            400,
+            "invalid_request",
+        ),
+        (
+            json!({ "kind": "repository", "repo": "app" }),
+            local(commit),
+            400,
+            "invalid_request",
+        ),
+    ] {
+        let request = json!({ "workspace": workspace, "local": local });
+        let (got, body) = hub.api.dispatch("tester", "x", request).await?;
+        assert_eq!((got, body["code"].as_str()), (status, Some(code)), "{body}");
+    }
+    hub.shutdown().await
+}

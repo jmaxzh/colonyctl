@@ -15,7 +15,7 @@ use super::ProtocolVersion;
 use super::auth::ParseAuthError;
 use super::blob::BlobRef;
 use super::handshake::PauseReason;
-use crate::domain::{AgentDefSnapshot, CheckSpec, WorkspaceSpec};
+use crate::domain::{AgentDefSnapshot, CheckSpec, JobFile, WorkspaceSpec};
 use crate::ids::{AttemptNo, JobId, LeaseEpoch, MessageId, ResourceName, TaskId};
 use crate::usage::TokenCounts;
 
@@ -75,6 +75,29 @@ pub struct StartJob {
     /// job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<ContinueFrom>,
+    /// The code to check out in the job's worktree instead of a `ref` (protocol 1.5). Only
+    /// nodes that say they take it (`NodeInfo.files`) get such a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeBundle>,
+    /// Files and directories to put into the job's worktree, fetched from the blob endpoint
+    /// (protocol 1.5). Only nodes that say they take them (`NodeInfo.files`) get such a job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<JobFile>,
+}
+
+/// A commit that is not on the repository's remote (protocol 1.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeBundle {
+    /// The commit to check out (its full id).
+    pub commit: String,
+    /// The commit that was checked out where the code comes from: `commit` itself, or its
+    /// parent when there were uncommitted changes.
+    pub base: String,
+    /// The commits the bundle builds on, which the node gets from the remote.
+    pub requires: Vec<String>,
+    /// The git bundle, which holds the commit as [`crate::domain::SNAPSHOT_REF`].
+    pub bundle: BlobRef,
 }
 
 /// An ended attempt that a job continues.

@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::domain::{Dispatcher, MessageState};
+use crate::domain::{Dispatcher, JobFile, LocalCode, MessageState};
 use crate::ids::{AgentName, ClientRequestId, JobId, MessageId};
 use crate::{Sha256Digest, Timestamp};
 
@@ -94,6 +94,14 @@ pub struct ContinueRequest {
     pub client_request_id: Option<ClientRequestId>,
     /// Who continues it.
     pub dispatcher: Dispatcher,
+    /// The code to test instead of a `ref`: a working directory of the dispatching machine.
+    /// Only for a `git_worktree` workspace, and not with `ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalCode>,
+    /// Files and directories of the dispatching machine the agent gets, at most 32, each
+    /// uploaded before (`PUT /api/v1/uploads/{sha256}`). Only for a `git_worktree` workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<JobFile>,
 }
 
 /// The domain of [`ContinueRequest::idempotency_hash`].
@@ -107,6 +115,7 @@ impl ContinueRequest {
         if let Some(dispatcher) = value["dispatcher"].as_object_mut() {
             dispatcher.remove("turnId");
         }
+        super::dispatch::forget_bundle(&mut value);
         value["job"] = serde_json::to_value(job)?;
         Ok(Sha256Digest::of_json(CONTINUE_HASH_DOMAIN, &value))
     }
