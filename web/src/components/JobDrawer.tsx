@@ -4,6 +4,7 @@ import { IconArrowDown } from '@douyinfe/semi-icons';
 import type { BoardApi } from '../api/client';
 import type { JobView, NodeView, StepView, TaskView } from '../api/types';
 import { useLoaded } from '../hooks/useReport';
+import { jobHref } from '../lib/url';
 import type { JobSteps } from '../hooks/useJobSteps';
 import {
   displayStatus,
@@ -103,6 +104,25 @@ function StateBanner({ job, now, quietAfterS, steps }: { job: JobView; now: numb
     />
   );
   switch (status) {
+    case 'asking': {
+      const question = job.question;
+      if (question === null) return null;
+      const command = `qarig answer ${job.id} --question ${question.question} "..."`;
+      const left = Math.max(0, Date.parse(question.expiresAt) - now);
+      // Both texts are the agent's: plain text only.
+      return banner(
+        'warning',
+        <>
+          <p className={styles.question}>{question.untrustedText}</p>
+          {question.untrustedTried !== null && <p className={styles.tried}>Tried: {question.untrustedTried}</p>}
+          Whoever waits for the job was told. You can answer too:{' '}
+          <Typography.Text copyable={{ content: command }} size="small">
+            <code className={styles.inlineCode}>{command}</code>
+          </Typography.Text>
+        </>,
+        `Question at ${formatClock(question.askedAt)} · without an answer the job ends in ${formatSpan(left)}`,
+      );
+    }
     case 'quiet':
       return banner(
         'warning',
@@ -227,6 +247,21 @@ function DrawerHeader({ job, task, nodes, now, quietAfterS, receivedAt, onAction
               <span>
                 <code className={styles.inlineCode}>{job.workingDirectory}</code>
                 {job.commit !== null && <span className={styles.subtle}> · {job.commit.slice(0, 10)}</span>}
+              </span>
+            ),
+          },
+        ]),
+    ...(job.continues === null
+      ? []
+      : [
+          {
+            key: 'Continues',
+            value: (
+              <span>
+                <a className={styles.link} href={jobHref(job.continues.job)}>#{job.continues.job}</a>
+                <span className={styles.subtle}>
+                  {job.continues.newSession ? ' · in a new session' : ' · its agent remembers it'}
+                </span>
               </span>
             ),
           },

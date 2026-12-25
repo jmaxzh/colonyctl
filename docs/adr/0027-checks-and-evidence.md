@@ -44,4 +44,5 @@ stopped or whose machine goes down loses all it found out.
 - Protocol 1.3, hub schema 5, node schema 4. A node of an older version gets no job with checks.
 - The prompt grows by the list of checks and how to report. Codex shows its model only the server's instructions until it looks
   for the tools, so both name the tool in full.
-- Images are not searched for secrets, unlike text. They stay on your machines.
+- Known secrets are masked in every file, as text of any encoding. What a picture shows is not searched; it stays on your
+  machines.

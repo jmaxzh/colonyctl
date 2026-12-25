@@ -4,10 +4,12 @@ import type {
   CheckCounts,
   CheckStatus,
   CheckView,
+  ContinuesView,
   EvidenceView,
   JobId,
   JobReport,
   JobView,
+  QuestionView,
   TaskId,
   TaskReport,
   TaskView,
@@ -134,6 +136,26 @@ export function demoCounts(id: JobId, finished: boolean): CheckCounts | null {
   }
   if (finished) counts.verdict = counts.failed > 0 ? 'failed' : counts.passed + counts.failedBefore < counts.total ? 'blocked' : 'passed';
   return counts;
+}
+
+/** The question the agent of a running demo job waits with. */
+export function demoQuestion(id: JobId): QuestionView | null {
+  if (id !== 1055) return null;
+  return {
+    question: 1,
+    askedAt: at('15:38'),
+    expiresAt: at('16:08'),
+    untrustedText:
+      'Which account should I use for the enterprise sign-in? The SSO page asks for a company domain and I have none.',
+    untrustedTried:
+      'Looked in the repository’s test accounts and in the client’s saved sign-ins; both hold personal accounts only.',
+  };
+}
+
+/** The job a demo job goes on from. */
+export function demoContinues(id: JobId): ContinuesView | null {
+  const job = REPORTS[id]?.continues;
+  return job === undefined ? null : { job, newSession: false };
 }
 
 export const demoCommit = (id: JobId): string | null => REPORTS[id]?.commit ?? null;

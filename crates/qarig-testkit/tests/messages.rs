@@ -10,20 +10,12 @@ use qarig_testkit::{
 use serde_json::{Value, json};
 
 async fn dispatch(cluster: &TestCluster, agent: &str, timeout_s: Option<u64>) -> TestResult<u64> {
-    let (status, body) = cluster
+    let checks = json!([{ "id": "A1", "title": "It opens" }, { "id": "A2", "title": "It closes" }]);
+    let extra = json!({ "task": "mr-1", "timeoutS": timeout_s, "checks": checks });
+    cluster
         .api()?
-        .post(
-            "/api/v1/jobs",
-            &json!({
-                "agent": agent, "prompt": "Accept it.", "task": "mr-1", "timeoutS": timeout_s,
-                "checks": [{ "id": "A1", "title": "It opens" }, { "id": "A2", "title": "It closes" }],
-                "dispatcher": { "kind": "other", "sessionId": null, "turnId": null },
-                "workspace": { "kind": "directory", "path": cluster.workspace() },
-            }),
-        )
-        .await?;
-    assert_eq!(status, 201, "{body}");
-    body["job"].as_u64().ok_or_else(|| "no job".into())
+        .dispatch(agent, "Accept it.", &cluster.workspace(), extra)
+        .await
 }
 
 fn passed(id: &str) -> Value {

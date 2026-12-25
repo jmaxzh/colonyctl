@@ -41,6 +41,7 @@ export const STATUS_META: Record<DisplayStatus, StateMeta> = {
     mark: 'var(--semi-color-primary)',
     ink: 'var(--semi-color-primary)',
   },
+  asking: { label: 'Question', color: 'orange', icon: <IconHelpCircle />, mark: 'var(--semi-color-warning)', ink: 'var(--semi-color-warning)' },
   quiet: {
     label: 'Quiet',
     color: 'orange',

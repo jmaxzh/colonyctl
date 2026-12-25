@@ -658,6 +658,57 @@ async fn reconnect(hub: &TestHub, node: FakeNode) -> TestResult<FakeNode> {
     Ok(again)
 }
 
+/// A message is sent once. When the connection breaks before the node said it has it, it has
+/// failed: it is not sent again on the next connection, since it may not hold any more.
+#[tokio::test]
+async fn a_message_that_did_not_arrive_has_failed_and_is_not_sent_again() -> TestResult {
+    let hub = TestHub::start().await?;
+    let mut node = hub.node("win-laptop", node_info(&[])).await?;
+    let job = hub.api.dispatch_ok("tester", "x").await?;
+    let start = start_job(&mut node).await?;
+    node.events(vec![accepted(&start), started(&start)]).await?;
+    sync(&mut node).await?;
+    let request = serde_json::json!({ "text": "Stop testing A3" });
+    let path = format!("/api/v1/jobs/{job}/messages");
+    let sending = hub.api.post(&path, &request);
+    let connection = async {
+        let HubFrame::Message(message) = node.command().await? else {
+            return Err("expected the message".into());
+        };
+        assert_eq!(
+            (message.job, message.text.as_str()),
+            (start.job, "Stop testing A3")
+        );
+        let mut spec = node.spec.clone();
+        spec.highest_seq = Some(node.next_seq - 1);
+        spec.acked_seq = Some(node.next_seq - 1);
+        spec.running = vec![running(&start, AttemptPhase::Running)];
+        let next_seq = node.next_seq;
+        node.close().await?;
+        let mut again = connect(&hub, spec).await?;
+        again.next_seq = next_seq;
+        TestResult::Ok(again)
+    };
+    let (sent, again) = tokio::join!(sending, connection);
+    let (status, sent) = sent?;
+    assert_eq!(
+        (status, &sent["state"]),
+        (200, &serde_json::json!("failed")),
+        "{sent}"
+    );
+    // Nothing but what the end of the job brings follows.
+    let mut again = again?;
+    again
+        .events(vec![finished(
+            &start,
+            Outcome::Completed,
+            ProcessEnd::Exited,
+        )])
+        .await?;
+    assert!(matches!(again.command().await?, HubFrame::Collect(_)));
+    hub.shutdown().await
+}
+
 /// Records that an artifact of `kind` arrived for the attempt.
 fn artifact_arrived(hub: &TestHub, start: &StartJob, kind: &str) -> TestResult {
     let sha = format!("{:064x}", kind.len());

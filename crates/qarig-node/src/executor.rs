@@ -1457,6 +1457,7 @@ impl Executor {
             Ok(Err(RuntimeError::SessionEnded)) => {
                 (MessageState::Failed, "the agent has exited".to_owned())
             }
+            Ok(Err(e @ RuntimeError::NotImplemented(_))) => (MessageState::Failed, e.to_string()),
             Ok(Err(e)) => (MessageState::Unknown, e.to_string()),
             Err(_) => (
                 MessageState::Unknown,

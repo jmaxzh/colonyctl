@@ -36,6 +36,7 @@ const shots = [
   { name: 'checks-light', viewport: WIDE, query: { theme: 'light', job: 1051 } },
   { name: 'checks-dark', viewport: WIDE, query: { theme: 'dark', job: 1051 } },
   { name: 'checks-narrow', viewport: NARROW, query: { theme: 'light', job: 1051 }, mobile: true },
+  { name: 'question-light', viewport: WIDE, query: { theme: 'light', job: 1055 } },
   { name: 'rounds-light', viewport: WIDE, query: { theme: 'light' }, rounds: true },
 ];
 
