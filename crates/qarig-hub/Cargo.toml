@@ -1,0 +1,35 @@
+[package]
+name = "qarig-hub"
+description = "The qarig hub: scheduling, leases, SQLite storage, HTTP API, board, node protocol endpoint and SSH tunnels."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["ws"] }
+bytes.workspace = true
+qarig-platform.workspace = true
+qarig-protocol.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+mime_guess.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+reqwest = { workspace = true, features = ["json", "stream"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite.workspace = true

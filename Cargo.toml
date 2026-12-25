@@ -7,19 +7,19 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-repository = "https://github.com/jmaxzh/colonyctl"
+repository = "https://github.com/jmaxzh/qarig"
 # Flip to true per crate only when a release is actually ready (see docs/adr/0011).
 publish = false
 
 # Dependencies may only point downwards (docs/architecture.md §13):
-# colonyctl -> hub, node -> runtimes -> protocol, platform.
-# colonyctl-testkit is test-only (publish = false), may depend on all of them and is not listed here.
+# qarig -> hub, node -> runtimes -> protocol, platform.
+# qarig-testkit is test-only (publish = false), may depend on all of them and is not listed here.
 [workspace.dependencies]
-colonyctl-protocol = { path = "crates/colonyctl-protocol" }
-colonyctl-platform = { path = "crates/colonyctl-platform" }
-colonyctl-runtimes = { path = "crates/colonyctl-runtimes" }
-colonyctl-node = { path = "crates/colonyctl-node" }
-colonyctl-hub = { path = "crates/colonyctl-hub" }
+qarig-protocol = { path = "crates/qarig-protocol" }
+qarig-platform = { path = "crates/qarig-platform" }
+qarig-runtimes = { path = "crates/qarig-runtimes" }
+qarig-node = { path = "crates/qarig-node" }
+qarig-hub = { path = "crates/qarig-hub" }
 
 anyhow = "1.0.105"
 async-trait = "0.1.92"

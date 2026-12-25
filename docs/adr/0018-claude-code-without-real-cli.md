@@ -6,7 +6,7 @@
 - Amends: [0012](0012-write-runtimes-directly.md)
 
 ## Context
-colonyctl drives the user's own `claude` CLI in headless stream-json mode ([0007](0007-launch-users-claude-cli.md)).
+qarig drives the user's own `claude` CLI in headless stream-json mode ([0007](0007-launch-users-claude-cli.md)).
 ADR 0012 planned contract tests recorded from each real CLI. Spike S5 had confirmed part of the Claude Code flags
 against the real CLI when the maintainers decided that the project's own spikes and tests do not run the `claude` CLI.
 Claude Code stays a supported runtime.
@@ -29,10 +29,10 @@ Claude Code stays a supported runtime.
   verdict empty instead of failing the job; unknown messages are archived and kept.
 
 ## Consequences
-- Developing and testing colonyctl needs no Anthropic account.
+- Developing and testing qarig needs no Anthropic account.
 - The project does not verify against the real CLI that a plugin skill gets used, the exact `--json-schema` output, or
   the interrupt. The README says how Claude Code support is tested. Bug reports can attach a redacted raw archive,
-  which `colonyctl reprocess` replays.
+  which `qarig reprocess` replays.
 - The Codex and ACP runtimes keep contract tests recorded from their real CLIs.
 
 ## Alternatives considered

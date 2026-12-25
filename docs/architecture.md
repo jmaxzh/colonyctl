@@ -63,14 +63,14 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
 └───────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Two programs, one binary.** `colonyctl` contains hub, node, CLI and MCP server. The board is embedded.
+- **Two programs, one binary.** `qarig` contains hub, node, CLI and MCP server. The board is embedded.
 - **Two ports.** 7600 serves the API, board and MCP backend on loopback only and requires a token. 7601 serves the node
   protocol with mutual authentication; it is the only port forwarded through SSH reverse tunnels. A process on a node
   that reaches 7601 can only speak the node protocol and cannot dispatch jobs ([ADR 0014](adr/0014-security-boundary.md)).
 - **The hub keeps tunnels up**: `ssh -N -R 127.0.0.1:7601:127.0.0.1:<node port> <destination>` with keep-alives and
   without prompts. LAN mode with TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session
   and its listener on 7601 (spike S6) until its own keep-alive ends the session, so a node's sshd needs
-  `ClientAliveInterval 15` / `ClientAliveCountMax 3`. The machine's owner sets them; colonyctl changes no sshd
+  `ClientAliveInterval 15` / `ClientAliveCountMax 3`. The machine's owner sets them; qarig changes no sshd
   configuration and ends no sshd process. The hub runs the system's `ssh` for each registered node with
   `[nodes.<name>] ssh`, starts it again after 2 to 60 seconds when it ends, and shows the tunnel's state apart from the
   node's. It logs and shows no more of `ssh`'s output than the last error line. `ssh` would also open the ports that the
@@ -107,7 +107,7 @@ How a definition is applied per job (items marked *spike* are verified before im
 | Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option`, if the agent offers the option |
 | Instructions | `developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` if the agent advertises it, otherwise prepended to the first prompt |
 | MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | always `--mcp-config <job file> --strict-mcp-config` (an empty table without servers), so the user's, the project's and plugins' servers stay off; secrets as `${CCTL_<SERVER>_<VAR>}` references that Claude Code expands from its environment, and every other `env` or `headers` value holding `$` passed the same way as literal text, so that Claude Code's `${VAR}` expansion never reads the node's environment (a `${` in `command`, `args` or `url` is refused); the job's servers pre-approved with `--allowedTools mcp__<server>__*` | `session/new.mcpServers` |
-| Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`colonyctl-job`), `--plugin-dir` (skills are named `colonyctl-job:<skill>`) | placed where the agent looks in the working dir |
+| Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`qarig-job`), `--plugin-dir` (skills are named `qarig-job:<skill>`) | placed where the agent looks in the working dir |
 | Session id | from `thread/start` | chosen up front with `--session-id` (UUID v5 of the node instance and the lease epoch) | `sessionId` |
 | Verdict | `turn/start.outputSchema` | `--json-schema` (`structured_output` in the result message) | last message in a fixed format |
 | Usage | per request: the rollout's `token_usage_record` lines (read after the job); total: the protocol's token totals; telemetry for cross-checking | per request: the `claude_code.api_request` telemetry events, keyed by `request_id`; total: the `result` message's `modelUsage`; transcripts are uploaded, not parsed ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)) | `usage_update` (context only); per request from the agent's own telemetry where it has it |
@@ -266,7 +266,7 @@ See [ADR 0015](adr/0015-execution-semantics.md).
   creation time. Every agent process carries an attempt marker in its environment: on Unix it finds the processes of
   an attempt whose pid was not recorded yet, and a process group whose leader is gone is only killed when its members
   carry the marker. Codex runs every command in a process group or session of its own (`setpgid`, `setsid`), so on
-  Unix the node also ends and watches a tree by its marker, which colonyctl forces into the commands' environment
+  Unix the node also ends and watches a tree by its marker, which qarig forces into the commands' environment
   (`shell_environment_policy.set`); a process that drops its environment is not tracked (cgroups on Linux are a
   later option). A tree the node cannot end by its deadline is reported with `treeGone: false`; its resources stay busy.
 - **Who is authoritative.** The hub owns intent and history (assignment, stop requests, leases). The node owns execution
@@ -381,7 +381,7 @@ See [ADR 0016](adr/0016-data-model.md).
 | Native transcripts | collected by the node; read incrementally by file offset because resumed sessions append |
 
 Keys: job, attempt, agent session id (chosen up front for Claude), node, definition hash, environment fingerprint hash.
-Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.attempt` through
+Claude telemetry gets the resource attributes `qarig.job_id` and `qarig.attempt` through
 `OTEL_RESOURCE_ATTRIBUTES`, set in its environment and in the `env` of its per-job settings file
 ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Codex gets both through the same environment variable
 (Codex 0.179 rejects `otel.resource_attributes` via `-c`). Its exporters are set per job:
@@ -389,8 +389,8 @@ Claude telemetry gets the resource attributes `colonyctl.job_id` and `colonyctl.
 `otel.metrics_exporter` with `/v1/metrics`, `otel.trace_exporter="none"` and `otel.log_user_prompt=false`; analytics
 stay off. Spike S1 verified this shape with `protocol="json"`; `binary` (protobuf) is to be confirmed with a real
 Codex at the end of M1b. Without an endpoint (`[node] telemetry = false`, or a receiver that could not start) all
-three Codex exporters are `none`, while a Claude Code job gets no OpenTelemetry variables of colonyctl's own: its
-telemetry follows the user's own Claude Code settings, which colonyctl leaves as configured
+three Codex exporters are `none`, while a Claude Code job gets no OpenTelemetry variables of qarig's own: its
+telemetry follows the user's own Claude Code settings, which qarig leaves as configured
 ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)). Either way the `OTEL_*` variables the node inherited
 are removed from the agent's environment, so that a per-signal endpoint from the user's environment cannot send the
 job's data elsewhere.
@@ -451,14 +451,14 @@ concurrent jobs on the same account), `agent_defs` (append-only), `sessions` (CL
 `turns`, `steps` (node time, receive time, parser version, source offset), `usage_requests`, `rate_limits`,
 `otel_events` (allow-listed attributes), `evaluations` (append-only: human / script / LLM judge, versioned rubric),
 `cases`, `experiments`, `assignments`, `price_book` (valid-from/valid-to), `node_snapshots`, plus operational tables.
-The schema is versioned and documented in `docs/data-model.md` as a public contract. `colonyctl reprocess`, which
+The schema is versioned and documented in `docs/data-model.md` as a public contract. `qarig reprocess`, which
 rebuilds derived tables from the raw archive, is planned for M3.
 
 ### 9.4 Experiments
 
 Experiments are created first (hypothesis, primary metric, guardrails, planned sample size); the hub generates and
 persists assignments before dispatching. Variants of the same case run on the same node in blocks, in randomised or
-ABBA order, spread over time; deviations are recorded with reasons. `colonyctl exp check` tests for sample-ratio
+ABBA order, spread over time; deviations are recorded with reasons. `qarig exp check` tests for sample-ratio
 mismatch and reports A/A runs.
 
 ### 9.5 Metrics catalogue
@@ -472,12 +472,12 @@ health (planned vs valid per arm, deviation rate, error rate).
 
 Each attempt records an environment fingerprint ([ADR 0023](adr/0023-m1b-claude-code-telemetry-and-usage.md)): a JSON
 object of labels, digests, sizes, counts and names, never file contents or the user's paths, and its SHA-256 digest
-under the domain `colonyctl env fingerprint v1` ([protocol §1.1](protocol.md#11-canonical-json)). The node gathers it
+under the domain `qarig env fingerprint v1` ([protocol §1.1](protocol.md#11-canonical-json)). The node gathers it
 while the agent starts and sends it in `session_info` once the session reported what it loaded (§8):
 
 | Part | Content |
 |---|---|
-| `colonyctl`, `os`, `runtime` | colonyctl's version, the platform and architecture, the runtime |
+| `qarig`, `os`, `runtime` | qarig's version, the platform and architecture, the runtime |
 | `cli` | the CLI version and `executablePathHmac`, `HMAC-SHA256(welcome.accountHmacKey, the executable's path)`, computed like an account's HMAC: the same on every node of the installation, and not reversible by trying user names as a plain digest of a path such as `C:\Users\<name>\...\claude.exe` would be; left out when the node has no key (a hub of protocol 1.0) |
 | `git` | the workspace's commit and branch, read from its git directory without running git (`HEAD`, loose refs, `packed-refs`, a worktree's `.git` file and `commondir`; left out for refs in the reftable format), and the numbers of changed and untracked files (`git status --porcelain=v2`, 10 s timeout, left out when `git` fails or does not answer); the part is left out when the workspace is not in a repository. `git status` runs in the workspace with the repository's configuration, as the node's user and outside the agent's sandbox, also for `read-only` jobs; it runs with `core.fsmonitor` and the untracked cache switched off and without optional locks (§10) |
 | `inputs` | the runtime's `fingerprint_inputs` (§8): a file as `{label, sha256, size}`; a directory as `{label, sha256, files, entries}`, its files' relative names with digests and sizes (sorted, at most 200 listed, the digest covers all; links are named, never followed); `missing`, or an `error` (`unparsable`, `unreadable`, `too_large` above 8 MiB) without a digest |
@@ -493,7 +493,7 @@ Claude, and records that it did.
 
 ### 9.7 Scope and privacy
 
-- By default only jobs dispatched by colonyctl are captured. Per node, two opt-in switches collect *all* agent sessions:
+- By default only jobs dispatched by qarig are captured. Per node, two opt-in switches collect *all* agent sessions:
   metadata and usage, and full text. Non-dispatched sessions are stored separately with their origin. Only session
   directories are read; credential files (`~/.claude/.credentials.json`, `~/.codex/auth.json`) never are.
 - Telemetry attributes are allow-listed per runtime ([data model §3.3](data-model.md#33-usage-quota-and-telemetry)), and
@@ -503,7 +503,7 @@ Claude, and records that it did.
   per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Files
   are removed by age: the hub's copies of raw output, transcripts and telemetry after `[hub] keep_files_days` (30), job
   directories on the nodes after `[node] keep_job_dirs_days` (7) once the hub has their files, or after two weeks
-  without, with a notice on the job. Database rows stay until `colonyctl purge` (M3) deletes them by age or job.
+  without, with a notice on the job. Database rows stay until `qarig purge` (M3) deletes them by age or job.
 - **Worktrees** are removed `[node] keep_worktrees_days` (7) after the last job in them ended, and only when nothing in
   them would be lost:
   - no file is untracked, apart from those the `.gitignore` files in it ignore, such as build output, which go with it;
@@ -521,7 +521,7 @@ Claude, and records that it did.
   renames the worktree first (on Windows that fails while a program uses it), deletes it without following links, and then
   removes git's record of this one worktree; it never runs `git worktree prune`, which would also drop the owner's
   worktrees on a disk that is not there. Only directories recorded in `node.db` are touched. A file
-  `.colonyctl-worktrees` marks the worktree root: without it the node takes the root's disk to be away, forgets nothing
+  `.qarig-worktrees` marks the worktree root: without it the node takes the root's disk to be away, forgets nothing
   and creates nothing there.
 - **Ages.** The node looks when it starts and every hour, the hub every hour. Something is old only when two looks an hour
   apart both find it old, so a system clock that jumps ahead for a moment removes nothing. The first look after a start
@@ -533,7 +533,7 @@ Claude, and records that it did.
 
 ### 9.8 Analysis
 
-v0.1 has no export step: DuckDB reads the SQLite database directly (`ATTACH 'colonyctl.db' (TYPE sqlite)`), as do pandas
+v0.1 has no export step: DuckDB reads the SQLite database directly (`ATTACH 'qarig.db' (TYPE sqlite)`), as do pandas
 and Polars.
 
 ## 10. Security
@@ -543,15 +543,15 @@ See [ADR 0014](adr/0014-security-boundary.md).
 | Threat | Mitigation |
 |---|---|
 | Processes on a remote node (including prompt-injected agents) calling the API | API on loopback 7600 only, never tunnelled; token required (file readable only by the user) |
-| Agents on the hub's machine calling the API | not prevented: they run as the user who can read the API token (`COLONYCTL_JOB_ID` only prevents accidental recursion). Documented; recommended: no `full-access` agents on the hub's machine, or the hub under a separate system user |
+| Agents on the hub's machine calling the API | not prevented: they run as the user who can read the API token (`QARIG_JOB_ID` only prevents accidental recursion). Documented; recommended: no `full-access` agents on the hub's machine, or the hub under a separate system user |
 | Agents reading their node's token | not prevented: an agent can impersonate its own node (forge events for its node's attempts, report false resources). The hub only accepts events for attempts assigned to that node; documented. A heartbeat alone does not make the hub adopt an attempt of a queued job: it adopts an attempt it does not know only with a sign that it lost state (at that connection, or at an earlier one while it still waits to reconcile with the node), when the node meets the job's lasting requirements and when the epoch is not above the highest the node reported then (protocol §7.2, [ADR 0024](adr/0024-m1b-hub-hardening.md)). An agent that connects with the token can still report values that make the hub find it lost state (recorded in `hub_meta` and logged) and then take over a queued job that its node could run anyway |
 | Another system user listening on the API port while the hub is down, receiving the token from the CLI or the MCP server | before every request that carries the token, the CLI, the MCP server and `doctor` send a fresh challenge to the health endpoint and send the token only when the answer is the HMAC that only a holder of the token can compute; otherwise they fail with `hub_unverified` (api §2, [ADR 0024](adr/0024-m1b-hub-hardening.md)). Such a program can still answer requests that need no token (the health check) and make commands fail. After a suspected leak (for example to a client of M1a, which did not check) delete `api-token`, which the next start replaces |
 | Another system user's server on `127.0.0.1` or `localhost` receiving the board's cookie (browsers do not separate cookies by port) | not prevented: such a server can read jobs and stop or cancel them until the session ends (24 hours after login, or when the hub restarts, since sessions are kept in memory). Documented (api §2); the `HttpOnly; SameSite=Strict` cookie is kept ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
 | Cross-site requests, DNS rebinding | Host allow-list and Origin checks; the board exchanges a one-time link printed by `up` for a `SameSite=Strict` cookie |
 | Impersonating the hub or a node | mutual HMAC authentication; identity from the token |
-| Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `colonyctl mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
+| Worker output steering the orchestrator | MCP dispatches only named agents (inline definitions need an explicit CLI flag); agent text returned in a separate field marked untrusted; `qarig mcp` refuses to dispatch from inside a job; global and per-task limits on unfinished jobs |
 | Codex inheriting the user's global MCP servers, ChatGPT apps and plugins | disabled at launch (§4); the node verifies the active MCP servers before the first turn. An agent with `user_plugins` (M2) gets the servers and plugins, never the apps, and only where the node's owner allows it |
-| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `colonyctl init` writes the URL and secret lists empty, with a comment; `colonyctl doctor` lists every agent MCP server the local node would refuse and the entry that would allow it; Claude Code settings that would let a `workspace-write` job edit outside its workspace refuse the job (§4) |
+| A node asked to do what its owner does not allow | `node.toml` declares allowed runtimes, maximum permissions, allowed workspace roots (default: none; never the node's data directory or agent configuration), MCP allow-lists (`mcp_commands`: a command with any arguments, or a command with the argument prefix it must start with; `mcp_urls`: URL prefixes of HTTP servers, compared after parsing; `mcp_secrets`: the `${node:NAME}` names definitions may use; URLs and secrets empty by default), whether inline definitions are accepted; requests the runtime cannot honour are refused, not approximated; file-change approvals resolve links and junctions. Allowing an MCP launcher such as `npx` with any arguments allows any code (MCP servers run outside the agent's sandbox); an argument prefix such as `["npx", "-y", "some-mcp"]` narrows it to one package. `qarig init` writes the URL and secret lists empty, with a comment; `qarig doctor` lists every agent MCP server the local node would refuse and the entry that would allow it; Claude Code settings that would let a `workspace-write` job edit outside its workspace refuse the job (§4) |
 | Port 7601 reached by web pages or floods | requests with an `Origin` header are refused; unauthenticated connections and handshakes are limited; a `rejected` before authentication changes nothing on the node |
 | Data exfiltration through the board | `react-markdown`; images rendered as links; CSP `default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'` and `X-Frame-Options: DENY` (no framing, against clickjacking); board sessions expire after 24 hours |
 | Agent telemetry carrying personal data off the node | one endpoint per attempt on `127.0.0.1` with a random 32-byte path; attributes allow-listed per runtime, personal attributes never forwarded and masked in the uploaded archive, accounts sent as HMACs (§9.7); inherited `OTEL_*` variables removed from the agent's environment, so the job's telemetry goes only to its endpoint; a Claude Code job's settings set every signal's own endpoint, protocol and headers too, so that user settings cannot send its telemetry elsewhere (Claude Code ignores these variables in a repository's settings; managed settings can, `doctor` warns) |
@@ -566,7 +566,7 @@ See [ADR 0014](adr/0014-security-boundary.md).
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off; it runs `colonyctl-background.exe`, which starts colonyctl without a console window, in a job object, and starts it again when it exits unexpectedly | LaunchAgent in the user's graphical session, which launchd starts again when it exits unexpectedly | not installed by colonyctl: run `colonyctl node run` yourself, for example from a systemd user service |
+| Start at login | Task Scheduler: logon trigger, interactive token, `ExecutionTimeLimit=PT0S` (the default stops tasks after 72 h), `MultipleInstancesPolicy=IgnoreNew`, battery conditions off; it runs `qarig-background.exe`, which starts qarig without a console window, in a job object, and starts it again when it exits unexpectedly | LaunchAgent in the user's graphical session, which launchd starts again when it exits unexpectedly | not installed by qarig: run `qarig node run` yourself, for example from a systemd user service |
 | Process tree | Job Object with kill-on-close (`process-wrap`) | process group | process group |
 
 `doctor` checks which programs run and whether they are ready (from their status files, [development.md §4.4](development.md#44-in-the-background)),
@@ -588,12 +588,12 @@ example a line break) ends the attempt as `infra_error` with that explanation. A
 (session 0, for example started over SSH or as a service) rejects Codex jobs that need Codex's sandbox (`read-only`,
 `workspace-write`), whose commands time out there (S1), with `runtime_unavailable` and a detail that says why; its Codex
 runtime reports a warning (`node_info`, `doctor`). `full-access` jobs run without the sandbox and are not refused for
-this, but only a node whose `max_permissions` allows them gets them; `colonyctl init` writes `workspace-write`, and
+this, but only a node whose `max_permissions` allows them gets them; `qarig init` writes `workspace-write`, and
 `full-access` agents on the hub's machine are advised against (§10), so such a node with the `node.toml` that `init`
-writes runs no Codex job. `colonyctl up` runs in the foreground with a built-in local node; `up --install` and
+writes runs no Codex job. `qarig up` runs in the foreground with a built-in local node; `up --install` and
 `node install` copy the program into the data directory's `bin/`, register the start at login on Windows and macOS and log
-to `logs/`. `COLONYCTL_HOME` overrides the
-data directory; colonyctl makes it private (user-only), so it must be new, empty or already colonyctl's: an existing
+to `logs/`. `QARIG_HOME` overrides the
+data directory; qarig makes it private (user-only), so it must be new, empty or already qarig's: an existing
 directory of other files is refused rather than having their permissions changed.
 
 ## 12. Interfaces
@@ -605,7 +605,7 @@ directory of other files is refused rather than having their permissions changed
 - **MCP** (`rmcp`, stdio): `list_agents`, `list_nodes`, `list_jobs`, `get_job`, `get_job_steps`, `dispatch_job` (named
   agents only; `task`, `client_request_id`; unsatisfiable requirements fail immediately), `wait_jobs` (ids or task, any
   or all, `timeout_s` ≤ 280 because Codex's default MCP tool timeout is 300 s; returns finished, pending and a retry
-  hint), `stop_job`, `cancel_job`. For hour-long waits, run `colonyctl wait --any` in the background. The dispatching
+  hint), `stop_job`, `cancel_job`. For hour-long waits, run `qarig wait --any` in the background. The dispatching
   session is identified from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for the commands it runs (CLI dispatch),
   and from `_meta.x-codex-turn-metadata.thread_id`, which Codex attaches to every MCP tool call. Claude Code also sets
   `CLAUDE_CODE_SESSION_ID` for the stdio MCP servers it starts
@@ -620,16 +620,16 @@ directory of other files is refused rather than having their permissions changed
 ## 13. Workspace layout
 
 ```text
-colonyctl            CLI, MCP server, wiring
-├─ colonyctl-hub     scheduler, leases, storage, API, board, tunnels
-├─ colonyctl-node    node program, OTLP receiver, transcript collection, outbox
-│  └─ colonyctl-runtimes   codex / claude-code / acp
-├─ colonyctl-protocol      node protocol, API and domain types, JSON Schemas
-└─ colonyctl-platform      autostart, process trees, paths (depends on nothing)
+qarig            CLI, MCP server, wiring
+├─ qarig-hub     scheduler, leases, storage, API, board, tunnels
+├─ qarig-node    node program, OTLP receiver, transcript collection, outbox
+│  └─ qarig-runtimes   codex / claude-code / acp
+├─ qarig-protocol      node protocol, API and domain types, JSON Schemas
+└─ qarig-platform      autostart, process trees, paths (depends on nothing)
 
-colonyctl-background Windows only: starts colonyctl in the background, without a console window
+qarig-background Windows only: starts qarig in the background, without a console window
 
-colonyctl-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
+qarig-testkit    test-only (publish = false): hub and node in-process or in processes of their own,
                      the fake-codex and fake-claude test doubles, end-to-end tests; may depend on every
                      crate, nothing depends on it
 ```
@@ -642,7 +642,7 @@ Entry points, the data directory layout and the test setup: [development.md](dev
 - Unit tests (`cargo nextest`).
 - Runtime contract tests, replayed with `insta` snapshots of steps, usage and end-of-turn decisions. Codex and ACP
   agents: raw output recorded from the real CLIs in a clean HOME against a fictional repository, scanned before
-  commit. Claude Code: hand-written stream-json fixtures (`crates/colonyctl-runtimes/tests/fixtures/claude/`), each
+  commit. Claude Code: hand-written stream-json fixtures (`crates/qarig-runtimes/tests/fixtures/claude/`), each
   naming the documentation page and Agent SDK type version it follows (text, thinking, tools and subagents, results
   with and without `structured_output`, `subtype: success` with `is_error: true`, `error_max_turns`,
   `error_max_structured_output_retries`, an interrupt, a rejected rate limit, retries and compaction, denials,

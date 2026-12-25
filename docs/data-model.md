@@ -2,14 +2,14 @@
 
 > Schema version 4. The hub's SQLite database is a **public contract** ([ADR 0016](adr/0016-data-model.md),
 > [architecture §9](architecture.md#9-data)): analysts query it directly with DuckDB, pandas or Polars, and
-> `colonyctl reprocess` (planned for M3) rebuilds the derived tables from the raw archive. The schema is defined in
-> [`crates/colonyctl-hub/migrations/`](../crates/colonyctl-hub/migrations/); this document explains it.
+> `qarig reprocess` (planned for M3) rebuilds the derived tables from the raw archive. The schema is defined in
+> [`crates/qarig-hub/migrations/`](../crates/qarig-hub/migrations/); this document explains it.
 
 ## 1. Where it is and how it changes
 
-- The database is `colonyctl.db` in the hub's data directory: `COLONYCTL_HOME` if set, otherwise
-  `%LOCALAPPDATA%\colonyctl` on Windows, `~/Library/Application Support/colonyctl` on macOS and
-  `$XDG_DATA_HOME/colonyctl` (or `~/.local/share/colonyctl`) on Linux.
+- The database is `qarig.db` in the hub's data directory: `QARIG_HOME` if set, otherwise
+  `%LOCALAPPDATA%\qarig` on Windows, `~/Library/Application Support/qarig` on macOS and
+  `$XDG_DATA_HOME/qarig` (or `~/.local/share/qarig`) on Linux.
 - It runs in WAL mode with `synchronous = FULL`. Readers can open it while the hub runs; open it read-only.
 - The schema version is `PRAGMA user_version`. Every change is a new numbered migration that the hub applies at start.
   Within a major release, migrations only add tables, columns, indexes and enum values; renaming or removing anything
@@ -19,7 +19,7 @@
   copy the rows, drop the old one, rename the new one, and create its indexes and triggers again. The hub does not
   enforce foreign keys while a migration runs, so dropping the old table deletes no referencing rows, and it rolls a
   migration back that adds references to missing rows.
-- Purging (`colonyctl purge`, planned for M3) deletes rows; there are no soft deletes.
+- Purging (`qarig purge`, planned for M3) deletes rows; there are no soft deletes.
 - The data directory is created readable only by the user, and only one hub uses it at a time (`hub.lock`).
 - The database holds no credentials, so it can be copied and shared for analysis. The keys live next to it in
   user-only files: `secrets/node-keys` (the derived node keys `K`, [protocol §3](protocol.md#3-tokens-and-keys)) and
@@ -51,7 +51,7 @@
 | Table | One row per | Meaning |
 |---|---|---|
 | `tasks` | task | A unit of an orchestrator's work. `id` defaults to the dispatching session (`<dispatcher_kind>:<dispatcher_session>`). `last_activity_at_ms` drives board ordering. |
-| `agent_defs` | definition content | The immutable snapshot a job ran with (`definition_json`: instructions text, skill bundle hashes, MCP servers with secrets still as `${node:NAME}`, the definition's own requirements), keyed by its `hash`: SHA-256 of the canonical JSON with the domain `colonyctl agent def v1` ([protocol §1.1](protocol.md#11-canonical-json)), equal to `AgentView.definitionHash` while the definition is unchanged. Dispatch overrides are not part of it (they are in `jobs.requires_json`), and a field added by a later version does not change the hash of definitions that do not use it. Append-only: the same content is stored once, however often it is used. `runtime`, `model`, `effort`, `permissions`, `verdict_mode` are copied out for queries. |
+| `agent_defs` | definition content | The immutable snapshot a job ran with (`definition_json`: instructions text, skill bundle hashes, MCP servers with secrets still as `${node:NAME}`, the definition's own requirements), keyed by its `hash`: SHA-256 of the canonical JSON with the domain `qarig agent def v1` ([protocol §1.1](protocol.md#11-canonical-json)), equal to `AgentView.definitionHash` while the definition is unchanged. Dispatch overrides are not part of it (they are in `jobs.requires_json`), and a field added by a later version does not change the hash of definitions that do not use it. Append-only: the same content is stored once, however often it is used. `runtime`, `model`, `effort`, `permissions`, `verdict_mode` are copied out for queries. |
 | `jobs` | dispatch | One dispatch of one agent: `task`, `title`, `agent` (definition name) and `agent_def` (snapshot hash), `prompt`, `workspace_json`, merged `requires_json`, `target_node` (schema 4: the node the dispatch named, the only one that may run the job; NULL when the hub chooses), `job_key` (schema 4: 128 random bits that say which job this is, since a restored hub gives ids out twice; nodes report it with a job's attempts, [protocol §7.2](protocol.md#72-running-attempts); not shown by the API), `timeout_s`, dispatcher identity. `state` is `queued`, `assigned`, `running`, `stopping` or `finished`; `outcome` is set exactly when finished (`completed`, `agent_error`, `infra_error`, `quota_exhausted`, `timeout`, `stopped`, `lost`) and does not change afterwards. `verdict` (`passed`, `failed`, `blocked`) is the agent's own report and independent of the outcome: a failed test is `completed` + `failed`. `quiet_since_ms` (hub clock) is set while a running job is quiet. |
 | `client_requests` | idempotency key | `clientRequestId` of a dispatch, the hash of the request (canonical JSON without `dispatcher.turnId`, [api §3.1](api.md#31-dispatch)) and the job it created. |
 | `attempts` | execution | One execution of a job on a node, with its `lease_epoch`. `phase`: `assigned` → `launching` (accepted) → `running` → `stopping` → `ended`, or `rejected` (with `reject_reason`) or `lost`. `outcome` is the hub's decision about the attempt; `node_outcome` is how the node reported it ended, also when that report came after the hub had decided `lost`. Also holds what the node reported in `job_started` and `job_finished` (session, process, `working_directory`, exit, verdict, `tree_gone`, and from schema 4 `git_commit`, the commit checked out for a `git_worktree` workspace, whose repository is in `jobs.workspace_json`), the usage reconciliation result (`usage_reconciled`, `usage_mismatch_json`, §4) and the confounders of architecture §9.6, from protocol 1.1: `env_fingerprint` (+ `env_fingerprint_json`, from `session_info`), `quota_start_json` and `quota_end_json` (JSON arrays of `RateLimitSnapshot`, from `job_started.quotaStart` and `job_finished.quotaEnd`), `concurrent_jobs` (computed by the hub when the attempt ends: how many other attempts, on any node, whose session has the same `account_hmac` overlapped it; NULL while the attempt's account is unknown, and computed when it becomes known later, which also counts again the ended attempts it overlapped). Overlap is judged on the hub's clock, from `accepted_at_ms` (when the hub applied `job_accepted`; `assigned_at_ms` if it never did) to `ended_at_ms` (when the hub decided the end), so events a node delivers late widen or shift the span. A retry, and a new assignment after a rejection, is a new attempt with a new epoch. |
@@ -66,7 +66,7 @@
 | `steps` | step | The normalised records of an attempt, numbered from 1 without gaps: `kind` (`thinking`, `message`, `tool_call`, `tool_result`, `file_change`, `plan`, `usage`, `error`, `lifecycle`) and `payload_json`. `node_time_ms` is when the node received the output. `source_offset`/`source_length` point into the attempt's raw archive and `parser_version` names the parser, so steps can be rebuilt. `truncated` marks text cut to 64 KiB (the full text is in the raw archive). `parent_call_id` (schema 2) is the `callId` of the `tool_call` step that started the subagent the step belongs to; NULL for the main agent's steps. |
 | `artifacts` | uploaded file | Raw archives (`raw_output`), transcripts, telemetry and files of an attempt, by content hash (`sha256`, see `blobs`). `name` is a display name (one path component); files are stored and exported under their `sha256`. |
 
-The raw archive (`protocol.ndjson`, format `colonyctl-raw/1`) is not in the database: it is uploaded as a
+The raw archive (`protocol.ndjson`, format `qarig-raw/1`) is not in the database: it is uploaded as a
 `raw_output` artifact. Its first line is a header; every further line is
 `{"at": <node time>, "dir": "recv" | "sent" | "stderr", "text": <line>}` (or `"base64"` for lines that are not UTF-8),
 holding every line read from or written to the agent byte for byte except masked secrets and the account's e-mail address.
@@ -97,7 +97,7 @@ archives no later request and sends a `telemetry_archive_full` notice, while the
 | `cases` | test case | A reusable prompt and workspace that experiments run, optionally with the expected verdict. |
 | `experiments` | experiment | Created before anything runs: `hypothesis`, `primary_metric`, `guardrails_json`, `planned_sample_size`, `ordering` (`randomized` or `abba`), `seed`, whether it is an A/A run, `status`. |
 | `experiment_arms` | variant | The agent (and optionally the snapshot and overrides) each arm runs. |
-| `assignments` | planned run | Generated and persisted before dispatching: case, arm, `block` and `position` (variants of a case run on the same `node` in blocks), the `job` once dispatched, and `status`; `deviated` and `excluded` need a `deviation_reason`. `colonyctl exp check` tests these for sample-ratio mismatch. |
+| `assignments` | planned run | Generated and persisted before dispatching: case, arm, `block` and `position` (variants of a case run on the same `node` in blocks), the `job` once dispatched, and `status`; `deviated` and `excluded` need a `deviation_reason`. `qarig exp check` tests these for sample-ratio mismatch. |
 | `price_book` | price period | USD per million tokens for a `model` and `token_class`, valid from `valid_from_ms` to `valid_to_ms` (open-ended when null), with a `version` recorded alongside estimates. Periods of one model and class never overlap. Reasoning tokens are part of `output` and priced with it. Costs are client-side estimates; for subscription users the real cost is quota. |
 
 ### 3.5 Nodes and operations
@@ -190,7 +190,7 @@ A mismatch means a record was lost or double-counted and is reported, not correc
 names the rollout file, and from M1b the hub asks a node on every new connection (from M2 also every hour) for the
 transcripts of its attempts that ended in the last 14 days (7 before M2), have a session and have none (the newest 100 per connection): the node uploads those rollouts and reads their `codex_rollout` rows,
 and the attempts are reconciled then. Older attempts, and rollouts Codex has meanwhile compressed (`.jsonl.zst`, after
-seven days; not read), keep only their totals until `colonyctl reprocess` adds their rows.
+seven days; not read), keep only their totals until `qarig reprocess` adds their rows.
 
 ## 5. Querying with DuckDB
 
@@ -199,7 +199,7 @@ DuckDB reads the SQLite file directly; there is no export step.
 ```sql
 INSTALL sqlite;
 LOAD sqlite;
-ATTACH 'C:\Users\me\AppData\Local\colonyctl\colonyctl.db' AS cc (TYPE sqlite, READ_ONLY);
+ATTACH 'C:\Users\me\AppData\Local\qarig\qarig.db' AS cc (TYPE sqlite, READ_ONLY);
 
 -- Outcome, verdict, wall time and tokens per agent over the last 7 days. Usage is summed per job first, so that
 -- each job counts once in the median.
@@ -248,14 +248,14 @@ pandas and Polars can read the same file through `sqlite3` or `connectorx`.
 ## 6. The node database
 
 Each node keeps its own `node.db` (WAL, `synchronous = FULL`), defined in
-[`crates/colonyctl-node/migrations/`](../crates/colonyctl-node/migrations/), used only by the node program that holds
+[`crates/qarig-node/migrations/`](../crates/qarig-node/migrations/), used only by the node program that holds
 the data directory's lock (`node.lock`). It is internal to the node and not a public contract, but explains the
 delivery and execution guarantees:
 
 | Table | Meaning |
 |---|---|
-| `node_identity` | One row: the node's `instance_id`, its current `stream_id`, the `generation` (incremented on every start), the next sequence number, the hub's cumulative ack (reported as `ackedSeq`), and the highest lease epoch and job id seen (reported so that a restored hub does not reuse them). Schema 3: which registration these belong to, `token_id` (the id of the token last used, not a secret; NULL until this version ran once) and `hubs_own` (run by `colonyctl up`, whose token changes at every start), and `foreign_lease_epoch`, the highest epoch of earlier registrations ([protocol §3](protocol.md#3-tokens-and-keys)). |
+| `node_identity` | One row: the node's `instance_id`, its current `stream_id`, the `generation` (incremented on every start), the next sequence number, the hub's cumulative ack (reported as `ackedSeq`), and the highest lease epoch and job id seen (reported so that a restored hub does not reuse them). Schema 3: which registration these belong to, `token_id` (the id of the token last used, not a secret; NULL until this version ran once) and `hubs_own` (run by `qarig up`, whose token changes at every start), and `foreign_lease_epoch`, the highest epoch of earlier registrations ([protocol §3](protocol.md#3-tokens-and-keys)). |
 | `outbox` | Events committed before they are sent, by `(stream_id, seq)`, with the `generation` they were committed in, their class as `priority` (0 lifecycle, 1 telemetry, 2 output), which orders sending and decides what is dropped first under backlog pressure, and their original position if they were moved from an earlier stream. Lifecycle events are never dropped. Acknowledged rows are deleted in chunks. |
 | `launches` | The launch record of each attempt, keyed by its lease epoch: `launching` is committed together with `job_accepted` before the agent is spawned, the `pid` and `process_start_time` right after; `marker` is the attempt marker in the agent's environment. An attempt found unfinished after a crash is ended (its recorded process tree killed after checking the boot and the start time, or found by its marker when the pid was not recorded yet) and reported `lost`, never started again. `finished_json` keeps the committed `job_finished`, sent again with a new sequence number when a `start_job` for the ended attempt repeats. Never removed with the job directory: it is what keeps the attempt from running again. Schema 3: `job_key` (`start_job.jobKey`, reported with the attempt) and `foreign_attempt` (1 for an attempt of an earlier registration, about which nothing is reported any more). |
 | `job_dirs` | The attempt directories (`jobs/<job>-<attempt>-<lease epoch>/`) and, per kind of file (`raw_output_state`, `transcript_state`, `otel_state`), whether it is `pending`, `uploaded` or there was `nothing` to upload. `removed_at_ms` is set when the directory was removed; a `collect` for it is then ignored. `raw_archive_bytes` and `raw_archive_sha256` are not written any more (schema 3). |
-| `worktrees` | The git worktrees the node created for `git_worktree` workspaces, by path: the repository's name, the lease epoch of the attempt it was created for, the commit, the git process working on it (pid, start time, boot), its `state`: `creating` (what is there after a crash is unfinished), `ready`, `removing`, and why it was kept when the node last looked (`checked_at_ms`, `kept_reason`). The row is written before the directory exists and deleted after it is gone; a directory without a row is not colonyctl's and is never removed. An attempt whose launch record has `accepted_at_ms` has used its worktree. |
+| `worktrees` | The git worktrees the node created for `git_worktree` workspaces, by path: the repository's name, the lease epoch of the attempt it was created for, the commit, the git process working on it (pid, start time, boot), its `state`: `creating` (what is there after a crash is unfinished), `ready`, `removing`, and why it was kept when the node last looked (`checked_at_ms`, `kept_reason`). The row is written before the directory exists and deleted after it is gone; a directory without a row is not qarig's and is never removed. An attempt whose launch record has `accepted_at_ms` has used its worktree. |

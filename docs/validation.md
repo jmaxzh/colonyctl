@@ -40,7 +40,7 @@ Claude Code support stays in the product. The open items are handled without the
 the CLI reference and the Agent SDK TypeScript reference on 2026-12-22):
 
 - Skills: plugin skills are known to load; whether a model uses a given skill depends on the model and the prompt, and
-  was never something colonyctl could guarantee.
+  was never something qarig could guarantee.
 - `--json-schema` (print mode only): the verdict is read from `structured_output` in the result message; if it is
   missing, the verdict stays empty and the outcome is decided as usual.
 - Interrupt: the control request works in streaming input mode only, which is the mode the runtime uses; a turn that
@@ -52,7 +52,7 @@ the CLI reference and the Agent SDK TypeScript reference on 2026-12-22):
 The Claude Code runtime is built from Claude Code's documentation and the Agent SDK's published TypeScript
 declarations, never from runs of the real CLI ([ADR 0018](adr/0018-claude-code-without-real-cli.md)). Every flag,
 field and value it uses was checked against these sources on 2026-12-23. The code records the SDK type version
-(`colonyctl_runtimes::claude::SDK_TYPES_VERSION`, shown by `colonyctl doctor`): `@anthropic-ai/claude-agent-sdk`
+(`qarig_runtimes::claude::SDK_TYPES_VERSION`, shown by `qarig doctor`): `@anthropic-ai/claude-agent-sdk`
 0.3.357, whose `claudeCodeVersion` is 2.1.357 (the SDK's version tracks the CLI it bundles). Older CLIs get a warning.
 Pages are under `https://code.claude.com/docs/en/`.
 
@@ -82,8 +82,8 @@ Pages are under `https://code.claude.com/docs/en/`.
 From these, the runtime (step 7d) maps `api_request` events to usage, forwards only an allow-list of these attributes
 (never the account, the organisation, paths or the repository), and refuses `workspace-write` jobs whose settings list
 additional directories or allow file edits outside the workspace; it also reads the project layer, although a `-p`
-run applies its allow rules only in a folder trusted earlier, since colonyctl cannot see that trust (Claude Code keeps
-it in its own state, which colonyctl does not read). Two
+run applies its allow rules only in a folder trusted earlier, since qarig cannot see that trust (Claude Code keeps
+it in its own state, which qarig does not read). Two
 things come from elsewhere: the OpenTelemetry exporters prefer a signal's own endpoint, protocol and headers
 (`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` and the like) to the generic ones, as the OpenTelemetry specification says, so a
 job's settings set all of them; and since Rust 1.77.2 the standard library refuses arguments it cannot pass to a batch
@@ -97,11 +97,11 @@ subagents inherit `--tools` (their tool calls are recorded with their parent), t
 reported), and the units of `rate_limit_event`'s `resetsAt` (read as seconds or milliseconds by size) and
 `utilization` (kept in the raw archive only), where a `/path` rule of managed settings starts (treated as outside the
 workspace), and whether Claude Code expands `${VAR}` once (values with `$` reach it through a variable of their own;
-were it expanded again, the text would come from colonyctl's own variables, never from a secret it did not list).
+were it expanded again, the text would come from qarig's own variables, never from a secret it did not list).
 
 ## M1b with a real Codex (2026-12-23): passed on macOS and Windows, Linux open
 
-Codex 0.180.0-alpha.5, a demo repository, `colonyctl up` with a data directory of its own. On macOS (ChatGPT.app's
+Codex 0.180.0-alpha.5, a demo repository, `qarig up` with a data directory of its own. On macOS (ChatGPT.app's
 Codex) five small jobs used a real model. On Windows 11 (the Codex app's Codex, `up` started in the desktop session) four
 jobs used a stand-in for the model API that answered from a script, through a `CODEX_HOME` of its own: Codex, its
 sandbox, telemetry and rollout files were real, the model was not.
@@ -114,7 +114,7 @@ sandbox, telemetry and rollout files were real, the model was not.
 | Quota snapshots | at the end of every job; at the start only once the node holds one from an earlier job | none: the stand-in has no account |
 | Jobs on the same account at once | counted once each job's telemetry had named the account | not applicable |
 | Sandbox | not repeated (M1a) | a write in the workspace works, one outside it is refused |
-| Connections (sampled during the jobs) | colonyctl: loopback only; Codex: loopback and one address of `chatgpt.com` | both loopback only |
+| Connections (sampled during the jobs) | qarig: loopback only; Codex: loopback and one address of `chatgpt.com` | both loopback only |
 | The same job at two efforts | low: 4 requests, 57,364 tokens, 16 s; medium: 5 requests, 73,326 tokens, 25 s; the same report | not run |
 
 What it found:
@@ -191,13 +191,13 @@ The automatic tests register nothing, start no scheduled task or LaunchAgent and
 2. The same with a data directory whose path has spaces, `&` and non-ASCII characters. One with `%NAME%` is refused before
    anything changes.
 3. Restart the machine and log in: the node comes online by itself.
-4. End `colonyctl.exe`: it runs again after about 2 seconds. `schtasks /End` during a job: launcher, node and agent are all
+4. End `qarig.exe`: it runs again after about 2 seconds. `schtasks /End` during a job: launcher, node and agent are all
    gone. `schtasks /Run` right after `/End` (which is what an upgrade does) starts it.
 5. Install while nobody is logged in: it fails after 30 seconds, says why, and leaves nothing registered.
 
 **Installing on macOS**, over SSH, with the user logged in to the desktop:
 
-6. `launchctl print gui/<uid>/io.github.jmaxzh.colonyctl.node-<hash>` shows the agent; the node finds Codex and git.
+6. `launchctl print gui/<uid>/io.github.jmaxzh.qarig.node-<hash>` shows the agent; the node finds Codex and git.
 7. `kill -9` the node: it runs again. Log out and in: it starts.
 8. `node uninstall --force` during a job leaves no agent process behind, also when the node was killed hard just before.
 
@@ -220,7 +220,7 @@ The automatic tests register nothing, start no scheduled task or LaunchAgent and
 18. A destination with a `LocalForward` in `~/.ssh/config` is refused, and `doctor` names it. One behind a `ProxyJump`
     whose jump host has `BatchMode yes` and would ask for a password ends with an error instead of waiting.
 
-**Hub:** 19. `up --install`, `colonyctl board`, `down`; `down` refuses while a job runs on the hub's machine and not for one
+**Hub:** 19. `up --install`, `qarig board`, `down`; `down` refuses while a job runs on the hub's machine and not for one
 on another node.
 
 **CI:** 20. The binaries job builds both artifacts, and each starts on a machine without a Rust toolchain.

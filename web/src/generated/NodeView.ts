@@ -57,7 +57,7 @@ acceptsNewWork: boolean,
  */
 pausedReason: PauseReason | null, 
 /**
- * Whether it is draining (`colonyctl node drain`), online or not: it takes no new work
+ * Whether it is draining (`qarig node drain`), online or not: it takes no new work
  * until `node resume`. Jobs that run on it go on; `running` counts them.
  */
 draining: boolean, 

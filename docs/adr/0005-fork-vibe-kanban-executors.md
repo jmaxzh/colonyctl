@@ -11,12 +11,12 @@ OpenAI's official protocol crates pinned to a release tag) and ACP agents, norma
 
 ## Decision
 Copy `crates/executors` at a pinned commit (plus the few helpers it needs from vibe-kanban's internal crates) into
-`crates/colonyctl-runtimes`, without vibe-kanban's history. Keep Codex, Claude Code and ACP; drop product-specific
+`crates/qarig-runtimes`, without vibe-kanban's history. Keep Codex, Claude Code and ACP; drop product-specific
 parts (slash commands, code review, init prompts, board database code) and other executors for now. Wrap them in our
 `Runtime` trait and add per-job skills, OpenTelemetry redirection, transcript collection, quota reading and Windows Job
 Object fallback.
 
 ## Consequences
-- Apache-2.0 obligations: keep the license, mark modified files ("Modified by colonyctl contributors"), list the
-  source in `THIRD-PARTY-NOTICES`, record the upstream commit in `crates/colonyctl-runtimes/UPSTREAM.md`.
+- Apache-2.0 obligations: keep the license, mark modified files ("Modified by qarig contributors"), list the
+  source in `THIRD-PARTY-NOTICES`, record the upstream commit in `crates/qarig-runtimes/UPSTREAM.md`.
 - We own future changes for new agent CLI versions; contract tests guard each runtime.

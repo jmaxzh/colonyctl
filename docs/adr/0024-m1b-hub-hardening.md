@@ -46,7 +46,7 @@ in the restored records, assigned elsewhere once the pause ends.
 
 - `GET /api/v1/health?challenge=<64 hex>` answers `{"status": "ok", "proof": "<64 hex>"}` with
   `proof = HMAC-SHA256(key = the 32 bytes the API token's 64 hex characters encode,
-  msg = "colonyctl api hub proof v1" || 0x00 || the 32 challenge bytes)`. Without `challenge` it answers as before.
+  msg = "qarig api hub proof v1" || 0x00 || the 32 challenge bytes)`. Without `challenge` it answers as before.
   The health route still needs no credential.
 - The CLI, the MCP server and `doctor` send a fresh random challenge before every request that carries the token and
   compare the proof in constant time. A wrong or missing proof means the token is not sent and the command fails with

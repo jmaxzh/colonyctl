@@ -2,5 +2,5 @@
 *.log
 .DS_Store
 Thumbs.db
-# Local data written by colonyctl during development (see COLONYCTL_HOME)
-/.colonyctl/
+# Local data written by qarig during development (see QARIG_HOME)
+/.qarig/

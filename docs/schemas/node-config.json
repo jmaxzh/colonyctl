@@ -124,7 +124,7 @@
       ]
     },
     "NodePolicy": {
-      "description": "`[policy]`. Everything defaults to the most restrictive value: no runtimes, read-only,\nno directory workspaces, no MCP commands, no inline definitions. `colonyctl init`\nwrites a starting file.\n\nThe node checks every `start_job` against this policy using the definition's content\nonly. A hub that holds the node's key can send any definition, so the policy is what\nbounds such a hub; `accept_inline_definitions` only matters for an honest hub, which\nmarks inline definitions as such.",
+      "description": "`[policy]`. Everything defaults to the most restrictive value: no runtimes, read-only,\nno directory workspaces, no MCP commands, no inline definitions. `qarig init`\nwrites a starting file.\n\nThe node checks every `start_job` against this policy using the definition's content\nonly. A hub that holds the node's key can send any definition, so the policy is what\nbounds such a hub; `accept_inline_definitions` only matters for an honest hub, which\nmarks inline definitions as such.",
       "type": "object",
       "properties": {
         "accept_inline_definitions": {
@@ -175,7 +175,7 @@
           }
         },
         "workspace_roots": {
-          "description": "Directories under which directory workspaces are allowed. Empty (the default)\nallows none; `worktree_root` is always allowed for git worktrees. The node resolves\nthe requested path (symbolic links, junctions, case on Windows and macOS) and\nrefuses it with `policy_denied` unless it lies under one of these roots and does\nnot overlap the node's data directory, colonyctl's configuration or a runtime's\nconfiguration and credential directories (`~/.codex`, `~/.claude`).",
+          "description": "Directories under which directory workspaces are allowed. Empty (the default)\nallows none; `worktree_root` is always allowed for git worktrees. The node resolves\nthe requested path (symbolic links, junctions, case on Windows and macOS) and\nrefuses it with `policy_denied` unless it lies under one of these roots and does\nnot overlap the node's data directory, qarig's configuration or a runtime's\nconfiguration and credential directories (`~/.codex`, `~/.claude`).",
           "type": "array",
           "default": [],
           "items": {
@@ -190,7 +190,7 @@
       "type": "object",
       "properties": {
         "data_dir": {
-          "description": "The data directory; defaults to `COLONYCTL_HOME` or the platform's data directory.",
+          "description": "The data directory; defaults to `QARIG_HOME` or the platform's data directory.",
           "type": [
             "string",
             "null"
@@ -210,7 +210,7 @@
           "minimum": 0
         },
         "keep_worktrees_days": {
-          "description": "How many days a worktree colonyctl created is kept after the last job that used it\nended. One with uncommitted or untracked files, or with a commit no branch or remote\nhas, is kept however old it is. `0` keeps them all.",
+          "description": "How many days a worktree qarig created is kept after the last job that used it\nended. One with uncommitted or untracked files, or with a commit no branch or remote\nhas, is kept however old it is. `0` keeps them all.",
           "type": "integer",
           "format": "uint32",
           "default": 7,
@@ -246,7 +246,7 @@
           "minimum": 0
         },
         "telemetry": {
-          "description": "Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one\nrandom endpoint per attempt that the runtime points the agent at (Codex: its OTLP\nexporters; Claude Code: its OpenTelemetry variables). `false`: no endpoint; Codex's\nexporters stay off, as in M1a, and Claude Code gets no OpenTelemetry variables of\ncolonyctl's, so its telemetry follows the user's own Claude Code settings.",
+          "description": "Whether the node receives its agents' OpenTelemetry: on `127.0.0.1`, with one\nrandom endpoint per attempt that the runtime points the agent at (Codex: its OTLP\nexporters; Claude Code: its OpenTelemetry variables). `false`: no endpoint; Codex's\nexporters stay off, as in M1a, and Claude Code gets no OpenTelemetry variables of\nqarig's, so its telemetry follows the user's own Claude Code settings.",
           "type": "boolean",
           "default": true
         },
@@ -327,7 +327,7 @@
           }
         },
         "probe": {
-          "description": "A command (program and arguments, no shell) that checks the resource: exit code 0\nmeans present and free, 1 present but in use outside colonyctl, anything else\nmissing. Its first output line is shown as detail. Without a probe the resource is\nalways considered present.",
+          "description": "A command (program and arguments, no shell) that checks the resource: exit code 0\nmeans present and free, 1 present but in use outside qarig, anything else\nmissing. Its first output line is shown as detail. Without a probe the resource is\nalways considered present.",
           "type": [
             "array",
             "null"

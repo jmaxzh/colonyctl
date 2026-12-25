@@ -14,7 +14,7 @@ import './theme.css';
  * is a build-time constant, so builds for the hub leave the mock and its fixtures out.
  */
 async function loadApi(): Promise<BoardApi> {
-  if (__COLONYCTL_MOCK__) return (await import('./api/mock')).mockApi;
+  if (__QARIG_MOCK__) return (await import('./api/mock')).mockApi;
   return httpApi;
 }
 

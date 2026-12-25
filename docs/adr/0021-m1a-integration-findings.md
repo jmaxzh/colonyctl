@@ -26,19 +26,19 @@ the code and the documents, disagreed.
   sends `collect {raw_output}` when it applies the `job_finished` of an attempt whose process started, and, since
   commands are not queued, again on every new connection for the node's attempts of the last 7 days whose archive has
   not arrived. The node ignores a `collect` while one for the same attempt is in progress (protocol §8.2).
-- **`colonyctl up` also stops cleanly on Ctrl+Break (Windows) and SIGTERM (Unix).** Ctrl+C cannot be sent to a single
+- **`qarig up` also stops cleanly on Ctrl+Break (Windows) and SIGTERM (Unix).** Ctrl+C cannot be sent to a single
   process group on Windows, so scripts and tests had no way to stop `up` cleanly.
-- **The `colonyctl` crate's integration tests use the test kit** as a dev-dependency (for a real hub and node next to
-  the binary under test); they find `fake-codex` next to the `colonyctl` binary. Production code still never depends on
+- **The `qarig` crate's integration tests use the test kit** as a dev-dependency (for a real hub and node next to
+  the binary under test); they find `fake-codex` next to the `qarig` binary. Production code still never depends on
   it.
 
 ## Consequences
 
 - A job rejected with `stale_epoch` by a node that stays offline waits until that node comes back
   (`waitingFor.reason = rejected`); it can still be stopped or cancelled.
-- Agents with skills can be configured but not run until M1b; the board and `colonyctl status` show why their jobs
+- Agents with skills can be configured but not run until M1b; the board and `qarig status` show why their jobs
   ended.
-- `cargo test -p colonyctl` alone needs `fake-codex` built (`cargo test --workspace` builds it).
+- `cargo test -p qarig` alone needs `fake-codex` built (`cargo test --workspace` builds it).
 
 ## Alternatives considered
 

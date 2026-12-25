@@ -76,7 +76,7 @@
           "const": "codex"
         },
         {
-          "description": "The `colonyctl` CLI used outside a known agent session (for example by a person).",
+          "description": "The `qarig` CLI used outside a known agent session (for example by a person).",
           "type": "string",
           "const": "cli"
         },

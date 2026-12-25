@@ -5,7 +5,7 @@
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
 > [0025](adr/0025-m2-multiple-machines.md)). It is public so that alternative transports (for example a bridge to
-> another agent runner) can speak it without Rust. The Rust types live in the `colonyctl-protocol` crate (`node`
+> another agent runner) can speak it without Rust. The Rust types live in the `qarig-protocol` crate (`node`
 > module); the normative JSON Schemas are generated from them:
 >
 > - [`schemas/node-frame.json`](schemas/node-frame.json): frames from node to hub
@@ -39,23 +39,23 @@ numbers written as `serde_json` writes them (only `"`, `\` and control character
 integers in decimal). Leaving out empty members means that an optional field added by a later version does not change
 the hash of a value that does not use it.
 
-The definition snapshot hash is `SHA-256("colonyctl agent def v1" || 0x00 || canonical(definition))`. The node checks
+The definition snapshot hash is `SHA-256("qarig agent def v1" || 0x00 || canonical(definition))`. The node checks
 it on the `definition` value **as received**, unknown fields included, before it parses the snapshot; a node that
 re-serialised the parsed value would drop fields a newer hub added and compute a different hash.
 
-**Test vector** (also in `crates/colonyctl-protocol/tests/roundtrip.rs`):
+**Test vector** (also in `crates/qarig-protocol/tests/roundtrip.rs`):
 
 | Input `definition` | `{"runtime":"codex","model":"gpt-6.2-sol","effort":null,"instructions":"Test the login.","skills":[],"mcp":{},"permissions":"read-only","requires":{"resources":["phone"],"platform":null,"labels":[]},"verdict":"structured"}` |
 |---|---|
 | Canonical JSON | `{"instructions":"Test the login.","model":"gpt-6.2-sol","permissions":"read-only","requires":{"resources":["phone"]},"runtime":"codex","verdict":"structured"}` |
-| Hash | `65d976dc1ced16d14a25c07d4f54ddf26066026e42e2084ba3e5595cbac6b14a` |
+| Hash | `5a87e01941408f84c3c709c386f7b2ead0a8e3c3087a085ceb6e555a03121bf0` |
 
 Environment fingerprints (`session_info.envFingerprint`, §8.3) are
-`SHA-256("colonyctl env fingerprint v1" || 0x00 || canonical(envFingerprintJson))`. Test vector (also in
+`SHA-256("qarig env fingerprint v1" || 0x00 || canonical(envFingerprintJson))`. Test vector (also in
 `roundtrip.rs`): the parts `{"inputs":[{"label":"codex-home/config.toml","missing":true,"sha256":null}],
-"colonyctl":"0.1.0","git":{}}` have the canonical JSON
-`{"colonyctl":"0.1.0","inputs":[{"label":"codex-home/config.toml","missing":true}]}` and the fingerprint
-`aa11bbf713de950fcfe21b655c6fa3c2124358f57baf85e73473143ffd018813`.
+"qarig":"0.1.0","git":{}}` have the canonical JSON
+`{"inputs":[{"label":"codex-home/config.toml","missing":true}],"qarig":"0.1.0"}` and the fingerprint
+`af70c40d5a451baeec11e97cff022c1c03af3aaa039d83bbcec97d3434f68061`.
 
 ## 2. Connection
 
@@ -78,7 +78,7 @@ Environment fingerprints (`session_info.envFingerprint`, §8.3) are
 A node token has the form
 
 ```text
-cnode1.<id: 16 lowercase hex>.<secret: 64 lowercase hex (32 bytes)>
+qnode1.<id: 16 lowercase hex>.<secret: 64 lowercase hex (32 bytes)>
 ```
 
 The hub creates it; `node install` reads it from a file or stdin, never from the command line, and stores it in a
@@ -88,7 +88,7 @@ record for that id, never from the node.
 Both sides derive the authentication key
 
 ```text
-K = SHA-256( "colonyctl node auth key v1" || 0x00 || secret )
+K = SHA-256( "qarig node auth key v1" || 0x00 || secret )
 ```
 
 The hub stores only `K` (and the id), not the token, and keeps `K` outside its database, in the user-only file
@@ -103,7 +103,7 @@ no one, and the new one must not take it for its own. So the node starts a new s
 their highest job id, which the hub would take for a sign that it lost state (§7.1). The launch records stay, and
 `authenticate.foreignLeaseEpoch` (1.2) names the highest epoch in them: the hub gives out only higher ones, so an epoch
 still names one attempt on the node. To a hub of 1.1 the node reports it as `highestLeaseEpoch`. The hub's own node is the
-exception: `colonyctl up` replaces its token at every start, and it stays the same registration. A node upgraded from a
+exception: `qarig up` replaces its token at every start, and it stays the same registration. A node upgraded from a
 version that remembered no token keeps its stream.
 
 Every process that runs as the node's user, including the node's agents, can read the node token and impersonate the
@@ -162,7 +162,7 @@ are UTF-8, nonces are their 32 raw bytes and UUIDs their 16 raw bytes (RFC 9562 
 
 | # | Field | Encoding | Source |
 |---|---|---|---|
-| 1 | domain | `lp("colonyctl node auth v1")` | constant |
+| 1 | domain | `lp("qarig node auth v1")` | constant |
 | 2 | role | `lp("hub")` for `hubProof`, `lp("node")` for `nodeProof` | constant |
 | 3 | token id | `lp(tokenId)` | `hello` |
 | 4 | node version | `u16be(major) \|\| u16be(minor)` | `hello.protocol` |
@@ -187,11 +187,11 @@ Why it cannot be replayed or reflected:
   them without breaking both proofs.
 - Proofs are compared in constant time.
 
-**Test vector** (also in `crates/colonyctl-protocol/tests/auth_vector.rs`, computed independently):
+**Test vector** (also in `crates/qarig-protocol/tests/auth_vector.rs`, computed independently):
 
 | Input | Value |
 |---|---|
-| token | `cnode1.0123456789abcdef.000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` |
+| token | `qnode1.0123456789abcdef.000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` |
 | versions | node 1.0, hub 1.0 |
 | node nonce / hub nonce | 32 × `0x11` / 32 × `0x22` |
 | node / hub instance | `00000000-0000-4000-8000-000000000001` / `…0002` |
@@ -200,10 +200,10 @@ Why it cannot be replayed or reflected:
 
 | Output | Value |
 |---|---|
-| `K` | `4565d450ec7346a8ef705c778d99d63b1adc629d9fe702b7b9be0b7a52e0e340` |
-| `T(hub)` (237 bytes) | `00000016636f6c6f6e7963746c206e6f646520617574682076310000000368756200000010303132333435363738396162636465660001000000010000000000201111111111111111111111111111111111111111111111111111111111111111000000202222222222222222222222222222222222222222222222222222222222222222000000100000000000004000800000000000000100000010000000000000400080000000000000020000002437663363326131302d356239652d346432312d396334652d326131623363346435653666000000100000000000004000800000000000000300000007` |
-| `hubProof` | `11cf50eaa92c7cb6bc618990c5edd6ffbdd6a8c6a457eff4c6ac2c2a5584cccc` |
-| `nodeProof` | `604a87e047cd01f095eef5721b6af092da1716a566d27dea1be7360cd8f1ef76` |
+| `K` | `2eaf673ed58eaffa6c9237b836e3bc91b3cbc1e8beea62941a627933e35337e7` |
+| `T(hub)` (233 bytes) | `000000127161726967206e6f646520617574682076310000000368756200000010303132333435363738396162636465660001000000010000000000201111111111111111111111111111111111111111111111111111111111111111000000202222222222222222222222222222222222222222222222222222222222222222000000100000000000004000800000000000000100000010000000000000400080000000000000020000002437663363326131302d356239652d346432312d396334652d326131623363346435653666000000100000000000004000800000000000000300000007` |
+| `hubProof` | `49ae77e57174c86e7cc2f2e0c72e838ce703e56bfdb69d8e6de66ae58cb890d0` |
+| `nodeProof` | `b848e0f9c13450b55668382eb451dd8f9fa8f33b5a41a16eea76114640909694` |
 
 ## 5. Versions
 
@@ -315,7 +315,7 @@ Version 1.2 (M2) adds, all optional for receivers of 1.1:
 A dropped event keeps its `seq`: the node rewrites the row as `dropped {originalKind, originalBytes, job, attempt,
 leaseEpoch}`, so the stream never has gaps the hub would wait for. Only rows the node has not sent yet are rewritten (or
 cut): a sent row may already be in the hub, which would read a resent row with other content as a restored outbox
-(§6.1). Raw output is archived separately, so steps and usage can be rebuilt with `colonyctl reprocess`. The backlog
+(§6.1). Raw output is archived separately, so steps and usage can be rebuilt with `qarig reprocess`. The backlog
 limit and the disk watermark are `[node] max_outbox_bytes` and `min_free_disk_bytes` in `node.toml`.
 
 No event is larger than 256 KiB serialised (§10). The node enforces it when it writes the outbox: output text is cut;
@@ -336,7 +336,7 @@ Before writing, the node masks known secret values in every string and key of th
 - A `job_finished` that could not be applied but whose `job`, `attempt` and `leaseEpoch` can be read ends the attempt
   as `infra_error` (the error names the problem), which releases its lease and wakes waiters; otherwise the attempt
   ends through reconciliation (§7.2: once acknowledged, the node stops reporting it, and `running | nothing` makes it
-  `lost`). `colonyctl reprocess` can apply stored events again after an upgrade.
+  `lost`). `qarig reprocess` can apply stored events again after an upgrade.
 - When the protocol majors differ, the hub stores every event raw and applies none.
 
 ## 7. Reconciliation
@@ -412,7 +412,7 @@ therefore ends only jobs that this node could have run:
 A node that was away longer than `lost_after_s` and shows the loss after the hub was restarted once more raises the
 cutoff to the jobs of that start: what is still queued from before it and this node could run then ends as `lost` too.
 
-**`colonyctl up --after-restore`** does all this at the start, before any node can connect: it records the cutoff, puts
+**`qarig up --after-restore`** does all this at the start, before any node can connect: it records the cutoff, puts
 every enabled node into the set, and skips 100,000 job ids and lease epochs, so that new ones never meet those given out
 between the backup and the restore. Without it the hub learns of the restore only when a node shows the loss, and a node
 that shows none can connect first and be given a job that another one ran. Whoever restores a backup therefore starts
@@ -480,7 +480,7 @@ gets a `start_job` with an epoch it knows, but with another key, does not take i
   process starts ends the attempt with `job_finished` (`infra_error`, `exit.end = not_started`).
 - **At most once per attempt.** Before spawning, the node commits `launching(job, attempt, leaseEpoch)`; after
   spawning it records the process id and start time. Every agent process carries the attempt's marker
-  (`COLONYCTL_ATTEMPT=<node instance>-<lease epoch>`) in its environment. After a crash, an attempt found in
+  (`QARIG_ATTEMPT=<node instance>-<lease epoch>`) in its environment. After a crash, an attempt found in
   `launching`, `running` or `stopping` is ended (its recorded process tree killed; without a recorded pid, the
   processes carrying its marker) and reported `lost` once its process tree is confirmed gone. Nothing is retried
   automatically; a retry is a new attempt with a new epoch.
@@ -567,7 +567,7 @@ Every event about an attempt carries `job`, `attempt` and `leaseEpoch` (optional
 | `job_finished` | lifecycle | `outcome` as the node saw it, `verdict` report (summary ≤ 8 KiB), `exit {code, signal, end}`, `stopRequested`, `durationMs`, `error` (≤ 8 KiB), `treeGone`, `truncated`; 1.1: `quotaEnd` (as `quotaStart`, at the end). Releases the lease and wakes waiters. The hub decides the job's outcome; when a stop and a finish race, this report wins and the stop is recorded separately. |
 | `notice` | telemetry | `level`, `code`, `message` (≤ 8 KiB), `job`, `attempt`, `leaseEpoch` (for example an unknown CLI version) |
 | `dropped` | lifecycle | §6.3 |
-| `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex: `SHA-256("colonyctl env fingerprint v1" \|\| 0x00 \|\| canonical(envFingerprintJson))`, §1.1, computed over the whole object also when it is left out), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. Two producers: the attempt's runtime, once its session reported itself (all fields but `accountHmac` when the agent gives no account id, with the environment fingerprint of [architecture §9.6](architecture.md#96-confounders)), and the telemetry receiver (`accountHmac`, below). Every `session_info` carries the attempt's session id once the node knows it. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
+| `session_info` | lifecycle | 1.1. What the node learnt about the attempt's agent session: `sessionId`, `cliVersion`, `model` (the model that serves the session), `billingMode` (`subscription`, `api`; values of later versions read as `unknown`), `accountHmac` (64 hex: `HMAC-SHA256(welcome.accountHmacKey, account id)`), `envFingerprint` (64 hex: `SHA-256("qarig env fingerprint v1" \|\| 0x00 \|\| canonical(envFingerprintJson))`, §1.1, computed over the whole object also when it is left out), `envFingerprintJson` (an object, ≤ 64 KiB serialised, otherwise left out and `truncated: true`), `activeMcp [{name, status}]`, `truncated`; all but `job`, `attempt`, `leaseEpoch` optional. Sent whenever the node learns something new, possibly several times per attempt: later non-null fields replace earlier ones. Two producers: the attempt's runtime, once its session reported itself (all fields but `accountHmac` when the agent gives no account id, with the environment fingerprint of [architecture §9.6](architecture.md#96-confounders)), and the telemetry receiver (`accountHmac`, below). Every `session_info` carries the attempt's session id once the node knows it. A separate event rather than fields of `job_started`, because Claude Code's `system/init` may arrive only after the first prompt and its account id only with telemetry |
 | `usage_summary` | lifecycle | 1.1. `source` (a usage source), `records` (how many `usage` records of that source the node sent for the attempt), `dropped` (how many it had to drop): the source is complete for the attempt. Sent by the node for `codex_rollout` after it uploaded the attempt's rollout (`collect {transcript}`; the records read from it are committed just before, the `artifact` event just after) and for `otel` when it closes the attempt's telemetry endpoint, if the runtime reads usage from telemetry. Sent again, with the same records, when the hub asks for the transcript again. It overtakes the records (lifecycle before telemetry), so the hub waits until it holds `records` rows, counting `dropped` markers of `usage` events, before it reconciles ([data model §4](data-model.md#4-usage-one-row-per-api-request)) |
 
 The node's telemetry receiver ([architecture §9.1](architecture.md#91-sources-and-keys)) produces `otel` events: one per
@@ -588,7 +588,7 @@ then the node sends `usage_summary {source: otel}` if the runtime reads usage fr
 
 ### 8.4 Where the hub's columns come from
 
-| Hub column (`colonyctl.db`) | Filled from | Version |
+| Hub column (`qarig.db`) | Filled from | Version |
 |---|---|---|
 | `attempts.session_id`, `pid`, `process_start_time`, `runtime_version`, `working_directory`, `node_started_at_ms` | `job_started` | 1.0 |
 | `sessions.transcript_path`, `sessions.model`, `sessions.cli_version` | `job_started` | 1.0 |
@@ -673,7 +673,7 @@ SHA-256 and served over HTTP on the node port, with `Authorization: Bearer <welc
 | Unauthenticated connections / handshakes per second | 16 / 10 |
 | Reconnect delay after `rejected` | at least 5 s |
 | Per job and per node | blob bytes limited by the hub (16 GiB per job, 64 GiB per node, not configurable yet; only what is still stored counts, and the hub removes old files by age, `[hub] keep_files_days`); a new upload is also refused while it, plus what unfinished uploads still have to send, would leave less than 1 GiB free on the hub's disk; on the node `[node] max_outbox_bytes` (backlog) and `min_free_disk_bytes` (disk watermark) |
-| Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, colonyctl's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check; the agent then runs in, and `job_started.workingDirectory` reports, the plain form (on Windows without the `\\?\` prefix, which `cmd.exe` refuses); a directory whose plain form is longer than Windows programs accept without long path support (257 UTF-16 units) is refused as `workspace_unavailable` |
+| Directory workspaces | only under `[policy] workspace_roots` (default: none), never overlapping the node's data directory, qarig's configuration or a runtime's configuration and credentials (`~/.codex`, `~/.claude`); paths are resolved (links, junctions, case) before the check; the agent then runs in, and `job_started.workingDirectory` reports, the plain form (on Windows without the `\\?\` prefix, which `cmd.exe` refuses); a directory whose plain form is longer than Windows programs accept without long path support (257 UTF-16 units) is refused as `workspace_unavailable` |
 
 ## 11. Conformance
 

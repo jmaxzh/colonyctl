@@ -9,7 +9,7 @@
       "type": "boolean"
     },
     "draining": {
-      "description": "Whether it is draining (`colonyctl node drain`), online or not: it takes no new work\nuntil `node resume`. Jobs that run on it go on; `running` counts them.",
+      "description": "Whether it is draining (`qarig node drain`), online or not: it takes no new work\nuntil `node resume`. Jobs that run on it go on; `running` counts them.",
       "type": "boolean"
     },
     "labels": {
@@ -414,12 +414,12 @@
           "const": "free"
         },
         {
-          "description": "Held by a colonyctl job.",
+          "description": "Held by a qarig job.",
           "type": "string",
           "const": "held"
         },
         {
-          "description": "In use outside colonyctl (for example by the machine's owner).",
+          "description": "In use outside qarig (for example by the machine's owner).",
           "type": "string",
           "const": "busy"
         },

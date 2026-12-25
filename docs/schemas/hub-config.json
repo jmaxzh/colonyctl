@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "HubConfig",
-  "description": "`colonyctl.toml`: the hub's configuration.\n\n```toml\n[hub]\napi_port = 7600\n\n[agents.android-tester]\nruntime = \"codex\"\nmcp = [\"mobile\"]\nrequires = { resources = [\"phone\"] }\n\n[mcp.mobile]\ncommand = \"npx\"\nargs = [\"-y\", \"some-mobile-mcp\"]\n\n[nodes.win-laptop]\npriority = 20\n```",
+  "description": "`qarig.toml`: the hub's configuration.\n\n```toml\n[hub]\napi_port = 7600\n\n[agents.android-tester]\nruntime = \"codex\"\nmcp = [\"mobile\"]\nrequires = { resources = [\"phone\"] }\n\n[mcp.mobile]\ncommand = \"npx\"\nargs = [\"-y\", \"some-mobile-mcp\"]\n\n[nodes.win-laptop]\npriority = 20\n```",
   "type": "object",
   "properties": {
     "agents": {
@@ -48,7 +48,7 @@
   "additionalProperties": false,
   "$defs": {
     "AgentDef": {
-      "description": "An agent definition as written in `colonyctl.toml` (`[agents.<name>]`, architecture §4).",
+      "description": "An agent definition as written in `qarig.toml` (`[agents.<name>]`, architecture §4).",
       "type": "object",
       "properties": {
         "description": {
@@ -72,7 +72,7 @@
           "default": null
         },
         "instructions": {
-          "description": "Path of a Markdown file with the agent's instructions, relative to the directory\nof `colonyctl.toml`. The hub reads it at dispatch time into the snapshot.",
+          "description": "Path of a Markdown file with the agent's instructions, relative to the directory\nof `qarig.toml`. The hub reads it at dispatch time into the snapshot.",
           "type": [
             "string",
             "null"
@@ -154,7 +154,7 @@
           "minimum": 0
         },
         "data_dir": {
-          "description": "The data directory; defaults to `COLONYCTL_HOME` or the platform's data directory.",
+          "description": "The data directory; defaults to `QARIG_HOME` or the platform's data directory.",
           "type": [
             "string",
             "null"
@@ -230,7 +230,7 @@
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
     },
     "McpServerDef": {
-      "description": "An MCP server definition (`[mcp.<name>]` in `colonyctl.toml`; unknown keys are\nrefused). Exactly one of `command` (a stdio server started on the node) or `url` (a\nstreamable HTTP server) is set. Snapshots carry it as [`SnapshotMcpServer`].\n\n`env` and `headers` values may contain `${node:NAME}` secret references, which only the\nnode resolves. Secret values reach MCP servers through environment variables only: for\na URL server the runtime passes the header value through an environment variable of\nthe agent CLI (Codex `bearer_token_env_var` / `env_http_headers`), never on a command\nline or in a file.\n\nAn MCP server is started by the agent CLI outside the agent's command sandbox, so the\nnode's `max_permissions` does not apply to it; the node's MCP command allow-list does.",
+      "description": "An MCP server definition (`[mcp.<name>]` in `qarig.toml`; unknown keys are\nrefused). Exactly one of `command` (a stdio server started on the node) or `url` (a\nstreamable HTTP server) is set. Snapshots carry it as [`SnapshotMcpServer`].\n\n`env` and `headers` values may contain `${node:NAME}` secret references, which only the\nnode resolves. Secret values reach MCP servers through environment variables only: for\na URL server the runtime passes the header value through an environment variable of\nthe agent CLI (Codex `bearer_token_env_var` / `env_http_headers`), never on a command\nline or in a file.\n\nAn MCP server is started by the agent CLI outside the agent's command sandbox, so the\nnode's `max_permissions` does not apply to it; the node's MCP command allow-list does.",
       "type": "object",
       "properties": {
         "args": {

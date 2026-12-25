@@ -1,0 +1,33 @@
+---
+source: crates/qarig-runtimes/src/claude/parse.rs
+expression: "replay(include_str!\n(concat! (\"../../tests/fixtures/claude/\", \"tools\", \".jsonl\")))"
+---
+step: {"kind":"lifecycle","event":"session_started","text":"Claude Code 2.1.357, model claude-fable-5-2, permission mode acceptEdits, MCP servers: mobile (connected)"}
+init: version Some("2.1.357"), model Some("claude-fable-5-2"), permission mode Some("acceptEdits"), MCP servers [("mobile", "connected")], apiKeySource Some("none")
+step: {"kind":"message","markdown":"I will run the tests first."}
+step: {"kind":"tool_call","callId":"toolu_01","toolKind":"command","title":"npm test","input":{"command":"npm test","description":"Run the tests"},"status":"in_progress","mcpServer":null}
+step: {"kind":"tool_result","callId":"toolu_01","status":"failed","output":"1 failing","exitCode":null,"durationMs":null}
+step: {"kind":"tool_call","callId":"toolu_02","toolKind":"other","title":"TodoWrite","input":{"todos":[{"activeForm":"Fixing the login form","content":"Fix the login form","status":"in_progress"},{"activeForm":"Running the tests again","content":"Run the tests again","status":"pending"}]},"status":"in_progress","mcpServer":null}
+step: {"kind":"plan","entries":[{"content":"Fix the login form","status":"in_progress"},{"content":"Run the tests again","status":"pending"}]}
+step: {"kind":"tool_result","callId":"toolu_02","status":"completed","output":"Todos have been modified successfully","exitCode":null,"durationMs":null}
+step: {"kind":"tool_call","callId":"toolu_03","toolKind":"file_edit","title":"src/login.ts","input":{"file_path":"/home/me/project/src/login.ts","new_string":"a\nb\nc","old_string":"a\nb"},"status":"in_progress","mcpServer":null}
+step: {"kind":"tool_result","callId":"toolu_03","status":"completed","output":"The file /home/me/project/src/login.ts has been updated.","exitCode":null,"durationMs":null}
+step: {"kind":"file_change","path":"src/login.ts","change":"modified","previousPath":null,"additions":3,"deletions":2}
+step: {"kind":"tool_call","callId":"toolu_04","toolKind":"file_edit","title":"notes.md","input":{"content":"one\ntwo\n","file_path":"/home/me/project/notes.md"},"status":"in_progress","mcpServer":null}
+step: {"kind":"tool_result","callId":"toolu_04","status":"completed","output":"File created successfully","exitCode":null,"durationMs":null}
+step: {"kind":"file_change","path":"notes.md","change":"modified","previousPath":null,"additions":2,"deletions":null}
+step: {"kind":"tool_call","callId":"toolu_05","toolKind":"file_edit","title":"/etc/hosts","input":{"content":"x","file_path":"/etc/hosts"},"status":"in_progress","mcpServer":null}
+step: {"kind":"tool_result","callId":"toolu_05","status":"failed","output":"Permission to write /etc/hosts was denied","exitCode":null,"durationMs":null}
+step: {"kind":"tool_call","callId":"toolu_06","toolKind":"mcp","title":"tap","input":{"x":10,"y":20},"status":"in_progress","mcpServer":"mobile"}
+step: {"kind":"tool_result","callId":"toolu_06","status":"completed","output":"tapped\n[image]","exitCode":null,"durationMs":null}
+step: {"kind":"tool_call","callId":"toolu_07","toolKind":"other","title":"Agent: Review the change","input":{"description":"Review the change","prompt":"Review src/login.ts","subagent_type":"general-purpose"},"status":"in_progress","mcpServer":null}
+step (subagent of toolu_07): {"kind":"tool_call","callId":"toolu_08","toolKind":"other","title":"Read src/login.ts","input":{"file_path":"/home/me/project/src/login.ts"},"status":"in_progress","mcpServer":null}
+step (subagent of toolu_07): {"kind":"tool_result","callId":"toolu_08","status":"completed","output":"export function login() {}","exitCode":null,"durationMs":null}
+step (subagent of toolu_07): {"kind":"message","markdown":"The change looks right."}
+step: {"kind":"tool_result","callId":"toolu_07","status":"completed","output":"The change looks right.","exitCode":null,"durationMs":null}
+step: {"kind":"message","markdown":"Fixed the login form."}
+step: {"kind":"usage","tokens":{"inputUncached":110,"cacheRead":14000,"cacheWrite":1000,"output":185,"reasoning":5},"model":"claude-fable-5-2"}
+usage totals: {"inputUncached":110,"cacheRead":14000,"cacheWrite":1000,"output":185,"reasoning":5}; raw ["modelUsage", "total_cost_usd", "usage"]
+step: {"kind":"lifecycle","event":"turn_completed","text":"success"}
+turn ended: Completed, error None
+decision: completed

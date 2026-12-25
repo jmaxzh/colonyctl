@@ -66,12 +66,12 @@ jobs:
       - run: pnpm build
         working-directory: web
       # After the board: the hub embeds web/dist at build time.
-      - run: cargo build --bin colonyctl --bin fake-codex
+      - run: cargo build --bin qarig --bin fake-codex
       # GitHub's Ubuntu runners have Google Chrome installed.
       - run: pnpm csp-check
         working-directory: web
 
-  # What `colonyctl node install` puts on a machine without a Rust toolchain. Not a release:
+  # What `qarig node install` puts on a machine without a Rust toolchain. Not a release:
   # the artifacts are gone after a week (docs/development.md §6).
   binaries:
     name: Binaries (${{ matrix.name }})
@@ -82,18 +82,18 @@ jobs:
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            packages: -p colonyctl -p colonyctl-background
+            packages: -p qarig -p qarig-background
             # Without the Visual C++ runtime, which not every machine has.
             rustflags: -C target-feature=+crt-static
             files: |
-              target/x86_64-pc-windows-msvc/release/colonyctl.exe
-              target/x86_64-pc-windows-msvc/release/colonyctl-background.exe
+              target/x86_64-pc-windows-msvc/release/qarig.exe
+              target/x86_64-pc-windows-msvc/release/qarig-background.exe
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-            packages: -p colonyctl
+            packages: -p qarig
             rustflags: ""
-            files: target/aarch64-apple-darwin/release/colonyctl
+            files: target/aarch64-apple-darwin/release/qarig
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -119,7 +119,7 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
       - uses: actions/upload-artifact@v7
         with:
-          name: colonyctl-${{ matrix.name }}
+          name: qarig-${{ matrix.name }}
           path: ${{ matrix.files }}
           if-no-files-found: error
           retention-days: 7

@@ -19,13 +19,13 @@ body:
   - type: input
     id: version
     attributes:
-      label: colonyctl version
-      placeholder: colonyctl --version
+      label: qarig version
+      placeholder: qarig --version
   - type: textarea
     id: env
     attributes:
       label: Environment
-      description: OS and version for the hub and the affected nodes, agent CLI versions, and the output of `colonyctl doctor` if available.
+      description: OS and version for the hub and the affected nodes, agent CLI versions, and the output of `qarig doctor` if available.
   - type: textarea
     id: logs
     attributes:

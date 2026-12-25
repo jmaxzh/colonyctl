@@ -1,6 +1,6 @@
 /**
  * The API types the board uses, re-exported from `src/generated/` (generated from the
- * `colonyctl-protocol` crate with ts-rs; never edit those files by hand).
+ * `qarig-protocol` crate with ts-rs; never edit those files by hand).
  */
 export type { ApiError } from '../generated/ApiError';
 export type { BoardCounts } from '../generated/BoardCounts';
