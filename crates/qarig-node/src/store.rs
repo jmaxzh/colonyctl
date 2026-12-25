@@ -565,7 +565,11 @@ impl Store {
         }
         drop(inner);
         if count > 0 {
-            self.enforce_backlog()?;
+            // The events are committed: an error from here on must not say otherwise, or the
+            // caller commits them again, or rejects a job the hub hears was accepted.
+            if let Err(e) = self.enforce_backlog() {
+                tracing::error!(error = %e, "cannot reduce the outbox; trying again with the next commit");
+            }
             self.committed.notify_one();
         }
         Ok((seqs, result))
@@ -628,6 +632,7 @@ impl Store {
         } = &mut *inner;
         let tx = conn.transaction()?;
         let mut dropped = 0u64;
+        let mut usage = Vec::new();
         for priority in [1usize, 2] {
             let rows: Vec<(i64, String, i64)> = {
                 let mut select = tx.prepare(
@@ -681,7 +686,7 @@ impl Store {
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     if let (Some(epoch), Some(source)) = (epoch, source) {
-                        *dropped_usage.entry((epoch, source)).or_default() += 1;
+                        usage.push((epoch, source));
                     }
                 }
             }
@@ -694,6 +699,9 @@ impl Store {
         }
         tx.commit()?;
         *dropped_events += dropped;
+        for key in usage {
+            *dropped_usage.entry(key).or_default() += 1;
+        }
         inner.bytes = bytes;
         if dropped > 0 {
             tracing::warn!(
@@ -1019,6 +1027,11 @@ impl Store {
     /// whose end was never recorded.
     pub fn open_launches(&self) -> Result<Vec<LaunchRow>, DbError> {
         self.launches_where("state IN ('launching', 'running', 'stopping') ORDER BY lease_epoch")
+    }
+
+    /// Ended attempts whose process tree the node could not end.
+    pub fn left_running(&self) -> Result<Vec<LaunchRow>, DbError> {
+        self.launches_where("ended_at_ms IS NOT NULL AND tree_gone = 0 ORDER BY lease_epoch")
     }
 
     /// Ended attempts whose `job_finished` the hub has not acknowledged yet.

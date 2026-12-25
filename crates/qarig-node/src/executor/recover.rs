@@ -9,8 +9,17 @@ const RECOVERY_KILL_TIMEOUT: Duration = Duration::from_secs(10);
 impl Executor {
     /// Startup recovery: every attempt left in `launching`, `running` or `stopping` by an
     /// earlier run is ended (its recorded process tree killed, or found by its marker) and
-    /// reported `lost`. Nothing is started again.
+    /// reported `lost`. Nothing is started again. Processes of ended attempts that an earlier
+    /// run could not end keep their resources busy, as they did before the restart.
     pub async fn recover(&self) {
+        match self.ctx.store.left_running() {
+            Ok(rows) => {
+                for row in rows.iter().filter(|row| self.may_run(row)) {
+                    self.keep_busy(row, self.recorded(row));
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "cannot read launch records"),
+        }
         let rows = match self.ctx.store.open_launches() {
             Ok(rows) => rows,
             Err(e) => {
@@ -20,15 +29,7 @@ impl Executor {
         };
         let boot = self.ctx.store.boot_id().as_str().to_owned();
         for row in rows {
-            let recorded = RecordedLaunch {
-                root: row
-                    .pid
-                    .filter(|pid| *pid != 0)
-                    .zip(row.process_start_time)
-                    .map(|(pid, start_time)| qarig_platform::ProcessIdentity { pid, start_time }),
-                boot_id: row.boot_id.clone(),
-                marker: self.ctx.store.marker(LeaseEpoch::new(row.lease_epoch)),
-            };
+            let recorded = self.recorded(&row);
             let tree =
                 qarig_platform::kill_recorded_tree(&recorded, &boot, RECOVERY_KILL_TIMEOUT).await;
             let tree_gone = matches!(tree, Ok(RecordedTree::Gone | RecordedTree::Killed));
@@ -36,14 +37,7 @@ impl Executor {
                 tracing::warn!(error = %e, epoch = row.lease_epoch, "a recorded process tree may still run");
             }
             if !tree_gone {
-                self.lingering().insert(
-                    row.lease_epoch,
-                    Lingering {
-                        job: JobId::new(row.job),
-                        resources: row.resources.iter().map(ResourceName::new).collect(),
-                        recorded: recorded.clone(),
-                    },
-                );
+                self.keep_busy(&row, recorded);
             }
             let ids = AttemptIds {
                 job: JobId::new(row.job),
@@ -71,5 +65,17 @@ impl Executor {
             };
             self.commit_finished(ids, end, None, "lost").await;
         }
+    }
+
+    /// Keeps the resources of an ended attempt busy until its processes are gone.
+    fn keep_busy(&self, row: &LaunchRow, recorded: RecordedLaunch) {
+        self.lingering().insert(
+            row.lease_epoch,
+            Lingering {
+                job: JobId::new(row.job),
+                resources: row.resources.iter().map(ResourceName::new).collect(),
+                recorded,
+            },
+        );
     }
 }

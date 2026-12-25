@@ -52,8 +52,8 @@ pub(crate) struct Source {
     pub runtime: RuntimeId,
     /// The agent executable the plan runs.
     pub executable: PathBuf,
-    /// The attempt's working directory.
-    pub working_dir: PathBuf,
+    /// The repository of the attempt's working directory.
+    pub place: Place,
     /// The runtime's inputs.
     pub inputs: Vec<FingerprintInput>,
     /// Known secret values, masked before anything is hashed.
@@ -69,7 +69,7 @@ pub(crate) async fn gather(source: Source) -> Map<String, Value> {
     let Source {
         runtime,
         executable,
-        working_dir,
+        place,
         inputs,
         redactor,
         key,
@@ -80,7 +80,7 @@ pub(crate) async fn gather(source: Source) -> Map<String, Value> {
             .map(|input| hash_input(input, &redactor))
             .collect::<Vec<_>>()
     });
-    let git = git_state(&working_dir).await;
+    let git = git_state(&place, true).await;
     let inputs = hashed.await.unwrap_or_default();
     let mut parts = Map::new();
     parts.insert("qarig".into(), json!(env!("CARGO_PKG_VERSION")));
@@ -264,23 +264,73 @@ fn walk(
     }
 }
 
-/// The workspace's git state: `commit` (absent before the first commit), `branch`
+/// The repository of a job's directory. It is settled while the job is prepared, before its
+/// agent runs: what the agent makes of `.git` afterwards does not decide where the commit is
+/// read (ADR 0025).
+#[derive(Debug, Clone)]
+pub(crate) struct Place {
+    dir: PathBuf,
+    repo: Option<repo::Repo>,
+    worktree: bool,
+}
+
+impl Place {
+    /// A directory of the machine's owner. An agent working in it may be able to change its
+    /// repository's configuration.
+    pub fn owners(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            repo: repo::find(dir),
+            worktree: false,
+        }
+    }
+
+    /// The worktree at `path`, made by the node and still one of the repository it was made
+    /// from, whose git directory lies out of the agent's reach.
+    pub fn worktree(path: &Path) -> Self {
+        Self {
+            worktree: true,
+            ..Self::owners(path)
+        }
+    }
+
+    /// A directory whose repository cannot be told.
+    pub fn unknown(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            repo: None,
+            worktree: false,
+        }
+    }
+
+    /// Whether `git status` can run once an agent has worked here, without running commands
+    /// the agent chose.
+    pub fn is_worktree(&self) -> bool {
+        self.worktree
+    }
+}
+
+/// The git state of a job's directory: `commit` (absent before the first commit), `branch`
 /// (absent when detached), read from the git directory without running git
-/// ([`repo`]), and the `changed` and `untracked` file counts from `git status`, left out
-/// when git is missing, fails or does not answer in time. `None` when `dir` is not in a
-/// repository.
+/// ([`repo`]), and with `count` the `changed` and `untracked` file counts from `git status`,
+/// left out when git is missing, fails or does not answer in time. `None` when the directory
+/// is not in a repository.
 ///
-/// `git status` runs in the workspace with the repository's configuration, which can name
-/// commands for git to run, as the node's user and outside any sandbox. It runs with
-/// `core.fsmonitor` and the untracked cache switched off and without optional locks, so
-/// that it starts no file system monitor and writes nothing; other configured commands,
-/// such as a clean filter of a file whose timestamps changed, can still run. Workspace
-/// roots are directories the node's owner lists (architecture §10).
-pub(crate) async fn git_state(dir: &Path) -> Option<Value> {
-    let owned = dir.to_owned();
-    let head = tokio::task::spawn_blocking(move || repo::find(&owned).map(|repo| repo.head()))
-        .await
-        .ok()??;
+/// `git status` runs with the repository's configuration, which can name commands for git to
+/// run, as the node's user and outside any sandbox. In a worktree the node made, that is the
+/// configuration of the registered repository, whatever the worktree's `.git` file or a
+/// submodule says by now. Elsewhere it is what the directory holds: only for `count` before
+/// the agent runs, or when the agent could run the commands itself (architecture §10). It runs
+/// with `core.fsmonitor` and the untracked cache switched off and without optional locks, so
+/// that it starts no file system monitor and writes nothing.
+pub(crate) async fn git_state(place: &Place, count: bool) -> Option<Value> {
+    let repo = place.repo.clone()?;
+    let head = tokio::task::spawn_blocking({
+        let repo = repo.clone();
+        move || repo.head()
+    })
+    .await
+    .ok()?;
     let mut git = Map::new();
     if let Some(commit) = head.commit {
         git.insert("commit".into(), json!(commit));
@@ -288,7 +338,7 @@ pub(crate) async fn git_state(dir: &Path) -> Option<Value> {
     if let Some(branch) = head.branch {
         git.insert("branch".into(), json!(branch));
     }
-    if let Some((changed, untracked)) = git_counts(dir).await {
+    if count && let Some((changed, untracked)) = git_counts(place, &repo).await {
         git.insert("changed".into(), json!(changed));
         git.insert("untracked".into(), json!(untracked));
     }
@@ -296,24 +346,43 @@ pub(crate) async fn git_state(dir: &Path) -> Option<Value> {
 }
 
 /// The numbers of changed and untracked files by `git status`; `None` when git is
-/// missing, fails or does not answer in time.
-async fn git_counts(dir: &Path) -> Option<(u64, u64)> {
+/// missing, fails or does not answer in time, and in a worktree with submodules of its own:
+/// looking into them would run git with their configuration.
+async fn git_counts(place: &Place, repo: &repo::Repo) -> Option<(u64, u64)> {
     let mut command = tokio::process::Command::new("git");
+    if place.worktree {
+        if repo.git_dir.join("modules").exists() {
+            return None;
+        }
+        // git does not take the verbatim form of Windows paths here.
+        let plain = qarig_platform::paths::plain;
+        command
+            .arg("-C")
+            .arg(plain(&repo.top))
+            .arg("--git-dir")
+            .arg(plain(&repo.git_dir))
+            .arg("--work-tree")
+            .arg(plain(&repo.top));
+    } else {
+        command.arg("-C").arg(&place.dir);
+    }
+    command.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--untracked-files=all",
+        "-z",
+    ]);
+    if place.worktree {
+        command.arg("--ignore-submodules=dirty");
+    }
     command
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "--untracked-files=all",
-            "-z",
-        ])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")

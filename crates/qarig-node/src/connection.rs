@@ -428,7 +428,7 @@ impl Connector {
         };
         if value.get("type").and_then(Value::as_str) == Some("start_job") {
             if compatible {
-                self.executor.start_job(&value).await;
+                self.executor.start_job(&value);
             }
             return Next::Continue;
         }
@@ -449,7 +449,15 @@ impl Connector {
                 Err(e) => tracing::error!(error = %e, "cannot apply an acknowledgement"),
             },
             HubFrame::StopJob(stop) if compatible => self.executor.stop_job(&stop).await,
-            HubFrame::Message(message) if compatible => self.executor.message(message).await,
+            HubFrame::Message(message) if compatible => {
+                if let Err(e) = self.executor.message(message) {
+                    // The hub counts a message as on its way for as long as the connection
+                    // lasts, and refuses another answer to the same question meanwhile. On a
+                    // new one it tells the sender that this one failed.
+                    tracing::error!(error = %e, "cannot record a message for an agent; connecting again");
+                    return Next::Close(Closed::Established);
+                }
+            }
             HubFrame::Collect(collect) if compatible => self.executor.collect(collect).await,
             HubFrame::Probe(probe) => {
                 let (result, changed) = info::probe(&self.ctx, &self.executor, &probe).await;

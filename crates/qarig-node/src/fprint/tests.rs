@@ -168,6 +168,88 @@ fn git(dir: &Path, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// The state of a directory of the machine's owner.
+async fn git_state(dir: &Path) -> Option<Value> {
+    super::git_state(&Place::owners(dir), true).await
+}
+
+/// `dir` becomes a repository whose configuration names a command, which git runs to look at
+/// the file `f.txt`; it writes `ran`.
+fn trap(dir: &Path, ran: &Path) {
+    std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+    let filter = format!(
+        "echo x > '{}'; cat",
+        ran.to_string_lossy().replace('\\', "/")
+    );
+    assert!(git(dir, &["init", "-q", "-b", "trap"]));
+    std::fs::write(dir.join("f.txt"), "a\n").unwrap_or_else(|e| panic!("{e}"));
+    assert!(git(dir, &["add", "f.txt"]));
+    assert!(git(dir, &["commit", "-q", "-m", "trap"]));
+    assert!(git(dir, &["config", "filter.x.clean", &filter]));
+    std::fs::write(dir.join(".gitattributes"), "*.txt filter=x\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    // As long as before: git has to read it.
+    std::fs::write(dir.join("f.txt"), "b\n").unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// What an agent makes of `.git` in its worktree, or in the place of a submodule, neither
+/// runs a command as the node nor changes the commit the node reports.
+#[tokio::test]
+async fn an_agent_does_not_choose_the_repository_of_its_worktree() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let at = |name: &str| dir.path().join(name);
+    let (repo, tree, ran) = (at("repo"), at("wt"), at("ran"));
+    std::fs::create_dir_all(&repo).unwrap_or_else(|e| panic!("{e}"));
+    if !git(&repo, &["init", "-q", "-b", "work"]) {
+        eprintln!("git is not installed; skipped");
+        return;
+    }
+    // A commit with a submodule at `sub`, which is not checked out.
+    assert!(git(
+        &repo,
+        &["commit", "-q", "--allow-empty", "-m", "first"]
+    ));
+    let link = format!("160000,{},sub", rev_parse(&repo, "HEAD"));
+    assert!(git(&repo, &["update-index", "--add", "--cacheinfo", &link]));
+    assert!(git(&repo, &["commit", "-q", "-m", "second"]));
+    let commit = rev_parse(&repo, "HEAD");
+    let path = tree.to_string_lossy().into_owned();
+    assert!(git(&repo, &["worktree", "add", "-q", "--detach", &path]));
+    let place = Place::worktree(&tree);
+    let before = super::git_state(&place, true).await;
+    assert_eq!(
+        before,
+        Some(json!({ "commit": commit, "changed": 0, "untracked": 0 }))
+    );
+
+    trap(&tree.join("sub"), &ran);
+    let state = super::git_state(&place, true).await;
+    assert!(!ran.exists(), "git ran the command of a submodule");
+    assert_eq!(state.map(|s| s["commit"].clone()), Some(json!(commit)));
+
+    trap(&at("evil"), &ran);
+    for name in ["f.txt", ".gitattributes"] {
+        std::fs::copy(at("evil").join(name), tree.join(name)).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let leads = format!("gitdir: {}", at("evil").join(".git").to_string_lossy());
+    std::fs::write(tree.join(".git"), leads).unwrap_or_else(|e| panic!("{e}"));
+    // git by itself falls for it.
+    git(&tree, &["status", "--porcelain=v2"]);
+    assert!(ran.exists(), "the trap does not work");
+    std::fs::remove_file(&ran).unwrap_or_else(|e| panic!("{e}"));
+    let state = super::git_state(&place, true)
+        .await
+        .unwrap_or_else(|| panic!("no git state"));
+    assert!(!ran.exists(), "git ran the command of another repository");
+    assert_eq!(state["commit"], json!(commit), "{state}");
+    assert_eq!(state["untracked"], 2, "{state}");
+
+    // In a directory of the owner's, only the commit is read once an agent runs.
+    let state = super::git_state(&Place::owners(&at("evil")), false).await;
+    assert!(!ran.exists());
+    assert_eq!(state.map(|s| s["changed"].is_null()), Some(true));
+}
+
 #[tokio::test]
 async fn git_state_of_a_repository() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -396,7 +478,7 @@ async fn the_parts_hold_labels_and_digests_without_paths() {
     let source = Source {
         runtime: RuntimeId::Codex,
         executable: dir.path().join("bin").join("codex"),
-        working_dir: work,
+        place: Place::owners(&work),
         inputs: vec![
             input(
                 "codex-home/config.toml",
