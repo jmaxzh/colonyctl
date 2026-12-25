@@ -196,10 +196,11 @@ fn latest_text(
             _ => None,
         })
         .map(|line| cut(&line, NOW_DOING_BYTES).0);
+    // SQLite prefers the primary key here, and would read every step after the last message.
     let message: Option<String> = conn
         .query_row(
-            "SELECT payload_json FROM steps WHERE job = ?1 AND attempt = ?2 AND kind = 'message'
-             ORDER BY seq DESC LIMIT 1",
+            "SELECT payload_json FROM steps INDEXED BY steps_messages
+             WHERE job = ?1 AND attempt = ?2 AND kind = 'message' ORDER BY seq DESC LIMIT 1",
             params![i64_of(job), attempt],
             |r| r.get(0),
         )
@@ -718,9 +719,9 @@ pub(crate) fn counts(conn: &Connection) -> Result<BoardCounts, Fail> {
     let day_ago = now_ms() - 24 * 3600 * 1000;
     Ok(conn.query_row(
         "SELECT
-            (SELECT count(*) FROM jobs WHERE state IN ('assigned', 'running', 'stopping')),
-            (SELECT count(*) FROM jobs WHERE state = 'running' AND quiet_since_ms IS NOT NULL),
-            (SELECT count(*) FROM jobs WHERE state = 'queued'),
+            (SELECT count(*) FROM jobs WHERE state IN ('assigned', 'running', 'stopping') AND state <> 'finished'),
+            (SELECT count(*) FROM jobs WHERE state = 'running' AND state <> 'finished' AND quiet_since_ms IS NOT NULL),
+            (SELECT count(*) FROM jobs WHERE state = 'queued' AND state <> 'finished'),
             (SELECT count(*) FROM jobs WHERE state = 'finished' AND finished_at_ms >= ?1
                 AND (outcome NOT IN ('completed', 'stopped') OR verdict = 'failed'))",
         [day_ago],

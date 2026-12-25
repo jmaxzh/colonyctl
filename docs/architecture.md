@@ -50,7 +50,7 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
    ▼                                                   ▼
 ┌──────────── hub: 127.0.0.1:7600 (API, board, MCP backend) ────────────┐
 │ scheduler · leases · agent definitions · SQLite (state, events,        │
-│ inbound progress in one transaction) · keeps SSH tunnels up             │
+│ inbound progress in one transaction) · SSH tunnels (M2)                 │
 └──────────────────────────────▲────────────────────────────────────────┘
                                │ node protocol on a separate port, 7601 —
                                │ the only port forwarded over SSH or exposed on a LAN
@@ -65,10 +65,11 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
 - **Two ports.** 7600 serves the API, board and MCP backend on loopback only and requires a token. 7601 serves the node
   protocol with mutual authentication; it is the only port forwarded through SSH reverse tunnels. A process on a node
   that reaches 7601 can only speak the node protocol and cannot dispatch jobs ([ADR 0014](adr/0014-security-boundary.md)).
-- **The hub keeps tunnels up** (`ssh -N -R 7601:127.0.0.1:7601 <node>` with keep-alives and reconnects). LAN mode with
-  TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session and its listener on 7601
-  (spike S6), so `node install` sets `ClientAliveInterval 15` / `ClientAliveCountMax 3` on the node's sshd (with the
-  owner's consent), and the node program terminates a stale sshd session holding 7601 when the hub is unreachable.
+- **The hub keeps tunnels up** (planned for M2: `ssh -N -R 7601:127.0.0.1:7601 <node>` with keep-alives and
+  reconnects). LAN mode with TLS comes after v0.1. After a *silent* network drop the node's sshd keeps the stale session
+  and its listener on 7601 (spike S6) until its own keep-alive ends the session, so a node's sshd needs
+  `ClientAliveInterval 15` / `ClientAliveCountMax 3`. The machine's owner sets them; colonyctl changes no sshd
+  configuration and ends no sshd process.
 - **One SQLite database on the hub** holds job state, events, leases and inbound progress, committed in one transaction
   before anything is acknowledged. The raw archive is written alongside and is not a source of truth for state.
 
@@ -160,7 +161,7 @@ How a definition is applied per job (items marked *spike* are verified before im
 ## 5. Scheduling
 
 - Filter nodes: online; runtime installed and logged in; the runtime runs skills (`capabilities`, §8) if the agent
-  has any; platform and labels match; resources present; under the concurrency limit; quota not exhausted. Order by
+  has any; platform and labels match; resources present; under the concurrency limit. Order by
   priority (the hub's own machine is lowest), then by fewest running jobs.
 - Requirements that no node can ever satisfy fail at dispatch time with a list of nodes that have the resource.
 - **The node is authoritative for resources.** The hub's lease is intent; on `start_job` the node probes again and replies
@@ -170,7 +171,8 @@ How a definition is applied per job (items marked *spike* are verified before im
   rejection in a row, up to 10 minutes; lasting ones (missing resource or runtime, policy, workspace, invalid request)
   keep that node away from the job, and a job no node is left for ends as `infra_error`, so one machine does not reject
   the same job at every heartbeat.
-- Nodes report agent quota in heartbeats; nodes close to their quota are ranked last.
+- Nodes report agent quota in heartbeats. The scheduler does not use it yet; from M2 on, nodes without quota left get no
+  new jobs and nodes close to their limit are ranked last.
 
 ## 6. Node protocol
 
@@ -251,8 +253,9 @@ queued ─► assigned ─► running ─► completed | agent_error | infra_err
   node's report of how it ended wins and the stop request is recorded separately.
 - **Time.** Events carry node time and node boot id; the hub records receive time and estimates clock skew from
   heartbeats. Durations use node time; "quiet for N minutes" only counts while the node is online.
-- **Idempotent dispatch** via `client_request_id`. **Upgrades** via `node drain` and `self-update`; on Windows the running
-  binary is renamed to `.old`, the new one put in place and started, and `.old` removed on the next start.
+- **Idempotent dispatch** via `client_request_id`. **Upgrades** (planned) via `node drain` and `node install` of the new
+  binary (M2), later `self-update` (v0.1.0); on Windows the running binary is renamed to `.old`, the new one put in place
+  and started, and `.old` removed on the next start.
 
 ## 8. Runtimes
 
@@ -405,8 +408,8 @@ concurrent jobs on the same account), `agent_defs` (append-only), `sessions` (CL
 `turns`, `steps` (node time, receive time, parser version, source offset), `usage_requests`, `rate_limits`,
 `otel_events` (allow-listed attributes), `evaluations` (append-only: human / script / LLM judge, versioned rubric),
 `cases`, `experiments`, `assignments`, `price_book` (valid-from/valid-to), `node_snapshots`, plus operational tables.
-The schema is versioned and documented in `docs/data-model.md` as a public contract. `colonyctl reprocess` rebuilds
-derived tables from the raw archive.
+The schema is versioned and documented in `docs/data-model.md` as a public contract. `colonyctl reprocess`, which
+rebuilds derived tables from the raw archive, is planned for M3.
 
 ### 9.4 Experiments
 
@@ -454,8 +457,9 @@ Claude, and records that it did.
   log record bodies leave the node only where the runtime allows. Attributes that identify people (`user.email`,
   `user.id`, `user.account_id`, `user.account_uuid`, `organization.id`, `enduser.*`) never leave it, whatever a runtime
   allows; in the uploaded telemetry archive their values are masked. Accounts are stored as HMACs with a
-  per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Retention
-  is configurable; `colonyctl purge` deletes by age or job.
+  per-installation key, computed on the node. Known secret values are replaced before data leaves the node. Nothing
+  is deleted yet: M2 removes old files from nodes and from the hub's blob store by age, and `colonyctl purge` (M3)
+  deletes database rows by age or job.
 - Reported costs are client-side estimates; for subscription users the real cost is quota.
 
 ### 9.8 Analysis
@@ -515,13 +519,14 @@ that says why; its Codex runtime reports a warning (`node_info`, `doctor`). `ful
 and are not refused for this, but only a node whose `max_permissions` allows them gets them; `colonyctl init` writes
 `workspace-write`, and `full-access` agents on the hub's machine are advised against (§10), so such a node with the
 `node.toml` that `init` writes runs no Codex job. `colonyctl up` runs in the
-foreground with a built-in local node; `up --install` registers autostart. `COLONYCTL_HOME` overrides the data directory; colonyctl makes it private (user-only), so it must be new, empty or
+foreground with a built-in local node; `up --install` (M2) registers autostart. `COLONYCTL_HOME` overrides the data directory; colonyctl makes it private (user-only), so it must be new, empty or
 already colonyctl's: an existing directory of other files is refused rather than having their permissions changed.
 
 ## 12. Interfaces
 
 - **CLI**: `up [--install]`, `down`, `node install|run|drain|forget`, `dispatch`, `wait`, `stop`, `cancel`, `status`,
-  `logs`, `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`. Every command has
+  `logs`, `label`, `exp create|check`, `reprocess`, `purge`, `doctor`, `init`, `mcp`, `self-update`; the ones a later
+  milestone adds (§15) say so and exit with an error. Every command has
   `--json` output (the API's types) and fixed exit codes (`docs/api.md` §8, which maps commands to MCP tools and
   routes).
 - **MCP** (`rmcp`, stdio): `list_agents`, `list_nodes`, `list_jobs`, `get_job`, `get_job_steps`, `dispatch_job` (named
@@ -591,9 +596,9 @@ coexistence and recovery (S6). An ACP spike (S7) runs before M3.
 |---|---|
 | M1a | One machine, Codex only: hub, node, outbox, execution semantics, raw archive, CLI and MCP, read-only live board |
 | M1b | Claude Code (tested with fixtures and a test double), telemetry and transcripts, three-source usage reconciliation, per-job MCP and skills, fingerprints; before more machines: preconditions for adopting unknown attempts, lost state pauses every node, API clients check the hub ([ADR 0022](adr/0022-m1a-review-decisions.md)) |
-| M2 | Multiple machines: autostart, tunnels, leases and probes, quotas, drain and self-update; matching a workspace on another machine with the node's roots when the dispatcher cannot resolve its path (`docs/api.md` §3.1) |
-| M3 | ACP runtime (after spike S7), experiments, evaluations, metrics catalogue, analysis guide |
-| v0.1.0 | Docs site, third-party notices, release pipeline, quickstart verified on Windows, macOS and Linux |
+| M2 | Multiple machines: autostart, tunnels, leases and probes, quotas, drain, removing old files from nodes and the hub; matching a workspace on another machine with the node's roots when the dispatcher cannot resolve its path (`docs/api.md` §3.1) |
+| M3 | ACP runtime (after spike S7), experiments, evaluations, metrics catalogue, analysis guide, `label`, `exp`, `reprocess`, `purge` |
+| v0.1.0 | `self-update`, docs site, third-party notices, release pipeline, quickstart verified on Windows, macOS and Linux |
 
 ## 16. Risks
 

@@ -1,8 +1,8 @@
 # Data model
 
-> Schema version 2. The hub's SQLite database is a **public contract** ([ADR 0016](adr/0016-data-model.md),
+> Schema version 3. The hub's SQLite database is a **public contract** ([ADR 0016](adr/0016-data-model.md),
 > [architecture §9](architecture.md#9-data)): analysts query it directly with DuckDB, pandas or Polars, and
-> `colonyctl reprocess` rebuilds the derived tables from the raw archive. The schema is defined in
+> `colonyctl reprocess` (planned for M3) rebuilds the derived tables from the raw archive. The schema is defined in
 > [`crates/colonyctl-hub/migrations/`](../crates/colonyctl-hub/migrations/); this document explains it.
 
 ## 1. Where it is and how it changes
@@ -15,7 +15,11 @@
   Within a major release, migrations only add tables, columns, indexes and enum values; renaming or removing anything
   is announced in the release notes and comes with a new major version. A hub refuses to open a database written by
   a newer version.
-- Purging (`colonyctl purge`) deletes rows; there are no soft deletes.
+- A migration that has to change a `CHECK`, such as one that adds an enum value, rebuilds the table: create the new one,
+  copy the rows, drop the old one, rename the new one, and create its indexes and triggers again. The hub does not
+  enforce foreign keys while a migration runs, so dropping the old table deletes no referencing rows, and it rolls a
+  migration back that adds references to missing rows.
+- Purging (`colonyctl purge`, planned for M3) deletes rows; there are no soft deletes.
 - The data directory is created readable only by the user, and only one hub uses it at a time (`hub.lock`).
 - The database holds no credentials, so it can be copied and shared for analysis. The keys live next to it in
   user-only files: `secrets/node-keys` (the derived node keys `K`, [protocol §3](protocol.md#3-tokens-and-keys)) and
@@ -24,7 +28,8 @@
   protocol 1.1 on, and nodes compute the HMACs). Deleting the key file makes later HMACs of the same account differ
   from earlier ones.
 - Versions: schema 1 came with M1a (protocol 1.0); schema 2 (migration `0002_m1b.sql`) adds what protocol 1.1 carries:
-  `rate_limits.status`, `steps.parent_call_id` and the table `usage_sources`.
+  `rate_limits.status`, `steps.parent_call_id` and the table `usage_sources`; schema 3 (`0003_indexes.sql`) adds
+  only indexes.
 
 ## 2. Conventions
 

@@ -175,8 +175,8 @@ On a Windows 11 Home laptop:
 | Tunnel process killed (connection closed cleanly) | reachable again after 2.6–3.8 s |
 | Silent drop (local ssh suspended, so the node never sees the connection close) | **fails**: the node's sshd keeps the stale session and its listener; a new tunnel is accepted but requests go to the stale listener and hang. None of the nodes set `ClientAlive*`, so a real silent drop can last hours. |
 
-Design change: `node install` configures sshd keep-alives on the node, and the node program terminates a stale sshd
-session holding its port when the hub is unreachable. To be re-tested in M2.
+Design change: the node's sshd needs keep-alives, which the machine's owner sets (architecture §3); sshd then ends the
+stale session by itself. To be re-tested in M2.
 
 ## Summary
 
@@ -187,7 +187,7 @@ session holding its port when the hub is unreachable. To be re-tested in M2.
 | S3 Windows Home | passed (logon trigger not exercised) | rename-to-`.old` upgrades |
 | S4 egress and reconciliation | passed (DNS-level) | transcript records are authoritative for Codex usage; reconciliation rules |
 | S5 Claude Code flags | partly passed, not continued | prompt on stdin; `is_error`; the rest is built from the CLI reference and SDK types and tested with fixtures and a test double (ADR 0018) |
-| S6 tunnels | partly passed | sshd keep-alives on nodes; node-side self-healing |
+| S6 tunnels | partly passed | sshd keep-alives on nodes |
 
 Still open: the logon trigger (S3) and silent drops (S6) are re-tested when nodes are installed in M2, and an ACP spike
 (S7) runs before M3. The questions that had to be answered before writing M1 code are answered.

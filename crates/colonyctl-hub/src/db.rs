@@ -2,7 +2,9 @@
 //!
 //! The schema is a public contract, documented in `docs/data-model.md`. Its version is
 //! `PRAGMA user_version`; migrations are numbered SQL files in `migrations/`, each
-//! applied in its own transaction together with the version bump.
+//! applied in its own transaction together with the version bump. Foreign keys are not
+//! enforced while a migration runs, so that it can rebuild a table (SQLite cannot change
+//! a `CHECK` in place); they are checked before it commits.
 //!
 //! The database runs in WAL mode with `synchronous = FULL`: the hub acknowledges node
 //! events only after committing them, and nodes delete acknowledged events, so a
@@ -20,6 +22,7 @@ pub const DB_FILE_NAME: &str = "colonyctl.db";
 pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_m1b.sql"),
+    include_str!("../migrations/0003_indexes.sql"),
 ];
 
 /// The schema version this build writes and reads.
@@ -42,6 +45,14 @@ pub enum DbError {
         found: u32,
         /// The newest version this build knows.
         supported: u32,
+    },
+    /// A migration left rows that reference a missing row; it was rolled back.
+    #[error("migration {version} leaves {rows} rows that reference a missing row")]
+    BrokenReferences {
+        /// The migration's version.
+        version: u32,
+        /// How many rows.
+        rows: i64,
     },
     /// WAL mode could not be enabled.
     #[error("cannot enable WAL mode (journal mode is `{0}`)")]
@@ -85,21 +96,58 @@ pub fn schema_version(conn: &Connection) -> Result<u32, DbError> {
 
 /// Applies every migration newer than the database's version, each in its own
 /// transaction. Returns the resulting version.
+///
+/// A migration may rebuild a table: create the new one, copy the rows, drop the old one,
+/// rename the new one, and create its indexes and triggers again
+/// (<https://www.sqlite.org/lang_altertable.html#otheralter>). With foreign keys on,
+/// dropping the old table would delete every row that references it with `ON DELETE
+/// CASCADE`, and they cannot be turned off inside a transaction, so they are off around
+/// all of them. A migration that adds references to missing rows is rolled back; such rows
+/// that were there before (left by a tool that does not enforce foreign keys) do not stop
+/// the hub.
 pub fn migrate(conn: &mut Connection) -> Result<u32, DbError> {
+    apply(conn, MIGRATIONS)
+}
+
+fn apply(conn: &mut Connection, migrations: &[&str]) -> Result<u32, DbError> {
     let current = schema_version(conn)?;
-    if current > SCHEMA_VERSION {
+    let supported = migrations.len() as u32;
+    if current > supported {
         return Err(DbError::TooNew {
             found: current,
-            supported: SCHEMA_VERSION,
+            supported,
         });
     }
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", index as u32 + 1)?;
-        tx.commit()?;
+    if current == supported {
+        return Ok(current);
     }
+    let enforced: bool = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = (current..supported)
+        .zip(migrations.iter().skip(current as usize))
+        .try_for_each(|(version, sql)| apply_one(conn, version + 1, sql));
+    conn.pragma_update(None, "foreign_keys", enforced)?;
+    result?;
     schema_version(conn)
+}
+
+/// Applies the migration to `version` in one transaction.
+fn apply_one(conn: &mut Connection, version: u32, sql: &str) -> Result<(), DbError> {
+    let broken = |conn: &Connection| {
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let tx = conn.transaction()?;
+    let before = broken(&tx)?;
+    tx.execute_batch(sql)?;
+    let rows = broken(&tx)? - before;
+    if rows > 0 {
+        return Err(DbError::BrokenReferences { version, rows });
+    }
+    tx.pragma_update(None, "user_version", version)?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -211,7 +259,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
         let status: Option<String> = conn
             .query_row("SELECT status FROM rate_limits", [], |row| row.get(0))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -227,6 +275,104 @@ mod tests {
         assert!(conn.execute(source, params![1, "telemetry"]).is_err());
         // Only attempts that exist.
         assert!(conn.execute(source, params![2, "codex_rollout"]).is_err());
+    }
+
+    /// `attempts` with one more phase, rebuilt the way SQLite documents it (create, copy,
+    /// drop, rename), as a migration that adds an enum value has to.
+    fn rebuild_attempts(conn: &Connection) -> String {
+        let table: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attempts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        let indexes: String = conn
+            .query_row(
+                "SELECT group_concat(sql, ';') FROM sqlite_master
+                  WHERE type = 'index' AND tbl_name = 'attempts' AND sql IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        let new = table
+            .replacen("CREATE TABLE attempts", "CREATE TABLE attempts_new", 1)
+            .replacen("'assigned',", "'assigned', 'paused',", 1);
+        assert!(new.contains("attempts_new") && new.contains("'paused'"));
+        format!(
+            "{new};
+             INSERT INTO attempts_new SELECT * FROM attempts;
+             DROP TABLE attempts;
+             ALTER TABLE attempts_new RENAME TO attempts;
+             {indexes};"
+        )
+    }
+
+    fn foreign_keys(conn: &Connection) -> bool {
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Rows that reference a rebuilt table stay: dropping the old table must not delete
+    /// them through `ON DELETE CASCADE`.
+    #[test]
+    fn a_migration_can_rebuild_a_referenced_table() {
+        let mut conn = db();
+        seed(&conn);
+        let step = "INSERT INTO steps (job, attempt, seq, kind, node_time_ms, received_at_ms,
+                                       parser_version, payload_json)
+                    VALUES (?1, 1, 1, 'message', 1, 1, 'test/1', '{}')";
+        assert!(conn.execute(step, [1]).is_ok());
+        let rebuild = rebuild_attempts(&conn);
+        let mut migrations = MIGRATIONS.to_vec();
+        migrations.push(&rebuild);
+        assert_eq!(apply(&mut conn, &migrations).ok(), Some(SCHEMA_VERSION + 1));
+        let steps: i64 = conn
+            .query_row("SELECT count(*) FROM steps", [], |row| row.get(0))
+            .unwrap_or(-1);
+        assert_eq!(steps, 1);
+        assert!(exec(&conn, "UPDATE attempts SET phase = 'paused'").is_ok());
+        // Foreign keys are enforced again, and against the new table.
+        assert!(foreign_keys(&conn));
+        assert!(conn.execute(step, [2]).is_err());
+        assert!(exec(&conn, "DELETE FROM attempts").is_ok());
+        let steps: i64 = conn
+            .query_row("SELECT count(*) FROM steps", [], |row| row.get(0))
+            .unwrap_or(-1);
+        assert_eq!(steps, 0);
+    }
+
+    /// A reference that was broken before does not keep the hub from starting.
+    #[test]
+    fn a_migration_ignores_references_that_were_broken_before() {
+        let mut conn = db();
+        seed(&conn);
+        assert!(conn.pragma_update(None, "foreign_keys", false).is_ok());
+        assert!(exec(&conn, "DELETE FROM jobs").is_ok());
+        assert!(conn.pragma_update(None, "foreign_keys", true).is_ok());
+        let mut migrations = MIGRATIONS.to_vec();
+        migrations.push("CREATE TABLE later (id INTEGER PRIMARY KEY) STRICT;");
+        assert_eq!(apply(&mut conn, &migrations).ok(), Some(SCHEMA_VERSION + 1));
+    }
+
+    /// A migration that leaves a row without its parent is rolled back as a whole.
+    #[test]
+    fn a_migration_that_breaks_a_reference_is_refused() {
+        let mut conn = db();
+        seed(&conn);
+        let mut migrations = MIGRATIONS.to_vec();
+        migrations.push("DELETE FROM jobs;");
+        let error = apply(&mut conn, &migrations);
+        assert!(
+            matches!(error, Err(DbError::BrokenReferences { version, .. }) if version == SCHEMA_VERSION + 1),
+            "{error:?}"
+        );
+        assert_eq!(schema_version(&conn).ok(), Some(SCHEMA_VERSION));
+        let jobs: i64 = conn
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+            .unwrap_or(-1);
+        assert_eq!(jobs, 1);
+        assert!(foreign_keys(&conn));
     }
 
     #[test]

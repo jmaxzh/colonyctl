@@ -51,11 +51,11 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
         Command::Status(args) => jobs::status(&Home::locate()?.api_client()?, args, out).await,
         Command::Logs(args) => jobs::logs(&Home::locate()?.api_client()?, args, out).await,
         Command::Down(_) => Err(not_yet("down", "it comes with `up --install` in M2")),
-        Command::Label(_) => Err(not_yet("label", "a later milestone")),
+        Command::Label(_) => Err(not_yet("label", "M3")),
         Command::Exp(_) => Err(not_yet("exp", "M3")),
-        Command::Reprocess(_) => Err(not_yet("reprocess", "a later milestone")),
-        Command::Purge(_) => Err(not_yet("purge", "a later milestone")),
-        Command::SelfUpdate(_) => Err(not_yet("self-update", "M2")),
+        Command::Reprocess(_) => Err(not_yet("reprocess", "M3")),
+        Command::Purge(_) => Err(not_yet("purge", "M3")),
+        Command::SelfUpdate(_) => Err(not_yet("self-update", "v0.1.0")),
     }
 }
 

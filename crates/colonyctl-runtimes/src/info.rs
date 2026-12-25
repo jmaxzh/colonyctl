@@ -103,7 +103,7 @@ impl BillingMode {
 }
 
 /// An agent account's quota as seen on this node ([`crate::Runtime::quota`]). Reported in
-/// heartbeats; nodes close to their quota are ranked last, exhausted ones get no work.
+/// heartbeats.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaSnapshot {
     /// The runtime whose account this is.
@@ -139,12 +139,10 @@ impl QuotaSnapshot {
 }
 
 fn window_used_percent(window: &RateLimitSnapshot) -> Option<f64> {
-    window
-        .used_percent
-        .or_else(|| match (window.used, window.limit) {
-            (Some(used), Some(limit)) if limit > 0 => Some(used as f64 * 100.0 / limit as f64),
-            _ => None,
-        })
+    window.used_percent.or(match (window.used, window.limit) {
+        (Some(used), Some(limit)) if limit > 0 => Some(used as f64 * 100.0 / limit as f64),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
