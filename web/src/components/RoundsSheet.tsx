@@ -3,7 +3,7 @@ import { Banner, SideSheet, Spin } from '@douyinfe/semi-ui-19';
 import type { BoardApi } from '../api/client';
 import type { JobId, JobView, TaskView } from '../api/types';
 import { useLoaded } from '../hooks/useReport';
-import { roundRows, shortCommit, stateOf } from '../lib/checks';
+import { roundRows, stateOf, versionText } from '../lib/checks';
 import { jobHref } from '../lib/url';
 import { CHECK_META } from './checkMeta';
 import { NodeLabel } from './NodeLabel';
@@ -66,7 +66,7 @@ export default function RoundsSheet({ api, visible, task, jobs, onClose, onOpenJ
                     <br />
                     <NodeLabel name={job.node} />
                     <br />
-                    {job.commit === null ? '—' : <code title={job.commit}>{shortCommit(job.commit)}</code>}
+                    {job.commit === null ? '—' : <code title={job.commit}>{versionText(job.commit, job.local)}</code>}
                     {old(job.commit) !== undefined && ' · older'}
                   </th>
                 ))}

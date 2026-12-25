@@ -387,6 +387,22 @@ async fn commits_no_branch_or_remote_has_keep_it() {
     .await;
 }
 
+/// Code that came along with a job is the dispatching machine's; what an agent committed on top
+/// of it is only here.
+#[tokio::test]
+async fn commits_on_top_of_local_code_keep_it() {
+    let f = fixture();
+    f.keeps("is on no branch, tag or remote", |w| {
+        let name = w.file_name().unwrap_or_default().to_string_lossy();
+        let epoch = check(name.rsplit('-').next().unwrap_or_default().parse());
+        let sent = f.git.commit(w, "sent.txt", "s\n");
+        let kept = format!("{}/9/code", local_refs(w, LeaseEpoch::new(epoch)));
+        f.git.run(&f.repo.app, &["update-ref", &kept, &sent]);
+        f.git.commit(w, "work.txt", "w\n");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn repositories_and_worktrees_inside_keep_it() {
     let f = fixture();

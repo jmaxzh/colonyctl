@@ -2,10 +2,12 @@
 import type { AgentName } from "./AgentName";
 import type { CheckCounts } from "./CheckCounts";
 import type { ContinuesView } from "./ContinuesView";
+import type { JobFile } from "./JobFile";
 import type { JobId } from "./JobId";
 import type { JobState } from "./JobState";
 import type { JobUntrusted } from "./JobUntrusted";
 import type { JobUsage } from "./JobUsage";
+import type { LocalChanges } from "./LocalChanges";
 import type { NodeName } from "./NodeName";
 import type { Outcome } from "./Outcome";
 import type { QuestionView } from "./QuestionView";
@@ -66,6 +68,15 @@ workingDirectory: string | null,
  * agent started.
  */
 commit: string | null, 
+/**
+ * How the code it was dispatched with differs from what was pushed; `null` for a job
+ * that tests a branch, tag or commit of the remote.
+ */
+local: LocalChanges | null, 
+/**
+ * The files it was dispatched with.
+ */
+files: Array<JobFile>, 
 /**
  * The scheduler state.
  */

@@ -5,6 +5,7 @@
 
 mod agent;
 mod check;
+mod files;
 mod job;
 mod message;
 mod runtime;
@@ -18,6 +19,10 @@ pub use agent::{
 pub use check::{
     Baseline, CheckOutcome, CheckSpec, CheckStatus, MAX_CHECK_TITLE_BYTES, MAX_CHECKS, verdict_of,
     verdict_report_of,
+};
+pub use files::{
+    JobFile, LocalChanges, LocalCode, MAX_CHANGED_FILES, MAX_JOB_FILE_BYTES, MAX_JOB_FILES,
+    MAX_REQUIRED_COMMITS, SNAPSHOT_REF,
 };
 pub use job::{
     Dispatcher, DispatcherKind, JobState, Outcome, Verdict, VerdictReport, WorkspaceSpec,

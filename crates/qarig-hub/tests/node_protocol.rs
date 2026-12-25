@@ -1121,6 +1121,8 @@ fn stray(job: u64, attempt: u32, epoch: u64) -> TestResult<StartJob> {
         timeout_s: None,
         question_wait_s: None,
         continues: None,
+        code: None,
+        files: vec![],
     })
 }
 

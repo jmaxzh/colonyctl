@@ -206,12 +206,31 @@ pub struct DispatchJobParams {
     /// with `get_report`. Do not repeat them in the prompt.
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
+    /// Test the code of this directory of the machine you run on (an absolute path) as it is
+    /// now, with commits that are not pushed and changes that are not committed; ignored files
+    /// stay out. With `repo`, instead of `ref`. Nothing in the directory changes.
+    #[serde(default)]
+    pub local: Option<String>,
+    /// Files and directories of the machine you run on that the agent needs, as absolute
+    /// paths: an installer, test scripts. The agent is told where they are. Do not send
+    /// secrets it does not need. With `repo`, not with
+    /// `no_worktree`.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 impl DispatchJobParams {
     /// The API request, with the dispatcher identified by the MCP server; an error says
-    /// which of `workspace`, `repo`, `ref` and `no_worktree` do not go together.
+    /// which of `workspace`, `repo`, `ref`, `local`, `files` and `no_worktree` do not go
+    /// together. The server adds `local` and `files` once it has uploaded them.
     pub fn into_request(self, dispatcher: Dispatcher) -> Result<DispatchRequest, &'static str> {
+        let sent = self.local.is_some() || !self.files.is_empty();
+        if sent && (self.repo.is_none() || self.no_worktree) {
+            return Err("local and files need repo, without no_worktree");
+        }
+        if self.local.is_some() && self.git_ref.is_some() {
+            return Err("give either ref or local");
+        }
         let workspace = match (self.workspace, self.repo) {
             (Some(_), Some(_)) | (None, None) => return Err("give either workspace or repo"),
             (Some(workspace), None) => {
@@ -236,6 +255,8 @@ impl DispatchJobParams {
             requires: self.requires,
             timeout_s: self.timeout_s,
             checks: self.checks,
+            local: None,
+            files: Vec::new(),
         })
     }
 }
@@ -417,10 +438,21 @@ pub struct ContinueJobParams {
     /// Idempotency key for a retried call: use a UUID.
     #[serde(default)]
     pub client_request_id: Option<ClientRequestId>,
+    /// Check out the code of this directory of the machine you run on (an absolute path) as
+    /// it is now, with commits that are not pushed and changes that are not committed; ignored
+    /// files stay out. Instead of `ref`, and like it only for jobs with a worktree of their
+    /// own. Nothing in the directory changes.
+    #[serde(default)]
+    pub local: Option<String>,
+    /// Files and directories of the machine you run on that the agent needs, as absolute
+    /// paths. One with the name of an earlier one replaces it.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 impl ContinueJobParams {
-    /// The API request, with the caller identified by the MCP server like a dispatcher.
+    /// The API request, with the caller identified by the MCP server like a dispatcher. The
+    /// server adds `local` and `files` once it has uploaded them.
     pub fn into_request(self, dispatcher: Dispatcher) -> ContinueRequest {
         ContinueRequest {
             prompt: self.prompt,
@@ -432,6 +464,8 @@ impl ContinueJobParams {
             timeout_s: self.timeout_s,
             client_request_id: self.client_request_id,
             dispatcher,
+            local: None,
+            files: Vec::new(),
         }
     }
 }

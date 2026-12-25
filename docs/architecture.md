@@ -125,8 +125,8 @@ How a definition is applied per job (items marked *spike* are verified before im
   the registered checkout itself. Dispatchers need not know where a machine keeps the repository. The node asks the
   remote which refs it has and fetches only the one it needs, never prompts for a login (git, credential helpers and ssh),
   and runs no hooks, neither of the repository nor of the configuration (`hook.<name>.command`). The owner's
-  `remote.origin.fetch` is not applied, since it may write into their own branches. The owner's checkout gets objects, the fetched remote-tracking branch or tag and git's record of
-  the worktree, nothing else. Fetching and creating run one at a time per repository and may take 15 minutes. A
+  `remote.origin.fetch` is not applied, since it may write into their own branches. The owner's checkout gets objects, the fetched remote-tracking branch or tag, git's record of
+  the worktree and, for code that was sent along with a job, refs below `refs/qarig/local/` that go with the worktree, nothing else. Fetching and creating run one at a time per repository and may take 15 minutes. A
   worktree of a job whose agent never started is removed at once; a later job can run in any other one by its path
   while it is there. When worktrees go is in §9.7.
 - After start, the node checks `mcpServerStatus/list` and refuses to run the job if any MCP server other than the job's
@@ -512,7 +512,7 @@ Claude, and records that it did.
     what only the user's ignore file or `.git/info/exclude` hides keeps the worktree;
   - `git status` shows no change, and neither does a comparison of every file's content with the commit, which also finds
     an edit that restored size and time;
-  - every commit in the reflog of its `HEAD` can be reached from a branch, tag or remote-tracking branch;
+  - every commit in the reflog of its `HEAD` can be reached from a branch, tag or remote-tracking branch, or was sent along with a job;
   - there are no submodules, no repository, worktree or mounted disk inside, no lock and no unfinished git operation;
   - it still belongs to the repository registered under its name. That is checked before any command that reads files,
     because an agent can rewrite the worktree's `.git` file and so choose the filters git runs;

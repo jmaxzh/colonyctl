@@ -1,4 +1,4 @@
-import type { CheckStatus, CheckView, JobReport, TaskReport } from '../api/types';
+import type { CheckStatus, CheckView, JobReport, LocalChanges, TaskReport } from '../api/types';
 
 /** Where a check stands: a changed result before the agent's own; `null` without one. */
 export const statusOf = (check: CheckView): CheckStatus | null => check.review?.status ?? check.status;
@@ -55,3 +55,13 @@ export function roundRows(report: TaskReport): RoundRow[] {
 }
 
 export const shortCommit = (commit: string): string => commit.slice(0, 7);
+
+/**
+ * The version a job tested, for people: the commit, or the one that was checked out on the
+ * dispatching machine and how many files were changed there. The commit made of those changes is
+ * in no repository anybody knows.
+ */
+export function versionText(commit: string | null, local: LocalChanges | null): string | null {
+  if (local === null || local.changedCount === 0) return commit === null ? null : shortCommit(commit);
+  return `${shortCommit(local.base)} + ${local.changedCount} changed ${local.changedCount === 1 ? 'file' : 'files'}`;
+}

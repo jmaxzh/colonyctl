@@ -611,6 +611,8 @@ pub(crate) fn start_job_frame(
             .as_ref()
             .map(|from| continue_from(conn, from))
             .transpose()?,
+        code: crate::files::code(conn, job.id)?,
+        files: crate::files::of_job(conn, job.id)?,
     }))
 }
 

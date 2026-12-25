@@ -234,6 +234,8 @@ pub fn finished_job(id: u64) -> JobView {
         target_node: None,
         working_directory: None,
         commit: None,
+        local: None,
+        files: vec![],
         state: JobState::Finished,
         outcome: Some(Outcome::Completed),
         node_outcome: None,

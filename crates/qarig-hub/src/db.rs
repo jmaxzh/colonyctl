@@ -26,6 +26,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_m2.sql"),
     include_str!("../migrations/0005_checks.sql"),
     include_str!("../migrations/0006_messages.sql"),
+    include_str!("../migrations/0007_files.sql"),
 ];
 
 /// The schema version this build writes and reads.
@@ -269,7 +270,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(migrate(&mut conn).ok(), Some(SCHEMA_VERSION));
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(SCHEMA_VERSION, 7);
         let status: Option<String> = conn
             .query_row("SELECT status FROM rate_limits", [], |row| row.get(0))
             .unwrap_or_else(|e| panic!("{e}"));

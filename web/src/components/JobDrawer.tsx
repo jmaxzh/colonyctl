@@ -15,6 +15,7 @@ import {
   stopRequester,
   waitingText,
 } from '../lib/jobs';
+import { versionText } from '../lib/checks';
 import { buildLog, latestMessage } from '../lib/steps';
 import { formatClock, formatClockSeconds, formatDuration, formatSpan } from '../lib/format';
 import { ChecksCard } from './ChecksCard';
@@ -251,6 +252,26 @@ function DrawerHeader({ job, task, nodes, now, quietAfterS, receivedAt, onAction
             ),
           },
         ]),
+    ...(job.local === null
+      ? []
+      : [
+          {
+            key: 'Code',
+            value: (
+              <span title={job.local.changedFiles.join('\n') || undefined}>
+                Not pushed: <code className={styles.inlineCode}>{versionText(job.local.base, job.local)}</code>
+                <span className={styles.subtle}>
+                  {job.local.branch !== null && ` · ${job.local.branch}`}
+                  {job.local.unpushedCommits > 0 &&
+                    ` · ${job.local.unpushedCommits} unpushed ${job.local.unpushedCommits === 1 ? 'commit' : 'commits'}`}
+                </span>
+              </span>
+            ),
+          },
+        ]),
+    ...(job.files.length === 0
+      ? []
+      : [{ key: 'Files', value: <span>{job.files.map((file) => file.name).join(', ')}</span> }]),
     ...(job.continues === null
       ? []
       : [

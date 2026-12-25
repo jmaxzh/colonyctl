@@ -32,6 +32,24 @@
       "description": "Who continues it.",
       "$ref": "#/$defs/Dispatcher"
     },
+    "files": {
+      "description": "Files and directories of the dispatching machine the agent gets, at most 32, each\nuploaded before (`PUT /api/v1/uploads/{sha256}`). Only for a `git_worktree` workspace.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JobFile"
+      }
+    },
+    "local": {
+      "description": "The code to test instead of a `ref`: a working directory of the dispatching machine.\nOnly for a `git_worktree` workspace, and not with `ref`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LocalCode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "newSession": {
       "description": "Start a new agent session in the same directory; it is told how the earlier job ended.",
       "type": "boolean",
@@ -147,9 +165,131 @@
         }
       ]
     },
+    "JobFile": {
+      "description": "A file or directory of the dispatching machine that goes with a job into the job's\nworktree. Its content was uploaded before the dispatch.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Whether it is a directory.",
+          "type": "boolean",
+          "default": false
+        },
+        "executable": {
+          "description": "Whether it is a program (Unix; the archive says so of the files of a directory).",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "Its name: one path component that means the same file on every platform.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The digest of the content; of a directory, of its archive (POSIX `ustar`).",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "The size of the content or the archive in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "sha256",
+        "size"
+      ]
+    },
+    "LocalChanges": {
+      "description": "How [`LocalCode`] differs from what is pushed.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The commit that was checked out.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Its branch, if it was one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changedCount": {
+          "description": "How many there are.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "changedFiles": {
+          "description": "The files with changes that were not committed, at most [`MAX_CHANGED_FILES`].",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unpushedCommits": {
+          "description": "How many commits up to `base` were not pushed.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "base",
+        "unpushedCommits",
+        "changedFiles",
+        "changedCount"
+      ]
+    },
+    "LocalCode": {
+      "description": "The code of a working directory on the dispatching machine as it was at dispatch, with\nwhat is not pushed and not committed.",
+      "type": "object",
+      "properties": {
+        "bundle": {
+          "description": "The digest of the uploaded git bundle, which holds the commit as [`SNAPSHOT_REF`].",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "bundleSize": {
+          "description": "Its size in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "changes": {
+          "description": "What the code is, for people.",
+          "$ref": "#/$defs/LocalChanges"
+        },
+        "commit": {
+          "description": "The commit to check out: the one checked out there or, with uncommitted changes, a\ncommit made of them on top of it that is on no branch. The same content always gives\nthe same commit.",
+          "type": "string"
+        },
+        "requires": {
+          "description": "The commits the bundle builds on; nodes get them from the repository's remote.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "requires",
+        "bundle",
+        "bundleSize",
+        "changes"
+      ]
+    },
     "SessionId": {
       "description": "An agent session: a Codex thread id, a Claude Code session id or an ACP session id.\nAlso used for the dispatching orchestrator's session.",
       "type": "string"
+    },
+    "Sha256Digest": {
+      "description": "A SHA-256 digest as 64 lowercase hexadecimal characters.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     },
     "TurnId": {
       "description": "A turn inside an agent session, as reported by the runtime (for example the Codex\n`turn_id` attached to MCP tool calls).",

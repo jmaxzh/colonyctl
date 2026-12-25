@@ -5,8 +5,8 @@ use qarig_protocol::api::{
     StopRequest,
 };
 use qarig_protocol::domain::{
-    AgentDefSnapshot, CheckSpec, CheckStatus, Dispatcher, JobState, Outcome, Requirements,
-    WorkspaceSpec,
+    AgentDefSnapshot, CheckSpec, CheckStatus, Dispatcher, JobFile, JobState, LocalCode, Outcome,
+    Requirements, WorkspaceSpec,
 };
 use qarig_protocol::ids::{AttemptNo, ClientRequestId, JobId, LeaseEpoch, NodeName, TaskId};
 use qarig_protocol::node::blob::BlobRef;
@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::agents::{self, Built, Bundle};
 use crate::blobs;
 use crate::core::{Core, Effects, Fail};
+use crate::files;
 use crate::reports;
 use crate::sched::{self, Needs};
 use crate::store::{self, Continues, Ending};
@@ -114,6 +115,16 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             format!("`ref` must have 1 to {MAX_REF_BYTES} bytes"),
         ));
     }
+    let git_ref = match &request.workspace {
+        WorkspaceSpec::GitWorktree { git_ref, .. } => git_ref.as_deref(),
+        _ => None,
+    };
+    files::check(
+        &request.workspace,
+        git_ref,
+        request.local.as_ref(),
+        &request.files,
+    )?;
     let Some(def) = core.config.agents.get(&request.agent) else {
         return Err(Fail::api(
             ErrorDetail::UnknownAgent {
@@ -139,6 +150,7 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         request.node.as_ref().map(NodeName::as_str),
     );
     needs.checks = !request.checks.is_empty();
+    needs.files = request.local.is_some() || !request.files.is_empty();
     create(
         core,
         &NewJob {
@@ -158,6 +170,8 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             client_request_id: request.client_request_id.as_ref(),
             hash: &hash,
             continues: None,
+            local: request.local.as_ref(),
+            files: &request.files,
         },
     )
 }
@@ -182,6 +196,10 @@ struct NewJob<'a> {
     /// The hash of the request `client_request_id` stands for.
     hash: &'a str,
     continues: Option<Continues>,
+    /// The code of the dispatching machine it tests.
+    local: Option<&'a LocalCode>,
+    /// The files that go along with it.
+    files: &'a [JobFile],
 }
 
 /// Creates a job in the queue, if a node could ever run it and there is room for it.
@@ -293,6 +311,7 @@ fn create(core: &Core, new: &NewJob<'_>) -> Result<Dispatched, Fail> {
             ],
         )?;
         reports::store_specs(tx, job_id, new.checks)?;
+        files::store(tx, job_id, new.local, new.files)?;
         if let Some(key) = new.client_request_id {
             tx.execute(
                 "INSERT INTO client_requests (client_request_id, request_sha256, job, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -392,6 +411,12 @@ pub(crate) fn continue_job(
             ));
         }
     }
+    files::check(
+        &workspace,
+        request.git_ref.as_deref(),
+        request.local.as_ref(),
+        &request.files,
+    )?;
     let mut requires = earlier.requires();
     let built;
     let (snapshot, bundles, contents): (AgentDefSnapshot, Vec<BlobRef>, &[Bundle]) =
@@ -475,6 +500,7 @@ pub(crate) fn continue_job(
     );
     needs.checks = !checks.is_empty();
     needs.continues = true;
+    needs.files = request.local.is_some() || !request.files.is_empty();
     create(
         core,
         &NewJob {
@@ -499,6 +525,8 @@ pub(crate) fn continue_job(
                 new_session: request.new_session,
                 git_ref: request.git_ref.clone(),
             }),
+            local: request.local.as_ref(),
+            files: &request.files,
         },
     )
 }
@@ -576,6 +604,8 @@ fn check_frame_size(core: &Core, new: &NewJob<'_>) -> Result<(), Fail> {
                 reasoning: Some(u64::MAX),
             }),
         }),
+        code: new.local.map(files::bundle),
+        files: new.files.to_vec(),
     });
     match encode_frame(&frame) {
         Ok(_) => Ok(()),

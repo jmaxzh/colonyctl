@@ -6,9 +6,11 @@ import type {
   CheckView,
   ContinuesView,
   EvidenceView,
+  JobFile,
   JobId,
   JobReport,
   JobView,
+  LocalChanges,
   QuestionView,
   TaskId,
   TaskReport,
@@ -158,6 +160,17 @@ export function demoContinues(id: JobId): ContinuesView | null {
   return job === undefined ? null : { job, newSession: false };
 }
 
+/** The second round tests a fix that is not pushed, with a script beside it. */
+const LOCAL: LocalChanges = {
+  base: '8b40d77', branch: 'fix/sign-in', unpushedCommits: 1,
+  changedFiles: ['src/session/cookie.ts', 'src/session/cookie.test.ts'], changedCount: 2,
+};
+export const demoLocal = (id: JobId): LocalChanges | null => (REPORTS[id]?.round === 2 ? LOCAL : null);
+export const demoFiles = (id: JobId): JobFile[] =>
+  REPORTS[id]?.round === 2
+    ? [{ name: 'expire-session.ps1', sha256: '5d'.repeat(32), size: 1_204, directory: false, executable: false }]
+    : [];
+
 export const demoCommit = (id: JobId): string | null => REPORTS[id]?.commit ?? null;
 
 export function demoReport(job: JobView): JobReport {
@@ -168,6 +181,7 @@ export function demoReport(job: JobView): JobReport {
     title: job.title,
     node: job.node,
     commit: demoCommit(job.id),
+    local: demoLocal(job.id),
     state: job.state,
     outcome: job.outcome,
     counts: demoCounts(job.id, job.state === 'finished') ?? { total: 0, reported: 0, passed: 0, failed: 0, failedBefore: 0, blocked: 0, notTested: 0, verdict: null, revision: 0 },

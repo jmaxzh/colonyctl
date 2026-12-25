@@ -15,6 +15,7 @@
 //! | `node-token` | the node token, user-only ([`NODE_TOKEN_FILE_NAME`]); `[node] token_file` may point elsewhere |
 //! | `secrets.toml` | values of `${node:NAME}` secret references, user-only ([`SECRETS_FILE_NAME`], [`crate::secrets`]) |
 //! | `bundles/<sha256>.tar` | verified skill bundles fetched from the hub, kept while a job directory lists them |
+//! | `incoming/` | code sent along with jobs, while their worktrees are made |
 //! | `jobs/<job>-<attempt>-<epoch>/` | attempt directories ([`qarig_runtimes::JobDir`]); `bundles.txt` in each lists the bundles its attempt used |
 //! | `worktrees/` | git worktrees for jobs, unless `[node] worktree_root` names another place |
 

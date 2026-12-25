@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -13,18 +13,19 @@ use qarig_protocol::Sha256Digest;
 use qarig_protocol::api::{
     AddNodeRequest, ContinueRequest, DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM,
     HubChallenge, JobList, ListJobsQuery, ListTasksQuery, NodeActionRequest, ReviewCheckRequest,
-    SendMessageRequest, StepList, StepsQuery, StopRequest, TaskList, WaitMode, WaitRequest,
-    WaitRequestError, WaitResponse, hub_proof,
+    SendMessageRequest, StepList, StepsQuery, StopRequest, TaskList, UploadQuery, UploadStatus,
+    WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
 };
 use qarig_protocol::domain::JobState;
 use qarig_protocol::ids::JobId;
+use qarig_protocol::node::blob::{BlobState, BlobStatus};
 use serde::de::DeserializeOwned;
 
 use super::{ApiFail, Caller};
 use crate::core::{Core, Fail, wait_shutdown};
 use crate::util::now_ms;
 use crate::util::{enum_str, i64_of};
-use crate::{blobs, jobs, nodes, reports, views};
+use crate::{blobs, files, jobs, nodes, reports, views};
 
 type ApiResult<T> = Result<T, ApiFail>;
 
@@ -406,6 +407,54 @@ pub(crate) async fn file(
         reports::guard_file(&mut response, &blobs::blob_path(&core.data_dir, &digest));
     }
     Ok(response)
+}
+
+/// Reads the digest in the path of an upload.
+fn upload_digest(caller: Option<Extension<Caller>>, sha: &str) -> ApiResult<Sha256Digest> {
+    token_only(caller, "send files")?;
+    sha.parse().map_err(|_| {
+        ApiFail::new(
+            ErrorDetail::InvalidRequest {
+                field: Some("sha256".into()),
+            },
+            "not a SHA-256 digest",
+        )
+    })
+}
+
+fn upload_answer(status: &BlobStatus) -> Response {
+    Json(UploadStatus {
+        complete: status.state == BlobState::Complete,
+        received: status.received,
+    })
+    .into_response()
+}
+
+/// `GET /api/v1/uploads/{sha256}`: how much of a file for a dispatch the hub has.
+pub(crate) async fn upload_status(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(sha): Path<String>,
+) -> ApiResult<Response> {
+    let sha = upload_digest(caller, &sha)?;
+    Ok(upload_answer(&blobs::client_status(&core, &sha)?))
+}
+
+/// `PUT /api/v1/uploads/{sha256}?offset=N&size=S`: the next chunk of it.
+pub(crate) async fn upload(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    Path(sha): Path<String>,
+    uri: Uri,
+    body: Body,
+) -> ApiResult<Response> {
+    let sha = upload_digest(caller, &sha)?;
+    let query: UploadQuery = parse_query(&uri)?;
+    let sender = blobs::Sender::Client;
+    let status = blobs::receive(&core, sender, &sha, query.offset, query.size, body)
+        .await
+        .map_err(files::upload_error)?;
+    Ok(upload_answer(&status))
 }
 
 fn stop_body(body: &Bytes) -> ApiResult<StopRequest> {

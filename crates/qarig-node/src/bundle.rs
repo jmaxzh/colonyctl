@@ -50,9 +50,9 @@ const SKILL_FILE_NAME: &str = "SKILL.md";
 /// The longest full path, in UTF-16 units, that Windows programs open without long path
 /// support (`MAX_PATH` less the terminating NUL); no limit elsewhere.
 #[cfg(windows)]
-const MAX_PATH_UNITS: Option<usize> = Some(259);
+pub(crate) const MAX_PATH_UNITS: Option<usize> = Some(259);
 #[cfg(not(windows))]
-const MAX_PATH_UNITS: Option<usize> = None;
+pub(crate) const MAX_PATH_UNITS: Option<usize> = None;
 
 /// The size of a ustar header and of the blocks data is padded to.
 const BLOCK: usize = 512;
@@ -83,7 +83,7 @@ impl From<DownloadError> for BundleError {
 impl BundleError {
     /// The `job_rejected` reason (protocol §7.3): a fetch that may succeed later is
     /// temporary (`capacity`), a full disk too (`disk_full`); everything else is lasting.
-    fn reject_reason(&self) -> RejectReason {
+    pub(crate) fn reject_reason(&self) -> RejectReason {
         match self {
             Self::Fetch(e) if e.is_retryable() => RejectReason::Capacity,
             Self::Io(e) if e.kind() == ErrorKind::StorageFull => RejectReason::DiskFull,
@@ -303,7 +303,7 @@ pub(crate) async fn install(
         };
         let unpacked = tokio::task::spawn_blocking(move || -> Result<(), BundleError> {
             let bytes = std::fs::read(&archive)?;
-            unpack(&bytes, &dest, MAX_PATH_UNITS)
+            unpack(&bytes, &dest, MAX_PATH_UNITS, true)
         })
         .await
         .unwrap_or_else(|e| Err(invalid(format!("unpacking failed: {e}"))));
@@ -366,9 +366,12 @@ struct Entry<'a> {
     path: String,
     /// The content; `None` for a directory.
     data: Option<&'a [u8]>,
+    /// Whether it is a program (Unix).
+    executable: bool,
 }
 
-/// Checks a whole bundle and unpacks it into `dest`, replacing whatever is there (left by
+/// Checks a whole bundle and unpacks it into `dest`, that of a `skill` or a directory that
+/// goes along with a job, replacing whatever is there (left by
 /// an earlier preparation of the same attempt). Nothing is written unless every entry is
 /// acceptable, and when writing fails halfway (a full disk, a name this file system
 /// refuses) `dest` is removed again, so the job directory holds no part of a skill whose
@@ -378,8 +381,18 @@ pub(crate) fn unpack(
     archive: &[u8],
     dest: &Path,
     max_path_units: Option<usize>,
+    skill: bool,
 ) -> Result<(), BundleError> {
     let entries = read_entries(archive)?;
+    if skill
+        && !entries
+            .iter()
+            .any(|e| e.path == SKILL_FILE_NAME && e.data.is_some())
+    {
+        return Err(invalid(format!(
+            "the bundle has no {SKILL_FILE_NAME} at its root"
+        )));
+    }
     let target = |path: &str| {
         path.split('/')
             .fold(dest.to_path_buf(), |full, part| full.join(part))
@@ -391,7 +404,7 @@ pub(crate) fn unpack(
             if units > max {
                 return Err(invalid(format!(
                     "entry `{}` would be `{}`, {units} characters long, more than the {max} \
-                     programs accept without Windows long path support; shorten the skill's \
+                     programs accept without Windows long path support; shorten its \
                      paths or the node's data directory",
                     entry.path,
                     full.display()
@@ -427,7 +440,12 @@ fn write_entries(entries: &[Entry<'_>], dest: &Path) -> Result<(), BundleError> 
         let path = target(&entry.path);
         let written = match entry.data {
             None => std::fs::create_dir_all(&path),
-            Some(data) => write_new(&path, data),
+            Some(data) => write_new(&path, data).and_then(|()| {
+                if entry.executable {
+                    make_executable(&path)?;
+                }
+                Ok(())
+            }),
         };
         written.map_err(|e| {
             if e.kind() == ErrorKind::StorageFull {
@@ -454,6 +472,20 @@ fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?;
     file.write_all(data)
+}
+
+/// Lets a file that was just written be started as a program.
+pub(crate) fn make_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Reads the entries of a bundle and checks every rule that does not depend on where it
@@ -515,16 +547,13 @@ fn read_entries(archive: &[u8]) -> Result<Vec<Entry<'_>>, BundleError> {
         if !seen.insert(path.clone()) {
             return Err(invalid(format!("entry `{path}` appears twice")));
         }
-        entries.push(Entry { path, data });
+        let executable = octal(&header[100..108]).is_some_and(|mode| mode & 0o111 != 0);
+        entries.push(Entry {
+            path,
+            data,
+            executable,
+        });
         offset = start + size.div_ceil(BLOCK) * BLOCK;
-    }
-    if !entries
-        .iter()
-        .any(|e| e.path == SKILL_FILE_NAME && e.data.is_some())
-    {
-        return Err(invalid(format!(
-            "the bundle has no {SKILL_FILE_NAME} at its root"
-        )));
     }
     Ok(entries)
 }
@@ -586,7 +615,7 @@ fn entry_path(header: &[u8]) -> Result<String, BundleError> {
             "." => {}
             ".." => {
                 return Err(invalid(format!(
-                    "entry `{shown}` leaves the skill's directory (`..`)"
+                    "entry `{shown}` leaves the directory (`..`)"
                 )));
             }
             "" => {

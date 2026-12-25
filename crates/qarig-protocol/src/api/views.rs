@@ -7,8 +7,8 @@ use ts_rs::TS;
 use super::message::{ContinuesView, QuestionView};
 use super::report::CheckCounts;
 use crate::domain::{
-    Dispatcher, Effort, JobState, Outcome, Permissions, Platform, Requirements, RuntimeId, Verdict,
-    VerdictMode,
+    Dispatcher, Effort, JobFile, JobState, LocalChanges, Outcome, Permissions, Platform,
+    Requirements, RuntimeId, Verdict, VerdictMode,
 };
 use crate::ids::{AgentName, AttemptNo, JobId, Label, NodeName, ResourceName, TaskId};
 use crate::node::{PauseReason, RejectReason, ResourceState};
@@ -49,6 +49,11 @@ pub struct JobView {
     /// The commit checked out for the latest attempt of a `git_worktree` workspace, once the
     /// agent started.
     pub commit: Option<String>,
+    /// How the code it was dispatched with differs from what was pushed; `null` for a job
+    /// that tests a branch, tag or commit of the remote.
+    pub local: Option<LocalChanges>,
+    /// The files it was dispatched with.
+    pub files: Vec<JobFile>,
     /// The scheduler state.
     pub state: JobState,
     /// Set exactly when `state` is `finished`. Decided by the hub; once the job finished

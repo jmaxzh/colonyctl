@@ -300,6 +300,37 @@
         "title"
       ]
     },
+    "CodeBundle": {
+      "description": "A commit that is not on the repository's remote (protocol 1.5).",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The commit that was checked out where the code comes from: `commit` itself, or its\nparent when there were uncommitted changes.",
+          "type": "string"
+        },
+        "bundle": {
+          "description": "The git bundle, which holds the commit as [`crate::domain::SNAPSHOT_REF`].",
+          "$ref": "#/$defs/BlobRef"
+        },
+        "commit": {
+          "description": "The commit to check out (its full id).",
+          "type": "string"
+        },
+        "requires": {
+          "description": "The commits the bundle builds on, which the node gets from the remote.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "commit",
+        "base",
+        "requires",
+        "bundle"
+      ]
+    },
     "Collect": {
       "description": "Upload attachments of an attempt as blobs and report them with `artifact` events.\nIgnored for an attempt with another lease epoch.",
       "type": "object",
@@ -435,6 +466,41 @@
       "description": "An installation instance of a hub or a node. Created with its data directory; a\nchanged instance makes the other side reconcile before new work is assigned.\n\nThe hub's instance id is stored in its database, so restoring the database from a\nbackup restores the old id too. The hub therefore does not rely on it to notice a\nrestore: it compares what nodes report in `authenticate` (`ackedSeq`,\n`highestLeaseEpoch`, `highestJobId`) with its records and, when a node is ahead,\nreplaces its instance id with a new one (see `docs/protocol.md`, reconciliation).",
       "type": "string",
       "format": "uuid"
+    },
+    "JobFile": {
+      "description": "A file or directory of the dispatching machine that goes with a job into the job's\nworktree. Its content was uploaded before the dispatch.",
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Whether it is a directory.",
+          "type": "boolean",
+          "default": false
+        },
+        "executable": {
+          "description": "Whether it is a program (Unix; the archive says so of the files of a directory).",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "Its name: one path component that means the same file on every platform.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The digest of the content; of a directory, of its archive (POSIX `ustar`).",
+          "$ref": "#/$defs/Sha256Digest"
+        },
+        "size": {
+          "description": "The size of the content or the archive in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name",
+        "sha256",
+        "size"
+      ]
     },
     "JobId": {
       "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
@@ -929,6 +995,17 @@
             "$ref": "#/$defs/CheckSpec"
           }
         },
+        "code": {
+          "description": "The code to check out in the job's worktree instead of a `ref` (protocol 1.5). Only\nnodes that say they take it (`NodeInfo.files`) get such a job.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodeBundle"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "continues": {
           "description": "The earlier attempt on this node whose work the job continues (protocol 1.4): it runs in\nthat attempt's directory. Only nodes that say they do (`NodeInfo.continues`) get such a\njob.",
           "anyOf": [
@@ -939,6 +1016,13 @@
               "type": "null"
             }
           ]
+        },
+        "files": {
+          "description": "Files and directories to put into the job's worktree, fetched from the blob endpoint\n(protocol 1.5). Only nodes that say they take them (`NodeInfo.files`) get such a job.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JobFile"
+          }
         },
         "job": {
           "description": "The job.",

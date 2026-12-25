@@ -288,6 +288,21 @@ pub struct DispatchArgs {
     /// `report`.
     #[arg(long = "check", value_name = "ID=TITLE", value_parser = parse_check)]
     pub checks: Vec<CheckSpec>,
+    /// Test the code of the current directory (or `--local=DIR`) as it is now, with commits
+    /// that are not pushed and changes that are not committed, instead of a `--ref`. Ignored
+    /// files stay out. Nothing in the directory changes.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true, default_missing_value = ".",
+          requires = "repo", conflicts_with_all = ["git_ref", "no_worktree"])]
+    pub local: Option<PathBuf>,
+    /// A file or directory of this machine the agent gets, for example an installer or test
+    /// scripts (repeatable).
+    #[arg(
+        long = "file",
+        value_name = "PATH",
+        requires = "repo",
+        conflicts_with = "no_worktree"
+    )]
+    pub files: Vec<PathBuf>,
 }
 
 /// `report`.
@@ -362,6 +377,15 @@ pub struct ContinueArgs {
     /// Check out this branch, tag or commit first (only a job with a worktree of its own).
     #[arg(long = "ref", value_name = "REF")]
     pub git_ref: Option<String>,
+    /// Check out the code of the current directory (or `--local=DIR`) as it is now, with
+    /// commits that are not pushed and changes that are not committed, instead of a `--ref`.
+    #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = true, default_missing_value = ".",
+          conflicts_with = "git_ref")]
+    pub local: Option<PathBuf>,
+    /// A file or directory of this machine the agent gets (repeatable). One with the name of
+    /// an earlier one replaces it.
+    #[arg(long = "file", value_name = "PATH")]
+    pub files: Vec<PathBuf>,
     /// `unfinished`: take over only the checks that have not passed.
     #[arg(long, value_name = "WHICH", value_parser = ["unfinished"])]
     pub only: Option<String>,

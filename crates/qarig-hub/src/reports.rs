@@ -387,6 +387,7 @@ pub(crate) fn job_report(conn: &Connection, job: u64, now: i64) -> Result<JobRep
         task: TaskId::new(facts.task),
         title: facts.title,
         node: facts.node.map(NodeName::new),
+        local: crate::files::changes(conn, job, facts.commit.as_deref())?,
         commit: facts.commit,
         state: facts.state,
         outcome: facts.outcome,

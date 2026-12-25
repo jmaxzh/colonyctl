@@ -477,6 +477,8 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
         timeout_s: None,
         question_wait_s: None,
         continues: None,
+        code: None,
+        files: vec![],
     }
 }
 

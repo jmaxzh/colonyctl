@@ -4,7 +4,8 @@
 //! git runs in a process tree of its own, never prompts (neither git, a credential helper
 //! nor ssh), runs no hooks of the repository, and its output is capped. The registered
 //! checkout belongs to the machine's owner: the node adds objects, the remote-tracking
-//! branch or tag it fetched, and worktrees to it, and changes nothing else. In particular
+//! branch or tag it fetched, worktrees, and refs below [`LOCAL_REFS`] to it, and changes
+//! nothing else. In particular
 //! it never prunes, neither remote-tracking branches nor other worktrees.
 
 use std::ffi::{OsStr, OsString};
@@ -14,12 +15,15 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use qarig_platform::{AttemptMarker, ProcessIdentity, ProcessTree};
+use qarig_protocol::Sha256Digest;
 use qarig_protocol::config::NodeConfig;
-use qarig_protocol::ids::RepoName;
+use qarig_protocol::domain::SNAPSHOT_REF;
+use qarig_protocol::ids::{LeaseEpoch, RepoName};
 use qarig_protocol::node::RejectReason;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+use crate::files::Code;
 use crate::policy::Rejection;
 
 /// The most bytes kept of a git command's standard error.
@@ -34,6 +38,10 @@ const PIPE_DRAIN: Duration = Duration::from_secs(2);
 
 /// The remote jobs' branches and tags come from.
 pub(crate) const REMOTE: &str = "origin";
+
+/// Where commits are named that came along with a job and that the remote does not have, so
+/// that they stay as long as the worktree they are checked out in ([`local_refs`]).
+const LOCAL_REFS: &str = "refs/qarig/local";
 
 /// Environment variables that point git at another repository than the directory it is
 /// started in; the node may have inherited them.
@@ -766,6 +774,8 @@ pub(crate) async fn fetch(
     }
     let hint = if wanted.starts_with("origin/") || wanted.starts_with("refs/") {
         " (name a branch as the remote does, without `origin/` or `refs/heads/`)"
+    } else if object_id(wanted).is_some() {
+        " (any more; if it came from your checkout, run `git fetch --prune` there and dispatch again)"
     } else {
         ""
     };
@@ -773,6 +783,112 @@ pub(crate) async fn fetch(
         "repository `{name}`: its remote has no branch or tag `{wanted}`, and it is no commit \
          there{hint}"
     )))
+}
+
+/// The prefix of the refs that keep the local code checked out in the worktree at `path`, made
+/// for the attempt with lease epoch `epoch`. The path tells apart the worktrees of several
+/// nodes that share a repository.
+pub(crate) fn local_refs(path: &Path, epoch: LeaseEpoch) -> String {
+    let place = Sha256Digest::of(path.to_string_lossy().as_bytes()).to_hex();
+    format!("{LOCAL_REFS}/{}-{}", &place[..16], epoch.get())
+}
+
+/// Fetches the code that came along with a job from its bundle into the registered checkout
+/// `repo` and returns the commit, which a ref below `refs` ([`local_refs`]) keeps. What the
+/// bundle builds on comes from the remote.
+pub(crate) async fn fetch_local(
+    git: &Git,
+    name: &RepoName,
+    repo: &Path,
+    code: &Code,
+    refs: &str,
+    attempt: LeaseEpoch,
+    owner: &GitOwner<'_>,
+) -> Result<String, Rejection> {
+    let spec = &code.spec;
+    let refs = format!("{refs}/{}", attempt.get());
+    let failed = |e: &GitError| unavailable(name, "cannot take over the code sent along", e);
+    git.version(repo)
+        .await
+        .map_err(|e| lasting(format!("repository `{name}`: {e}")))?;
+    for (index, id) in spec.requires.iter().enumerate() {
+        let Some(id) = object_id(id) else {
+            return Err(lasting(format!(
+                "repository `{name}`: `{}` is not a commit id",
+                id.escape_debug()
+            )));
+        };
+        let commit = fetch(git, name, repo, Some(&id), owner)
+            .await
+            .map_err(|e| {
+                if e.reason != RejectReason::WorkspaceUnavailable {
+                    return e;
+                }
+                lasting(format!(
+                    "the code sent along builds on commit {id}, which its remote does not have (any more): run `git \
+                     fetch --prune` where you dispatch and dispatch again. {}",
+                    e.detail
+                ))
+            })?;
+        // Older versions of git take a bundle only when refs lead to what it builds on.
+        let update = GitCommand::new(repo, ["update-ref"])
+            .arg(format!("{refs}/base-{index}"))
+            .arg(commit);
+        git.run(update).await.map_err(|e| failed(&e))?;
+    }
+    let kept = format!("{refs}/code");
+    let fetch = GitCommand::new(
+        repo,
+        [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-prune",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--end-of-options",
+        ],
+    )
+    .arg(&code.path)
+    .arg(format!("+{SNAPSHOT_REF}:{kept}"))
+    .setting("protocol.file.allow=always")
+    .for_attempt(owner);
+    git.run(fetch).await.map_err(|e| match &e {
+        // The bundle is here and what it builds on too: trying again does not help, unless
+        // another git was at work or the disk was full.
+        GitError::Failed(why) if ![".lock", "No space"].iter().any(|s| why.contains(s)) => lasting(
+            format!("repository `{name}`: cannot take over the code sent along: {why}"),
+        ),
+        _ => failed(&e),
+    })?;
+    let commit = commit_of(git, repo, &kept).await;
+    if commit.is_none() || commit != object_id(&spec.commit) {
+        return Err(Rejection::new(
+            RejectReason::InvalidRequest,
+            format!(
+                "the bundle sent along does not hold commit {}",
+                spec.commit.escape_debug()
+            ),
+        ));
+    }
+    Ok(spec.commit.to_ascii_lowercase())
+}
+
+/// Deletes the refs below `refs` ([`local_refs`]).
+pub(crate) async fn forget_local(git: &Git, repo: &Path, refs: &str) -> Result<(), GitError> {
+    let list = GitCommand::new(repo, ["for-each-ref", "--format=%(refname)"]).arg(refs);
+    let list = match git.run(list).await {
+        Ok(list) => list,
+        // Something else is there now, which has no refs of the node.
+        Err(GitError::Failed(why)) if why.contains("not a git repository") => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for name in list.lines() {
+        git.run(GitCommand::new(repo, ["update-ref", "-d"]).arg(name))
+            .await?;
+    }
+    Ok(())
 }
 
 /// The full id of the commit `name` leads to in `repo`, if it is there.

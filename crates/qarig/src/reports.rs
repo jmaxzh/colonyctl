@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::ApiClient;
 use crate::failure::Failure;
-use crate::output::wire;
+use crate::output::{local_code, wire};
 
 /// The directory in the data directory the MCP server fetches evidence to.
 pub const DOWNLOADS_DIR_NAME: &str = "downloads";
@@ -174,7 +174,14 @@ fn headline(report: &JobReport) -> String {
 fn place(report: &JobReport) -> String {
     let node = report.node.as_ref().map_or("no node yet", |n| n.as_str());
     match &report.commit {
-        Some(commit) => format!("{node}, commit {}", &commit[..commit.len().min(10)]),
+        Some(commit) => {
+            let local = report
+                .local
+                .as_ref()
+                .map(|changes| format!(": {}", local_code(changes)))
+                .unwrap_or_default();
+            format!("{node}, commit {}{local}", &commit[..commit.len().min(10)])
+        }
         None => node.to_owned(),
     }
 }
@@ -231,7 +238,22 @@ fn inline(text: &str) -> String {
 
 /// A job's report as Markdown; `files` says where the evidence lies, relative to it.
 pub fn markdown(report: &JobReport, files: &BTreeMap<Sha256Digest, String>) -> String {
-    let mut out = format!("## {}\n\n{}\n\n", inline(&headline(report)), place(report));
+    let mut out = format!(
+        "## {}\n\n{}\n\n",
+        inline(&headline(report)),
+        inline(&place(report))
+    );
+    if let Some(changes) = report.local.as_ref().filter(|c| c.changed_count > 0) {
+        out.push_str("Not committed when it was tested:\n\n");
+        for file in &changes.changed_files {
+            out.push_str(&format!("- {}\n", inline(file)));
+        }
+        let more = (changes.changed_count as usize).saturating_sub(changes.changed_files.len());
+        if more > 0 {
+            out.push_str(&format!("- and {more} more\n"));
+        }
+        out.push('\n');
+    }
     out.push_str("| Check | Result |\n|---|---|\n");
     for check in &report.checks {
         out.push_str(&format!(
@@ -291,7 +313,7 @@ pub fn task_markdown(report: &TaskReport, files: &BTreeMap<Sha256Digest, String>
     for job in &report.jobs {
         let older = job.commit.is_some() && job.commit != report.latest_commit;
         let note = if older { ", older" } else { "" };
-        out.push_str(&format!(" {} {}{note} |", job.job, place(job)));
+        out.push_str(&format!(" {} {}{note} |", job.job, inline(&place(job))));
     }
     out.push_str(&format!("\n|---|{}\n", "---|".repeat(report.jobs.len())));
     let mut rows: Vec<(&str, &str)> = Vec::new();

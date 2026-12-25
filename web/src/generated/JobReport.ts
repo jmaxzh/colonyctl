@@ -3,6 +3,7 @@ import type { CheckCounts } from "./CheckCounts";
 import type { CheckView } from "./CheckView";
 import type { JobId } from "./JobId";
 import type { JobState } from "./JobState";
+import type { LocalChanges } from "./LocalChanges";
 import type { NodeName } from "./NodeName";
 import type { Outcome } from "./Outcome";
 import type { TaskId } from "./TaskId";
@@ -31,6 +32,10 @@ node: NodeName | null,
  * The commit the job tested, for a `git_worktree` workspace.
  */
 commit: string | null, 
+/**
+ * How that commit differs from what was pushed, if it came from the dispatching machine.
+ */
+local: LocalChanges | null, 
 /**
  * The scheduler state.
  */

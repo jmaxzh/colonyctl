@@ -20,6 +20,15 @@ use url::Url;
 /// How long one blob request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long nothing may arrive in a download that can be gone on with.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often in a row a download may get nowhere before it is given up.
+const STALLED_TRIES: u32 = 5;
+
+/// How long to wait for the hub after a download was cut off.
+const RESUME_PAUSE: Duration = Duration::from_secs(10);
+
 /// How long one download may take: a bundle of 64 MiB at 110 KiB/s.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -300,6 +309,102 @@ impl BlobClient {
     }
 }
 
+impl BlobClient {
+    /// Downloads blob `sha256` of `size` bytes, which can be large, into `dest`. A download
+    /// that is cut off goes on where it stopped, also over a new connection to the hub. The
+    /// caller checks the digest.
+    pub async fn download_large(
+        &self,
+        sha256: &Sha256Digest,
+        size: u64,
+        dest: &Path,
+    ) -> Result<(), DownloadError> {
+        let mut file = tokio::fs::File::create(dest).await?;
+        let mut connections = self.connections();
+        let (mut written, mut stalled) = (0u64, 0u32);
+        loop {
+            connections.borrow_and_update();
+            let before = written;
+            let error = match self.go_on(sha256, size, &mut file, &mut written).await {
+                Ok(()) => {
+                    file.sync_all().await?;
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            stalled = if written > before { 0 } else { stalled + 1 };
+            if !error.is_retryable() || stalled >= STALLED_TRIES {
+                return Err(error);
+            }
+            tracing::info!(error = %error, blob = %sha256, written, size, "a download was cut off; going on");
+            // Until the node is connected again, or a while: the hub may just be busy.
+            let _ = tokio::time::timeout(RESUME_PAUSE, connections.changed()).await;
+        }
+    }
+
+    /// Appends what is missing after the first `written` bytes.
+    async fn go_on(
+        &self,
+        sha256: &Sha256Digest,
+        size: u64,
+        file: &mut tokio::fs::File,
+        written: &mut u64,
+    ) -> Result<(), DownloadError> {
+        let transport = |e: reqwest::Error| DownloadError::Transport(e.to_string());
+        let stalled = |_| {
+            DownloadError::Transport(format!("nothing arrived for {} s", STALL_TIMEOUT.as_secs()))
+        };
+        let token = self.token().map_err(|_| DownloadError::NotConnected)?;
+        let url = self
+            .url(sha256, "")
+            .map_err(|_| DownloadError::NotConnected)?;
+        let mut request = self
+            .http
+            .get(url)
+            .bearer_auth(token.to_hex())
+            // As long as something arrives.
+            .timeout(Duration::from_secs(24 * 3600));
+        if *written > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={written}-"));
+        }
+        let mut response = tokio::time::timeout(STALL_TIMEOUT, request.send())
+            .await
+            .map_err(stalled)?
+            .map_err(transport)?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.bytes().await.map_err(transport)?;
+            return Err(DownloadError::Refused {
+                status: status.as_u16(),
+                message: error_message(&body),
+            });
+        }
+        if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            // All of it, from the start.
+            *written = 0;
+        }
+        file.set_len(*written).await?;
+        file.seek(std::io::SeekFrom::Start(*written)).await?;
+        while let Some(chunk) = tokio::time::timeout(STALL_TIMEOUT, response.chunk())
+            .await
+            .map_err(stalled)?
+            .map_err(transport)?
+        {
+            if *written + chunk.len() as u64 > size {
+                return Err(DownloadError::TooLong(size));
+            }
+            file.write_all(&chunk).await?;
+            *written += chunk.len() as u64;
+        }
+        if *written < size {
+            return Err(DownloadError::Transport(format!(
+                "the download ended after {written} of {size} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The explanation in an error answer of the blob endpoint.
 fn error_message(body: &[u8]) -> String {
     serde_json::from_slice::<BlobError>(body)
@@ -356,6 +461,45 @@ mod tests {
             blob_base(&prefixed).map(|u| u.path().to_owned()),
             Some("/hub/v1/blobs".to_owned())
         );
+    }
+
+    /// A hub whose first answer breaks off halfway; the next request asks for the rest only.
+    #[tokio::test]
+    async fn a_large_download_goes_on_where_it_was_cut_off() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}/v1/node", listener.local_addr()?);
+        let hub = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for answer in [
+                "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n01234",
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 5\r\nconnection: close\r\n\r\n56789",
+            ] {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = vec![0u8; 4096];
+                let read = stream.read(&mut request).await?;
+                asked.push(String::from_utf8_lossy(&request[..read]).to_ascii_lowercase());
+                stream.write_all(answer.as_bytes()).await?;
+                stream.shutdown().await?;
+            }
+            std::io::Result::Ok(asked)
+        });
+        let client = BlobClient::new(&Url::parse(&url).map_err(std::io::Error::other)?);
+        client.set_token(Some(BlobToken::random()));
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("f");
+        let sha256 = Sha256Digest::of(b"0123456789");
+        // Being connected again ends the wait.
+        let reconnect = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            client.set_token(Some(BlobToken::random()));
+        };
+        let (done, ()) = tokio::join!(client.download_large(&sha256, 10, &dest), reconnect);
+        done.map_err(std::io::Error::other)?;
+        assert_eq!(std::fs::read(&dest)?, b"0123456789");
+        let asked = hub.await??;
+        assert!(!asked[0].contains("range:"), "{asked:?}");
+        assert!(asked[1].contains("range: bytes=5-"), "{asked:?}");
+        Ok(())
     }
 
     #[tokio::test]

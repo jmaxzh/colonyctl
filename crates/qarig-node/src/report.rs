@@ -61,9 +61,6 @@ pub(crate) const SERVER_NAME: &str = "qarig-report";
 /// The directory in a job directory with the copies of the evidence.
 pub(crate) const EVIDENCE_DIR_NAME: &str = "evidence";
 
-/// The directory of qarig's in a worktree it made for a job; git ignores what is in it.
-pub(crate) const WORKTREE_DIR_NAME: &str = ".qarig";
-
 /// The largest request body.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
@@ -353,13 +350,8 @@ pub(crate) fn reminder(missing: &[CheckId]) -> String {
 /// `.qarig` hides it from git: from `git status` and `git add`, and from the checks before
 /// the worktree is removed.
 pub(crate) fn make_evidence_dir(worktree: &Path, ids: AttemptIds) -> std::io::Result<PathBuf> {
-    let own = worktree.join(WORKTREE_DIR_NAME);
-    let dir = own
-        .join(EVIDENCE_DIR_NAME)
-        .join(ids.epoch.get().to_string());
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(own.join(".gitignore"), "*\n")?;
-    Ok(dir)
+    let epoch = ids.epoch.get().to_string();
+    crate::files::own_dir(worktree, &[EVIDENCE_DIR_NAME, &epoch])
 }
 
 /// `POST /report/{token}/mcp`: one JSON-RPC message.

@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents;
 use crate::core::{Core, Fail};
+use crate::files;
 use crate::quota;
 use crate::reports;
 use crate::sched;
@@ -161,7 +162,9 @@ fn job_view(core: &Core, conn: &Connection, r: JobRow) -> Result<JobView, Fail> 
         },
         target_node: r.target_node.map(NodeName::new),
         working_directory: r.working_directory,
+        local: files::changes(conn, r.id, r.git_commit.as_deref())?,
         commit: r.git_commit,
+        files: files::of_job(conn, r.id)?,
         state: r.state,
         outcome: r.outcome,
         node_outcome: r.node_outcome.filter(|o| Some(*o) != r.outcome),

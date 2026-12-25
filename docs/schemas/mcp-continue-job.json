@@ -28,9 +28,25 @@
       ],
       "default": null
     },
+    "files": {
+      "description": "Files and directories of the machine you run on that the agent needs, as absolute\npaths. One with the name of an earlier one replaces it.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
     "job": {
       "description": "The ended job. The new job runs on its machine and in its directory, and its agent\nremembers it.",
       "$ref": "#/$defs/JobId"
+    },
+    "local": {
+      "description": "Check out the code of this directory of the machine you run on (an absolute path) as\nit is now, with commits that are not pushed and changes that are not committed; ignored\nfiles stay out. Instead of `ref`, and like it only for jobs with a worktree of their\nown. Nothing in the directory changes.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
     },
     "new_session": {
       "description": "Start a new agent session, told only how the earlier job ended (default false).",

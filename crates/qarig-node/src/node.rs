@@ -25,6 +25,7 @@ use crate::connection::Connector;
 use crate::context::Context;
 use crate::db;
 use crate::executor::Executor;
+use crate::files;
 use crate::otlp;
 use crate::report;
 use crate::secrets::{FileSecrets, SECRETS_FILE_NAME};
@@ -205,6 +206,10 @@ impl Node {
             Ok(0) => {}
             Ok(removed) => tracing::info!(removed, "removed skill bundles no job directory uses"),
             Err(e) => tracing::warn!(error = %e, "cannot clean the skill bundle cache"),
+        }
+
+        if let Err(e) = files::forget_incoming(&ctx.data_dir) {
+            tracing::warn!(error = %e, "cannot remove code that arrived for an earlier job");
         }
 
         // In the background: deleting a worktree with build output takes a while. A job that

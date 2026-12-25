@@ -28,6 +28,7 @@ use crate::failure::Failure;
 use crate::identity::Environment;
 use crate::output::{self, Output};
 use crate::reports;
+use crate::upload::{self, Code};
 
 /// The longest pause between retries of a wait after the hub went away.
 const MAX_WAIT_BACKOFF: Duration = Duration::from_secs(30);
@@ -159,17 +160,40 @@ pub async fn dispatch(
     out: Output,
 ) -> Result<u8, Failure> {
     env.refuse_inside_job()?;
-    let request = dispatch_request(env, args)?;
+    let (local, files) = (args.local.clone(), args.files.clone());
+    let mut request = dispatch_request(env, args)?;
     crate::client::check_prompt(&request.prompt)?;
+    request.files = upload::files(client, &files).await?;
+    match local_code(client, local).await? {
+        Some(Code::Sent(code)) => request.local = Some(code),
+        Some(Code::Pushed(commit)) => {
+            if let WorkspaceSpec::GitWorktree { git_ref, .. } = &mut request.workspace {
+                *git_ref = Some(commit);
+            }
+        }
+        None => {}
+    }
     let value = client
         .post(&["api", "v1", "jobs"], &request, REQUEST_TIMEOUT)
         .await?;
+    let sent = output::sent_along(request.local.as_ref(), &request.files);
     print(out, value, |response: DispatchResponse| {
-        output::dispatch_line(&response) + "\n"
+        output::dispatch_line(&response) + "\n" + &sent
     })
 }
 
-/// The dispatch request of `qarig dispatch`.
+/// Sends the code of the directory `--local` names, if it was given.
+async fn local_code(
+    client: &ApiClient,
+    dir: Option<std::path::PathBuf>,
+) -> Result<Option<Code>, Failure> {
+    match dir {
+        Some(dir) => upload::code(client, &dir).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The dispatch request of `qarig dispatch`, without the code and files that go along.
 pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<DispatchRequest, Failure> {
     let prompt = read_prompt(args.prompt, args.prompt_file)?;
     let workspace = match args.repo {
@@ -194,6 +218,8 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         },
         timeout_s: args.timeout_s,
         checks: args.checks,
+        local: None,
+        files: Vec::new(),
     })
 }
 
@@ -434,9 +460,17 @@ pub async fn continue_job(
     args: ContinueArgs,
     out: Output,
 ) -> Result<u8, Failure> {
+    let prompt = read_prompt(args.prompt, args.prompt_file)?;
+    crate::client::check_prompt(&prompt)?;
+    let files = upload::files(client, &args.files).await?;
+    let (git_ref, local) = match local_code(client, args.local).await? {
+        Some(Code::Sent(code)) => (None, Some(code)),
+        Some(Code::Pushed(commit)) => (Some(commit), None),
+        None => (args.git_ref, None),
+    };
     let request = ContinueRequest {
-        prompt: read_prompt(args.prompt, args.prompt_file)?,
-        git_ref: args.git_ref,
+        prompt,
+        git_ref,
         only_unfinished: args.only.is_some(),
         new_session: args.fresh,
         agent: args.agent,
@@ -444,13 +478,15 @@ pub async fn continue_job(
         timeout_s: args.timeout_s,
         client_request_id: args.client_request_id,
         dispatcher: env.cli_dispatcher(),
+        local,
+        files,
     };
-    crate::client::check_prompt(&request.prompt)?;
     let mut path = job_path(args.job);
     path.push("continue".to_owned());
     let value = client.post(&path, &request, REQUEST_TIMEOUT).await?;
+    let sent = output::sent_along(request.local.as_ref(), &request.files);
     print(out, value, |response: DispatchResponse| {
-        output::dispatch_line(&response) + "\n"
+        output::dispatch_line(&response) + "\n" + &sent
     })
 }
 

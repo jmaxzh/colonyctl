@@ -78,6 +78,10 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         .route(paths::JOB_MESSAGES, post(routes::send_message))
         .route(paths::JOB_CONTINUE, post(routes::continue_job))
         .route(paths::FILE, get(routes::file))
+        .route(
+            paths::UPLOAD,
+            get(routes::upload_status).put(routes::upload),
+        )
         .route(paths::JOB_STOP, post(routes::stop))
         .route(paths::JOB_CANCEL, post(routes::cancel))
         .route(paths::TASKS, get(routes::list_tasks))

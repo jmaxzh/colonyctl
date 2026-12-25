@@ -84,6 +84,8 @@ pub(crate) struct Needs {
     pub checks: bool,
     /// Whether the job goes on from an earlier one.
     pub continues: bool,
+    /// Whether code or files of the dispatching machine go along with the job.
+    pub files: bool,
 }
 
 impl Needs {
@@ -137,6 +139,7 @@ impl Needs {
             node: node.map(str::to_owned),
             checks: false,
             continues: false,
+            files: false,
         }
     }
 
@@ -183,6 +186,12 @@ impl Needs {
         }
         if self.continues {
             all.push((RequirementKind::Continue, "earlier job".to_owned()));
+        }
+        if self.files {
+            all.push((
+                RequirementKind::Files,
+                "of the dispatching machine".to_owned(),
+            ));
         }
         all
     }
@@ -234,6 +243,8 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         RequirementKind::Checks => info.checks,
         // A node of protocol 1.3 would start the job afresh.
         RequirementKind::Continue => info.continues,
+        // A node of protocol 1.4 would test other code and say nothing of the files.
+        RequirementKind::Files => info.files,
         // A node of protocol 1.1 reports none.
         RequirementKind::Repo => info.repos.iter().any(|repo| repo.name.as_str() == value),
         RequirementKind::Workspace => {
@@ -702,6 +713,7 @@ pub(crate) fn job_needs(conn: &Connection, job: &JobCore) -> Result<Option<Needs
     let mut needs = Needs::new(&def, job.requires(), &workspace, job.target_node.as_deref());
     needs.checks = !crate::reports::specs(conn, job.id)?.is_empty();
     needs.continues = job.continues.is_some();
+    needs.files = crate::files::any(conn, job.id)?;
     Ok(Some(needs))
 }
 
@@ -1317,6 +1329,7 @@ mod tests {
             user_plugins: false,
             checks: false,
             continues: true,
+            files: true,
         }
     }
 

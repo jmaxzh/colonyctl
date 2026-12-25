@@ -29,7 +29,7 @@ use crate::context::Context;
 use crate::db::{self, DbError};
 use crate::executor::{AttemptIds, Executor};
 use crate::inspect;
-use crate::repos::{Git, GitCommand, GitError, object_id};
+use crate::repos::{Git, GitCommand, GitError, local_refs, object_id};
 use crate::store::{NewEvent, epoch_i64, now_ms};
 use crate::worktree::{self, State, Worktree, detached, full_form, remove_tree};
 
@@ -171,8 +171,8 @@ async fn clean_worktree(ctx: &Context, executor: &Executor, listed: &Worktree, n
         Err(Stays::Gone) => {
             // git's own record stays with git, which drops it in time: it may still name
             // commits made there.
-            if let Err(e) = worktree::forget_row(&ctx.store, row.epoch) {
-                tracing::error!(error = %e, "cannot delete the record of a worktree");
+            if let Err(e) = worktree::forget(ctx, &row).await {
+                tracing::error!(error = %e, "a worktree that is gone is not forgotten yet");
             }
             return;
         }
@@ -208,7 +208,7 @@ fn note(ctx: &Context, row: &Worktree, reason: Option<&str>) {
 /// - no file is untracked, apart from those the `.gitignore` files ignore, and `git status`
 ///   shows no change;
 /// - every commit that was ever checked out in it can be reached from a branch, a tag or a
-///   remote-tracking branch;
+///   remote-tracking branch, or came along with a job (the dispatching machine has it);
 /// - at last, the content of every file is that of the commit, whatever its size and time say.
 ///
 /// Returns its repository's git directory, which removing it needs. The stages run in this
@@ -230,7 +230,7 @@ async fn examine(
     let owner = check_owner(ctx, &look, row, &place).await?;
     check_registration(&look, &place, &owner).await?;
     check_files(&look, &place, &owner).await?;
-    check_commits(&look).await?;
+    check_commits(&look, &local_refs(&row.path, row.epoch)).await?;
     check_contents(
         &look,
         &ctx.data_dir.join(format!("index-{}", row.epoch.get())),
@@ -568,8 +568,9 @@ async fn check_files(look: &Look<'_>, place: &Place, owner: &Owner) -> Result<()
     Ok(())
 }
 
-/// Every commit that was ever checked out in it is on a branch, a tag or a remote.
-async fn check_commits(look: &Look<'_>) -> Result<(), Stays> {
+/// Every commit that was ever checked out in it is on a branch, a tag or a remote, or below
+/// `local`, where the code that came along with its jobs is.
+async fn check_commits(look: &Look<'_>, local: &str) -> Result<(), Stays> {
     let mut commits = BTreeSet::new();
     let reflog = look.run(&["rev-list", "--walk-reflogs", "HEAD"]).await?;
     for line in reflog.lines() {
@@ -592,9 +593,10 @@ async fn check_commits(look: &Look<'_>) -> Result<(), Stays> {
             command = command.arg(commit);
         }
         // Not `--all`: that includes this worktree's own HEAD, which goes with it.
-        for arg in ["--not", "--branches", "--tags", "--remotes", "--"] {
+        for arg in ["--not", "--branches", "--tags", "--remotes"] {
             command = command.arg(arg);
         }
+        command = command.arg(format!("--glob={local}/*")).arg("--");
         let unreachable = look.git.run(command).await?;
         if let Some(commit) = unreachable.lines().next() {
             return Err(keep(format!(
@@ -900,8 +902,8 @@ async fn finish_removal(
     if let Some(repo) = git_dir.or(registered) {
         worktree::forget_in_git(&ctx.worktrees.git, repo, &row.path).await;
     }
-    if let Err(e) = worktree::forget_row(&ctx.store, row.epoch) {
-        return Some(format!("its record cannot be deleted: {e}"));
+    if let Err(e) = worktree::forget(ctx, row).await {
+        return Some(e);
     }
     tracing::info!(path = %row.path.display(), "worktree removed");
     None

@@ -26,6 +26,17 @@
       "description": "The job.",
       "$ref": "#/$defs/JobId"
     },
+    "local": {
+      "description": "How that commit differs from what was pushed, if it came from the dispatching machine.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LocalChanges"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "node": {
       "description": "The node of the latest attempt.",
       "anyOf": [
@@ -431,6 +442,49 @@
           "type": "string",
           "const": "finished"
         }
+      ]
+    },
+    "LocalChanges": {
+      "description": "How [`LocalCode`] differs from what is pushed.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The commit that was checked out.",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Its branch, if it was one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changedCount": {
+          "description": "How many there are.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "changedFiles": {
+          "description": "The files with changes that were not committed, at most [`MAX_CHANGED_FILES`].",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unpushedCommits": {
+          "description": "How many commits up to `base` were not pushed.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "base",
+        "unpushedCommits",
+        "changedFiles",
+        "changedCount"
       ]
     },
     "NodeName": {
