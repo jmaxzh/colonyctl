@@ -253,6 +253,15 @@ impl Executor {
         let session: Option<SessionRef> = std::fs::read(dir.session_file())
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // A copied session got its id after the file was written.
+        let own = self.ctx.store.launch(ids.epoch).ok().flatten();
+        let session = session.map(|session| match own.and_then(|row| row.session_id) {
+            Some(id) => SessionRef {
+                session_id: SessionId::new(id),
+                ..session
+            },
+            None => session,
+        });
         let Some(session) = session else {
             self.collect_notice(
                 NoticeLevel::Info,

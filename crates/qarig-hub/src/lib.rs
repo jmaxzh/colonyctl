@@ -24,6 +24,7 @@ mod hub;
 mod jobs;
 mod keys;
 pub mod layout;
+mod messages;
 mod node;
 mod nodes;
 mod quota;

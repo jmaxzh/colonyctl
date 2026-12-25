@@ -1068,6 +1068,8 @@ fn stray(job: u64, attempt: u32, epoch: u64) -> TestResult<StartJob> {
         bundles: vec![],
         resources: vec![],
         timeout_s: None,
+        question_wait_s: None,
+        continues: None,
     })
 }
 

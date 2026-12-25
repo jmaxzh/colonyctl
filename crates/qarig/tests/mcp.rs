@@ -110,6 +110,8 @@ async fn the_tools_and_their_parameter_schemas() {
             tools::CANCEL_JOB,
             tools::GET_REPORT,
             tools::REVIEW_CHECK,
+            tools::SEND_MESSAGE,
+            tools::CONTINUE_JOB,
         ]
     );
     // Parameters are the published schemas (docs/schemas/mcp-*.json), without their
@@ -124,6 +126,8 @@ async fn the_tools_and_their_parameter_schemas() {
         (tools::CANCEL_JOB, "mcp-stop-job"),
         (tools::GET_REPORT, "mcp-get-report"),
         (tools::REVIEW_CHECK, "mcp-review-check"),
+        (tools::SEND_MESSAGE, "mcp-send-message"),
+        (tools::CONTINUE_JOB, "mcp-continue-job"),
     ];
     for tool in &listed {
         let schema = Value::Object(tool.input_schema.as_ref().clone());
@@ -392,6 +396,8 @@ async fn wait_is_checked_before_it_is_sent() {
             pending: vec![JobId::new(2)],
             timed_out: false,
             retry_after_s: Some(5),
+            attention: Vec::new(),
+            attention_cursor: 0,
         };
         assert_eq!(r.body["mode"], "all");
         (200, to_value(&response))

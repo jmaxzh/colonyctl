@@ -16,7 +16,8 @@ use super::auth::ParseAuthError;
 use super::blob::BlobRef;
 use super::handshake::PauseReason;
 use crate::domain::{AgentDefSnapshot, CheckSpec, WorkspaceSpec};
-use crate::ids::{AttemptNo, JobId, LeaseEpoch, ResourceName, TaskId};
+use crate::ids::{AttemptNo, JobId, LeaseEpoch, MessageId, ResourceName, TaskId};
+use crate::usage::TokenCounts;
 
 /// Start an attempt. The node prepares it (phase `preparing`: re-probes the listed
 /// resources, fetches the bundles, prepares the working directory, computes the launch
@@ -65,6 +66,62 @@ pub struct StartJob {
     /// The job's timeout in seconds, counted by the node from process start. The hub
     /// enforces it too.
     pub timeout_s: Option<u64>,
+    /// How long the agent may wait for an answer to a question of its own, in seconds
+    /// (protocol 1.4). `None` or 0: it cannot ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_wait_s: Option<u32>,
+    /// The earlier attempt on this node whose work the job continues (protocol 1.4): it runs in
+    /// that attempt's directory. Only nodes that say they do (`NodeInfo.continues`) get such a
+    /// job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<ContinueFrom>,
+}
+
+/// An ended attempt that a job continues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueFrom {
+    /// Its job.
+    pub job: JobId,
+    /// Its number.
+    pub attempt: AttemptNo,
+    /// Its lease epoch: what the node knows it by.
+    pub lease_epoch: LeaseEpoch,
+    /// Its job's key.
+    #[serde(default)]
+    pub job_key: Option<JobKey>,
+    /// Start a new agent session in the same directory, instead of a copy of the earlier one
+    /// that knows what was said and done.
+    #[serde(default)]
+    pub new_session: bool,
+    /// Check out this branch, tag or commit first (worktrees of qarig's only).
+    #[serde(default, rename = "ref")]
+    pub git_ref: Option<String>,
+    /// The cumulative tokens of the session so far, which a runtime that goes on counting from
+    /// there includes in its totals.
+    #[serde(default)]
+    pub usage: Option<TokenCounts>,
+}
+
+/// A message for the agent of a running attempt, or the answer to its question (protocol 1.4).
+/// The node takes each message once, by its id, and answers with `message_result` events. It is
+/// never sent again: what did not arrive is reported to whoever sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobMessage {
+    /// The job.
+    pub job: JobId,
+    /// The attempt.
+    pub attempt: AttemptNo,
+    /// Its lease epoch.
+    pub lease_epoch: LeaseEpoch,
+    /// The message.
+    pub message: MessageId,
+    /// The question it answers; `None` for a message of the sender's own accord.
+    #[serde(default)]
+    pub question: Option<u32>,
+    /// The text, at most [`super::limits::MAX_MESSAGE_BYTES`].
+    pub text: String,
 }
 
 /// The random identity of a job (protocol 1.2), given to it at dispatch: 128 bits, written

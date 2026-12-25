@@ -128,23 +128,6 @@ impl Runtime for FakeRuntime {
         }))
     }
 
-    async fn resume(
-        &self,
-        plan: LaunchPlan,
-        previous: &SessionRef,
-        io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        // A new attempt that continues the previous attempt's session.
-        plan.command()?;
-        Ok(Box::new(FakeSession {
-            session: SessionRef {
-                lease_epoch: LeaseEpoch::new(previous.lease_epoch.get() + 1),
-                ..previous.clone()
-            },
-            io,
-        }))
-    }
-
     async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
         Ok(Vec::new())
     }
@@ -254,6 +237,8 @@ fn start_job(working_dir: &str) -> StartJob {
         bundles: vec![],
         resources: vec![],
         timeout_s: Some(600),
+        question_wait_s: None,
+        continues: None,
     }
 }
 

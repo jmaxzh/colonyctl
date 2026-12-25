@@ -87,6 +87,10 @@ pub(crate) struct Parser {
     /// with the vendor's totals object.
     threads: HashMap<String, (TokenCounts, Value)>,
     turn_base: TokenCounts,
+    /// What the thread this one is a copy of had used: Codex goes on counting from there.
+    copied: TokenCounts,
+    /// A copy whose first turn has not started: Codex says where its counting starts.
+    counting_from: bool,
 }
 
 impl Parser {
@@ -109,7 +113,19 @@ impl Parser {
             total: None,
             threads: HashMap::new(),
             turn_base: TokenCounts::default(),
+            copied: TokenCounts::default(),
+            counting_from: false,
         }
+    }
+
+    /// For a copy of an earlier thread: `usage` is what that had used, if Codex does not say
+    /// it before the first turn, as Codex 0.180 does.
+    pub(crate) fn copied(mut self, copied: bool, usage: Option<TokenCounts>) -> Self {
+        self.counting_from = copied;
+        if copied {
+            self.copied = usage.unwrap_or_default();
+        }
+        self
     }
 
     /// The files a file-change item touches, as far as its `item/started` said.
@@ -158,6 +174,7 @@ impl Parser {
         let p: TurnNotification = parse(params)?;
         self.last_message = None;
         self.final_answer = None;
+        self.counting_from = false;
         self.turn_base = self.total.unwrap_or_default();
         Ok(vec![
             Parsed::TurnStarted(p.turn.id.clone()),
@@ -434,6 +451,10 @@ impl Parser {
     /// The totals of `thread`; reported as the sum over all threads of the session.
     fn token_usage(&mut self, thread: &str, params: &Value) -> Result<Vec<Parsed>, String> {
         let p: TokenUsageNotification = parse(params)?;
+        if self.counting_from && thread == self.session_id.as_str() {
+            self.copied = p.token_usage.total.counts();
+            return Ok(Vec::new());
+        }
         let raw = params
             .get("tokenUsage")
             .and_then(|usage| usage.get("total"))
@@ -445,6 +466,7 @@ impl Parser {
             .threads
             .values()
             .fold(TokenCounts::default(), |sum, (counts, _)| sum + *counts);
+        let tokens = tokens.since(&self.copied).unwrap_or(tokens);
         self.total = Some(tokens);
         let raw_usage_json = match self.threads.get(self.session_id.as_str()) {
             Some((_, raw)) if self.threads.len() == 1 => raw.clone(),

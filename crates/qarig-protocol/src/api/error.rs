@@ -203,6 +203,8 @@ pub enum RequirementKind {
     UserPlugins,
     /// Checks reported one by one (`checks`; no node runs a version that does).
     Checks,
+    /// Continuing an earlier job (its node runs a version that cannot).
+    Continue,
     /// A kind this version does not know. Read only; the hub never produces it.
     #[serde(other)]
     Other,

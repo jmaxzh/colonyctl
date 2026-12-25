@@ -303,6 +303,8 @@ pub(crate) struct Parser {
     rejected: bool,
     denied: HashSet<String>,
     edits: HashMap<String, PendingEdit>,
+    /// What the session this one is a copy of had used.
+    copied: TokenCounts,
 }
 
 impl Parser {
@@ -323,7 +325,19 @@ impl Parser {
             rejected: false,
             denied: HashSet::new(),
             edits: HashMap::new(),
+            copied: TokenCounts::default(),
         }
+    }
+
+    /// For a copy of an earlier session, which had used `usage`.
+    pub(crate) fn copied(mut self, usage: Option<TokenCounts>) -> Self {
+        self.copied = usage.unwrap_or_default();
+        self
+    }
+
+    /// The copy's own id is known.
+    pub(crate) fn set_session(&mut self, id: SessionId) {
+        self.session_id = id;
     }
 
     /// qarig sent the interrupt control request: an `error_during_execution` result of
@@ -857,6 +871,11 @@ impl Parser {
         }
         if let Some(models) = message.get("modelUsage").and_then(Value::as_object) {
             let tokens = model_usage_totals(models);
+            let tokens = if covers_whole_session(models, message) {
+                tokens.since(&self.copied).unwrap_or(tokens)
+            } else {
+                tokens
+            };
             let model = match models.len() {
                 1 => models.keys().next().cloned(),
                 _ => self.model.clone(),
@@ -938,6 +957,18 @@ impl Parser {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| path.to_owned())
     }
+}
+
+/// Whether a result's `modelUsage` includes the session this one is a copy of. The
+/// documentation says it of `total_cost_usd` only, so the two are compared: they cover the same
+/// when the models' costs add up to the total.
+fn covers_whole_session(models: &serde_json::Map<String, Value>, message: &Value) -> bool {
+    let total = message.get("total_cost_usd").and_then(Value::as_f64);
+    let models: f64 = models
+        .values()
+        .filter_map(|usage| usage.get("costUSD").and_then(Value::as_f64))
+        .sum();
+    total.is_some_and(|total| total > 0.0 && models >= total * 0.999)
 }
 
 /// The usage totals of a result's `modelUsage`, summed over models: `inputTokens` are the
@@ -1308,6 +1339,32 @@ mod tests {
         assert_eq!(status(&mut p), Some(TurnStatus::Interrupted));
         // The next turn starts without it.
         assert_eq!(status(&mut p), Some(TurnStatus::Failed));
+    }
+
+    /// A copied session's totals: what the earlier one used is left out when they include it.
+    #[test]
+    fn totals_of_a_copied_session_leave_out_the_earlier_one() {
+        let earlier = TokenCounts {
+            input_uncached: 100,
+            output: 10,
+            ..TokenCounts::default()
+        };
+        let counted = |tokens: u64, model_cost: f64| {
+            let mut parser = Parser::new(SessionId::new("s"), PathBuf::from("/w"), None, false)
+                .copied(Some(earlier));
+            let message = json!({
+                "type": "result", "subtype": "success", "is_error": false, "total_cost_usd": 0.5,
+                "modelUsage": { "m": { "inputTokens": tokens, "outputTokens": 30, "costUSD": model_cost } }
+            });
+            parser.line(&message).into_iter().find_map(|p| match p {
+                Parsed::Event(SessionEvent::UsageTotals(totals)) => {
+                    Some(totals.tokens.input_uncached)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(counted(150, 0.5), Some(50), "the whole conversation's");
+        assert_eq!(counted(150, 0.2), Some(150), "this session's alone");
     }
 
     #[test]

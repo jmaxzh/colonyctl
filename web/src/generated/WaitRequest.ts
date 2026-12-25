@@ -26,6 +26,13 @@ task: TaskId | null,
  */
 mode: WaitMode, 
 /**
+ * Also return when a job needs attention: its agent asks something, it has been quiet for
+ * long, or its node went away. Give 0 first, then each time the `attentionCursor` of the
+ * previous response, so that nothing wakes you twice. `null` (the default): only return
+ * for finished jobs.
+ */
+attention: number | null, 
+/**
  * How long to wait at most, in seconds (1 to 280).
  */
 timeoutS: number, };

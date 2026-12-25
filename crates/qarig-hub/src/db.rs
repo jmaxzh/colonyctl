@@ -25,6 +25,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_indexes.sql"),
     include_str!("../migrations/0004_m2.sql"),
     include_str!("../migrations/0005_checks.sql"),
+    include_str!("../migrations/0006_messages.sql"),
 ];
 
 /// The schema version this build writes and reads.
@@ -178,6 +179,9 @@ mod tests {
         "check_results",
         "check_evidence",
         "check_reviews",
+        "job_questions",
+        "job_messages",
+        "job_attention",
         "events",
         "blobs",
         "blob_uploads",

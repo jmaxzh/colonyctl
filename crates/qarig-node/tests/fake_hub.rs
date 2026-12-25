@@ -555,15 +555,6 @@ impl Runtime for FakeRuntime {
         }))
     }
 
-    async fn resume(
-        &self,
-        _plan: LaunchPlan,
-        _previous: &SessionRef,
-        _io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("resume"))
-    }
-
     /// `rollout.jsonl` in the job directory, once a test wrote it.
     async fn collect(&self, session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
         let path = session.job_dir.join(ROLLOUT_FILE_NAME);
@@ -791,6 +782,8 @@ fn start_job(work: &Path, job: u64, epoch: u64, skills: &[(&str, &[u8])]) -> Val
         bundles,
         resources: vec![],
         timeout_s: None,
+        question_wait_s: None,
+        continues: None,
     };
     let mut value = serde_json::to_value(command).unwrap_or_default();
     value["type"] = "start_job".into();

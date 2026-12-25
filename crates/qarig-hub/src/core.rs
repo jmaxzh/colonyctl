@@ -119,8 +119,8 @@ pub(crate) struct Effects {
     pub steps: Vec<(u64, u32, u64)>,
     /// Frames to send to nodes.
     pub frames: Vec<(String, HubFrame)>,
-    /// A job finished: wake waiters.
-    pub finished: bool,
+    /// A job finished or needs attention: wake waiters.
+    pub wake: bool,
     /// Something changed that may allow new assignments.
     pub kick: bool,
     /// The nodes the hub waits to reconcile with changed.
@@ -453,7 +453,7 @@ impl Core {
             self.publish(Change::HubPaused);
         }
         debug_assert!(fx.frames.is_empty(), "frames are queued by `write`");
-        if fx.finished {
+        if fx.wake {
             self.finished.send_modify(|n| *n += 1);
         }
         if fx.kick {

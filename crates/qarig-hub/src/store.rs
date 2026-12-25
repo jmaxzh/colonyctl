@@ -11,9 +11,10 @@ use qarig_protocol::domain::{
 use qarig_protocol::ids::{AgentName, AttemptNo, InstanceId, JobId, LeaseEpoch, TaskId};
 use qarig_protocol::node::blob::BlobRef;
 use qarig_protocol::node::{
-    Collect, CollectItem, HubFrame, JobKey, RunningAttempt, StartJob, StopJob, StopReason,
+    Collect, CollectItem, ContinueFrom, HubFrame, JobKey, RunningAttempt, StartJob, StopJob,
+    StopReason,
 };
-use qarig_protocol::usage::{CreditsSnapshot, RateLimitSnapshot, RateLimitStatus};
+use qarig_protocol::usage::{CreditsSnapshot, RateLimitSnapshot, RateLimitStatus, TokenCounts};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::agents::BUNDLE_MEDIA_TYPE;
@@ -43,11 +44,24 @@ pub(crate) struct JobCore {
     pub target_node: Option<String>,
     /// Which job this is, whatever its number ([`JobKey`]).
     pub key: Option<JobKey>,
+    /// The attempt it goes on from.
+    pub continues: Option<Continues>,
+}
+
+/// The ended attempt a job goes on from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Continues {
+    pub job: u64,
+    pub attempt: u32,
+    /// In a new agent session, not in a copy of the attempt's.
+    pub new_session: bool,
+    pub git_ref: Option<String>,
 }
 
 impl JobCore {
     const COLUMNS: &'static str = "id, task, agent, agent_def, inline_definition, runtime, prompt, \
-        workspace_json, requires_json, timeout_s, state, attempts, target_node, job_key";
+        workspace_json, requires_json, timeout_s, state, attempts, target_node, job_key, \
+        continues_job, continues_attempt, continues_new_session, continues_ref";
 
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let state: String = row.get(10)?;
@@ -68,6 +82,18 @@ impl JobCore {
             key: row
                 .get::<_, Option<String>>(13)?
                 .and_then(|key| key.parse().ok()),
+            continues: match (
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<i64>>(15)?,
+            ) {
+                (Some(job), Some(attempt)) => Some(Continues {
+                    job: u64_of(job),
+                    attempt: u32_of(attempt),
+                    new_session: row.get::<_, Option<bool>>(16)?.unwrap_or(false),
+                    git_ref: row.get(17)?,
+                }),
+                _ => None,
+            },
         })
     }
 
@@ -292,6 +318,7 @@ pub(crate) fn finish_job(
         "UPDATE stop_requests SET resolved_at_ms = ?2, effect = ?3 WHERE job = ?1 AND resolved_at_ms IS NULL",
         params![i64_of(job), now, effect],
     )?;
+    crate::messages::job_ended(conn, job, now)?;
     log_event(
         conn,
         "job",
@@ -304,7 +331,7 @@ pub(crate) fn finish_job(
         touch_task(conn, &task, now)?;
     }
     fx.job(job);
-    fx.finished = true;
+    fx.wake = true;
     fx.kick = true;
     Ok(true)
 }
@@ -520,13 +547,11 @@ pub(crate) fn account_known(conn: &Connection, job: u64, attempt: u32) -> Result
     Ok(())
 }
 
-/// Builds the `start_job` frame of an attempt from the stored job and snapshot.
-pub(crate) fn start_job_frame(
+/// The definition a job was dispatched with, and the bundles of its skills.
+pub(crate) fn snapshot(
     conn: &Connection,
     job: &JobCore,
-    attempt: u32,
-    lease_epoch: u64,
-) -> Result<HubFrame, Fail> {
+) -> Result<(AgentDefSnapshot, Vec<BlobRef>), Fail> {
     let definition_json: String = conn.query_row(
         "SELECT definition_json FROM agent_defs WHERE hash = ?1",
         [&job.agent_def],
@@ -546,6 +571,24 @@ pub(crate) fn start_job_frame(
             media_type: Some(BUNDLE_MEDIA_TYPE.to_owned()),
         })
         .collect();
+    let snapshot = AgentDefSnapshot {
+        name: AgentName::new(job.agent.clone()),
+        inline: job.inline,
+        hash,
+        definition,
+    };
+    Ok((snapshot, bundles))
+}
+
+/// Builds the `start_job` frame of an attempt from the stored job and snapshot.
+pub(crate) fn start_job_frame(
+    conn: &Connection,
+    job: &JobCore,
+    attempt: u32,
+    lease_epoch: u64,
+    question_wait_s: u32,
+) -> Result<HubFrame, Fail> {
+    let (agent, bundles) = snapshot(conn, job)?;
     let workspace = job
         .workspace()
         .ok_or_else(|| Fail::Other(format!("job {} has a malformed workspace", job.id)))?;
@@ -555,19 +598,58 @@ pub(crate) fn start_job_frame(
         attempt: AttemptNo::new(attempt),
         lease_epoch: LeaseEpoch::new(lease_epoch),
         job_key: job.key,
-        agent: AgentDefSnapshot {
-            name: AgentName::new(job.agent.clone()),
-            inline: job.inline,
-            hash,
-            definition,
-        },
+        agent,
         workspace,
         prompt: job.prompt.clone(),
         checks: crate::reports::specs(conn, job.id)?,
         bundles,
         resources: job.requires().resources,
         timeout_s: job.timeout_s,
+        question_wait_s: (question_wait_s > 0).then_some(question_wait_s),
+        continues: job
+            .continues
+            .as_ref()
+            .map(|from| continue_from(conn, from))
+            .transpose()?,
     }))
+}
+
+/// What the node needs to know of the attempt a job goes on from.
+fn continue_from(conn: &Connection, from: &Continues) -> Result<ContinueFrom, Fail> {
+    let gone = || Fail::Other(format!("job {} is not recorded any more", from.job));
+    let earlier = attempt(conn, from.job, from.attempt)?.ok_or_else(gone)?;
+    let key = job(conn, from.job)?.ok_or_else(gone)?.key;
+    Ok(ContinueFrom {
+        job: JobId::new(from.job),
+        attempt: AttemptNo::new(from.attempt),
+        lease_epoch: LeaseEpoch::new(earlier.lease_epoch),
+        job_key: key,
+        new_session: from.new_session,
+        git_ref: from.git_ref.clone(),
+        usage: if from.new_session {
+            None
+        } else {
+            session_usage(conn, from)?
+        },
+    })
+}
+
+/// The tokens a session has used up to the end of an attempt, with those of the attempts it was
+/// copied from.
+fn session_usage(conn: &Connection, last: &Continues) -> Result<Option<TokenCounts>, Fail> {
+    let mut total: Option<TokenCounts> = None;
+    let mut at = Some((last.job, last.attempt));
+    while let Some((id, number)) = at {
+        if let Some(used) = crate::usage::totals(conn, id, number)? {
+            total = Some(total.map_or(used, |t| t + used));
+        }
+        // A job only goes on from one with a smaller number, so this ends.
+        at = job(conn, id)?
+            .and_then(|j| j.continues)
+            .filter(|c| !c.new_session && c.job < id)
+            .map(|c| (c.job, c.attempt));
+    }
+    Ok(total)
 }
 
 /// A `stop_job` frame.

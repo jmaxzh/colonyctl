@@ -43,6 +43,19 @@ impl TokenCounts {
             .saturating_add(self.cache_write)
             .saturating_add(self.output)
     }
+
+    /// What came on top of `earlier`, class by class, or `None` when a class is smaller.
+    pub fn since(&self, earlier: &Self) -> Option<Self> {
+        Some(Self {
+            input_uncached: self.input_uncached.checked_sub(earlier.input_uncached)?,
+            cache_read: self.cache_read.checked_sub(earlier.cache_read)?,
+            cache_write: self.cache_write.checked_sub(earlier.cache_write)?,
+            output: self.output.checked_sub(earlier.output)?,
+            reasoning: self
+                .reasoning
+                .map(|r| r.saturating_sub(earlier.reasoning.unwrap_or(0))),
+        })
+    }
 }
 
 impl Add for TokenCounts {

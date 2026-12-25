@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SendMessageParams",
+  "description": "Parameters of `send_message`.",
+  "type": "object",
+  "properties": {
+    "client_request_id": {
+      "description": "Idempotency key for a retried call: use a UUID.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientRequestId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "job": {
+      "description": "The job.",
+      "$ref": "#/$defs/JobId"
+    },
+    "question": {
+      "description": "To answer its question: the number in `question` of the job or of `wait_jobs`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    },
+    "text": {
+      "description": "What to tell the agent. It reads it after the step it is doing.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "job",
+    "text"
+  ],
+  "$defs": {
+    "ClientRequestId": {
+      "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  }
+}

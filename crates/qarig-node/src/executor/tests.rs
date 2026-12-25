@@ -196,15 +196,6 @@ impl Runtime for FakeRuntime {
         }))
     }
 
-    async fn resume(
-        &self,
-        _plan: LaunchPlan,
-        _previous: &SessionRef,
-        _io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError> {
-        Err(RuntimeError::NotImplemented("resume"))
-    }
-
     async fn collect(&self, _session: &SessionRef) -> Result<Vec<Artifact>, RuntimeError> {
         Ok(Vec::new())
     }
@@ -484,6 +475,8 @@ fn start_job_in(work: &Path, job: u64, epoch: u64, permissions: Permissions) -> 
         bundles: vec![],
         resources: vec![],
         timeout_s: None,
+        question_wait_s: None,
+        continues: None,
     }
 }
 

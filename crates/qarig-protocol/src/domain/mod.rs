@@ -6,6 +6,7 @@
 mod agent;
 mod check;
 mod job;
+mod message;
 mod runtime;
 mod secret;
 
@@ -21,5 +22,6 @@ pub use check::{
 pub use job::{
     Dispatcher, DispatcherKind, JobState, Outcome, Verdict, VerdictReport, WorkspaceSpec,
 };
+pub use message::MessageState;
 pub use runtime::{ParseRuntimeIdError, RuntimeId};
 pub use secret::{NODE_SECRET_PREFIX, SecretRefError, node_secret_refs};

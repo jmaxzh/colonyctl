@@ -382,6 +382,9 @@ pub struct NodeInfo {
     /// 1.3). `false` for an older node, which gets no job with checks.
     #[serde(default)]
     pub checks: bool,
+    /// Whether the node can continue the work of an earlier job (protocol 1.4).
+    #[serde(default)]
+    pub continues: bool,
 }
 
 /// A repository registered on a node (protocol 1.2).

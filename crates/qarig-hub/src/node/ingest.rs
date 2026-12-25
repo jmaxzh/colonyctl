@@ -203,7 +203,7 @@ fn merge(into: &mut Effects, from: Effects) {
     into.nodes.extend(from.nodes);
     into.steps.extend(from.steps);
     into.frames.extend(from.frames);
-    into.finished |= from.finished;
+    into.wake |= from.wake;
     into.kick |= from.kick;
 }
 
@@ -890,6 +890,34 @@ fn apply(
                 fx.job(a.job);
             }
             Ok(new)
+        }
+        KnownEvent::Question(e) => {
+            let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?
+            else {
+                return Ok(false);
+            };
+            let new = crate::messages::store_question(tx, fx, e, a.is_live(), now)?;
+            if new {
+                fx.job(a.job);
+            }
+            Ok(new)
+        }
+        KnownEvent::QuestionAnswered(e) => {
+            let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?
+            else {
+                return Ok(false);
+            };
+            let new = crate::messages::question_answered(tx, e, now)?;
+            if new {
+                fx.job(a.job);
+            }
+            Ok(new)
+        }
+        KnownEvent::MessageResult(e) => {
+            if owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?.is_none() {
+                return Ok(false);
+            }
+            crate::messages::message_result(tx, e, now)
         }
         KnownEvent::UsageSummary(e) => {
             let Some(a) = owned(tx, node, e.job.get(), e.attempt.get(), e.lease_epoch.get())?

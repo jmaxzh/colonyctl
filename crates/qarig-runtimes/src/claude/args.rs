@@ -47,6 +47,7 @@ use qarig_protocol::domain::{
     Permissions, RuntimeId, SnapshotMcpServer, VerdictMode, node_secret_refs,
 };
 use qarig_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
+use qarig_protocol::usage::TokenCounts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -153,8 +154,15 @@ pub(crate) struct SessionPlan {
     pub job_dir: PathBuf,
     /// The working directory.
     pub cwd: PathBuf,
-    /// The session id passed with `--session-id`.
+    /// The session id passed with `--session-id`; for a copy of an earlier session, that one's
+    /// id: Claude Code gives the copy an id of its own and says it.
     pub session_id: String,
+    /// Whether the session is a copy (`--resume` with `--fork-session`).
+    #[serde(default)]
+    pub fork: bool,
+    /// The tokens the earlier session had used.
+    #[serde(default)]
+    pub fork_usage: Option<TokenCounts>,
     /// The version `prepare` found, if any.
     #[serde(default)]
     pub version: Option<String>,
@@ -278,7 +286,10 @@ pub(crate) fn build_plan(
             .to_string_lossy()
             .into_owned()
     };
-    let session_id = session_id(job).to_string();
+    let session_id = match &job.fork {
+        Some(fork) => fork.session.session_id.to_string(),
+        None => session_id(job).to_string(),
+    };
     let mode = permission_mode(definition.permissions);
 
     let mut args: Vec<String> = [
@@ -288,12 +299,19 @@ pub(crate) fn build_plan(
         "--output-format",
         "stream-json",
         "--verbose",
-        "--session-id",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
-    args.push(session_id.clone());
+    if job.fork.is_some() {
+        args.extend([
+            "--resume".to_owned(),
+            session_id.clone(),
+            "--fork-session".to_owned(),
+        ]);
+    } else {
+        args.extend(["--session-id".to_owned(), session_id.clone()]);
+    }
     if let Some(model) = &definition.model {
         args.extend(["--model".to_owned(), model.clone()]);
     }
@@ -435,6 +453,8 @@ pub(crate) fn build_plan(
         job_dir: dir.path().to_path_buf(),
         cwd: cwd.clone(),
         session_id,
+        fork: job.fork.is_some(),
+        fork_usage: job.fork.as_ref().and_then(|f| f.usage),
         version: version.map(str::to_owned),
         model: definition.model.clone(),
         permission_mode: mode.to_owned(),
@@ -745,6 +765,7 @@ mod tests {
             telemetry: None,
             timeout: None,
             marker: AttemptMarker::new("0b5c-node", 57),
+            fork: None,
         }
     }
 

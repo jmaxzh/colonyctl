@@ -5,26 +5,27 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use qarig_protocol::api::{
-    AddNodeRequest, AddNodeResponse, AgentView, ApiError, BoardCounts, BoardEvent, BoardSnapshot,
-    DispatchRequest, DispatchResponse, ErrorDetail, ForgetNodeResponse, HubPause,
-    JobActionResponse, JobList, JobUntrusted, JobUsage, JobUsageSource, JobView, ListJobsQuery,
-    ListTasksQuery, MissingRequirement, NodeActionRequest, NodeActionResponse, NodeView,
-    QuotaState, QuotaView, Rejection, RequirementKind, ResourceView, RuntimeView, StepKindList,
-    StepList, StepView, StepsQuery, StopInfo, StopRequest, StorageWarning, StorageWarningKind,
-    TaskCounts, TaskList, TaskView, TunnelState, TunnelView, WaitMode, WaitReason, WaitRequest,
-    WaitResponse, WaitingFor, mcp,
+    AddNodeRequest, AddNodeResponse, AgentView, ApiError, AttentionKind, AttentionView,
+    BoardCounts, BoardEvent, BoardSnapshot, ContinueRequest, ContinuesView, DispatchRequest,
+    DispatchResponse, ErrorDetail, ForgetNodeResponse, HubPause, JobActionResponse, JobList,
+    JobUntrusted, JobUsage, JobUsageSource, JobView, ListJobsQuery, ListTasksQuery, MessageView,
+    MissingRequirement, NodeActionRequest, NodeActionResponse, NodeView, QuestionView, QuotaState,
+    QuotaView, Rejection, RequirementKind, ResourceView, RuntimeView, SendMessageRequest,
+    StepKindList, StepList, StepView, StepsQuery, StopInfo, StopRequest, StorageWarning,
+    StorageWarningKind, TaskCounts, TaskList, TaskView, TunnelState, TunnelView, WaitMode,
+    WaitReason, WaitRequest, WaitResponse, WaitingFor, mcp,
 };
 use qarig_protocol::config::McpCommandRule;
 use qarig_protocol::domain::{
     AgentDefSnapshot, Baseline, CheckOutcome, CheckSpec, CheckStatus, Dispatcher, DispatcherKind,
-    Effort, JobState, Outcome, ParseRuntimeIdError, Permissions, Platform, Requirements,
-    ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer, SnapshotRequirements, Verdict,
-    VerdictMode, VerdictReport, WorkspaceSpec,
+    Effort, JobState, MessageState, Outcome, ParseRuntimeIdError, Permissions, Platform,
+    Requirements, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer, SnapshotRequirements,
+    Verdict, VerdictMode, VerdictReport, WorkspaceSpec,
 };
 use qarig_protocol::ids::{
     AgentName, ArtifactName, AttemptNo, BootId, CheckId, ClientRequestId, Generation, InstanceId,
-    JobId, Label, LeaseEpoch, NodeName, RepoName, ResourceName, Seq, SessionId, StreamId, TaskId,
-    TurnId,
+    JobId, Label, LeaseEpoch, MessageId, NodeName, RepoName, ResourceName, Seq, SessionId,
+    StreamId, TaskId, TurnId,
 };
 use qarig_protocol::node::auth::{
     AccountHmac, AccountHmacKey, AuthProof, BlobToken, NodeToken, Nonce, TokenId,
@@ -34,11 +35,12 @@ use qarig_protocol::node::blob::{
 };
 use qarig_protocol::node::{
     Ack, ActiveMcpServer, ArtifactEvent, ArtifactKind, AttemptPhase, Authenticate, Challenge,
-    CheckEvidence, CheckResultEvent, Collect, CollectItem, DroppedEvent, EventBatch, EventClass,
-    EventEnvelope, ExitInfo, Heartbeat, Hello, HubFrame, JobAccepted, JobFinished, JobKey,
-    JobRejected, JobStarted, KnownEvent, NodeEvent, NodeFrame, NodeInfo, NodeSettings, NoticeEvent,
-    NoticeLevel, OsInfo, OtelEvent, OtelRecord, OtelSignal, OutboxStats, PROTOCOL_VERSION,
-    PauseReason, Probe, ProbeResult, ProcessEnd, ProcessIdentity, ProtocolVersion, RateLimitEvent,
+    CheckEvidence, CheckResultEvent, Collect, CollectItem, ContinueFrom, DroppedEvent, EventBatch,
+    EventClass, EventEnvelope, ExitInfo, Heartbeat, Hello, HubFrame, JobAccepted, JobFinished,
+    JobKey, JobMessage, JobRejected, JobStarted, KnownEvent, MessageResultEvent, NodeEvent,
+    NodeFrame, NodeInfo, NodeSettings, NoticeEvent, NoticeLevel, OsInfo, OtelEvent, OtelRecord,
+    OtelSignal, OutboxStats, PROTOCOL_VERSION, PauseReason, Probe, ProbeResult, ProcessEnd,
+    ProcessIdentity, ProtocolVersion, QuestionAnsweredEvent, QuestionEvent, RateLimitEvent,
     RejectCode, RejectHandling, RejectReason, Rejected, RepoInfo, ResourceInfo, ResourceState,
     ResourceStatus, RunningAttempt, RuntimeCapabilities, RuntimeInfo, SessionInfoEvent, Software,
     StartJob, StepEvent, StopJob, StopReason, StreamPosition, TurnEndedEvent, TurnStatus,
@@ -222,6 +224,7 @@ fn node_info() -> NodeInfo {
         }],
         user_plugins: true,
         checks: true,
+        continues: true,
     }
 }
 
@@ -425,6 +428,29 @@ fn every_known_event() -> Vec<KnownEvent> {
             }],
             commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
             changed_files: Some(false),
+        }),
+        KnownEvent::Question(QuestionEvent {
+            job,
+            attempt,
+            lease_epoch,
+            question: 1,
+            text: "Which account?".into(),
+            tried: Some("the default one".into()),
+        }),
+        KnownEvent::QuestionAnswered(QuestionAnsweredEvent {
+            job,
+            attempt,
+            lease_epoch,
+            question: 1,
+            waited_ms: 61_000,
+        }),
+        KnownEvent::MessageResult(MessageResultEvent {
+            job,
+            attempt,
+            lease_epoch,
+            message: MessageId::from_uuid(uuid::Uuid::from_u128(7)),
+            state: MessageState::Failed,
+            detail: Some("the turn had just ended".into()),
         }),
         KnownEvent::Notice(NoticeEvent {
             level: NoticeLevel::Warning,
@@ -674,6 +700,24 @@ fn hub_frames_round_trip() {
             }],
             resources: vec![ResourceName::new("phone")],
             timeout_s: Some(3_600),
+            question_wait_s: Some(1_800),
+            continues: Some(ContinueFrom {
+                job: JobId::new(1040),
+                attempt: AttemptNo::FIRST,
+                lease_epoch: LeaseEpoch::new(2),
+                job_key: None,
+                new_session: false,
+                git_ref: Some("fix/cookie".into()),
+                usage: Some(tokens()),
+            }),
+        }),
+        HubFrame::Message(JobMessage {
+            job,
+            attempt: AttemptNo::FIRST,
+            lease_epoch: LeaseEpoch::new(3),
+            message: MessageId::from_uuid(uuid::Uuid::from_u128(7)),
+            question: None,
+            text: "Leave the settings alone".into(),
         }),
         HubFrame::StopJob(StopJob {
             job,
@@ -917,7 +961,7 @@ fn mcp_command_entries_match_commands_and_argument_prefixes() {
 
 #[test]
 fn version_gating() {
-    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 3));
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 4));
     let v1_0 = ProtocolVersion::new(1, 0);
     let v1_1 = ProtocolVersion::new(1, 1);
     for kind in ["session_info", "usage_summary", "otel"] {
@@ -926,7 +970,13 @@ fn version_gating() {
     for kind in KnownEvent::KINDS.iter().filter(|k| {
         !matches!(
             **k,
-            "session_info" | "usage_summary" | "otel" | "check_result"
+            "session_info"
+                | "usage_summary"
+                | "otel"
+                | "check_result"
+                | "question"
+                | "question_answered"
+                | "message_result"
         )
     }) {
         assert_eq!(KnownEvent::version_of(kind), Some(v1_0), "{kind}");
@@ -1202,6 +1252,11 @@ fn job_view() -> JobView {
         node_outcome: None,
         verdict: Some(Verdict::Failed),
         checks: None,
+        question: Some(question()),
+        continues: Some(ContinuesView {
+            job: JobId::new(1040),
+            new_session: false,
+        }),
         attempts: 1,
         queued_at: ts("2026-12-22T14:58:00Z"),
         started_at: Some(ts("2026-12-22T14:58:05Z")),
@@ -1224,6 +1279,16 @@ fn job_view() -> JobView {
             final_message: Some("Crash reproduced 3/3; stack trace attached.".into()),
             final_message_truncated: false,
         },
+    }
+}
+
+fn question() -> QuestionView {
+    QuestionView {
+        question: 2,
+        asked_at: ts("2026-12-22T15:01:00Z"),
+        expires_at: ts("2026-12-22T15:31:00Z"),
+        untrusted_text: "Which account?".into(),
+        untrusted_tried: Some("the default one".into()),
     }
 }
 
@@ -1436,6 +1501,7 @@ fn api_types_round_trip() {
         jobs: vec![JobId::new(1041), JobId::new(1042)],
         task: None,
         mode: WaitMode::All,
+        attention: Some(4),
         timeout_s: 280,
     });
     round_trip(&WaitResponse {
@@ -1443,7 +1509,47 @@ fn api_types_round_trip() {
         pending: vec![JobId::new(1042)],
         timed_out: true,
         retry_after_s: Some(5),
+        attention: vec![AttentionView {
+            job: JobId::new(1042),
+            kind: AttentionKind::Question,
+            at: ts("2026-12-22T15:01:00Z"),
+            question: Some(question()),
+        }],
+        attention_cursor: 5,
     });
+    let by = Dispatcher {
+        kind: DispatcherKind::Cli,
+        session_id: None,
+        turn_id: None,
+    };
+    round_trip(&SendMessageRequest {
+        text: "Use the test account".into(),
+        question: Some(2),
+        client_request_id: Some(ClientRequestId::new("m-1")),
+        by: Some(by.clone()),
+    });
+    round_trip(&MessageView {
+        id: MessageId::new_random(),
+        job: JobId::new(1042),
+        question: Some(2),
+        state: MessageState::Delivered,
+        detail: None,
+        sent_at: ts("2026-12-22T15:02:00Z"),
+    });
+    let continued = ContinueRequest {
+        prompt: "The cookie is kept now; check again".into(),
+        git_ref: Some("fix/cookie".into()),
+        only_unfinished: true,
+        new_session: false,
+        agent: None,
+        title: None,
+        timeout_s: None,
+        client_request_id: None,
+        dispatcher: by,
+    };
+    assert_eq!(round_trip(&continued)["ref"], "fix/cookie");
+    let hash = |job| continued.idempotency_hash(JobId::new(job)).ok();
+    assert_ne!(hash(1), hash(2));
     round_trip(&StopRequest {
         reason: Some("no longer needed".into()),
         by: Some(Dispatcher {

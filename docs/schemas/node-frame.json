@@ -1401,6 +1401,48 @@
           "required": [
             "kind"
           ]
+        },
+        {
+          "description": "The agent asked something (protocol 1.4).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "question"
+            }
+          },
+          "$ref": "#/$defs/QuestionEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The agent got the answer to its question (protocol 1.4).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "question_answered"
+            }
+          },
+          "$ref": "#/$defs/QuestionAnsweredEvent",
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "What became of a message for the agent (protocol 1.4).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "message_result"
+            }
+          },
+          "$ref": "#/$defs/MessageResultEvent",
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
@@ -1428,6 +1470,82 @@
           "items": {
             "type": "string"
           }
+        }
+      ]
+    },
+    "MessageId": {
+      "description": "A message for the agent of a running job, given by the hub. The node takes each only once.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "MessageResultEvent": {
+      "description": "What became of a message for the agent (protocol 1.4).",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "detail": {
+          "description": "Why it did not reach the agent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "message": {
+          "description": "The message.",
+          "$ref": "#/$defs/MessageId"
+        },
+        "state": {
+          "description": "Where it is now.",
+          "$ref": "#/$defs/MessageState"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "message",
+        "state"
+      ]
+    },
+    "MessageState": {
+      "description": "Where a message to an agent is. It is delivered at most once and never sent again by itself.",
+      "oneOf": [
+        {
+          "description": "On its way to the node.",
+          "type": "string",
+          "const": "sent"
+        },
+        {
+          "description": "The node has it.",
+          "type": "string",
+          "const": "received"
+        },
+        {
+          "description": "The agent has it.",
+          "type": "string",
+          "const": "delivered"
+        },
+        {
+          "description": "It did not reach the agent, and will not: it may be sent again.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "It may have reached the agent or not: the job ended, or the agent never said.",
+          "type": "string",
+          "const": "unknown"
         }
       ]
     },
@@ -1460,7 +1578,10 @@
                   "turn_ended",
                   "session_info",
                   "usage_summary",
-                  "check_result"
+                  "check_result",
+                  "question",
+                  "question_answered",
+                  "message_result"
                 ]
               }
             }
@@ -1488,6 +1609,11 @@
         },
         "checks": {
           "description": "Whether agents on this node can report the results of checks one by one (protocol\n1.3). `false` for an older node, which gets no job with checks.",
+          "type": "boolean",
+          "default": false
+        },
+        "continues": {
+          "description": "Whether the node can continue the work of an earlier job (protocol 1.4).",
           "type": "boolean",
           "default": false
         },
@@ -2105,6 +2231,86 @@
       "required": [
         "major",
         "minor"
+      ]
+    },
+    "QuestionAnsweredEvent": {
+      "description": "The agent got the answer and works again (protocol 1.4).",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "question": {
+          "description": "The question.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "waitedMs": {
+          "description": "How long the attempt waited, in milliseconds: its timeout is that much later.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "question",
+        "waitedMs"
+      ]
+    },
+    "QuestionEvent": {
+      "description": "The agent asked something it cannot decide (protocol 1.4). From the end of its turn on the\nattempt waits, at most `StartJob.questionWaitS`; that time does not count towards the job's\ntimeout. An attempt has one open question at a time.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "The lease epoch.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "question": {
+          "description": "The question's number in the attempt, from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "text": {
+          "description": "What the agent asks. Untrusted.",
+          "type": "string"
+        },
+        "tried": {
+          "description": "What it tried before it asked. Untrusted.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "question",
+        "text"
       ]
     },
     "RateLimitEvent": {

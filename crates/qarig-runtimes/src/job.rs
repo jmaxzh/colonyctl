@@ -8,9 +8,11 @@ use qarig_platform::{ATTEMPT_MARKER_ENV_VAR, AttemptMarker};
 use qarig_protocol::domain::{AgentDefSnapshot, ResolvedAgentDef, RuntimeId};
 use qarig_protocol::ids::{AttemptNo, JobId, LeaseEpoch, TaskId};
 use qarig_protocol::node::StartJob;
+use qarig_protocol::usage::TokenCounts;
 
 use crate::RuntimeError;
 use crate::plan::{EnvValue, LaunchPlan};
+use crate::runtime::SessionRef;
 
 /// The environment variable the node sets in every agent process (re-exported from the
 /// protocol): the CLI and `qarig mcp` refuse to dispatch when it is set. Runtimes
@@ -53,6 +55,18 @@ pub struct JobSpec {
     /// The attempt's marker, set in the agent's environment so that its processes can be
     /// found after a node crash ([`qarig_platform::kill_recorded_tree`]).
     pub marker: AttemptMarker,
+    /// The earlier session this one starts as a copy of; `None`: a new session. The earlier one
+    /// stays as it is, so several jobs can go on from it.
+    pub fork: Option<Fork>,
+}
+
+/// An earlier session to go on from, as a copy.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fork {
+    /// The session.
+    pub session: SessionRef,
+    /// The cumulative tokens it had used, which the agent goes on counting from.
+    pub usage: Option<TokenCounts>,
 }
 
 impl JobSpec {
@@ -75,6 +89,7 @@ impl JobSpec {
             telemetry,
             timeout: command.timeout_s.map(Duration::from_secs),
             marker,
+            fork: None,
         }
     }
 

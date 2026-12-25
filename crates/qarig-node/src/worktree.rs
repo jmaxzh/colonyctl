@@ -276,6 +276,93 @@ pub(crate) async fn create(
     }
 }
 
+/// Checks out `git_ref`, detached, in a worktree an earlier job used, and returns the commit
+/// checked out; without one everything stays as it is. The caller holds the worktree's lock.
+/// Refused while files git knows are changed: they are somebody's work.
+pub(crate) async fn switch(
+    ctx: &Context,
+    command: &StartJob,
+    worktree: &Worktree,
+    git_ref: Option<&str>,
+) -> Result<String, Rejection> {
+    let trees = &ctx.worktrees;
+    let path = &worktree.path;
+    let lasting = |detail: String| Rejection::new(RejectReason::WorkspaceUnavailable, detail);
+    let failed = |what: &str, e: &GitError| {
+        lasting(format!("worktree `{}`: cannot {what}: {e}", path.display()))
+    };
+    if let Some(git_ref) = git_ref {
+        let changed = trees
+            .git
+            .run(GitCommand::new(
+                path,
+                ["status", "--porcelain", "--untracked-files=no"],
+            ))
+            .await
+            .map_err(|e| failed("look for changes", &e))?;
+        if !changed.trim().is_empty() {
+            let files: Vec<&str> = changed.lines().take(MAX_LISTED_CHANGES).collect();
+            let more = changed.lines().count().saturating_sub(files.len());
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            return Err(lasting(format!(
+                "worktree `{}` has changes that are not committed, so `{git_ref}` is not checked out: {}{more}",
+                path.display(),
+                files.join(", ")
+            )));
+        }
+        let checkout = repos::registered(&ctx.config, &worktree.repo)?;
+        let _repo = trees
+            .repos
+            .lock(&paths::resolve(&checkout).unwrap_or_else(|_| checkout.clone()))
+            .await;
+        let marker = ctx.store.marker(command.lease_epoch);
+        let owner = GitOwner {
+            marker: &marker,
+            on_spawn: &|_| {},
+        };
+        let switched = tokio::time::timeout(CREATE_TIMEOUT, async {
+            let commit =
+                repos::fetch(&trees.git, &worktree.repo, &checkout, Some(git_ref), &owner).await?;
+            let checkout = GitCommand::new(path, ["checkout", "--quiet", "--detach"])
+                .arg(&commit)
+                .arg("--")
+                .for_attempt(&owner);
+            trees.git.run(checkout).await.map_err(|e| {
+                if ctx.disk_low(&trees.root) || add_may_work_later(&e) {
+                    temporary(format!("worktree `{}`: {e}", path.display()))
+                } else {
+                    failed("check out the commit", &e)
+                }
+            })?;
+            Ok(())
+        })
+        .await;
+        match switched {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(temporary(format!(
+                    "worktree `{}`: fetching and checking out took longer than {} minutes",
+                    path.display(),
+                    CREATE_TIMEOUT.as_secs() / 60
+                )));
+            }
+        }
+    }
+    let head = trees
+        .git
+        .run(GitCommand::new(path, ["rev-parse", "HEAD"]))
+        .await
+        .map_err(|e| failed("read its commit", &e))?;
+    Ok(head.trim().to_owned())
+}
+
+/// How many changed files a refusal names.
+const MAX_LISTED_CHANGES: usize = 10;
+
 async fn create_locked(
     ctx: &Context,
     command: &StartJob,

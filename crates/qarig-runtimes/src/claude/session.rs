@@ -50,7 +50,7 @@ use crate::io::{
 };
 use crate::lines::read_line;
 use crate::plan::LaunchPlan;
-use crate::runtime::{AgentSession, SessionRef};
+use crate::runtime::{AgentSession, SessionRef, Steered};
 use crate::stderr::Stderr;
 
 /// How long one write to Claude Code's stdin may take; an agent that stopped reading is
@@ -91,6 +91,8 @@ struct State {
     problem: Option<InitProblem>,
     /// The node is disposing the session (then an exit is expected).
     disposing: bool,
+    /// Messages written while a turn ran that Claude Code has not said it read.
+    unread: Vec<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -225,13 +227,16 @@ pub(crate) async fn start(
                 process: process_identity(identity),
             })
             .await?;
-        io.events
-            .emit(SessionEvent::SessionStarted {
-                session_id: session_id.clone(),
-                runtime_version: settings.version.clone(),
-                transcript: None,
-            })
-            .await?;
+        // A copy's id is in its first message.
+        if !settings.fork {
+            io.events
+                .emit(SessionEvent::SessionStarted {
+                    session_id: session_id.clone(),
+                    runtime_version: settings.version.clone(),
+                    transcript: None,
+                })
+                .await?;
+        }
         // What is known before `system/init`, which may come only after the prompt (or
         // never, if Claude Code fails first).
         io.events
@@ -273,7 +278,9 @@ pub(crate) async fn start(
             settings.cwd.clone(),
             settings.model.clone(),
             settings.verdict,
-        ),
+        )
+        .copied(settings.fork_usage),
+        unannounced: settings.fork,
         settings: settings.clone(),
         stderr,
         latest,
@@ -367,6 +374,33 @@ impl AgentSession for ClaudeSession {
                 },
             )
             .await
+    }
+
+    /// Writes another user message. Claude Code reads it after the tool call it is waiting for,
+    /// or, when the turn is just over, in a turn of its own; it names the messages a turn had
+    /// in `user_message_uuids`.
+    async fn steer(&mut self, id: &str, text: &str) -> Result<Steered, RuntimeError> {
+        let message = json!({
+            "type": "user",
+            "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+            "parent_tool_use_id": null,
+            "uuid": id
+        });
+        let mut stdin = self.writer.stdin.lock().await;
+        {
+            let mut state = lock(&self.state);
+            if !state.turn_running || state.interrupted {
+                return Ok(Steered::TooLate);
+            }
+            state.unread.push(id.to_owned());
+        }
+        match self.writer.write(&mut stdin, &message).await {
+            Ok(()) => Ok(Steered::Written),
+            Err(e) => {
+                lock(&self.state).unread.retain(|unread| unread != id);
+                Err(e)
+            }
+        }
     }
 
     async fn interrupt(&mut self) -> Result<(), RuntimeError> {
@@ -506,6 +540,8 @@ struct Pump {
     tree: SharedTree,
     reader: Arc<Mutex<Option<JoinHandle<()>>>>,
     parser: Parser,
+    /// A copy whose own session id is not known yet.
+    unannounced: bool,
     settings: SessionPlan,
     stderr: Stderr,
     latest: Latest,
@@ -594,12 +630,77 @@ impl Pump {
                 if interrupted {
                     self.parser.interrupt_sent();
                 }
+                self.announce(&message).await?;
+                self.messages_read(&message).await?;
                 for parsed in self.parser.line(&message) {
                     self.output(parsed, &line).await?;
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Reports a copy's session once its first message names it.
+    async fn announce(&mut self, message: &Value) -> Result<(), RuntimeError> {
+        if !self.unannounced {
+            return Ok(());
+        }
+        let Some(id) = message["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && *id != self.settings.session_id)
+        else {
+            return Ok(());
+        };
+        self.unannounced = false;
+        let id = SessionId::new(id);
+        self.parser.set_session(id.clone());
+        self.io
+            .events
+            .emit(SessionEvent::SessionStarted {
+                session_id: id,
+                runtime_version: self.settings.version.clone(),
+                transcript: None,
+            })
+            .await
+    }
+
+    /// Notes the messages Claude Code says it read, and a turn it started for one that arrived
+    /// when the turn before was over.
+    async fn messages_read(&mut self, message: &Value) -> Result<(), RuntimeError> {
+        let (read, resumed) = {
+            let mut state = lock(&self.state);
+            if state.unread.is_empty() {
+                return Ok(());
+            }
+            // A subagent's messages say nothing of the session's own turns.
+            let speaks = message["type"] == "assistant" && message["parent_tool_use_id"].is_null();
+            let named: Vec<&str> = message["user_message_uuids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let (read, unread) = std::mem::take(&mut state.unread)
+                .into_iter()
+                .partition::<Vec<_>, _>(|id| named.contains(&id.as_str()));
+            state.unread = unread;
+            let resumed = state.turn_ended && (speaks || !read.is_empty());
+            if resumed {
+                state.turn_ended = false;
+                state.turn_running = true;
+            }
+            (read, resumed)
+        };
+        if resumed {
+            self.io.events.emit(SessionEvent::TurnResumed).await?;
+        }
+        for id in read {
+            self.io
+                .events
+                .emit(SessionEvent::MessageRead { id })
+                .await?;
+        }
+        Ok(())
     }
 
     async fn output(&mut self, parsed: Parsed, line: &Line) -> Result<(), RuntimeError> {

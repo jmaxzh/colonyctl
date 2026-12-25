@@ -77,19 +77,6 @@ pub trait Runtime: Send + Sync {
         io: SessionIo,
     ) -> Result<Box<dyn AgentSession>, RuntimeError>;
 
-    /// Starts a new attempt that continues the agent session of an earlier attempt
-    /// (Codex `thread/resume`), for an orchestrator that explicitly asked for it (M3).
-    /// `plan` is the new attempt's plan, made by [`Runtime::prepare`] for its own
-    /// [`JobSpec`] and [`JobDir`] (new lease epoch, new job directory, new raw archive);
-    /// `previous` identifies the earlier session. Never used to recover an attempt after
-    /// a node restart.
-    async fn resume(
-        &self,
-        plan: LaunchPlan,
-        previous: &SessionRef,
-        io: SessionIo,
-    ) -> Result<Box<dyn AgentSession>, RuntimeError>;
-
     /// Files to upload for a session besides the raw archive, which the node uploads
     /// itself: for example the native transcript. Only files inside the runtime's own
     /// session directory (Codex `~/.codex/sessions`) that are not credential files
@@ -147,8 +134,8 @@ pub trait AgentSession: Send {
     /// The agent's session id (Codex thread id, Claude Code session id, ACP session id).
     fn session_id(&self) -> &SessionId;
 
-    /// What the node records to find the session again ([`Runtime::collect`], and
-    /// [`Runtime::resume`] from a later attempt).
+    /// What the node records to find the session again ([`Runtime::collect`], and a later
+    /// job that goes on from it, [`JobSpec::fork`]).
     fn session_ref(&self) -> SessionRef;
 
     /// Starts a turn with `prompt` (passed through the agent's stdin protocol, never on
@@ -156,6 +143,14 @@ pub trait AgentSession: Send {
     /// and end arrive as events. The first turn also carries what the plan asks for
     /// (Codex: skill input items and the verdict's `outputSchema`).
     async fn send(&mut self, prompt: &str) -> Result<(), RuntimeError>;
+
+    /// Gives the agent a message while its turn runs (Codex `turn/steer`; Claude Code: another
+    /// user message on its input). `id` is the message's UUID. Never tried again by the
+    /// runtime: the message must not arrive twice.
+    async fn steer(&mut self, id: &str, text: &str) -> Result<Steered, RuntimeError> {
+        let _ = (id, text);
+        Err(RuntimeError::NotImplemented("AgentSession::steer"))
+    }
 
     /// Asks the agent to end the current turn (Codex `turn/interrupt`, Claude Code's
     /// `interrupt` control request, ACP `session/cancel`). The turn's end arrives as an
@@ -177,8 +172,20 @@ pub trait AgentSession: Send {
     async fn dispose(self: Box<Self>, grace: Duration) -> Result<SessionExit, RuntimeError>;
 }
 
+/// What became of a message given to an agent while its turn runs ([`AgentSession::steer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steered {
+    /// The agent has it, in this turn.
+    Delivered,
+    /// Written to the agent; [`crate::SessionEvent::MessageRead`] follows when it has read it,
+    /// in this turn or in one of its own right after.
+    Written,
+    /// No turn was running any more: the agent does not have it.
+    TooLate,
+}
+
 /// Identifies a session on its node, so that its transcript can be collected (also after
-/// the node restarted) and a later attempt can continue it ([`Runtime::resume`]). Stored
+/// the node restarted) and a later job can go on from it ([`JobSpec::fork`]). Stored
 /// as `session.json` in the job directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

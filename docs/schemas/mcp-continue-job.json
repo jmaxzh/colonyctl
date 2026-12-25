@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ContinueJobParams",
+  "description": "Parameters of `continue_job`.",
+  "type": "object",
+  "properties": {
+    "agent": {
+      "description": "Another agent; only with `new_session`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "client_request_id": {
+      "description": "Idempotency key for a retried call: use a UUID.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientRequestId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "job": {
+      "description": "The ended job. The new job runs on its machine and in its directory, and its agent\nremembers it.",
+      "$ref": "#/$defs/JobId"
+    },
+    "new_session": {
+      "description": "Start a new agent session, told only how the earlier job ended (default false).",
+      "type": "boolean",
+      "default": false
+    },
+    "only_unfinished": {
+      "description": "Take over only the checks that have not passed (default false: all of them again).",
+      "type": "boolean",
+      "default": false
+    },
+    "prompt": {
+      "description": "What to do now, for example what was fixed.",
+      "type": "string"
+    },
+    "ref": {
+      "description": "Check out this branch, tag or commit first (jobs with a worktree of their own only).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "timeout_s": {
+      "description": "Timeout in seconds; defaults to the earlier job's.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "title": {
+      "description": "A short title; defaults to the earlier job's.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "job",
+    "prompt"
+  ],
+  "$defs": {
+    "AgentName": {
+      "description": "The name of an agent definition (`[agents.<name>]` in `qarig.toml`).",
+      "type": "string"
+    },
+    "ClientRequestId": {
+      "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "JobId": {
+      "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  }
+}

@@ -67,6 +67,13 @@ pub enum Command {
     Report(ReportArgs),
     /// Change the result of a check, with the reason; the agent's own result stays recorded.
     Review(ReviewArgs),
+    /// Answer the question a job's agent asked.
+    Answer(AnswerArgs),
+    /// Tell a running job's agent something.
+    Message(MessageArgs),
+    /// Go on where an ended job stopped: a new job on its machine, in its directory, whose
+    /// agent remembers it.
+    Continue(Box<ContinueArgs>),
     /// Record a human evaluation of a job (not available yet).
     Label(LaterArgs),
     /// Experiments (not available yet).
@@ -315,6 +322,66 @@ pub struct ReviewArgs {
     pub reason: String,
 }
 
+/// `answer`.
+#[derive(Debug, Args)]
+pub struct AnswerArgs {
+    /// The job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: JobId,
+    /// The answer (`-` reads it from stdin).
+    #[arg(value_name = "TEXT")]
+    pub text: String,
+    /// Which question it answers (default: the one the agent waits with now).
+    #[arg(long, value_name = "NUMBER")]
+    pub question: Option<u32>,
+}
+
+/// `message`.
+#[derive(Debug, Args)]
+pub struct MessageArgs {
+    /// The job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: JobId,
+    /// What to tell the agent (`-` reads it from stdin).
+    #[arg(value_name = "TEXT")]
+    pub text: String,
+}
+
+/// `continue`.
+#[derive(Debug, Args)]
+pub struct ContinueArgs {
+    /// The ended job (`12` or `#12`).
+    #[arg(value_name = "JOB")]
+    pub job: JobId,
+    /// What to do now.
+    #[arg(long, short)]
+    pub prompt: Option<String>,
+    /// Read the prompt from this file (`-` for stdin).
+    #[arg(long, value_name = "FILE")]
+    pub prompt_file: Option<PathBuf>,
+    /// Check out this branch, tag or commit first (only a job with a worktree of its own).
+    #[arg(long = "ref", value_name = "REF")]
+    pub git_ref: Option<String>,
+    /// `unfinished`: take over only the checks that have not passed.
+    #[arg(long, value_name = "WHICH", value_parser = ["unfinished"])]
+    pub only: Option<String>,
+    /// Start a new agent session in the same directory; it is told how the earlier job ended.
+    #[arg(long)]
+    pub fresh: bool,
+    /// Another agent definition (needs `--fresh`).
+    #[arg(long, short, requires = "fresh")]
+    pub agent: Option<AgentName>,
+    /// A short title for the board (default: the earlier job's).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// Timeout in seconds (default: the earlier job's).
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout_s: Option<u64>,
+    /// An idempotency key, best a UUID.
+    #[arg(long)]
+    pub client_request_id: Option<ClientRequestId>,
+}
+
 /// `wait`.
 #[derive(Debug, Args)]
 #[command(group = clap::ArgGroup::new("target").required(true).args(["jobs", "task"]))]
@@ -331,6 +398,11 @@ pub struct WaitArgs {
     /// Return when all of the jobs have finished.
     #[arg(long)]
     pub all: bool,
+    /// Return as well when a job needs you: its agent asks something, it has been quiet for long,
+    /// or its machine went away. To go on waiting, pass the `attentionCursor` of the result
+    /// (`--attention=5`), so that the same thing does not wake you again.
+    #[arg(long, value_name = "CURSOR", num_args = 0..=1, require_equals = true, default_missing_value = "0")]
+    pub attention: Option<u64>,
     /// How long to wait at most, for example `90s`, `30m`, `4h` or seconds.
     #[arg(long, default_value = DEFAULT_WAIT_TIMEOUT, value_parser = parse_duration)]
     pub timeout: Duration,

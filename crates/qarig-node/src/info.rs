@@ -68,6 +68,7 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
             .collect(),
         user_plugins: config.policy.allow_user_plugins,
         checks: ctx.reports.is_some(),
+        continues: true,
     }
 }
 

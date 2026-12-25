@@ -1100,7 +1100,11 @@ impl Fake {
                         self.append_log(&json!({ "write": path, "error": e.to_string() }));
                     }
                 }
-                Action::Sleep(_) | Action::WaitMessage | Action::WaitFile(_) => {}
+                // Codex answers `turn/steer` whatever the model does.
+                Action::Sleep(_)
+                | Action::Deaf(_)
+                | Action::WaitMessage
+                | Action::WaitFile(_) => {}
                 Action::Crash => return Some(ExitCode::from(3)),
                 Action::Final { text, verdict } => {
                     let text = if verdict_requested {

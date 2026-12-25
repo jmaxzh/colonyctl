@@ -102,6 +102,20 @@
       ]
     },
     {
+      "description": "Tell the agent of a running attempt something (protocol 1.4).",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "message"
+        }
+      },
+      "$ref": "#/$defs/JobMessage",
+      "required": [
+        "type"
+      ]
+    },
+    {
       "description": "Re-probe resources and runtimes now.",
       "type": "object",
       "properties": {
@@ -347,6 +361,66 @@
         }
       ]
     },
+    "ContinueFrom": {
+      "description": "An ended attempt that a job continues.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "Its number.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "Its job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "jobKey": {
+          "description": "Its job's key.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JobKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "leaseEpoch": {
+          "description": "Its lease epoch: what the node knows it by.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "newSession": {
+          "description": "Start a new agent session in the same directory, instead of a copy of the earlier one\nthat knows what was said and done.",
+          "type": "boolean",
+          "default": false
+        },
+        "ref": {
+          "description": "Check out this branch, tag or commit first (worktrees of qarig's only).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "usage": {
+          "description": "The cumulative tokens of the session so far, which a runtime that goes on counting from\nthere includes in its totals.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenCounts"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch"
+      ]
+    },
     "Effort": {
       "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
       "type": "string"
@@ -373,6 +447,49 @@
       "type": "string",
       "pattern": "^[0-9a-f]{32}$"
     },
+    "JobMessage": {
+      "description": "A message for the agent of a running attempt, or the answer to its question (protocol 1.4).\nThe node takes each message once, by its id, and answers with `message_result` events. It is\nnever sent again: what did not arrive is reported to whoever sent it.",
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "description": "The attempt.",
+          "$ref": "#/$defs/AttemptNo"
+        },
+        "job": {
+          "description": "The job.",
+          "$ref": "#/$defs/JobId"
+        },
+        "leaseEpoch": {
+          "description": "Its lease epoch.",
+          "$ref": "#/$defs/LeaseEpoch"
+        },
+        "message": {
+          "description": "The message.",
+          "$ref": "#/$defs/MessageId"
+        },
+        "question": {
+          "description": "The question it answers; `None` for a message of the sender's own accord.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "text": {
+          "description": "The text, at most [`super::limits::MAX_MESSAGE_BYTES`].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job",
+        "attempt",
+        "leaseEpoch",
+        "message",
+        "text"
+      ]
+    },
     "Label": {
       "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
       "type": "string",
@@ -383,6 +500,11 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "MessageId": {
+      "description": "A message for the agent of a running job, given by the hub. The node takes each only once.",
+      "type": "string",
+      "format": "uuid"
     },
     "NodeName": {
       "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
@@ -807,6 +929,17 @@
             "$ref": "#/$defs/CheckSpec"
           }
         },
+        "continues": {
+          "description": "The earlier attempt on this node whose work the job continues (protocol 1.4): it runs in\nthat attempt's directory. Only nodes that say they do (`NodeInfo.continues`) get such a\njob.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinueFrom"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "job": {
           "description": "The job.",
           "$ref": "#/$defs/JobId"
@@ -829,6 +962,15 @@
         "prompt": {
           "description": "The prompt, passed to the agent on stdin (at most\n[`super::limits::MAX_PROMPT_BYTES`]).",
           "type": "string"
+        },
+        "questionWaitS": {
+          "description": "How long the agent may wait for an answer to a question of its own, in seconds\n(protocol 1.4). `None` or 0: it cannot ask.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "resources": {
           "description": "Resources the attempt holds while it runs.",
@@ -935,6 +1077,51 @@
       "description": "An RFC 3339 timestamp in UTC.",
       "type": "string",
       "format": "date-time"
+    },
+    "TokenCounts": {
+      "description": "Normalised token classes. This is where vendors' different definitions of \"input\" are\nreconciled: for Codex, whose `input_tokens` include cached tokens,\n`inputUncached = input_tokens - cached_input_tokens`.",
+      "type": "object",
+      "properties": {
+        "cacheRead": {
+          "description": "Input tokens read from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheWrite": {
+          "description": "Input tokens written to the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inputUncached": {
+          "description": "Input tokens not served from the prompt cache.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "description": "Output tokens, including reasoning tokens.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reasoning": {
+          "description": "Reasoning tokens (part of `output`), when the vendor reports them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "inputUncached",
+        "cacheRead",
+        "cacheWrite",
+        "output"
+      ]
     },
     "VerdictMode": {
       "description": "Whether the agent must report a verdict.",

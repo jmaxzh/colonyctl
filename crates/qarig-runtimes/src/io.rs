@@ -79,6 +79,13 @@ pub enum SessionEvent {
     /// The agent's verdict, when the definition asks for one; sent at the end of the
     /// turn that produced it.
     Verdict(VerdictOutcome),
+    /// The agent has read a message written with [`crate::AgentSession::steer`].
+    MessageRead {
+        /// The message's id.
+        id: String,
+    },
+    /// The agent started a turn by itself, for a message that arrived when its turn was over.
+    TurnResumed,
     /// A turn ended.
     TurnEnded(TurnEnd),
     /// A warning or note (for example an unknown CLI version or an unparsable line).

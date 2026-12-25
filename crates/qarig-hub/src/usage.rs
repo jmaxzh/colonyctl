@@ -29,9 +29,9 @@
 //!    running total, when it has one), and the protocol totals must equal either their
 //!    sum or the sum of the first records in order; the number of records they lag is
 //!    recorded and is no mismatch. The order is the rollout's, by the records' running
-//!    totals, not the order they arrived in ([`rollout_records`]). `thread_token_usage` counts the whole thread: when an
-//!    attempt resumes an earlier attempt's thread (M3), the earlier attempts' records
-//!    must be subtracted first. Agreement gives `usage_reconciled = 1`, anything else
+//!    totals, not the order they arrived in ([`rollout_records`]). `thread_token_usage` counts the whole thread: in
+//!    a copy of an earlier attempt's session, what it says before the first record is
+//!    subtracted first. Agreement gives `usage_reconciled = 1`, anything else
 //!    `0`; `usage_mismatch_json` holds the details either way ([`details`]).
 //! 4. Codex telemetry is matched once the rollout and the telemetry are both complete:
 //!    in each session, telemetry requests in their order are matched to the next rollout
@@ -102,6 +102,9 @@ pub(crate) struct AttemptUsage {
     pub rows: Vec<Row>,
     /// The latest cumulative totals, if any.
     pub totals: Option<TokenCounts>,
+    /// Whether the session is a copy of an earlier attempt's: Codex goes on counting from
+    /// there in `thread_token_usage`.
+    pub copied: bool,
     /// How many `dropped` markers of `usage` events the attempt's node sent for it.
     pub dropped_markers: u64,
 }
@@ -270,7 +273,12 @@ fn codex_totals(usage: &AttemptUsage, totals: TokenCounts) -> CodexCheck {
     let sum = records
         .iter()
         .fold(TokenCounts::default(), |sum, r| sum + r.tokens);
-    let cumulative = records.last().and_then(|r| r.cumulative);
+    let mut cumulative = records.last().and_then(|r| r.cumulative);
+    if usage.copied {
+        // What was used before the first record was used in the session it was copied from.
+        let before = records.first().and_then(|r| r.cumulative?.since(&r.tokens));
+        cumulative = cumulative.map(|c| before.and_then(|b| c.since(&b)).unwrap_or(c));
+    }
     let adds_up = cumulative.map(|c| same_classes(&sum, &c));
     let mut prefix = TokenCounts::default();
     let mut prefixes = vec![prefix];
@@ -516,7 +524,37 @@ fn load(tx: &Connection, node: &str, job: u64, attempt: u32) -> Result<Option<At
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let totals = tx
+    let totals = totals(tx, job, attempt)?;
+    let copied: bool = tx.query_row(
+        "SELECT continues_new_session IS 0 FROM jobs WHERE id = ?1",
+        [i64_of(job)],
+        |r| r.get(0),
+    )?;
+    let dropped_markers: i64 = tx.query_row(
+        "SELECT count(*) FROM node_events INDEXED BY node_events_dropped
+          WHERE job = ?1 AND attempt = ?2 AND node = ?3 AND kind = 'dropped' AND applied = 1
+            AND json_extract(body_json, '$.originalKind') = 'usage'",
+        params![i64_of(job), attempt, node],
+        |r| r.get(0),
+    )?;
+    Ok(Some(AttemptUsage {
+        runtime: runtime.parse().ok(),
+        ended,
+        sources,
+        rows,
+        totals,
+        copied,
+        dropped_markers: u64_of(dropped_markers),
+    }))
+}
+
+/// The latest cumulative totals of an attempt.
+pub(crate) fn totals(
+    conn: &Connection,
+    job: u64,
+    attempt: u32,
+) -> Result<Option<TokenCounts>, Fail> {
+    Ok(conn
         .query_row(
             "SELECT input_uncached, cache_read, cache_write, output, reasoning FROM usage_totals
               WHERE job = ?1 AND attempt = ?2 ORDER BY node_at_ms DESC, id DESC LIMIT 1",
@@ -531,22 +569,7 @@ fn load(tx: &Connection, node: &str, job: u64, attempt: u32) -> Result<Option<At
                 })
             },
         )
-        .optional()?;
-    let dropped_markers: i64 = tx.query_row(
-        "SELECT count(*) FROM node_events INDEXED BY node_events_dropped
-          WHERE job = ?1 AND attempt = ?2 AND node = ?3 AND kind = 'dropped' AND applied = 1
-            AND json_extract(body_json, '$.originalKind') = 'usage'",
-        params![i64_of(job), attempt, node],
-        |r| r.get(0),
-    )?;
-    Ok(Some(AttemptUsage {
-        runtime: runtime.parse().ok(),
-        ended,
-        sources,
-        rows,
-        totals,
-        dropped_markers: u64_of(dropped_markers),
-    }))
+        .optional()?)
 }
 
 /// Reconciles the attempt `(job, attempt)` of `node` and stores the result: the roles of
@@ -622,6 +645,7 @@ mod tests {
     /// and three telemetry requests, the first a 2-token background request.
     fn codex() -> AttemptUsage {
         AttemptUsage {
+            copied: false,
             runtime: Some(RuntimeId::Codex),
             ended: true,
             sources: BTreeMap::from([
@@ -706,6 +730,25 @@ mod tests {
 
     /// A stopped turn can leave the protocol totals behind the rollout: equal to the sum
     /// of the first records in order is a lag, not a mismatch.
+    /// A copy of an earlier session: Codex counts on from what that had used.
+    #[test]
+    fn a_copied_session_leaves_out_what_was_used_before() {
+        let before = tokens(500, 100, 50);
+        let (a, b) = (tokens(1000, 400, 20), tokens(300, 100, 10));
+        let mut usage = AttemptUsage {
+            totals: Some(a + b),
+            rows: vec![
+                record(1, "resp_1", a, before + a),
+                record(2, "resp_2", b, before + a + b),
+            ],
+            sources: [(CODEX_ROLLOUT.to_owned(), report(2, 0))].into(),
+            ..codex()
+        };
+        assert_eq!(reconcile(&usage).reconciled, Some(false));
+        usage.copied = true;
+        assert_eq!(reconcile(&usage).reconciled, Some(true));
+    }
+
     #[test]
     fn codex_totals_may_lag_the_rollout() {
         let mut usage = codex();
@@ -938,6 +981,7 @@ mod tests {
     #[test]
     fn claude_code_reconciles_its_telemetry() {
         let usage = AttemptUsage {
+            copied: false,
             runtime: Some(RuntimeId::ClaudeCode),
             ended: true,
             sources: BTreeMap::from([(OTEL.to_owned(), report(3, 0))]),
@@ -1016,6 +1060,7 @@ mod tests {
         }
         for order in orders {
             let mut state = AttemptUsage {
+                copied: false,
                 runtime: complete.runtime.clone(),
                 ..AttemptUsage::default()
             };

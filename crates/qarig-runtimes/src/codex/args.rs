@@ -36,6 +36,7 @@ use qarig_protocol::domain::{
     Permissions, RuntimeId, SnapshotMcpServer, VerdictMode, node_secret_refs,
 };
 use qarig_protocol::ids::{AttemptNo, JobId, LeaseEpoch};
+use qarig_protocol::usage::TokenCounts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -101,6 +102,12 @@ pub(crate) struct SessionPlan {
     /// ([`UserConfig::effective_digest`]), hex; reported for the environment fingerprint.
     #[serde(default)]
     pub effective_config_sha256: Option<String>,
+    /// The thread to start as a copy of (`thread/fork`).
+    #[serde(default)]
+    pub fork: Option<String>,
+    /// The tokens that thread had used.
+    #[serde(default)]
+    pub fork_usage: Option<TokenCounts>,
 }
 
 /// A `skill` input item.
@@ -119,7 +126,17 @@ impl SessionPlan {
             .map_err(|e| RuntimeError::InvalidPlan(format!("not a Codex launch plan: {e}")))
     }
 
-    /// `thread/start` parameters.
+    /// The method that establishes the thread.
+    pub(crate) fn thread_method(&self) -> &'static str {
+        if self.fork.is_some() {
+            "thread/fork"
+        } else {
+            "thread/start"
+        }
+    }
+
+    /// `thread/start` or `thread/fork` parameters. Codex 0.180 ignores `developerInstructions`
+    /// in a copy: the thread keeps those it began with, which are the same definition's.
     pub(crate) fn thread_start_params(&self) -> Value {
         let mut params = json!({
             "cwd": self.cwd,
@@ -132,6 +149,9 @@ impl SessionPlan {
         }
         if let Some(instructions) = &self.developer_instructions {
             params["developerInstructions"] = json!(instructions);
+        }
+        if let Some(thread) = &self.fork {
+            params["threadId"] = json!(thread);
         }
         params
     }
@@ -450,6 +470,8 @@ pub(crate) fn build_plan(
         mcp_servers: definition.mcp.keys().cloned().collect(),
         user_plugins: definition.user_plugins,
         effective_config_sha256: user.effective_digest.map(|d| d.to_hex()),
+        fork: job.fork.as_ref().map(|f| f.session.session_id.to_string()),
+        fork_usage: job.fork.as_ref().and_then(|f| f.usage),
     };
     let plan = LaunchPlan {
         runtime: RuntimeId::Codex,
@@ -732,6 +754,7 @@ mod tests {
             telemetry: None,
             timeout: None,
             marker: AttemptMarker::new("node-1", 57),
+            fork: None,
         }
     }
 
