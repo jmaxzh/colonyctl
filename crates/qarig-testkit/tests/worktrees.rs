@@ -584,6 +584,19 @@ async fn changed_files_are_not_overwritten_and_a_new_session_is_told_what_happen
     );
     assert_eq!(std::fs::read_to_string(dir.join("a.txt"))?, "changed\n");
 
+    // Nor in what an agent made of the worktree: git would run what that configuration names.
+    fixture.git(&dir, &["checkout", "--quiet", "--", "a.txt"])?;
+    let dot_git = std::fs::read(dir.join(".git"))?;
+    let other = fixture.base.join("other");
+    fixture.git(&fixture.base, &["init", "--quiet", &plain(&other)])?;
+    let link = format!("gitdir: {}\n", plain(&other.join(".git")));
+    std::fs::write(dir.join(".git"), link)?;
+    let (_, body) = fixture.go_on(&first, json!({ "ref": "fix" })).await?;
+    let job = body["job"].as_u64().unwrap_or_default();
+    let refused = fixture.finished(job).await?;
+    assert_eq!(refused["outcome"], "infra_error", "{refused}");
+    std::fs::write(dir.join(".git"), dot_git)?;
+
     write_fake_codex_script(&fixture.cluster.codex_home(), second_round())?;
     let (_, body) = fixture
         .go_on(

@@ -45,7 +45,9 @@ agent that finds everything out again.
 - **The node decides whether nothing of the earlier job runs any more**, by its own launch record. The hub may have given up a job
   whose node was away while its agent went on.
 - **Only worktrees qarig made are switched to another version**, and only when no file git knows is changed. Otherwise the job fails and
-  names the files.
+  names the files. Whether it is still the worktree it was made as is checked before git reads a file there, as when cleaning up
+  ([0025](0025-m2-multiple-machines.md)): an agent can rewrite its `.git`. A checkout that began is carried through, also when
+  the job is stopped: one broken off would look like somebody's changes.
 - What cannot be done fails with the reason. Nothing falls back to a new session by itself.
 - **Usage is each job's own.** Codex counts on in a copy and says where it starts; that is subtracted. Claude Code's documentation says
   so of the cost only; its token totals count as the whole conversation's when the models' costs add up to that cost.

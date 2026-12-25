@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use qarig_testkit::{
-    CLAUDE_AGENT, TEST_AGENT, TestCluster, TestResult, fake_claude, fake_codex, hub_config,
-    write_fake_claude_script, write_fake_codex_script,
+    CLAUDE_AGENT, TEST_AGENT, TestCluster, TestResult, WAIT, eventually, fake_claude, fake_codex,
+    hub_config, write_fake_claude_script, write_fake_codex_script,
 };
 use serde_json::{Value, json};
 
@@ -36,6 +36,23 @@ async fn send(cluster: &TestCluster, job: u64, body: Value) -> TestResult<(u16, 
 async fn wait(cluster: &TestCluster, job: u64, cursor: Value, timeout_s: u32) -> TestResult<Value> {
     let request = json!({ "jobs": [job], "attention": cursor, "timeoutS": timeout_s });
     Ok(cluster.api()?.post("/api/v1/wait", &request).await?.1)
+}
+
+/// Lets the agent end its turn (the file `go` in `dir`) a moment after the node got the message:
+/// by then the agent has been given it, if it is given it at all before the turn is over.
+async fn let_go_once_received(cluster: &TestCluster, dir: &std::path::Path) -> TestResult {
+    let db = cluster.hub_db()?;
+    eventually(WAIT, || async {
+        db.query_row(
+            "SELECT 1 FROM job_messages WHERE state = 'received'",
+            [],
+            |_| Ok(()),
+        )
+        .ok()
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Ok(std::fs::write(dir.join("go"), "")?)
 }
 
 /// The job once its agent waits for an answer.
@@ -71,7 +88,7 @@ async fn a_question_is_answered_and_the_job_goes_on() -> TestResult {
             [ passed("A2"), { "final": "all done" } ]
         ]),
     )?;
-    let job = dispatch(&cluster, TEST_AGENT, Some(4)).await?;
+    let job = dispatch(&cluster, TEST_AGENT, Some(10)).await?;
     let view = asking(&cluster, job).await?;
     let question = &view["question"];
     assert_eq!(question["question"], 1);
@@ -83,7 +100,7 @@ async fn a_question_is_answered_and_the_job_goes_on() -> TestResult {
     assert_eq!(woken["attention"][0]["kind"], "question", "{woken}");
     assert_eq!(woken["attention"][0]["question"]["question"], 1);
     // The same question does not wake a second time, but is still shown.
-    let again = wait(&cluster, job, woken["attentionCursor"].clone(), 5).await?;
+    let again = wait(&cluster, job, woken["attentionCursor"].clone(), 11).await?;
     assert_eq!(again["timedOut"], true, "{again}");
     assert_eq!(again["attention"][0]["kind"], "question");
     // Who does not ask for it is not woken.
@@ -223,7 +240,7 @@ async fn a_late_message_to_claude_code_opens_another_turn() -> TestResult {
     write_fake_claude_script(
         &cluster.claude_config_dir(),
         json!([
-            [ passed("A1"), { "deafMs": 1500 }, { "final": "first" } ],
+            [ passed("A1"), { "deafUntilFile": "go" }, { "final": "first" } ],
             [ passed("A2"), { "final": "second" } ]
         ]),
     )?;
@@ -232,7 +249,14 @@ async fn a_late_message_to_claude_code_opens_another_turn() -> TestResult {
         .api()?
         .job_until(job, |view| view["checks"]["reported"] == 1)
         .await?;
-    let (_, sent) = send(&cluster, job, json!({ "text": "And A2" })).await?;
+    let config = cluster.claude_config_dir();
+    let text = json!({ "text": "And A2" });
+    let (sent, held) = tokio::join!(
+        send(&cluster, job, text),
+        let_go_once_received(&cluster, &config)
+    );
+    held?;
+    let (_, sent) = sent?;
     assert_eq!(sent["state"], "delivered", "{sent}");
     let view = cluster.api()?.finished(job).await?;
     assert_eq!(
@@ -253,16 +277,21 @@ async fn an_early_answer_waits_for_the_end_of_the_turn() -> TestResult {
     write_fake_codex_script(
         &cluster.codex_home(),
         json!([
-            [ passed("A1"), ask(), { "sleepMs": 1500 }, { "final": "I asked" } ],
+            [ passed("A1"), ask(), { "waitFile": "go" }, { "final": "I asked" } ],
             [ passed("A2"), { "final": "done" } ]
         ]),
     )?;
     let job = dispatch(&cluster, TEST_AGENT, None).await?;
     asking(&cluster, job).await?;
-    let started = std::time::Instant::now();
-    let (_, sent) = send(&cluster, job, json!({ "text": "This one", "question": 1 })).await?;
+    let home = cluster.codex_home();
+    let answer = json!({ "text": "This one", "question": 1 });
+    let (sent, held) = tokio::join!(
+        send(&cluster, job, answer),
+        let_go_once_received(&cluster, &home)
+    );
+    held?;
+    let (_, sent) = sent?;
     assert_eq!(sent["state"], "delivered", "{sent}");
-    assert!(started.elapsed() > Duration::from_millis(500));
     let view = cluster.api()?.finished(job).await?;
     assert_eq!(view["verdict"], "passed", "{view}");
     cluster.shutdown().await

@@ -267,6 +267,15 @@ struct Waiting {
     since: Instant,
 }
 
+/// What is needed to give a running agent something.
+struct Talk<'a> {
+    ids: AttemptIds,
+    session: &'a mut dyn AgentSession,
+    /// Where the steps the node makes itself go.
+    steps: &'a EventSink,
+    stop: &'a mut watch::Receiver<Option<StopRequest>>,
+}
+
 /// What the event pump collected.
 #[derive(Default)]
 struct PumpResult {
@@ -1145,7 +1154,7 @@ impl Executor {
                                         early = Some(message.clone());
                                         None
                                     } else if let Err(e) = self
-                                        .answer(ids, session.as_mut(), &steps, reports.as_ref(), &message, waiting.take(), &mut timeout_at)
+                                        .answer(Talk { ids, session: session.as_mut(), steps: &steps, stop: &mut stop }, reports.as_ref(), &message, waiting.take(), &mut timeout_at)
                                         .await
                                     {
                                         errors.push(format!("the answer could not be sent to the agent: {e}"));
@@ -1155,10 +1164,10 @@ impl Executor {
                                     }
                                 }
                                 (Some(_), ..) => Some("the agent does not wait for an answer to this question"),
-                                (None, _, Some(_)) => Some("the agent waits for the answer to its question"),
+                                (None, Some(_), _) | (None, _, Some(_)) => Some("the agent waits for the answer to its question"),
                                 (None, ..) if stopped.is_some() || turn.is_some() => Some("the job was ending"),
                                 (None, ..) => {
-                                    self.steer(ids, session.as_mut(), &steps, message.clone(), &mut unread).await;
+                                    self.steer(Talk { ids, session: session.as_mut(), steps: &steps, stop: &mut stop }, message.clone(), &mut unread).await;
                                     None
                                 }
                             };
@@ -1189,7 +1198,7 @@ impl Executor {
                         // Whatever happens to the turn that only adds results, the job's end
                         // is decided.
                         () = sleep_until_opt(timeout_at), if reminded_at.is_some() => break,
-                        () = sleep_until_opt(timeout_at), if stopped.is_none() && waiting.is_none() => {
+                        () = sleep_until_opt(timeout_at), if stopped.is_none() && waiting.is_none() && unread_until.is_none() => {
                             timed_out = true;
                             let request = StopRequest { reason: StopReason::Timeout, grace: DEFAULT_STOP_GRACE };
                             stopped = Some(request);
@@ -1222,9 +1231,12 @@ impl Executor {
                             Some(answer) => {
                                 if let Err(e) = self
                                     .answer(
-                                        ids,
-                                        session.as_mut(),
-                                        &steps,
+                                        Talk {
+                                            ids,
+                                            session: session.as_mut(),
+                                            steps: &steps,
+                                            stop: &mut stop,
+                                        },
                                         Some(reports),
                                         &answer,
                                         Some(now),
@@ -1384,12 +1396,10 @@ impl Executor {
     }
 
     /// Gives the agent the answer to its question: its next turn.
-    #[expect(clippy::too_many_arguments, reason = "the state of one attempt's loop")]
+    /// A stop does not wait for the agent to take it.
     async fn answer(
         &self,
-        ids: AttemptIds,
-        session: &mut dyn AgentSession,
-        steps: &EventSink,
+        talk: Talk<'_>,
         reports: Option<&report::Registration>,
         message: &JobMessage,
         waiting: Option<Waiting>,
@@ -1402,15 +1412,16 @@ impl Executor {
             "The answer to your question:\n\n{}\n\nGo on with your work.",
             message.text
         );
-        if let Err(e) = session.send(&prompt).await {
-            self.message_result(
-                ids,
-                message.message,
-                MessageState::Unknown,
-                Some("the agent did not take it"),
-            )
-            .await;
-            return Err(e);
+        let ids = talk.ids;
+        let sent = tokio::select! {
+            sent = talk.session.send(&prompt) => sent.map(|()| true),
+            _ = stop_requested(talk.stop) => Ok(false),
+        };
+        if !matches!(sent, Ok(true)) {
+            let why = Some("the agent did not take it");
+            self.message_result(ids, message.message, MessageState::Unknown, why)
+                .await;
+            return sent.map(|_| ());
         }
         let waited = waiting.since.elapsed();
         *timeout_at = timeout_at.map(|at| at + waited);
@@ -1425,44 +1436,39 @@ impl Executor {
             waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         });
         self.ctx.events.push(answered.into()).await;
-        self.message_delivered(ids, steps, message).await;
+        self.message_delivered(ids, talk.steps, message).await;
         Ok(())
     }
 
-    /// Gives a message to the agent while its turn runs.
-    async fn steer(
-        &self,
-        ids: AttemptIds,
-        session: &mut dyn AgentSession,
-        steps: &EventSink,
-        message: JobMessage,
-        unread: &mut Vec<JobMessage>,
-    ) {
+    /// Gives a message to the agent while its turn runs. A stop does not wait for its answer.
+    async fn steer(&self, talk: Talk<'_>, message: JobMessage, unread: &mut Vec<JobMessage>) {
         let id = message.message;
-        let steered =
-            tokio::time::timeout(STEER_TIMEOUT, session.steer(&id.to_string(), &message.text))
-                .await;
-        let (state, detail) = match steered {
-            Ok(Ok(Steered::Delivered)) => {
-                return self.message_delivered(ids, steps, &message).await;
+        let (ids, text_id) = (talk.ids, id.to_string());
+        let steered = tokio::select! {
+            steered = tokio::time::timeout(
+                STEER_TIMEOUT,
+                talk.session.steer(&text_id, &message.text),
+            ) => steered.unwrap_or_else(|_| {
+                Err(RuntimeError::Agent("the agent did not answer in time".to_owned()))
+            }),
+            _ = stop_requested(talk.stop) => {
+                Err(RuntimeError::Agent("the job was stopped meanwhile".to_owned()))
             }
-            Ok(Ok(Steered::Written)) => {
+        };
+        let (state, detail) = match steered {
+            Ok(Steered::Delivered) => {
+                return self.message_delivered(ids, talk.steps, &message).await;
+            }
+            Ok(Steered::Written) => {
                 unread.push(message);
                 return;
             }
-            Ok(Ok(Steered::TooLate)) => (
+            Ok(Steered::TooLate) => (
                 MessageState::Failed,
                 "the agent had just ended its turn".to_owned(),
             ),
-            Ok(Err(RuntimeError::SessionEnded)) => {
-                (MessageState::Failed, "the agent has exited".to_owned())
-            }
-            Ok(Err(e @ RuntimeError::NotImplemented(_))) => (MessageState::Failed, e.to_string()),
-            Ok(Err(e)) => (MessageState::Unknown, e.to_string()),
-            Err(_) => (
-                MessageState::Unknown,
-                "the agent did not answer in time".to_owned(),
-            ),
+            Err(e @ RuntimeError::NotImplemented(_)) => (MessageState::Failed, e.to_string()),
+            Err(e) => (MessageState::Unknown, e.to_string()),
         };
         self.message_result(ids, id, state, Some(&detail)).await;
     }

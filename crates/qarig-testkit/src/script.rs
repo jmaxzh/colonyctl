@@ -51,9 +51,10 @@ pub enum Action {
     /// Waits until this file exists in the agent's configuration directory. Messages that
     /// arrive meanwhile are read.
     WaitFile(String),
-    /// Reads no message any more until the turn is over, and waits (Claude Code reads what
-    /// arrives while it writes its last answer in a turn of its own).
-    Deaf(Duration),
+    /// Reads no message any more until the turn is over, and waits for this file in the agent's
+    /// configuration directory (Claude Code reads what arrives while it writes its last answer
+    /// in a turn of its own).
+    Deaf(String),
     /// Ends the process in the middle of the turn.
     Crash,
     /// Ends the turn with a message, and a verdict if one was asked for.
@@ -92,8 +93,8 @@ impl Action {
         if let Some(ms) = value.get("sleepMs").and_then(Value::as_u64) {
             return Ok(Self::Sleep(Duration::from_millis(ms)));
         }
-        if let Some(ms) = value.get("deafMs").and_then(Value::as_u64) {
-            return Ok(Self::Deaf(Duration::from_millis(ms)));
+        if let Some(name) = text(value, "deafUntilFile") {
+            return Ok(Self::Deaf(name));
         }
         if value.get("waitMessage").is_some() {
             return Ok(Self::WaitMessage);

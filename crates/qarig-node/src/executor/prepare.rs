@@ -367,20 +367,7 @@ impl Executor {
                 from.job
             )));
         }
-        let recorded = RecordedLaunch {
-            root: row
-                .pid
-                .filter(|pid| *pid != 0)
-                .zip(row.process_start_time)
-                .map(|(pid, start_time)| qarig_platform::ProcessIdentity { pid, start_time }),
-            boot_id: row.boot_id.clone(),
-            marker: self.ctx.store.marker(from.lease_epoch),
-        };
-        let boot = self.ctx.store.boot_id().as_str().to_owned();
-        if !matches!(
-            qarig_platform::recorded_tree_alive(&recorded, &boot),
-            Ok(false)
-        ) {
+        if self.may_run(&row) {
             return Err(later(format!(
                 "processes of job {} may still run on this node",
                 from.job
@@ -409,6 +396,52 @@ impl Executor {
             session,
             usage: from.usage,
         }))
+    }
+
+    /// Whether processes of a recorded attempt may still run.
+    fn may_run(&self, row: &LaunchRow) -> bool {
+        let recorded = RecordedLaunch {
+            root: row
+                .pid
+                .filter(|pid| *pid != 0)
+                .zip(row.process_start_time)
+                .map(|(pid, start_time)| qarig_platform::ProcessIdentity { pid, start_time }),
+            boot_id: row.boot_id.clone(),
+            marker: self.ctx.store.marker(LeaseEpoch::new(row.lease_epoch)),
+        };
+        let boot = self.ctx.store.boot_id().as_str().to_owned();
+        !matches!(
+            qarig_platform::recorded_tree_alive(&recorded, &boot),
+            Ok(false)
+        )
+    }
+
+    /// The job of an ended attempt in `dir` whose processes the node could not end, if some of
+    /// them still run.
+    fn left_running(&self, dir: &std::path::Path) -> Result<Option<JobId>, crate::db::DbError> {
+        let left: Vec<(i64, String)> = self.ctx.store.with_conn(|conn| {
+            conn.prepare(
+                "SELECT lease_epoch, working_dir FROM launches
+                  WHERE working_dir IS NOT NULL AND ended_at_ms IS NOT NULL AND tree_gone = 0",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        })?;
+        for (epoch, used) in left {
+            if !qarig_platform::paths::overlaps(std::path::Path::new(&used), dir) {
+                continue;
+            }
+            let epoch = LeaseEpoch::new(u64::try_from(epoch).unwrap_or_default());
+            if let Some(row) = self
+                .ctx
+                .store
+                .launch(epoch)?
+                .filter(|row| self.may_run(row))
+            {
+                return Ok(Some(JobId::new(row.job)));
+            }
+        }
+        Ok(None)
     }
 
     /// The worktree of the earlier job, with the commit asked for checked out.
@@ -441,12 +474,18 @@ impl Executor {
             .map_err(unreadable)?
             .map(PathBuf::from)
             .ok_or_else(removed)?;
-        let resolved = qarig_platform::paths::resolve(&dir).map_err(|_| removed())?;
+        let resolved = qarig_platform::paths::resolve(&dir)
+            .map_err(|e| later(format!("`{}`: {e}", dir.display())))?;
         let found = worktree::containing(&self.ctx.store, &resolved)
             .map_err(unreadable)?
             .ok_or_else(removed)?;
-        let _using = self.ctx.worktrees.dirs.lock(&found.path).await;
+        let using = self.ctx.worktrees.dirs.lock(&found.path).await;
         let now = worktree::of_epoch(&self.ctx.store, found.epoch).map_err(unreadable)?;
+        if !worktree::root_is_there(&found.path) {
+            return Err(later(
+                "the worktree root is not there: its disk may not be mounted".to_owned(),
+            ));
+        }
         if !now.is_some_and(|now| now.used && now.state == worktree::State::Ready) || !dir.is_dir()
         {
             return Err(removed());
@@ -457,8 +496,14 @@ impl Executor {
                 from.job
             )));
         }
+        if let Some(job) = self.left_running(&dir).map_err(unreadable)? {
+            return Err(later(format!(
+                "processes of job {job} may still run in the worktree"
+            )));
+        }
         note_dir(&dir);
-        let commit = worktree::switch(&self.ctx, command, &found, from.git_ref.as_deref()).await?;
+        let git_ref = from.git_ref.as_deref();
+        let commit = worktree::switch(&self.ctx, command, &found, using, git_ref).await?;
         Ok((dir, Some(commit)))
     }
 

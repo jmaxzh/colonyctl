@@ -398,7 +398,10 @@ impl AgentSession for ClaudeSession {
             Ok(()) => Ok(Steered::Written),
             Err(e) => {
                 lock(&self.state).unread.retain(|unread| unread != id);
-                Err(e)
+                // Part of it, or all, may be in the pipe: not `SessionEnded`, which says no.
+                Err(RuntimeError::Agent(format!(
+                    "the message was not written whole: {e}"
+                )))
             }
         }
     }

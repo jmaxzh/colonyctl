@@ -408,12 +408,16 @@ pub(crate) fn attention(
         let Some((quiet, node)) = facts else {
             continue;
         };
-        let away = node.is_some_and(|node| core.live().get(&node).is_some_and(|n| !n.online()));
+        let away_since = node.and_then(|node| {
+            let live = core.live();
+            let node = live.get(&node).filter(|n| !n.online())?;
+            Some(node.offline_since_ms.max(core.started_ms))
+        });
         let question = open_question(core, conn, job.get())?;
         for (kind, holds) in [
             (AttentionKind::Question, question.is_some()),
             (AttentionKind::Quiet, quiet.is_some()),
-            (AttentionKind::Offline, away),
+            (AttentionKind::Offline, away_since.is_some()),
         ] {
             if !holds {
                 continue;
@@ -425,8 +429,10 @@ pub(crate) fn attention(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            // Without a note a node has not been away for long enough.
-            let Some((id, at)) = noted else {
+            // Without a note of this time a node has not been away for long enough.
+            let since = away_since.filter(|_| kind == AttentionKind::Offline);
+            let Some((id, at)) = noted.filter(|(_, at)| since.is_none_or(|since| *at >= since))
+            else {
                 continue;
             };
             new |= u64_of(id) > cursor;

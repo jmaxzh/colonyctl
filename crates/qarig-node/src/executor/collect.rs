@@ -255,12 +255,13 @@ impl Executor {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         // A copied session got its id after the file was written.
         let own = self.ctx.store.launch(ids.epoch).ok().flatten();
-        let session = session.map(|session| match own.and_then(|row| row.session_id) {
-            Some(id) => SessionRef {
-                session_id: SessionId::new(id),
+        // One that never got any has no transcript: the file names the session it copies.
+        let session = session.and_then(|session| match own {
+            Some(row) => Some(SessionRef {
+                session_id: SessionId::new(row.session_id?),
                 ..session
-            },
-            None => session,
+            }),
+            None => Some(session),
         });
         let Some(session) = session else {
             self.collect_notice(

@@ -749,6 +749,7 @@ fn hub_frames_round_trip() {
         "rejected",
         "ack",
         "start_job",
+        "message",
         "stop_job",
         "collect",
         "probe",
