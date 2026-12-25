@@ -10,6 +10,7 @@
 //!        --mcp-config <job>/config/mcp.json --strict-mcp-config
 //!        [--plugin-dir <job>/plugin]
 //!        [--json-schema '<verdict schema>']
+//!        [--setting-sources user]
 //!        --permission-mode <mode> [--tools <built-in tools>] [--allowedTools mcp__<server>__*,...]
 //!        --settings <job>/config/settings.json
 //! ```
@@ -30,6 +31,11 @@
 //!   macOS and Linux Claude Code's sandbox in the per-job settings file. Native Windows has
 //!   no sandbox, so `workspace-write` gets no shell tool there. The job's own MCP servers
 //!   are pre-approved with `--allowedTools mcp__<server>__*`.
+//! - `read-only` and `workspace-write` jobs load no settings of the repository
+//!   (`--setting-sources user`, which the permissions page recommends for repositories one
+//!   does not trust; ADR 0030): `claude -p` would run its hooks, `apiKeyHelper` and plugins
+//!   outside the sandbox and whatever the permission mode, and a job tests whatever commit it
+//!   is given. The repository's `CLAUDE.md` is not loaded then either; the agent is told to read it.
 //! - The per-job settings file (`--settings`, which ranks above the user's, the project's
 //!   and local settings and below managed settings) sets `DISABLE_AUTOUPDATER`,
 //!   `DISABLE_ERROR_REPORTING` and the job's telemetry variables in its `env`, because a
@@ -78,6 +84,10 @@ pub(crate) const MCP_CONFIG_FILE: &str = "config/mcp.json";
 pub(crate) const SETTINGS_FILE: &str = "config/settings.json";
 /// The instructions, relative to the job directory.
 pub(crate) const INSTRUCTIONS_FILE: &str = "config/instructions.md";
+/// What a job is told whose repository's settings, and with them its `CLAUDE.md`, are not
+/// loaded.
+pub(crate) const READ_PROJECT_INSTRUCTIONS: &str = "The project's own instructions were not loaded. Before you start, read those the working \
+     directory has: `CLAUDE.md`, `.claude/CLAUDE.md` and the files in `.claude/rules/`.";
 
 /// The file a skill directory's entry point has.
 pub(crate) const SKILL_FILE_NAME: &str = "SKILL.md";
@@ -328,10 +338,17 @@ pub(crate) fn build_plan(
         args.extend(["--effort".to_owned(), effort.as_str().to_owned()]);
     }
     let mut files = Vec::new();
-    if let Some(instructions) = &definition.instructions {
+    let confined = definition.permissions != Permissions::FullAccess;
+    let instructions: Vec<&str> = definition
+        .instructions
+        .as_deref()
+        .into_iter()
+        .chain(confined.then_some(READ_PROJECT_INSTRUCTIONS))
+        .collect();
+    if !instructions.is_empty() {
         files.push(PlannedFile {
             path: PathBuf::from(INSTRUCTIONS_FILE),
-            contents: instructions.clone(),
+            contents: instructions.join("\n\n"),
             private: false,
         });
         args.extend([
@@ -385,6 +402,9 @@ pub(crate) fn build_plan(
             RuntimeError::InvalidPlan(format!("cannot encode the verdict schema: {e}"))
         })?;
         args.extend(["--json-schema".to_owned(), schema]);
+    }
+    if confined {
+        args.extend(["--setting-sources".to_owned(), "user".to_owned()]);
     }
     args.extend(["--permission-mode".to_owned(), mode.to_owned()]);
     if let Some(tools) = tools(definition.permissions, host) {
@@ -823,9 +843,13 @@ mod tests {
             "--verbose",
             "--session-id",
             &session.session_id,
+            "--append-system-prompt-file",
+            &at(INSTRUCTIONS_FILE),
             "--mcp-config",
             &at(MCP_CONFIG_FILE),
             "--strict-mcp-config",
+            "--setting-sources",
+            "user",
             "--permission-mode",
             "dontAsk",
             "--tools",
@@ -998,6 +1022,8 @@ mod tests {
             &at(PLUGIN_DIR),
             "--json-schema",
             &schema,
+            "--setting-sources",
+            "user",
             "--permission-mode",
             "acceptEdits",
             "--tools",
@@ -1011,7 +1037,10 @@ mod tests {
         .map(str::to_owned)
         .collect();
         assert_eq!(plan.args, expected);
-        assert_eq!(file(&plan, INSTRUCTIONS_FILE), "Test the login page.");
+        assert_eq!(
+            file(&plan, INSTRUCTIONS_FILE),
+            format!("Test the login page.\n\n{READ_PROJECT_INSTRUCTIONS}")
+        );
 
         // Secrets only as references in the file, their values (still references) in
         // mcp_env; literal values as written.

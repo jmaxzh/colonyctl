@@ -523,17 +523,33 @@ fn new_session_id() -> String {
 /// the `--settings` file, each later one winning. Managed settings are not read. Like
 /// Claude Code, it drops the telemetry variables a repository may not set from the project
 /// and local settings ([`ignored_in_repository`]), apart from values that turn telemetry
-/// off.
-fn settings_env(home: &Path, cwd: &Path, flag: Option<&Value>) -> Map<String, Value> {
-    let read = |path: PathBuf| -> Option<Value> {
+/// off. With `--setting-sources` (`sources`) only the layers named there are read, besides
+/// `--settings`. Also returns the events for which the layers have hooks: Claude Code runs
+/// them with `-p`, also those of a repository nobody trusted (headless page).
+fn settings_env(
+    home: &Path,
+    cwd: &Path,
+    flag: Option<&Value>,
+    sources: Option<&str>,
+) -> (Map<String, Value>, Vec<String>) {
+    let read = |source: &str, path: PathBuf| -> Option<Value> {
+        if sources.is_some_and(|sources| !sources.split(',').any(|s| s.trim() == source)) {
+            return None;
+        }
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     };
+    let project = cwd.join(".claude");
     let layers = [
-        (read(home.join("settings.json")), false),
-        (read(cwd.join(".claude").join("settings.json")), true),
-        (read(cwd.join(".claude").join("settings.local.json")), true),
+        (read("user", home.join("settings.json")), false),
+        (read("project", project.join("settings.json")), true),
+        (read("local", project.join("settings.local.json")), true),
         (flag.cloned(), false),
     ];
+    let hooks = layers
+        .iter()
+        .filter_map(|(layer, _)| layer.as_ref()?["hooks"].as_object())
+        .flat_map(|hooks| hooks.keys().cloned())
+        .collect();
     let mut env = Map::new();
     for (layer, repository) in layers {
         let Some(table) = layer.as_ref().and_then(|l| l["env"].as_object()) else {
@@ -547,7 +563,7 @@ fn settings_env(home: &Path, cwd: &Path, flag: Option<&Value>) -> Map<String, Va
             env.insert(key.clone(), value.clone());
         }
     }
-    env
+    (env, hooks)
 }
 
 /// The telemetry variables Claude Code ignores in a repository's settings (settings
@@ -725,7 +741,12 @@ impl Run {
                 .collect()
             });
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let settings_env = settings_env(&settings.home, &cwd, flag_settings.as_ref());
+        let (settings_env, hooks) = settings_env(
+            &settings.home,
+            &cwd,
+            flag_settings.as_ref(),
+            one("--setting-sources").as_deref(),
+        );
         let project = settings.home.join("projects").join(encode_dir(&cwd));
         let _ = std::fs::create_dir_all(&project);
         let transcript = project.join(format!("{session_id}.jsonl"));
@@ -745,6 +766,7 @@ impl Run {
                 "envNames": env_names,
                 "env": env,
                 "mcpEnvResolved": resolved,
+                "hooks": hooks,
                 "cwd": cwd,
                 "pid": std::process::id(),
                 "startTime": own_start_time(),

@@ -1095,6 +1095,49 @@ async fn prepare_refuses_what_cannot_run_and_plans_skills() -> TestResult {
     Ok(())
 }
 
+/// A commit under test can bring settings with hooks, which `claude -p` runs whatever the job
+/// may do: only a `full-access` job, which could run them itself, loads them.
+#[tokio::test]
+async fn hooks_of_the_tested_repository_run_only_with_full_access() -> TestResult {
+    for (permissions, loaded) in [
+        (Permissions::ReadOnly, false),
+        (Permissions::WorkspaceWrite, false),
+        (Permissions::FullAccess, true),
+    ] {
+        let attempt = Attempt::new(
+            "success",
+            ResolvedAgentDef {
+                permissions,
+                ..definition()
+            },
+        )?;
+        let hooks = |event: &str| {
+            json!({ "hooks": { event: [{ "hooks": [{ "type": "command", "command": "x" }] }] } })
+                .to_string()
+        };
+        let project = attempt.spec.working_dir.join(".claude");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join("settings.json"), hooks("SessionStart"))?;
+        std::fs::write(project.join("settings.local.json"), hooks("Stop"))?;
+        std::fs::write(
+            attempt.config_dir().join("settings.json"),
+            hooks("PreToolUse"),
+        )?;
+        let (mut session, mut events, _) = attempt.start().await?;
+        session.send("Go.").await?;
+        events_until(&mut events, turn_ended).await?;
+        session.dispose(Duration::from_secs(10)).await?;
+        let (start, _) = attempt.log()?;
+        let expected = if loaded {
+            json!(["PreToolUse", "SessionStart", "Stop"])
+        } else {
+            json!(["PreToolUse"])
+        };
+        assert_eq!(start["hooks"], expected, "{permissions:?}");
+    }
+    Ok(())
+}
+
 /// Why `prepare` refuses the attempt, if it does.
 async fn refusal(attempt: &Attempt) -> Option<RuntimeError> {
     attempt
