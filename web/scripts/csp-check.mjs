@@ -349,7 +349,7 @@ async function checkBoard(browser, loginUrl, jobs, results) {
       if (await drawer.isVisible()) await closeDrawer();
     });
     await visit('all rounds of a task', async () => {
-      await page.getByRole('button', { name: 'All rounds' }).click();
+      await page.locator(`[data-task-id="${TASK}"]`).getByRole('button', { name: 'All rounds' }).click();
       await drawer.getByRole('row', { name: /A2 It closes/ }).getByText('failed').waitFor();
       await closeDrawer();
     });
