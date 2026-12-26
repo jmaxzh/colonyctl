@@ -18,6 +18,8 @@ async fn cluster(prepare: impl FnOnce(&Path)) -> TestResult<(TestCluster, PathBu
     cluster.node_online().await?;
     let repo = cluster.workspace().join("repo");
     std::fs::create_dir_all(&repo)?;
+    // As nodes report it: on macOS the temporary directory has another name.
+    let repo = qarig_platform::paths::plain(&qarig_platform::paths::resolve(&repo)?);
     Ok((cluster, repo))
 }
 
