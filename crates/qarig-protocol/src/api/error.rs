@@ -207,6 +207,8 @@ pub enum RequirementKind {
     Continue,
     /// Code or files of the dispatching machine (no node runs a version that takes them).
     Files,
+    /// The model or effort the dispatch asks for (`model`, `effort`; no node's list has it).
+    Model,
     /// A kind this version does not know. Read only; the hub never produces it.
     #[serde(other)]
     Other,

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use qarig_protocol::api::StepKindList;
-use qarig_protocol::domain::{CheckSpec, CheckStatus, JobState, Platform};
+use qarig_protocol::domain::{CheckSpec, CheckStatus, Effort, JobState, Platform};
 use qarig_protocol::ids::{
     AgentName, AttemptNo, CheckId, ClientRequestId, JobId, Label, NodeName, RepoName, ResourceName,
     TaskId,
@@ -288,6 +288,14 @@ pub struct DispatchArgs {
     /// `report`.
     #[arg(long = "check", value_name = "ID=TITLE", value_parser = parse_check)]
     pub checks: Vec<CheckSpec>,
+    /// The model for this job (default: the definition's, or else the newest suitable one; see
+    /// `status --nodes`).
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+    /// How hard the agent thinks, for example low, medium or high (default: the definition's,
+    /// or else the model's own).
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<Effort>,
     /// Test the code of the current directory (or `--local=DIR`) as it is now, with commits
     /// that are not pushed and changes that are not committed, instead of a `--ref`. Ignored
     /// files stay out. Nothing in the directory changes.
@@ -395,6 +403,12 @@ pub struct ContinueArgs {
     /// Another agent definition (needs `--fresh`).
     #[arg(long, short, requires = "fresh")]
     pub agent: Option<AgentName>,
+    /// Another model (needs `--fresh`).
+    #[arg(long, value_name = "NAME", requires = "fresh")]
+    pub model: Option<String>,
+    /// How hard the agent thinks (default: as the earlier job's).
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<Effort>,
     /// A short title for the board (default: the earlier job's).
     #[arg(long)]
     pub title: Option<String>,

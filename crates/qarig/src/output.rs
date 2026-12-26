@@ -388,7 +388,7 @@ pub fn agents_table(agents: &[AgentView]) -> String {
             "{:<16} {:<13} {:<16} {}",
             agent.name.as_str(),
             agent.runtime.to_string(),
-            agent.model.as_deref().unwrap_or("-"),
+            agent.model.as_deref().unwrap_or("(newest)"),
             wire(&agent.permissions)
         );
     }

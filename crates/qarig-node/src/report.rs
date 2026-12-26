@@ -58,6 +58,9 @@ use crate::store::epoch_i64;
 /// a job with checks.
 pub(crate) const SERVER_NAME: &str = "qarig-report";
 
+/// The tool that reports results.
+const REPORT_CHECKS: &str = "report_checks";
+
 /// The directory in a job directory with the copies of the evidence.
 pub(crate) const EVIDENCE_DIR_NAME: &str = "evidence";
 
@@ -74,7 +77,7 @@ const MCP_VERSIONS: [&str; 3] = ["2025-06-18", "2025-11-25", "2025-03-26"];
 /// What the models read of the server before they look at its tools. Codex shows only this
 /// line, so it names the tools.
 const INSTRUCTIONS: &str = "Report the result of each check as soon as you have it: \
-report_check {id, status, observation, evidence}. list_checks {} names the checks that have \
+report_checks {results: [{id, status, observation, evidence}]}. list_checks {} names the checks that have \
 no result yet. ask {question, tried}, where offered, asks whoever gave you the job.";
 
 /// The running service.
@@ -300,16 +303,16 @@ impl Drop for Registration {
 /// What the agent is told about reporting, added to the job's prompt. `evidence_dir` is
 /// where its files should go, when qarig made a place for them.
 pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>, ask: bool) -> String {
-    let mut text = String::from(
-        "\n\n---\n# Checks\n\nFind out whether each of these holds, and report every result as soon as you have it, \
-         before you go on to the next one:\n\n",
-    );
+    let mut text = String::from("\n\n---\n# Checks\n\nFind out whether each of these holds:\n\n");
     for check in checks {
         text.push_str(&format!("- {}: {}\n", check.id, check.title));
     }
     text.push_str(
-        "\nReport with the tool `report_check` of the MCP server `qarig-report` (as a JavaScript function: \
-         `tools.mcp__qarig_report__report_check`). Its arguments:\n\n\
+        "\nChecks you can settle within seconds: do them together, in one command where that works, and report them in one \
+         call. Before you start on something slow, such as an installation, a build or a long test, report what you have: \
+         what is reported stays when the job is cut short.\n\n\
+         Report with the tool `report_checks` of the MCP server `qarig-report` (as a JavaScript function: \
+         `tools.mcp__qarig_report__report_checks`), with `{\"results\": [...]}`. Each result has:\n\n\
          - `id`: the check, for example the first one above. For something else worth reporting, make up an id and give a \
          `title`.\n\
          - `status`: `passed`, `failed`, `blocked` (the environment kept you from testing it) or `not_tested`.\n\
@@ -317,7 +320,8 @@ pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>, as
          fails there too) or `not_compared`.\n\
          - `observation`: what you did and saw, in a few sentences.\n\
          - `evidence`: files that show it, as `[{\"path\": \"...\", \"description\": \"what it shows\"}]`: screenshots, logs.\n\n\
-         Wrong arguments come back as an error: correct them and report again. A later report of the same check replaces the \
+         The answer says which results were recorded and what is wrong with the others: correct those and report them \
+         again, not the whole list. A later report of the same check replaces the \
          earlier one. `list_checks` names the checks without a result. Checks you do not report count as not tested, \
          whatever your final message says.\n",
     );
@@ -342,7 +346,7 @@ pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>, as
 pub(crate) fn reminder(missing: &[CheckId]) -> String {
     let ids: Vec<&str> = missing.iter().map(CheckId::as_str).collect();
     format!(
-        "These checks have no result yet: {}. Report each now with `report_check`: the result if you have it, \
+        "These checks have no result yet: {}. Report them now in one call of `report_checks`: the result if you have it, \
          otherwise `blocked` or `not_tested` with the reason. Do not test anything further, and do not repeat your report.",
         ids.join(", ")
     )
@@ -415,10 +419,14 @@ fn answer(id: &Value, result: Result<Value, (i32, String)>) -> Response {
 fn tools(ask: bool) -> Value {
     let mut tools = json!([
         {
-            "name": "report_check",
-            "title": "Report the result of a check",
-            "description": "Report the result of one check as soon as you have it. Reporting it again replaces the earlier result.",
+            "name": REPORT_CHECKS,
+            "title": "Report the results of checks",
+            "description": "Report the results you have, one or several at once. Each is recorded on its own. Reporting a check again replaces its earlier result.",
             "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["results"],
+                "properties": { "results": { "type": "array", "minItems": 1, "maxItems": MAX_CHECKS, "items": {
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["id", "status", "observation"],
@@ -442,7 +450,7 @@ fn tools(ask: bool) -> Value {
                             }
                         }
                     }
-                }
+                } } } }
             }
         },
         {
@@ -472,7 +480,7 @@ fn tools(ask: bool) -> Value {
     tools
 }
 
-/// The arguments of `report_check`.
+/// One of the `results` of `report_checks`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReportArgs {
@@ -521,10 +529,7 @@ impl Session {
     /// Runs a tool: its answer, and whether that is an error the model should read.
     async fn call(&self, tool: &str, args: &Value) -> Result<(String, bool), (i32, String)> {
         match tool {
-            "report_check" => Ok(match self.report(args).await {
-                Ok(text) => (text, false),
-                Err(problem) => (problem, true),
-            }),
+            REPORT_CHECKS => Ok(self.report_all(args).await),
             "list_checks" => Ok((self.list().await, false)),
             "ask" if self.setup.question_wait.is_some() => Ok(match self.ask(args).await {
                 Ok(text) => (text, false),
@@ -608,16 +613,62 @@ impl Session {
         ))
     }
 
-    /// Checks a report, copies its evidence, commits it. The error is for the agent.
-    async fn report(&self, args: &Value) -> Result<String, String> {
+    /// Records the results one after the other; one that is wrong does not keep the others from
+    /// being recorded. The answer names each, and is an error when none was recorded.
+    async fn report_all(&self, args: &Value) -> (String, bool) {
+        let results = match args["results"].as_array() {
+            Some(results) if !results.is_empty() && results.len() <= MAX_CHECKS => results,
+            _ => {
+                return (
+                    format!("Not recorded: `results` must have 1 to {MAX_CHECKS} entries."),
+                    true,
+                );
+            }
+        };
+        let mut state = self.state.lock().await;
+        if state.closed {
+            return ("Not recorded: the job is ending.".to_owned(), true);
+        }
+        // The agent runs by now. It must not choose what git runs outside its sandbox. Asked
+        // once: in a large repository this takes seconds.
+        let count = self.setup.place.is_worktree() || self.setup.anywhere;
+        let git = fprint::git_state(&self.setup.place, count).await;
+        let mut lines = Vec::with_capacity(results.len() + 1);
+        let mut recorded = 0;
+        for result in results {
+            match self.report(result, git.as_ref(), &mut state).await {
+                Ok(line) => {
+                    recorded += 1;
+                    lines.push(line);
+                }
+                Err(problem) => {
+                    let id = result["id"].as_str().unwrap_or("a result without `id`");
+                    // Wherever the text is long, what went wrong comes first.
+                    lines.insert(0, format!("{id}: {problem}"));
+                }
+            }
+        }
+        let missing = self.missing(&state);
+        lines.push(if missing.is_empty() {
+            "Every check has a result.".to_owned()
+        } else {
+            let ids: Vec<&str> = missing.iter().map(CheckId::as_str).collect();
+            format!("Without a result: {}.", ids.join(", "))
+        });
+        (lines.join("\n"), recorded == 0)
+    }
+
+    /// Checks a result, copies its evidence, commits it. The error is for the agent.
+    async fn report(
+        &self,
+        args: &Value,
+        git: Option<&Value>,
+        state: &mut Reported,
+    ) -> Result<String, String> {
         let args: ReportArgs =
             serde_json::from_value(args.clone()).map_err(|e| format!("Not recorded: {e}."))?;
         let ids = self.setup.ids;
         let ctx = &self.setup.ctx;
-        let mut state = self.state.lock().await;
-        if state.closed {
-            return Err("Not recorded: the job is ending.".to_owned());
-        }
         let known = |id: &CheckId| self.setup.checks.iter().any(|check| check.id == *id);
         let title = if known(&args.id) || state.added.iter().any(|(id, _)| *id == args.id) {
             None
@@ -669,10 +720,7 @@ impl Session {
             let copied = self.take_file(file, &mut bytes).await?;
             evidence.push(copied);
         }
-        // The agent runs by now. It must not choose what git runs outside its sandbox.
-        let count = self.setup.place.is_worktree() || self.setup.anywhere;
-        let git = fprint::git_state(&self.setup.place, count).await;
-        let number = |key: &str| git.as_ref().and_then(|g| g[key].as_u64());
+        let number = |key: &str| git.and_then(|g| g[key].as_u64());
         let report = state.reports + 1;
         let outcome = CheckOutcome {
             id: args.id.clone(),
@@ -690,10 +738,7 @@ impl Session {
             baseline: outcome.baseline,
             observation: observation.to_owned(),
             evidence: evidence.clone(),
-            commit: git
-                .as_ref()
-                .and_then(|g| g["commit"].as_str())
-                .map(str::to_owned),
+            commit: git.and_then(|g| g["commit"].as_str()).map(str::to_owned),
             changed_files: number("changed").map(|n| n + number("untracked").unwrap_or(0) > 0),
         });
         // After what the agent did before it reported.
@@ -733,15 +778,8 @@ impl Session {
         if !evidence.is_empty() {
             let _ = self.files.send(());
         }
-        let missing = self.missing(&state);
-        let left = if missing.is_empty() {
-            "Every check has a result.".to_owned()
-        } else {
-            let ids: Vec<&str> = missing.iter().map(CheckId::as_str).collect();
-            format!("Without a result: {}.", ids.join(", "))
-        };
         Ok(format!(
-            "Recorded {}: {}. {left}",
+            "Recorded {}: {}.",
             args.id,
             status_name(args.status)
         ))

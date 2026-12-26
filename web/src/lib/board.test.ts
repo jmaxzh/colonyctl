@@ -274,7 +274,7 @@ describe('storageNotice', () => {
 });
 
 describe('runtimeSummary', () => {
-  const claude: RuntimeView = { runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: null };
+  const claude: RuntimeView = { runtime: 'claude-code', installed: true, version: '2.1.357', loggedIn: true, billingMode: null, models: [], automaticModel: null };
 
   it('names the runtime, its version and how it is billed', () => {
     expect(runtimeSummary(claude)).toBe('Claude 2.1.357');

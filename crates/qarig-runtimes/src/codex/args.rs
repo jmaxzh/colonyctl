@@ -195,6 +195,12 @@ pub(crate) struct UserConfig {
     /// ([`crate::fingerprint::json_digest`]), when `config/read` answered; the session
     /// reports it for the environment fingerprint.
     pub effective_digest: Option<qarig_protocol::Sha256Digest>,
+    /// Whether the configuration sends requests to a provider of the user's own
+    /// (`model_provider`), whose models have other names.
+    pub own_provider: bool,
+    /// The model for a definition that names none: the newest of the Sol family. `None`
+    /// leaves the choice to Codex.
+    pub automatic_model: Option<String>,
 }
 
 impl UserConfig {
@@ -227,6 +233,10 @@ impl UserConfig {
             }
             user.shell_filters = policy.get("filters").is_some_and(|f| !f.is_null());
         }
+        user.own_provider = config
+            .get("model_provider")
+            .and_then(Value::as_str)
+            .is_some_and(is_own_provider);
         user
     }
 
@@ -304,8 +314,17 @@ impl UserConfig {
             }
             self.shell_filters |= policy.contains_key("filters");
         }
+        // A later file wins, as in Codex.
+        if let Some(provider) = table.get("model_provider").and_then(toml::Value::as_str) {
+            self.own_provider = is_own_provider(provider);
+        }
         Ok(())
     }
+}
+
+/// Whether a `model_provider` is not Codex's built-in one.
+fn is_own_provider(provider: &str) -> bool {
+    provider != "openai"
 }
 
 /// Builds the launch plan for `job` from what `prepare` found: the program, Codex's
@@ -460,7 +479,10 @@ pub(crate) fn build_plan(
         lease_epoch: job.lease_epoch,
         job_dir: dir.path().to_path_buf(),
         cwd: cwd.clone(),
-        model: definition.model.clone(),
+        model: definition
+            .model
+            .clone()
+            .or_else(|| user.automatic_model.clone()),
         sandbox: sandbox_mode(definition.permissions).to_owned(),
         developer_instructions: definition.instructions.clone(),
         effort: definition.effort.as_ref().map(|e| e.as_str().to_owned()),

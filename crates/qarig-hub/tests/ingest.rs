@@ -41,6 +41,8 @@ async fn node(hub: &TestHub) -> TestResult<FakeNode> {
         billing_mode: None,
         warnings: vec![],
         capabilities: None,
+        models: vec![],
+        automatic_model: None,
     });
     hub.node("win-laptop", info).await
 }

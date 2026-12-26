@@ -133,8 +133,8 @@ pub(crate) async fn health(State(core): State<Arc<Core>>, uri: Uri) -> ApiResult
 }
 
 /// `GET /api/v1/agents`.
-pub(crate) async fn agents(State(core): State<Arc<Core>>) -> Response {
-    Json(views::agents(&core)).into_response()
+pub(crate) async fn agents(State(core): State<Arc<Core>>) -> ApiResult<Response> {
+    Ok(Json(views::agents(&core)?).into_response())
 }
 
 /// `GET /api/v1/nodes`.

@@ -48,6 +48,10 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(60);
 const STEER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long short-lived app-server calls may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `model/list` may take: Codex may ask its vendor first, and the models it listed
+/// last will do.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long ending a process tree may take before it is reported as still running.
 const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for the exit status after Codex's output ended.
@@ -1009,9 +1013,7 @@ async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-/// Starts a short-lived `codex app-server` (no job, no archive), initializes it, makes
-/// one request and ends it. Used by `detect` (`account/read`) and `quota`
-/// (`account/rateLimits/read`). Nothing of the answer is logged.
+/// [`app_server_calls`] with one request.
 pub(crate) async fn app_server_call(
     program: &Path,
     codex_home: Option<&Path>,
@@ -1019,6 +1021,22 @@ pub(crate) async fn app_server_call(
     method: &'static str,
     params: Value,
 ) -> Result<Value, RuntimeError> {
+    let mut answers = app_server_calls(program, codex_home, args, vec![(method, params)]).await?;
+    answers
+        .pop()
+        .unwrap_or_else(|| Err(RuntimeError::Protocol("no answer".to_owned())))
+}
+
+/// Starts a short-lived `codex app-server` (no job, no archive), initializes it, makes
+/// the requests one after the other and ends it. Used by `detect`, `prepare` and `quota`.
+/// One request that fails does not keep the others from being made; the error is that Codex
+/// could not be started. Nothing of the answers is logged.
+pub(crate) async fn app_server_calls(
+    program: &Path,
+    codex_home: Option<&Path>,
+    args: Vec<String>,
+    requests: Vec<(&'static str, Value)>,
+) -> Result<Vec<Result<Value, RuntimeError>>, RuntimeError> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -1041,7 +1059,16 @@ pub(crate) async fn app_server_call(
     drop(incoming);
     let result = async {
         initialize(&client, PROBE_TIMEOUT).await?;
-        client.request(method, params, PROBE_TIMEOUT).await
+        let mut answers = Vec::with_capacity(requests.len());
+        for (method, params) in requests {
+            let timeout = if method == super::MODEL_LIST {
+                MODEL_LIST_TIMEOUT
+            } else {
+                PROBE_TIMEOUT
+            };
+            answers.push(client.request(method, params, timeout).await);
+        }
+        Ok(answers)
     }
     .await;
     client.close_stdin(super::rpc::WRITE_TIMEOUT).await;

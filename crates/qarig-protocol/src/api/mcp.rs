@@ -14,7 +14,9 @@ use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, 
 use super::message::{ContinueRequest, SendMessageRequest};
 use super::report::ReviewCheckRequest;
 use super::wait::{WaitMode, WaitRequest};
-use crate::domain::{CheckSpec, CheckStatus, Dispatcher, JobState, Requirements, WorkspaceSpec};
+use crate::domain::{
+    CheckSpec, CheckStatus, Dispatcher, Effort, JobState, Requirements, WorkspaceSpec,
+};
 use crate::ids::{
     AgentName, AttemptNo, CheckId, ClientRequestId, JobId, NodeName, RepoName, TaskId,
 };
@@ -206,6 +208,14 @@ pub struct DispatchJobParams {
     /// with `get_report`. Do not repeat them in the prompt.
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
+    /// The model for this job. Leave it out: the newest suitable one is taken. Only for a reason
+    /// you can name; `list_nodes` has the models of each machine.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// How hard the agent thinks, for example `low` when the steps are clear and the results easy
+    /// to tell, `medium` for most tests, `high` when it has to find out why something fails.
+    #[serde(default)]
+    pub effort: Option<Effort>,
     /// Test the code of this directory of the machine you run on (an absolute path) as it is
     /// now, with commits that are not pushed and changes that are not committed; ignored files
     /// stay out. With `repo`, instead of `ref`. Nothing in the directory changes.
@@ -255,6 +265,8 @@ impl DispatchJobParams {
             requires: self.requires,
             timeout_s: self.timeout_s,
             checks: self.checks,
+            model: self.model,
+            effort: self.effort,
             local: None,
             files: Vec::new(),
         })
@@ -429,6 +441,12 @@ pub struct ContinueJobParams {
     /// Another agent; only with `new_session`.
     #[serde(default)]
     pub agent: Option<AgentName>,
+    /// Another model; only with `new_session`.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Another effort than the earlier job's, as for `dispatch_job`.
+    #[serde(default)]
+    pub effort: Option<Effort>,
     /// A short title; defaults to the earlier job's.
     #[serde(default)]
     pub title: Option<String>,
@@ -460,6 +478,8 @@ impl ContinueJobParams {
             only_unfinished: self.only_unfinished,
             new_session: self.new_session,
             agent: self.agent,
+            model: self.model,
+            effort: self.effort,
             title: self.title,
             timeout_s: self.timeout_s,
             client_request_id: self.client_request_id,

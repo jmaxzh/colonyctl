@@ -225,11 +225,11 @@ async fn an_orchestrator_reads_the_checks_and_their_evidence() -> TestResult {
         &cluster.codex_home(),
         json!([[
             { "write": "shot.png", "hex": "89504e470d0a1a0a00" },
-            { "tool": "report_check", "args": { "id": "A1", "status": "passed", "observation": "opens" } },
-            { "tool": "report_check", "args": {
+            { "tool": "report_checks", "args": { "results": [{ "id": "A1", "status": "passed", "observation": "opens" }] } },
+            { "tool": "report_checks", "args": { "results": [{
                 "id": "A2", "status": "failed", "baseline": "passed", "observation": "<b>does not close</b>",
                 "evidence": [{ "path": "shot.png", "description": "Still [open](x)" }]
-            } },
+            }] } },
             { "final": "done" }
         ]]),
     )?;

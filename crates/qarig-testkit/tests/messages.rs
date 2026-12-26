@@ -19,7 +19,7 @@ async fn dispatch(cluster: &TestCluster, agent: &str, timeout_s: Option<u64>) ->
 }
 
 fn passed(id: &str) -> Value {
-    json!({ "tool": "report_check", "args": { "id": id, "status": "passed", "observation": "seen" } })
+    json!({ "tool": "report_checks", "args": { "results": [{ "id": id, "status": "passed", "observation": "seen" }] } })
 }
 
 fn ask() -> Value {

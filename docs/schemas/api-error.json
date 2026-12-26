@@ -422,6 +422,11 @@
           "const": "files"
         },
         {
+          "description": "The model or effort the dispatch asks for (`model`, `effort`; no node's list has it).",
+          "type": "string",
+          "const": "model"
+        },
+        {
           "description": "A kind this version does not know. Read only; the hub never produces it.",
           "type": "string",
           "const": "other"

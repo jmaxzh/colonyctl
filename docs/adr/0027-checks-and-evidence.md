@@ -1,6 +1,6 @@
 # 0027. Checks: results one by one, evidence on the hub, a verdict that follows from them
 
-- Status: Accepted
+- Status: Accepted, amended by [0031](0031-models-and-fewer-calls.md) (`report_checks` takes several results at once)
 - Date: 2026-12-25
 - Amends: [0015](0015-execution-semantics.md) (the verdict of a job with checks is the node's, not the agent's)
 

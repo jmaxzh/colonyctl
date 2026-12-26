@@ -8,7 +8,7 @@ use ts_rs::TS;
 use super::views::{JobView, StepView, TaskView};
 use crate::Sha256Digest;
 use crate::domain::{
-    CheckSpec, Dispatcher, JobFile, JobState, LocalCode, Requirements, WorkspaceSpec,
+    CheckSpec, Dispatcher, Effort, JobFile, JobState, LocalCode, Requirements, WorkspaceSpec,
 };
 use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, SessionId, TaskId};
 use crate::steps::StepKind;
@@ -58,6 +58,13 @@ pub struct DispatchRequest {
     /// each result with its evidence, and the job's verdict follows from them.
     #[serde(default)]
     pub checks: Vec<CheckSpec>,
+    /// The model for this job, instead of the definition's. `None` and none in the definition:
+    /// the newest one the runtime picks on the machine (see `RuntimeView.automaticModel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort for this job, instead of the definition's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// The code to test instead of a `ref`: a working directory of the dispatching machine.
     /// Only for a `git_worktree` workspace without `ref`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

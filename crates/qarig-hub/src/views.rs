@@ -9,7 +9,10 @@ use qarig_protocol::api::{
     MAX_FINAL_MESSAGE_BYTES, NodeView, Rejection, ResourceView, RuntimeView, StepView, StopInfo,
     TaskCounts, TaskView,
 };
-use qarig_protocol::domain::{Dispatcher, DispatcherKind, JobState, Outcome, RuntimeId, Verdict};
+use qarig_protocol::domain::{
+    Dispatcher, DispatcherKind, JobState, Outcome, Requirements, ResolvedAgentDef, RuntimeId,
+    Verdict, WorkspaceSpec,
+};
 use qarig_protocol::ids::{
     AgentName, AttemptNo, JobId, NodeName, ResourceName, SessionId, TaskId, TurnId,
 };
@@ -23,14 +26,15 @@ use crate::core::{Core, Fail};
 use crate::files;
 use crate::quota;
 use crate::reports;
-use crate::sched;
+use crate::sched::{self, Needs, NodeCaps};
 use crate::store;
 use crate::tunnel;
 use crate::util::{cut, i64_of, now_ms, parse_enum, ts, u32_of, u64_of};
 
 const NOW_DOING_BYTES: usize = 200;
 
-const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime, j.model, j.state, j.outcome, j.verdict,
+const JOB_SELECT: &str = "SELECT j.id, j.task, j.title, j.agent, j.runtime,
+        coalesce((SELECT model FROM sessions s WHERE s.job = j.id AND s.attempt = j.attempts), j.model), j.state, j.outcome, j.verdict,
         j.verdict_summary, j.error, j.attempts, j.queued_at_ms, j.finished_at_ms, j.node_last_activity_ms,
         j.quiet_since_ms, a.node, a.node_outcome, a.node_started_at_ms, a.duration_ms, a.error, a.attempt,
         (SELECT clock_skew_ms FROM nodes n WHERE n.name = a.node), a.usage_reconciled,
@@ -636,6 +640,8 @@ fn node_view(
                         version: r.version.clone(),
                         logged_in: r.logged_in,
                         billing_mode: r.billing_mode.clone(),
+                        models: r.models.clone(),
+                        automatic_model: r.automatic_model.clone(),
                     })
                     .collect()
             })
@@ -647,15 +653,22 @@ fn node_view(
 }
 
 /// Every agent's view, with the hash of the definition as currently configured.
-pub(crate) fn agents(core: &Core) -> Vec<AgentView> {
+pub(crate) fn agents(core: &Core) -> Result<Vec<AgentView>, Fail> {
+    let connected: Vec<NodeCaps> = {
+        let caps = core.read(|conn| sched::load_caps(core, conn))?;
+        let live = core.live();
+        caps.into_iter()
+            .filter(|node| live.get(&node.name).is_some_and(|n| n.online()))
+            .collect()
+    };
     let mut out = Vec::new();
     for (name, def) in &core.config.agents {
-        let hash = match agents::build(&core.config, &core.data_dir, name) {
+        let built = match agents::build(&core.config, &core.data_dir, name) {
             Ok(built) => {
                 if let Ok(mut hashes) = core.agent_hashes.lock() {
                     hashes.insert(name.to_string(), built.snapshot.hash);
                 }
-                Some(built.snapshot.hash)
+                Some((built.snapshot.hash, Some(built.snapshot.definition)))
             }
             Err(e) => {
                 tracing::warn!(agent = %name, error = %e, "cannot build the agent's snapshot");
@@ -663,9 +676,10 @@ pub(crate) fn agents(core: &Core) -> Vec<AgentView> {
                     .lock()
                     .ok()
                     .and_then(|h| h.get(name.as_str()).copied())
+                    .map(|hash| (hash, None))
             }
         };
-        let Some(definition_hash) = hash else {
+        let Some((definition_hash, definition)) = built else {
             continue;
         };
         out.push(AgentView {
@@ -679,10 +693,34 @@ pub(crate) fn agents(core: &Core) -> Vec<AgentView> {
             permissions: def.permissions,
             requires: def.requires.clone(),
             verdict: def.verdict,
+            nodes: connected
+                .iter()
+                .filter(|node| {
+                    definition
+                        .as_ref()
+                        .is_some_and(|definition| can_run(node, definition, &def.requires))
+                })
+                .map(|node| NodeName::new(node.name.clone()))
+                .collect(),
             definition_hash,
         });
     }
-    out
+    Ok(out)
+}
+
+/// Whether a node can run jobs of a definition, wherever they work.
+fn can_run(node: &NodeCaps, def: &ResolvedAgentDef, requires: &Requirements) -> bool {
+    let anywhere = WorkspaceSpec::Directory {
+        path: String::new(),
+    };
+    let mut needs = Needs::new(def, requires.clone(), &anywhere, None);
+    needs.directory = None;
+    let logged_out = node.info.as_ref().is_some_and(|info| {
+        info.runtimes
+            .iter()
+            .any(|r| r.runtime == def.runtime && r.logged_in == Some(false))
+    });
+    !logged_out && sched::failed_requirements(node, &needs).is_empty()
 }
 
 /// Steps of an attempt.

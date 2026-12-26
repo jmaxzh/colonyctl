@@ -23,7 +23,7 @@
 description = "Codex that may write in its working directory"
 runtime = "codex"
 permissions = "workspace-write"      # read-only, workspace-write or full-access
-# model = "..."
+# model = "..."                      # left out: the newest suitable one on the machine
 # effort = "medium"
 # instructions = "prompts/coder.md"  # relative to this directory
 # mcp = ["mobile"]

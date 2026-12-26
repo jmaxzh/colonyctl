@@ -1,6 +1,6 @@
 # Node protocol
 
-> Version 1.5. The protocol between the hub and the node programs
+> Version 1.6. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
@@ -315,6 +315,17 @@ Version 1.5 ([ADR 0029](adr/0029-local-code-and-files.md)) adds code and files o
   bundles (§9), without the need for a `SKILL.md`; its entries' modes say which files are programs. A `name` is one plain path component (§9).
 - The node downloads them while it prepares the attempt, goes on with `Range` where a connection broke, and checks size and digest. What the hub does
   not have any more is `invalid_request`, too little room on the disk `disk_full`.
+
+### 5.6 What 1.6 adds
+
+Version 1.6 ([ADR 0031](adr/0031-models-and-fewer-calls.md)) adds what models a node's agents can use, optional for receivers of 1.5:
+
+| Where | What |
+|---|---|
+| `node_info`, `probe_result` | per runtime `models`: `[{id, efforts, defaultEffort}]`, without hidden ones, left out when the node does not know them; `automaticModel`: the model of a job whose definition names none, left out when the CLI's own setting decides |
+
+A definition in `start_job` without `model` leaves the choice to the node, which makes it while it prepares the attempt; the
+model a session runs with is in `session_info`. The hub takes a node without `models` for one that may have any.
 
 ## 6. Node → hub: the outbox
 

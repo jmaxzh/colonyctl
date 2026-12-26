@@ -34,7 +34,7 @@
       }
     },
     "model": {
-      "description": "Its model.",
+      "description": "Its model; `None`: the newest suitable one on the machine (`RuntimeView.automaticModel`).",
       "type": [
         "string",
         "null"
@@ -43,6 +43,13 @@
     "name": {
       "description": "The name to dispatch.",
       "$ref": "#/$defs/AgentName"
+    },
+    "nodes": {
+      "description": "The connected machines that can run it, busy ones too. Empty: a job of it would wait, or\nbe refused when no known machine can run it.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/NodeName"
+      }
     },
     "permissions": {
       "description": "Its permission level.",
@@ -76,6 +83,7 @@
     "permissions",
     "requires",
     "verdict",
+    "nodes",
     "definitionHash"
   ],
   "$defs": {
@@ -91,6 +99,10 @@
       "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
     },
     "Permissions": {
       "description": "How much an agent may do on the node. Levels are ordered: `read-only` <\n`workspace-write` < `full-access`. A node refuses a job whose level exceeds the node's\n`max_permissions`.\n\nRuntimes map the level to their own settings (Codex `sandbox` and `approvalPolicy`,\nClaude Code `--permission-mode` and `--allowedTools`, ACP permission answers).\nUnattended approval requests beyond the level are denied and recorded as a step.",

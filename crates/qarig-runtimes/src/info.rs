@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use qarig_protocol::Timestamp;
-use qarig_protocol::domain::RuntimeId;
+use qarig_protocol::domain::{ModelInfo, RuntimeId};
 use qarig_protocol::node;
 use qarig_protocol::usage::RateLimitSnapshot;
 
@@ -26,6 +26,10 @@ pub struct RuntimeInfo {
     /// Problems found: unknown version, duplicate installations sharing configuration,
     /// an API key in the environment that switches billing.
     pub warnings: Vec<String>,
+    /// The models the account can use, without hidden ones; empty when not known.
+    pub models: Vec<ModelInfo>,
+    /// The model of a job whose definition names none; `None`: the CLI's own setting.
+    pub automatic_model: Option<String>,
 }
 
 impl RuntimeInfo {
@@ -39,6 +43,8 @@ impl RuntimeInfo {
             login: LoginState::Unknown,
             billing: BillingMode::Unknown,
             warnings: Vec::new(),
+            models: Vec::new(),
+            automatic_model: None,
         }
     }
 
@@ -62,6 +68,8 @@ impl RuntimeInfo {
             billing_mode: self.billing.as_wire().map(str::to_owned),
             warnings: self.warnings.clone(),
             capabilities: None,
+            models: self.models.clone(),
+            automatic_model: self.automatic_model.clone(),
         }
     }
 }

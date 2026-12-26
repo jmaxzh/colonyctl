@@ -420,6 +420,7 @@ impl Runtime for ClaudeCodeRuntime {
                 keys.join(" and ")
             ));
         }
+        info.automatic_model = Some(args::AUTOMATIC_MODEL.to_owned());
         info.executable = Some(found.path);
         info
     }
