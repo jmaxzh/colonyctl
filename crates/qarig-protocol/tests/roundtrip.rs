@@ -235,6 +235,7 @@ fn node_info() -> NodeInfo {
         checks: true,
         continues: true,
         files: true,
+        commands: true,
     }
 }
 
@@ -983,7 +984,7 @@ fn mcp_command_entries_match_commands_and_argument_prefixes() {
 
 #[test]
 fn version_gating() {
-    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 7));
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 8));
     let v1_0 = ProtocolVersion::new(1, 0);
     let v1_1 = ProtocolVersion::new(1, 1);
     for kind in ["session_info", "usage_summary", "otel"] {
@@ -1429,6 +1430,7 @@ fn node_view() -> NodeView {
             held_by: Some(JobId::new(1042)),
             locked: false,
         }],
+        commands: true,
         runtimes: vec![RuntimeView {
             runtime: RuntimeId::Codex,
             installed: true,

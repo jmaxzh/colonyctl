@@ -17,6 +17,7 @@ use qarig_protocol::domain::{
     WorkspaceSpec,
 };
 use qarig_protocol::ids::{JobId, Label, NodeName, ResourceName};
+use qarig_protocol::node::limits::MAX_COMMANDS;
 use qarig_protocol::node::{
     NodeInfo, RejectHandling, RejectReason, ResourceState, RuntimeInfo, StopReason,
 };
@@ -90,6 +91,8 @@ pub(crate) struct Needs {
     pub continues: bool,
     /// Whether code or files of the dispatching machine go along with the job.
     pub files: bool,
+    /// Whether it is a command, not an agent.
+    pub command: bool,
     /// The definition's model; `None`: the one the node's runtime picks.
     pub model: Option<String>,
     /// The definition's effort.
@@ -153,6 +156,7 @@ impl Needs {
             checks: false,
             continues: false,
             files: false,
+            command: def.runtime == RuntimeId::Command,
             model: def.model.clone(),
             effort: def.effort.clone(),
             model_listed: false,
@@ -208,7 +212,13 @@ impl Needs {
         if let Some(node) = &self.node {
             all.push((RequirementKind::Node, node.clone()));
         }
-        all.push((RequirementKind::Runtime, self.runtime.to_string()));
+        // A command needs no agent, nor a level that limits one.
+        if self.command {
+            all.push((RequirementKind::Commands, "allowed".to_owned()));
+        } else {
+            all.push((RequirementKind::Runtime, self.runtime.to_string()));
+            all.push((RequirementKind::Permissions, enum_str(&self.permissions)));
+        }
         for resource in &self.requires.resources {
             all.push((RequirementKind::Resource, resource.to_string()));
         }
@@ -218,7 +228,6 @@ impl Needs {
         for label in &self.requires.labels {
             all.push((RequirementKind::Label, label.to_string()));
         }
-        all.push((RequirementKind::Permissions, enum_str(&self.permissions)));
         for command in &self.mcp_commands {
             all.push((RequirementKind::McpCommand, command.clone()));
         }
@@ -307,6 +316,8 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         RequirementKind::Continue => info.continues,
         // A node of protocol 1.4 would test other code and say nothing of the files.
         RequirementKind::Files => info.files,
+        // A node of protocol 1.7 runs none.
+        RequirementKind::Commands => info.commands,
         RequirementKind::Model => info
             .runtimes
             .iter()
@@ -414,8 +425,10 @@ pub(crate) struct NodeState {
     pub registered_at_ms: i64,
     /// The quota of its agent accounts, by runtime; one without an entry is not known.
     pub quota: BTreeMap<RuntimeId, Quota>,
-    /// Live attempts on it.
+    /// Live attempts of agents on it.
     pub running: u32,
+    /// Commands that run on it.
+    pub commands: u32,
     /// Resources with an unreleased lease, and the job holding each.
     pub leased: HashMap<String, u64>,
     /// Resource states from its latest heartbeat and the probe results since
@@ -684,8 +697,13 @@ pub(crate) fn availability(
     {
         return Err(Block::Quota(quota.resets_at_ms));
     }
-    let max_parallel = caps.info.as_ref().map_or(1, |i| i.max_parallel.max(1));
-    if state.running >= max_parallel {
+    let (running, max_parallel) = if needs.command {
+        (state.commands, MAX_COMMANDS)
+    } else {
+        let max = caps.info.as_ref().map_or(1, |i| i.max_parallel.max(1));
+        (state.running, max)
+    };
+    if running >= max_parallel {
         return Err(Block::Capacity);
     }
     for resource in &needs.requires.resources {
@@ -841,7 +859,10 @@ pub(crate) fn node_states(
     let mut states: HashMap<String, NodeState> = HashMap::new();
     let mut stmt = conn.prepare(
         "SELECT n.name, n.enabled, n.draining, n.forgotten_at_ms IS NOT NULL, n.created_at_ms,
-                (SELECT count(*) FROM attempts a WHERE a.node = n.name AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
+                (SELECT count(*) FROM attempts a JOIN jobs j ON j.id = a.job WHERE a.node = n.name AND j.runtime <> 'command'
+                    AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
+                (SELECT count(*) FROM attempts a JOIN jobs j ON j.id = a.job WHERE a.node = n.name AND j.runtime = 'command'
+                    AND a.phase IN ('assigned', 'launching', 'running', 'stopping')),
                 (SELECT max(taken_at_ms) FROM node_snapshots s WHERE s.node = n.name)
          FROM nodes n",
     )?;
@@ -853,11 +874,13 @@ pub(crate) fn node_states(
             r.get::<_, bool>(3)?,
             r.get::<_, i64>(4)?,
             r.get::<_, i64>(5)?,
-            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, Option<i64>>(7)?,
         ))
     })?;
     for row in rows {
-        let (name, enabled, draining, forgotten, registered_at_ms, running, info_changed) = row?;
+        let (name, enabled, draining, forgotten, registered_at_ms, running, commands, info_changed) =
+            row?;
         states.insert(
             name,
             NodeState {
@@ -866,6 +889,7 @@ pub(crate) fn node_states(
                 forgotten,
                 registered_at_ms,
                 running: u32::try_from(running).unwrap_or(u32::MAX),
+                commands: u32::try_from(commands).unwrap_or(u32::MAX),
                 info_changed_ms: info_changed.unwrap_or(0),
                 ..NodeState::default()
             },
@@ -967,7 +991,11 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
             };
             assign_to(core, tx, fx, &job, &chosen, now)?;
             if let Some(state) = states.get_mut(&chosen) {
-                state.running += 1;
+                if needs.command {
+                    state.commands += 1;
+                } else {
+                    state.running += 1;
+                }
                 for resource in &needs.requires.resources {
                     state.leased.insert(resource.to_string(), job.id);
                 }
@@ -1256,7 +1284,7 @@ fn quiet(core: &Core, tx: &Connection, fx: &mut Effects, now: i64) -> Result<(),
                 (SELECT max(coalesce(closed_at_ms, ?1)) FROM job_questions q
                   WHERE q.job = j.id AND q.attempt = a.attempt)
          FROM jobs j JOIN attempts a ON a.job = j.id AND a.attempt = j.attempts
-         WHERE j.state = 'running' AND j.state <> 'finished'",
+         WHERE j.state = 'running' AND j.state <> 'finished' AND j.runtime <> 'command'",
     )?;
     type QuietRow = (
         i64,
@@ -1448,6 +1476,7 @@ mod tests {
             checks: false,
             continues: true,
             files: true,
+            commands: true,
         }
     }
 

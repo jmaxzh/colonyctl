@@ -452,6 +452,9 @@ pub enum DefinitionError {
          `permissions = \"full-access\"`"
     )]
     UserPlugins(String),
+    /// `command` is no agent.
+    #[error("agent `{0}`: `command` is no agent's runtime; commands are run with `qarig run`")]
+    NoAgent(String),
     /// The snapshot could not be serialised for hashing.
     #[error("cannot serialise the definition: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -497,6 +500,9 @@ impl AgentDef {
             && !(self.runtime == RuntimeId::Codex && self.permissions == Permissions::FullAccess)
         {
             return Err(DefinitionError::UserPlugins(name.to_string()));
+        }
+        if self.runtime == RuntimeId::Command {
+            return Err(DefinitionError::NoAgent(name.to_string()));
         }
         Ok(())
     }

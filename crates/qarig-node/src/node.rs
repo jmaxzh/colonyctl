@@ -211,7 +211,8 @@ impl Node {
         let blobs = BlobClient::new(&url);
         let telemetry = config.node.telemetry;
         let mut ctx = Context::new(store.clone(), events, config, data_dir, runtimes, blobs)
-            .with_screen_lock(screen_lock);
+            .with_screen_lock(screen_lock)
+            .with_commands(hubs_own);
         if telemetry {
             match otlp::Receiver::start(ctx.events.clone(), store, ctx.account_hmac_key.clone())
                 .await

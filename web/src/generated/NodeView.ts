@@ -75,6 +75,10 @@ labels: Array<Label>,
  */
 resources: Array<ResourceView>, 
 /**
+ * Whether it runs commands without an agent.
+ */
+commands: boolean, 
+/**
  * Its runtimes.
  */
 runtimes: Array<RuntimeView>, 

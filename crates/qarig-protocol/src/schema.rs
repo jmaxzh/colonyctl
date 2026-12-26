@@ -31,6 +31,7 @@ pub fn json_schemas() -> Vec<(&'static str, Schema)> {
         // HTTP API.
         root::<api::DispatchRequest>("dispatch-request"),
         root::<api::DispatchResponse>("dispatch-response"),
+        root::<api::RunRequest>("run-request"),
         root::<api::ApiError>("api-error"),
         root::<api::ListJobsQuery>("list-jobs-query"),
         root::<api::JobList>("job-list"),
@@ -66,6 +67,7 @@ pub fn json_schemas() -> Vec<(&'static str, Schema)> {
         root::<mcp::JobParams>("mcp-get-job"),
         root::<mcp::GetJobStepsParams>("mcp-get-job-steps"),
         root::<mcp::DispatchJobParams>("mcp-dispatch-job"),
+        root::<mcp::RunCommandParams>("mcp-run-command"),
         root::<mcp::WaitJobsParams>("mcp-wait-jobs"),
         root::<mcp::StopJobParams>("mcp-stop-job"),
         root::<mcp::GetReportParams>("mcp-get-report"),

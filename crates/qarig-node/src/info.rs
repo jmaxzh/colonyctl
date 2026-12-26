@@ -70,6 +70,7 @@ pub(crate) fn node_info(ctx: &Context, protocol: Option<ProtocolVersion>) -> Nod
         checks: ctx.reports.is_some(),
         continues: true,
         files: true,
+        commands: ctx.commands,
     }
 }
 

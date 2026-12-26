@@ -54,6 +54,8 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
   from the results, so "everything passed" with two checks left out does not count as passed.
 - **It asks before it gives up.** An agent that lacks an account or a decision asks you or the agent that dispatched it, and
   goes on with the answer (`qarig answer 57 "Use the test account"`). You can tell it something while it works (`qarig message`).
+- **A command without an agent.** `qarig run --node mac-mini --repo my-app -- git log -1` runs it there and brings back the output and
+  the exit code, without using any quota, also while an agent works on that machine. The machine's owner has to allow it.
 - **The newest suitable model by itself.** Without a model in the agent's definition, every job takes the newest GPT Sol its
   machine has when it starts (for Claude Code, Sonnet), not Codex's own default, which is its most expensive one. A dispatch can set
   `--effort high` or name a `--model`.

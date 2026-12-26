@@ -26,6 +26,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod clock;
+pub mod console;
 pub mod desktop;
 mod error;
 pub mod lock;
@@ -38,6 +39,7 @@ pub mod session;
 pub mod system;
 
 pub use clock::AgeClock;
+pub use console::console_text;
 pub use desktop::{KeepAwake, screen_locked};
 pub use error::PlatformError;
 pub use lock::DataDirLock;

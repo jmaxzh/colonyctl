@@ -89,6 +89,11 @@ pub async fn run(cli: Cli, env: Environment) -> Result<u8, Failure> {
             let client = Home::locate()?.api_client()?;
             jobs::message(&client, &env, args, out).await
         }
+        Command::Run(args) => {
+            env.refuse_inside_job()?;
+            let client = Home::locate()?.api_client()?;
+            jobs::run(&client, &env, *args, out).await
+        }
         Command::Continue(args) => {
             env.refuse_inside_job()?;
             let client = Home::locate()?.api_client()?;

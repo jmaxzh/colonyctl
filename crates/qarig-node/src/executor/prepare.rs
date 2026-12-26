@@ -1,6 +1,9 @@
 //! Preparing an attempt and accepting it: the admission checks, everything that has to be
 //! ready before the agent may start, and the commit of `launching` with `job_accepted`.
 
+use qarig_protocol::node::limits::MAX_COMMANDS;
+use qarig_runtimes::CommandRuntime;
+
 use super::*;
 use crate::files::{self, Code};
 use crate::fprint::Place;
@@ -61,9 +64,19 @@ fn question_wait(command: &StartJob) -> Option<Duration> {
 
 impl Executor {
     /// Capacity and disk checks before preparing.
-    pub(super) fn admission(&self) -> Option<Rejection> {
-        let active = self.attempts().values().filter(|a| a.is_active()).count();
-        let max = usize::try_from(self.ctx.config.node.max_parallel).unwrap_or(usize::MAX);
+    pub(super) fn admission(&self, command: bool) -> Option<Rejection> {
+        // Commands and agents do not take each other's places.
+        let active = self
+            .attempts()
+            .values()
+            .filter(|a| a.is_active() && a.command == command)
+            .count();
+        let max = if command {
+            MAX_COMMANDS
+        } else {
+            self.ctx.config.node.max_parallel
+        };
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
         if active >= max {
             return Some(Rejection::new(
                 RejectReason::Capacity,
@@ -82,9 +95,15 @@ impl Executor {
     /// Preparation: nothing runs, every failure is a rejection.
     pub(super) async fn prepare(&self, command: &StartJob) -> Result<Prepared, Rejection> {
         let config = &self.ctx.config;
-        policy::check_definition(config, &command.agent)?;
+        policy::check_definition(config, &command.agent, self.ctx.commands)?;
         let runtime_id = &command.agent.definition.runtime;
-        let runtime = self.ctx.runtimes.get(runtime_id).ok_or_else(|| {
+        let is_command = *runtime_id == RuntimeId::Command;
+        let runtime = if is_command {
+            Some(Arc::new(CommandRuntime) as Arc<dyn Runtime>)
+        } else {
+            self.ctx.runtimes.get(runtime_id)
+        };
+        let runtime = runtime.ok_or_else(|| {
             Rejection::new(
                 RejectReason::RuntimeUnavailable,
                 format!("runtime `{runtime_id}` is not available on this node"),
@@ -184,7 +203,8 @@ impl Executor {
         // Into `skills/<name>/`, where the runtime finds them.
         bundle::install(&self.ctx, command, &dir).await?;
         let marker = self.ctx.store.marker(command.lease_epoch);
-        let telemetry = self.ctx.telemetry.as_ref().map(|receiver| {
+        let receiver = self.ctx.telemetry.as_ref().filter(|_| !is_command);
+        let telemetry = receiver.map(|receiver| {
             let owner = otlp::Owner {
                 job: command.job,
                 attempt: command.attempt,
@@ -195,12 +215,14 @@ impl Executor {
         let endpoint = telemetry.as_ref().map(Registration::endpoint);
         let mut spec = JobSpec::from_start_job(command, working_dir, endpoint, marker);
         spec.fork = fork;
-        if command.continues.is_some() {
+        if command.continues.is_some() && !is_command {
             spec.prompt
                 .push_str(&place_of_work(&spec.working_dir, commit.as_deref()));
         }
-        spec.prompt
-            .push_str(&files::instructions(command, files.as_deref()));
+        if !is_command {
+            spec.prompt
+                .push_str(&files::instructions(command, files.as_deref()));
+        }
         let reports = self.open_reports(command, &mut spec, &place, &dir)?;
         let plan = runtime
             .prepare(&spec, &dir)

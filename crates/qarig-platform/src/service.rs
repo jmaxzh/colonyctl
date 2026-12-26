@@ -189,21 +189,12 @@ impl CommandRunner for SystemCommands {
             .args(args)
             .stdin(Stdio::null())
             .output()?;
-        let mut text = decode(&output.stdout);
-        text.push_str(&decode(&output.stderr));
+        let mut text = crate::console_text(&output.stdout).into_owned();
+        text.push_str(&crate::console_text(&output.stderr));
         Ok(CommandOutput {
             code: output.status.code(),
             text: text.trim().to_owned(),
         })
-    }
-}
-
-/// The text a command printed: UTF-8, or on Windows the console's code page, in which
-/// `schtasks` writes its (translated) messages.
-fn decode(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => imp::decode(bytes),
     }
 }
 
@@ -594,26 +585,11 @@ fn login_path(current: &str, home: &Path) -> String {
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
-
     use super::*;
 
     pub(super) fn system_service(spec: ServiceSpec) -> Result<Box<dyn Service>, PlatformError> {
         let user = crate::private_file::current_user_sid()?;
         Ok(Box::new(TaskScheduler::new(spec, user, SystemCommands)))
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> String {
-        let Ok(len) = i32::try_from(bytes.len()) else {
-            return String::new();
-        };
-        // One UTF-16 unit per byte is always enough.
-        let mut wide = vec![0u16; bytes.len()];
-        // SAFETY: both buffers are valid for the lengths given.
-        let written = unsafe {
-            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len)
-        };
-        String::from_utf16_lossy(&wide[..usize::try_from(written).unwrap_or(0)])
     }
 }
 
@@ -636,10 +612,6 @@ mod imp {
             SystemCommands,
         )))
     }
-
-    pub(super) fn decode(bytes: &[u8]) -> String {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -648,10 +620,6 @@ mod imp {
 
     pub(super) fn system_service(_spec: ServiceSpec) -> Result<Box<dyn Service>, PlatformError> {
         Err(PlatformError::NoService)
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> String {
-        String::from_utf8_lossy(bytes).into_owned()
     }
 }
 

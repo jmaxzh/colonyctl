@@ -210,6 +210,13 @@ pub struct NodePolicy {
     /// this machine's own Codex configuration, whatever `mcp_commands` and `mcp_urls` say.
     /// Codex cannot be limited to some of them. ChatGPT apps stay switched off.
     pub allow_user_plugins: bool,
+    /// Whether commands may run without an agent (`qarig run`). They run as the machine's user,
+    /// without a sandbox and whatever `max_permissions` says. `false` when it is missing;
+    /// `qarig init` writes `true`. On the hub's own machine it does nothing without
+    /// `allow_commands_on_hub`.
+    pub allow_commands: bool,
+    /// The same for the hub's own machine, which keeps the token that controls every machine.
+    pub allow_commands_on_hub: bool,
 }
 
 impl NodePolicy {

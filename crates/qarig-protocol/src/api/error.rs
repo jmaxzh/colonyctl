@@ -209,6 +209,9 @@ pub enum RequirementKind {
     Files,
     /// The model or effort the dispatch asks for (`model`, `effort`; no node's list has it).
     Model,
+    /// Running a command without an agent (the node's owner does not allow it, or the node runs a
+    /// version that cannot).
+    Commands,
     /// A kind this version does not know. Read only; the hub never produces it.
     #[serde(other)]
     Other,

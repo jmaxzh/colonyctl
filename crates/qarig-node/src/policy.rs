@@ -37,9 +37,21 @@ impl Rejection {
 pub(crate) fn check_definition(
     config: &NodeConfig,
     agent: &AgentDefSnapshot,
+    commands: bool,
 ) -> Result<(), Rejection> {
     let policy = &config.policy;
     let definition = &agent.definition;
+    if definition.runtime == RuntimeId::Command {
+        // No agent whose permissions could be limited: whether commands run is decided apart.
+        return if commands {
+            Ok(())
+        } else {
+            Err(Rejection::new(
+                RejectReason::PolicyDenied,
+                "commands are not allowed on this node (`[policy] allow_commands`)",
+            ))
+        };
+    }
     if !policy.allows_runtime(&definition.runtime) {
         return Err(Rejection::new(
             RejectReason::PolicyDenied,
@@ -497,8 +509,9 @@ mod tests {
     #[test]
     fn definitions_are_bounded_by_the_policy() {
         let config = config(Path::new("/"));
-        assert!(check_definition(&config, &snapshot(Permissions::ReadOnly, None)).is_ok());
-        let reason = |s: &AgentDefSnapshot| check_definition(&config, s).err().map(|r| r.reason);
+        assert!(check_definition(&config, &snapshot(Permissions::ReadOnly, None), false).is_ok());
+        let reason =
+            |s: &AgentDefSnapshot| check_definition(&config, s, false).err().map(|r| r.reason);
         assert_eq!(
             reason(&snapshot(Permissions::FullAccess, None)),
             Some(RejectReason::PolicyDenied)
@@ -517,7 +530,7 @@ mod tests {
         let mut allowing = config.clone();
         allowing.policy.allow_user_plugins = true;
         assert_eq!(
-            check_definition(&allowing, &plugins)
+            check_definition(&allowing, &plugins, false)
                 .err()
                 .map(|r| r.reason),
             Some(RejectReason::UnsupportedOption),
@@ -525,11 +538,11 @@ mod tests {
         );
         allowing.policy.max_permissions = Permissions::FullAccess;
         plugins.definition.permissions = Permissions::FullAccess;
-        assert!(check_definition(&allowing, &plugins).is_ok());
+        assert!(check_definition(&allowing, &plugins, false).is_ok());
         allowing.policy.allowed_runtimes = vec![RuntimeId::ClaudeCode];
         plugins.definition.runtime = RuntimeId::ClaudeCode;
         assert_eq!(
-            check_definition(&allowing, &plugins)
+            check_definition(&allowing, &plugins, false)
                 .err()
                 .map(|r| r.reason),
             Some(RejectReason::UnsupportedOption),
@@ -538,7 +551,7 @@ mod tests {
         let mut no_codex = config.clone();
         no_codex.policy.allowed_runtimes.clear();
         assert_eq!(
-            check_definition(&no_codex, &snapshot(Permissions::ReadOnly, None))
+            check_definition(&no_codex, &snapshot(Permissions::ReadOnly, None), false)
                 .err()
                 .map(|r| r.reason),
             Some(RejectReason::PolicyDenied)
@@ -560,6 +573,7 @@ mod tests {
             check_definition(
                 &config,
                 &snapshot_with_args(Permissions::ReadOnly, Some(command), args),
+                false,
             )
             .err()
             .map(|r| r.reason)
@@ -593,7 +607,7 @@ mod tests {
         });
         let mut config = config(Path::new("/"));
         let detail = |config: &NodeConfig| {
-            check_definition(config, &remote)
+            check_definition(config, &remote, false)
                 .err()
                 .map(|r| (r.reason, r.detail))
         };
@@ -625,7 +639,7 @@ mod tests {
             )]),
             ..SnapshotMcpServer::default()
         });
-        let refused = check_definition(&config, &local).err();
+        let refused = check_definition(&config, &local, false).err();
         assert!(
             refused.is_some_and(|r| r.detail.contains("secret `MOBILE_TOKEN`")),
             "a secret that is not listed was allowed"

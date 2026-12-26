@@ -10,11 +10,13 @@
 use std::sync::Arc;
 
 use qarig_protocol::api::mcp::{
-    ContinueJobParams, DispatchJobParams, GetJobStepsParams, GetReportParams, JobParams,
-    ListJobsParams, MAX_LISTED_TEXT_BYTES, MAX_STEP_TEXT_BYTES, ReviewCheckParams,
-    SendMessageParams, StopJobParams, WaitJobsParams, tools,
+    ContinueJobParams, DEFAULT_RUN_WAIT_S, DispatchJobParams, GetJobStepsParams, GetReportParams,
+    JobParams, ListJobsParams, MAX_LISTED_TEXT_BYTES, MAX_STEP_TEXT_BYTES, ReviewCheckParams,
+    RunCommandParams, SendMessageParams, StopJobParams, WaitJobsParams, tools,
 };
-use qarig_protocol::api::{CheckView, ListJobsQuery, StepsQuery, WaitRequest, WaitRequestError};
+use qarig_protocol::api::{
+    CheckView, DispatchResponse, ListJobsQuery, StepsQuery, WaitRequest, WaitRequestError,
+};
 use qarig_protocol::domain::{JobFile, LocalCode, WorkspaceSpec};
 use qarig_protocol::steps::truncate_text;
 use rmcp::handler::server::common::{schema_for_empty_input, schema_for_input};
@@ -43,7 +45,7 @@ pub type ClientSource = Arc<dyn Fn() -> Result<ApiClient, Failure> + Send + Sync
 const INSTRUCTIONS: &str = "qarig runs coding agents on other machines and brings back results \
 with evidence.
 
-Do it yourself when a short command answers it, here or over SSH if you have access: it is \
+Do it yourself when a command answers it: here, or with run_command on another machine. It is \
 faster and costs no quota. Dispatch a job when it needs a visible desktop or a phone, takes \
 many steps or prints much (the other agent reads it, not you), must go on when you are cut off, \
 or has to be proven item by item.
@@ -169,7 +171,10 @@ impl QarigMcp {
         meta: &Map<String, Value>,
     ) -> Result<Value, Failure> {
         // Refuse before anything else, also before reading the token.
-        if matches!(name, tools::DISPATCH_JOB | tools::CONTINUE_JOB) {
+        if matches!(
+            name,
+            tools::DISPATCH_JOB | tools::CONTINUE_JOB | tools::RUN_COMMAND
+        ) {
             self.env.refuse_inside_job()?;
         }
         let client = (self.clients)()?;
@@ -217,6 +222,25 @@ impl QarigMcp {
                     .post(&["api", "v1", "jobs"], &request, REQUEST_TIMEOUT)
                     .await?;
                 Ok(along.added_to(value))
+            }
+            tools::RUN_COMMAND => {
+                let params: RunCommandParams = parse(name, arguments)?;
+                let wait_s = params.wait_s.unwrap_or(DEFAULT_RUN_WAIT_S);
+                let request = params
+                    .into_request(self.env.mcp_dispatcher(meta))
+                    .map_err(|message| Failure::invalid(Some("workspace"), message))?;
+                let value = client
+                    .post(&["api", "v1", "commands"], &request, REQUEST_TIMEOUT)
+                    .await?;
+                let job = crate::client::decode::<DispatchResponse>(value)?.job;
+                let wait_s = wait_s.min(qarig_protocol::api::MAX_WAIT_TIMEOUT_S);
+                if wait_s > 0
+                    && let Some(view) = crate::commands::jobs::ended(&client, job, wait_s).await?
+                {
+                    return Ok(view);
+                }
+                // It goes on; `state` says so.
+                client.get(&job_path(&job, None), &[]).await
             }
             tools::WAIT_JOBS => {
                 let params: WaitJobsParams = parse(name, arguments)?;
@@ -409,6 +433,18 @@ pub fn tool_list() -> Vec<Tool> {
             input(schema_for_input::<DispatchJobParams>()),
         )
         .annotate(ToolAnnotations::new().read_only(false).destructive(false)),
+        tool(
+            tools::RUN_COMMAND,
+            "Run one command on a machine, without an agent: no quota, and it runs while an agent works \
+             there. For what a command answers (a version, a log, `git status`, a screenshot by a script) and for \
+             long ones such as an installation or a build before you dispatch a job in the same directory. \
+             Returns the job: `untrusted.finalMessage` starts with the exit code, then the end of the \
+             output; `verdict` is `passed` for exit code 0. When it is not over after wait_s the state is \
+             still `running`: wait with wait_jobs. A machine without `commands` in list_nodes refuses it. \
+             It runs as the machine's user without a sandbox: only what the user would let you do there.",
+            input(schema_for_input::<RunCommandParams>()),
+        )
+        .annotate(ToolAnnotations::new().read_only(false).destructive(true)),
         tool(
             tools::WAIT_JOBS,
             "Wait until jobs finish: `any` (default) returns when one has, `all` when all have. \

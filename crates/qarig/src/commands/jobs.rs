@@ -9,17 +9,17 @@ use qarig_protocol::api::ErrorDetail;
 use qarig_protocol::api::{
     AgentView, AttentionView, ContinueRequest, DispatchRequest, DispatchResponse,
     JobActionResponse, JobList, JobReport, JobView, ListJobsQuery, ListTasksQuery,
-    MAX_WAIT_TIMEOUT_S, MessageView, NodeView, ReviewCheckRequest, SendMessageRequest, StepList,
-    StepsQuery, StopRequest, TaskList, TaskReport, WaitMode, WaitRequest, WaitResponse,
+    MAX_WAIT_TIMEOUT_S, MessageView, NodeView, ReviewCheckRequest, RunRequest, SendMessageRequest,
+    StepList, StepsQuery, StopRequest, TaskList, TaskReport, WaitMode, WaitRequest, WaitResponse,
 };
-use qarig_protocol::domain::{MessageState, Requirements, WorkspaceSpec};
+use qarig_protocol::domain::{MessageState, Requirements, Verdict, WorkspaceSpec};
 use qarig_protocol::ids::{JobId, TaskId};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::cli::{
     AnswerArgs, ContinueArgs, DispatchArgs, LogsArgs, MessageArgs, ReportArgs, ReviewArgs,
-    StatusArgs, StopArgs, WaitArgs,
+    RunCommandArgs, StatusArgs, StopArgs, WaitArgs,
 };
 use crate::client::{
     ApiClient, MESSAGE_TIMEOUT, REQUEST_TIMEOUT, WAIT_MARGIN, decode, query_pairs,
@@ -492,6 +492,100 @@ pub async fn continue_job(
     print(out, value, |response: DispatchResponse| {
         output::dispatch_line(&response) + "\n" + &sent
     })
+}
+
+/// `qarig run`: a command on a machine, its output and its exit code. The connection may drop
+/// meanwhile: the command goes on, and `qarig status <job>` has the result.
+pub async fn run(
+    client: &ApiClient,
+    env: &Environment,
+    args: RunCommandArgs,
+    out: Output,
+) -> Result<u8, Failure> {
+    let workspace = match (args.repo, args.workspace) {
+        (Some(repo), _) => {
+            let own = args.git_ref.is_none();
+            WorkspaceSpec::of_repo(repo, args.git_ref, own)
+                .ok_or_else(|| Failure::invalid(Some("ref"), "--ref cannot be used here"))?
+        }
+        (None, Some(path)) => WorkspaceSpec::Directory { path },
+        (None, None) => {
+            return Err(Failure::invalid(
+                Some("workspace"),
+                "give --workspace or --repo",
+            ));
+        }
+    };
+    let request = RunRequest {
+        command: args.command,
+        node: args.node,
+        workspace,
+        title: args.title,
+        task: args.task,
+        resources: args.resources,
+        timeout_s: args.timeout_s,
+        client_request_id: None,
+        dispatcher: env.cli_dispatcher(),
+    };
+    let value = client
+        .post(&["api", "v1", "commands"], &request, REQUEST_TIMEOUT)
+        .await?;
+    if args.detach {
+        return print(out, value, |response: DispatchResponse| {
+            output::dispatch_line(&response) + "\n"
+        });
+    }
+    let job = decode::<DispatchResponse>(value)?.job;
+    let view = loop {
+        if let Some(view) = ended(client, job, MAX_WAIT_TIMEOUT_S).await? {
+            break view;
+        }
+    };
+    let finished: JobView = decode(view.clone())?;
+    if out.json {
+        out.print_json(&view);
+    } else if let Some(message) = &finished.untrusted.final_message {
+        println!("{message}");
+    } else {
+        println!("{}", output::job_line(&finished));
+        if let Some(error) = &finished.untrusted.error {
+            println!("  {error}");
+        }
+    }
+    Ok(command_exit_code(&finished))
+}
+
+/// Waits at most `timeout_s` for a job's end: its view, if it ended.
+pub(crate) async fn ended(
+    client: &ApiClient,
+    job: JobId,
+    timeout_s: u32,
+) -> Result<Option<Value>, Failure> {
+    let request = WaitRequest {
+        jobs: vec![job],
+        task: None,
+        mode: WaitMode::Any,
+        attention: None,
+        timeout_s,
+    };
+    let budget = Duration::from_secs(u64::from(timeout_s)) + WAIT_MARGIN;
+    let answer = client
+        .post(&["api", "v1", "wait"], &request, budget)
+        .await?;
+    Ok(answer["finished"].get(0).cloned())
+}
+
+/// The exit code of a command's job: the command's own, 1 when it has none that fits.
+fn command_exit_code(job: &JobView) -> u8 {
+    if job.verdict == Some(Verdict::Passed) {
+        return 0;
+    }
+    let summary = job.untrusted.verdict_summary.as_deref().unwrap_or_default();
+    summary
+        .strip_prefix("exit code ")
+        .and_then(|code| code.parse::<u8>().ok())
+        .filter(|code| *code != 0)
+        .unwrap_or(1)
 }
 
 /// `qarig board`: asks the hub for a new one-time board login link and prints it.

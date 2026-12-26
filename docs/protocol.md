@@ -1,6 +1,6 @@
 # Node protocol
 
-> Version 1.7. The protocol between the hub and the node programs
+> Version 1.8. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
@@ -336,6 +336,15 @@ Version 1.7 ([ADR 0032](adr/0032-waiting-for-a-person.md)), optional for receive
 | `heartbeat.resources`, `probe_result.resources` | `locked`: the resource is the machine's desktop and `busy` because its screen is locked or another user's desktop is shown. Left out when `false` |
 
 A node sends a heartbeat at once when that changes, and `node_info` when an agent was installed or logged in to since.
+
+### 5.8 What 1.8 adds
+
+Version 1.8 ([ADR 0033](adr/0033-commands-without-an-agent.md)), optional for receivers of 1.7:
+
+| Where | What |
+|---|---|
+| `node_info` | `commands`: whether the node runs commands without an agent. The hub gives them only to such a node (`unsatisfiable_requirements`, `commands`) |
+| `start_job` | a definition with the runtime `command`, whose `prompt` is the program and its arguments as a JSON array of strings |
 
 ## 6. Node → hub: the outbox
 

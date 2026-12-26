@@ -617,6 +617,7 @@ fn node_view(
         local,
         priority: caps.priority,
         max_parallel: info.as_ref().map_or(0, |i| i.max_parallel),
+        commands: info.as_ref().is_some_and(|i| i.commands),
         running: u32_of(running),
         accepts_new_work: online && accepts && !draining && !hub_paused,
         paused_reason: if hub_paused {

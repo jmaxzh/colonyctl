@@ -8,8 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 /// The runtime that drives an agent: `codex`, `claude-code`, or `acp:<name>` for any agent
 /// that speaks the Agent Client Protocol (for example `acp:gemini`).
 ///
-/// Serialised as that string. There is no other kind of runtime: agents other than Codex
-/// and Claude Code are added by speaking ACP (ADR 0017).
+/// Serialised as that string. There is no other kind of agent: those other than Codex and
+/// Claude Code are added by speaking ACP (ADR 0017). `command` stands for no agent at all: the
+/// node runs a command itself (ADR 0033).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RuntimeId {
     /// OpenAI Codex, driven through `codex app-server`.
@@ -19,6 +20,8 @@ pub enum RuntimeId {
     /// An ACP agent. The name selects the agent's launch command on the node; it matches
     /// `[a-z0-9][a-z0-9._-]{0,63}`.
     Acp(String),
+    /// No agent: a command (`qarig run`). An agent definition cannot use it.
+    Command,
 }
 
 /// Errors when parsing a [`RuntimeId`].
@@ -51,6 +54,7 @@ impl RuntimeId {
         match self {
             Self::Codex => Cow::Borrowed("codex"),
             Self::ClaudeCode => Cow::Borrowed("claude-code"),
+            Self::Command => Cow::Borrowed("command"),
             Self::Acp(name) => Cow::Owned(format!("{}{name}", Self::ACP_PREFIX)),
         }
     }
@@ -73,6 +77,7 @@ impl FromStr for RuntimeId {
         match s {
             "codex" => Ok(Self::Codex),
             "claude-code" => Ok(Self::ClaudeCode),
+            "command" => Ok(Self::Command),
             _ => match s.strip_prefix(Self::ACP_PREFIX) {
                 Some(name) => Self::acp(name),
                 None => Err(ParseRuntimeIdError::Unknown(s.to_owned())),
@@ -101,9 +106,9 @@ impl JsonSchema for RuntimeId {
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+            "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`; `command` runs none.",
             "type": "string",
-            "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+            "pattern": "^(codex|claude-code|command|acp:[a-z0-9][a-z0-9._-]{0,63})$"
         })
     }
 }
@@ -113,7 +118,7 @@ impl ts_rs::TS for RuntimeId {
     type OptionInnerType = Self;
 
     fn name(_: &ts_rs::Config) -> String {
-        "\"codex\" | \"claude-code\" | `acp:${string}`".to_owned()
+        "\"codex\" | \"claude-code\" | \"command\" | `acp:${string}`".to_owned()
     }
 
     fn inline(cfg: &ts_rs::Config) -> String {

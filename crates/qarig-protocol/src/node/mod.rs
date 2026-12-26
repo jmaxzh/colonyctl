@@ -65,7 +65,7 @@ pub const NODE_WS_PATH: &str = "/v1/node";
 pub const DEFAULT_NODE_PORT: u16 = 7601;
 
 /// The protocol version this crate implements.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 7);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 8);
 
 /// Byte and count limits of the node protocol (`docs/protocol.md` §10).
 pub mod limits {
@@ -73,6 +73,8 @@ pub mod limits {
     /// encoded `start_job` at dispatch and refuses the dispatch (`payload_too_large`)
     /// when it would be larger.
     pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+    /// How many commands (`qarig run`) a node runs at once, beside its agents' jobs.
+    pub const MAX_COMMANDS: u32 = 4;
     /// The most events in one `event_batch`. Batches are also filled by size: the encoded
     /// frame stays within [`MAX_FRAME_BYTES`]. The node commits its outbox in batches of
     /// this many events or every 100 ms.

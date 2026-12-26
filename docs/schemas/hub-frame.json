@@ -854,9 +854,9 @@
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
     },
     "RuntimeId": {
-      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`; `command` runs none.",
       "type": "string",
-      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+      "pattern": "^(codex|claude-code|command|acp:[a-z0-9][a-z0-9._-]{0,63})$"
     },
     "Seq": {
       "description": "The sequence number of an event in a node's event stream. Assigned by the node when\nthe event is committed to its outbox; strictly increasing within a stream, starting\nat 1, never reused.",

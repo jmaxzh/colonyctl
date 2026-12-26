@@ -157,6 +157,8 @@ pub(crate) struct AttemptIds {
 #[derive(Debug)]
 struct Attempt {
     ids: AttemptIds,
+    /// Whether it is a command, not an agent.
+    command: bool,
     /// Its job's key, reported with it.
     job_key: Option<JobKey>,
     phase: AttemptPhase,
@@ -817,7 +819,8 @@ impl Executor {
         if let Err(e) = self.ctx.store.note_start_job(ids.job, ids.epoch) {
             tracing::error!(error = %e, "cannot record the start_job");
         }
-        if let Some(rejection) = self.admission() {
+        let is_command = command.agent.definition.runtime == RuntimeId::Command;
+        if let Some(rejection) = self.admission(is_command) {
             self.reject_later(ids, rejection);
             return;
         }
@@ -825,6 +828,7 @@ impl Executor {
         let (messages, messages_rx) = mpsc::unbounded_channel();
         let attempt = Attempt {
             ids,
+            command: is_command,
             job_key: command.job_key,
             phase: AttemptPhase::Preparing,
             process: None,
@@ -961,7 +965,10 @@ impl Executor {
             .as_ref()
             .is_none_or(|exit| exit.end != ProcessEnd::NotStarted);
         self.finish(ids, end).await;
-        self.ctx.attempt_ended.notify_one();
+        // A command used no account's quota.
+        if command.agent.definition.runtime != RuntimeId::Command {
+            self.ctx.attempt_ended.notify_one();
+        }
         if !started {
             // Nothing ran, so the hub asks for no files.
             drop(telemetry);

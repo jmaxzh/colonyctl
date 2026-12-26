@@ -26,6 +26,8 @@
       "$ref": "#/$defs/NodePolicy",
       "default": {
         "accept_inline_definitions": false,
+        "allow_commands": false,
+        "allow_commands_on_hub": false,
         "allow_user_plugins": false,
         "allowed_runtimes": [],
         "max_permissions": "read-only",
@@ -129,6 +131,16 @@
       "properties": {
         "accept_inline_definitions": {
           "description": "Whether inline (unnamed) agent definitions are accepted. Only effective with an\nhonest hub (see above).",
+          "type": "boolean",
+          "default": false
+        },
+        "allow_commands": {
+          "description": "Whether commands may run without an agent (`qarig run`). They run as the machine's user,\nwithout a sandbox and whatever `max_permissions` says. `false` when it is missing;\n`qarig init` writes `true`. On the hub's own machine it does nothing without\n`allow_commands_on_hub`.",
+          "type": "boolean",
+          "default": false
+        },
+        "allow_commands_on_hub": {
+          "description": "The same for the hub's own machine, which keeps the token that controls every machine.",
           "type": "boolean",
           "default": false
         },
@@ -356,9 +368,9 @@
       "additionalProperties": false
     },
     "RuntimeId": {
-      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`; `command` runs none.",
       "type": "string",
-      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+      "pattern": "^(codex|claude-code|command|acp:[a-z0-9][a-z0-9._-]{0,63})$"
     },
     "RuntimeSettings": {
       "description": "`[runtimes]`: settings of individual runtimes.",
