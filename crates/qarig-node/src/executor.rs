@@ -902,6 +902,9 @@ impl Executor {
         mut stop: watch::Receiver<Option<StopRequest>>,
         mut messages: mpsc::UnboundedReceiver<JobMessage>,
     ) {
+        // Until the attempt is over: a machine that falls asleep ends the job, and a screen that
+        // turns off may lock itself.
+        let _awake = qarig_platform::KeepAwake::new(self.takes_desktop(&command));
         let ids = AttemptIds {
             job: command.job,
             attempt: command.attempt,
@@ -2162,6 +2165,22 @@ impl Executor {
 
     /// Resources held by active attempts (except `except`) and by ended attempts whose
     /// process tree still runs.
+    /// Whether the machine's desktop cannot be used, because its screen is locked.
+    pub fn screen_locked(&self) -> bool {
+        self.ctx.screen_locked()
+    }
+
+    /// Whether the job needs the machine's own desktop.
+    fn takes_desktop(&self, command: &StartJob) -> bool {
+        command.resources.iter().any(|name| {
+            self.ctx
+                .config
+                .resources
+                .get(name)
+                .is_some_and(|def| def.is_desktop(name))
+        })
+    }
+
     pub fn held_resources(&self, except: Option<LeaseEpoch>) -> Vec<ResourceName> {
         let mut held: Vec<ResourceName> = self
             .attempts()

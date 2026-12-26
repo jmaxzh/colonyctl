@@ -123,7 +123,7 @@ function NodeItem({
             resource.heldBy === null ? (
               <span key={resource.name} className={styles.resource}>
                 <IconUnlock className={styles.resourceIcon} />
-                {resource.name} · {resource.state === 'free' ? 'free' : resource.state}
+                {resource.name} · {resource.locked ? 'locked, somebody has to unlock it' : resource.state}
               </span>
             ) : (
               <span key={resource.name} className={`${styles.resource} ${styles.held}`}>

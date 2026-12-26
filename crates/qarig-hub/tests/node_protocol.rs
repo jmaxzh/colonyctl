@@ -516,6 +516,7 @@ fn phone(state: ResourceState) -> ResourceStatus {
         state,
         held_by: None,
         detail: None,
+        locked: false,
         checked_at: Timestamp::now(),
     }
 }

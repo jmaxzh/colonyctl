@@ -90,6 +90,8 @@ async fn run(
         config,
         fake_codex_registry(&fake_codex, &codex_home),
     );
+    // Not of the machine the test runs on.
+    options.screen_lock = qarig_node::ScreenLock::new(|| Some(false));
     options.hubs_own = true;
     if let Ok(ms) = std::env::var("TEST_NODE_CLEANUP_MS") {
         options.cleanup_interval = std::time::Duration::from_millis(ms.parse()?);

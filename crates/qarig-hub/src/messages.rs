@@ -414,10 +414,17 @@ pub(crate) fn attention(
             Some(node.offline_since_ms.max(core.started_ms))
         });
         let question = open_question(core, conn, job.get())?;
+        let waiting_for = core
+            .waiting
+            .lock()
+            .ok()
+            .and_then(|waiting| waiting.get(&job.get()).cloned())
+            .filter(|waiting| waiting.reason.needs_person());
         for (kind, holds) in [
             (AttentionKind::Question, question.is_some()),
             (AttentionKind::Quiet, quiet.is_some()),
             (AttentionKind::Offline, away_since.is_some()),
+            (AttentionKind::PersonNeeded, waiting_for.is_some()),
         ] {
             if !holds {
                 continue;
@@ -442,6 +449,9 @@ pub(crate) fn attention(
                 kind,
                 at: ts(at),
                 question: question.clone().filter(|_| kind == AttentionKind::Question),
+                waiting_for: waiting_for
+                    .clone()
+                    .filter(|_| kind == AttentionKind::PersonNeeded),
             });
         }
     }

@@ -201,6 +201,21 @@ pub enum WaitReason {
     Rejected,
     /// Every eligible node is draining (`qarig node drain`).
     Draining,
+    /// The screen of the machine is locked. The job starts by itself once somebody unlocks it.
+    ScreenLocked,
+    /// The agent is not logged in on the machine. The job starts by itself once somebody
+    /// logged in there.
+    LoggedOut,
+    /// A reason this version does not know. Read only; the hub never produces it.
+    #[serde(other)]
+    Other,
+}
+
+impl WaitReason {
+    /// Whether it lasts until a person does something at the machine.
+    pub fn needs_person(self) -> bool {
+        matches!(self, Self::ScreenLocked | Self::LoggedOut)
+    }
 }
 
 /// A stop or cancel request.
@@ -384,6 +399,8 @@ pub struct ResourceView {
     pub state: ResourceState,
     /// The job holding it.
     pub held_by: Option<JobId>,
+    /// Whether it is busy because the screen is locked.
+    pub locked: bool,
 }
 
 /// A runtime on a node.

@@ -2,6 +2,7 @@
 import type { AttentionKind } from "./AttentionKind";
 import type { JobId } from "./JobId";
 import type { QuestionView } from "./QuestionView";
+import type { WaitingFor } from "./WaitingFor";
 
 /**
  * Why a running job needs whoever dispatched it.
@@ -22,4 +23,8 @@ at: string,
 /**
  * The question, for `question`.
  */
-question: QuestionView | null, };
+question: QuestionView | null, 
+/**
+ * What it waits for, for `person_needed`.
+ */
+waitingFor?: WaitingFor | null, };

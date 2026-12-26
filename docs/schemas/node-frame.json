@@ -2681,6 +2681,10 @@
             }
           ]
         },
+        "locked": {
+          "description": "Whether it is `busy` because the machine's screen is locked, or another user's desktop\nis shown (protocol 1.7): somebody has to unlock it.",
+          "type": "boolean"
+        },
         "name": {
           "description": "The resource.",
           "$ref": "#/$defs/ResourceName"

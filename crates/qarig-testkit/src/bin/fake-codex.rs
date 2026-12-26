@@ -20,7 +20,8 @@
 //!
 //! The `success` scenario reports the account's quota (`account/rateLimits/updated`)
 //! after its last response, as Codex does. `rateLimits` in `fake-codex.json` replaces what
-//! `account/rateLimits/read` answers, `models` what `model/list` does.
+//! `account/rateLimits/read` answers, `models` what `model/list` does; with
+//! `loggedOut`, nobody is logged in.
 //!
 //! Like Codex, it refuses `-c` keys with quotes. Like Codex 0.180 without a thread,
 //! `mcpServerStatus/list` lists every MCP server of its `-c` overrides and of its
@@ -717,6 +718,10 @@ impl Fake {
             }
             "turn/start" => return self.turn_start(&id, params),
             "turn/interrupt" => self.respond(&id, json!({})),
+            "account/read" if self.settings["loggedOut"] == true => self.respond(
+                &id,
+                json!({ "account": null, "requiresOpenaiAuth": true }),
+            ),
             "account/read" => self.respond(
                 &id,
                 json!({

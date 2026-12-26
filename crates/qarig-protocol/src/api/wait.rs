@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::message::QuestionView;
-use super::views::JobView;
+use super::views::{JobView, WaitingFor};
 use crate::Timestamp;
 use crate::ids::{JobId, TaskId};
 
@@ -111,6 +111,9 @@ pub struct AttentionView {
     pub at: Timestamp,
     /// The question, for `question`.
     pub question: Option<QuestionView>,
+    /// What it waits for, for `person_needed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<WaitingFor>,
 }
 
 /// Why a job needs attention.
@@ -123,6 +126,9 @@ pub enum AttentionKind {
     Quiet,
     /// Its node has been offline for a minute or more.
     Offline,
+    /// It is queued until somebody does something at the machine: `waitingFor` says what. It
+    /// starts by itself afterwards. Tell the user, and go on waiting.
+    PersonNeeded,
 }
 
 #[cfg(test)]

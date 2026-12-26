@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use qarig_protocol::api::{
-    MissingRequirement, QuotaState, RequirementKind, WaitReason, WaitingFor,
+    AttentionKind, MissingRequirement, QuotaState, RequirementKind, WaitReason, WaitingFor,
 };
 use qarig_protocol::config::mcp_url_allowed;
 use qarig_protocol::domain::{
@@ -421,6 +421,8 @@ pub(crate) struct NodeState {
     /// Resource states from its latest heartbeat and the probe results since
     /// ([`crate::core::NodeLive::take_heartbeat_resources`]).
     pub resources: HashMap<String, (ResourceState, Option<u64>)>,
+    /// The resources that are busy because the screen is locked.
+    pub locked: HashSet<String>,
     /// When its latest heartbeat or probe result arrived.
     pub last_heartbeat_ms: i64,
     /// When its `node_info` last changed.
@@ -636,6 +638,10 @@ pub(crate) enum Block {
     Capacity,
     /// A resource is leased or busy.
     Resource(String, Option<u64>),
+    /// The resource is the desktop, and its screen is locked.
+    Locked(String),
+    /// The agent is not logged in.
+    LoggedOut,
     /// It rejected the job and has not reported a change since, or the wait after
     /// temporary rejections in a row ([`retry_wait_ms`]) has not passed yet.
     Rejected,
@@ -671,7 +677,7 @@ pub(crate) fn availability(
             .iter()
             .any(|r| r.runtime == needs.runtime && r.logged_in == Some(false))
     {
-        return Err(Block::Paused);
+        return Err(Block::LoggedOut);
     }
     if let Some(quota) = state.quota.get(&needs.runtime)
         && quota.state == QuotaState::Exhausted
@@ -685,6 +691,9 @@ pub(crate) fn availability(
     for resource in &needs.requires.resources {
         if let Some(job) = state.leased.get(resource.as_str()) {
             return Err(Block::Resource(resource.to_string(), Some(*job)));
+        }
+        if state.locked.contains(resource.as_str()) {
+            return Err(Block::Locked(resource.to_string()));
         }
         if let Some((resource_state, held_by)) = state.resources.get(resource.as_str())
             && matches!(
@@ -892,6 +901,12 @@ pub(crate) fn node_states(
                 .iter()
                 .map(|r| (r.name.to_string(), (r.state, r.held_by.map(JobId::get))))
                 .collect();
+            state.locked = node
+                .resources
+                .iter()
+                .filter(|r| r.locked)
+                .map(|r| r.name.to_string())
+                .collect();
         }
     }
     Ok(states)
@@ -960,8 +975,29 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
         }
         Ok(waiting)
     })?;
-    if let Ok(mut map) = core.waiting.lock() {
+    let needs_person: Vec<u64> = {
+        let Ok(mut map) = core.waiting.lock() else {
+            return Ok(());
+        };
+        let fresh = waiting
+            .iter()
+            .filter(|(job, wait)| {
+                let before = map.get(job).map(|w| w.reason);
+                wait.reason.needs_person() && before != Some(wait.reason)
+            })
+            .map(|(job, _)| *job)
+            .collect();
         *map = waiting;
+        fresh
+    };
+    // After the map says so: whoever is woken by this reads it.
+    if !needs_person.is_empty() {
+        core.write(|tx, fx| {
+            for job in &needs_person {
+                crate::messages::note_attention(tx, fx, *job, AttentionKind::PersonNeeded, now)?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1004,6 +1040,16 @@ fn waiting_for(blocks: &[(String, Block)], target: Option<&String>) -> WaitingFo
             resets_at: resets_at.map(ts),
             ..pick(WaitReason::Quota, Some(node), None, None)
         };
+    }
+    // Last of what ends by itself: these need somebody at the machine.
+    if let Some((node, resource)) = blocks.iter().find_map(|(node, b)| match b {
+        Block::Locked(resource) => Some((node, resource)),
+        _ => None,
+    }) {
+        return pick(WaitReason::ScreenLocked, Some(node), Some(resource), None);
+    }
+    if let Some((node, _)) = blocks.iter().find(|(_, b)| *b == Block::LoggedOut) {
+        return pick(WaitReason::LoggedOut, Some(node), None, None);
     }
     if !blocks.is_empty() && blocks.iter().all(|(_, b)| *b == Block::Draining) {
         let node = blocks.first().map(|(n, _)| n);

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use qarig_protocol::api::{
     AgentView, AttentionKind, AttentionView, DispatchResponse, JobActionResponse, JobView,
-    NodeView, QuestionView, QuotaState, StepView, TaskView, TunnelState,
+    NodeView, QuestionView, QuotaState, StepView, TaskView, TunnelState, WaitReason,
 };
 use qarig_protocol::domain::{JobFile, LocalChanges, LocalCode};
 use qarig_protocol::steps::StepPayload;
@@ -294,6 +294,19 @@ pub fn attention_line(item: &AttentionView) -> String {
             item.job.get(),
             question_text(question).trim_end()
         ),
+        (AttentionKind::PersonNeeded, _) => {
+            let waiting = item.waiting_for.as_ref();
+            let machine = waiting
+                .and_then(|w| w.node.as_ref())
+                .map_or("a machine", |node| node.as_str());
+            let what = match waiting.map(|w| w.reason) {
+                Some(WaitReason::LoggedOut) => {
+                    format!("the agent is not logged in on {machine}: log in there")
+                }
+                _ => format!("the screen of {machine} is locked: unlock it"),
+            };
+            format!("{} waits: {what}, and it starts by itself", item.job)
+        }
         (AttentionKind::Offline, _) => {
             format!(
                 "{} runs on a machine that went away at {}",

@@ -342,6 +342,11 @@ pub(crate) fn instructions(checks: &[CheckSpec], evidence_dir: Option<&Path>, as
     text
 }
 
+/// Added for a job that has the machine's desktop: somebody may lock the screen meanwhile.
+pub(crate) const ON_A_LOCKED_SCREEN: &str = "\nIf the screen gets locked while you work, screenshots and clicks fail. Do not try to \
+     unlock it. Report what you have, and the checks that need the screen as `not_tested` with the reason \"the screen is \
+     locked\": the job can be continued once somebody has unlocked it.\n";
+
 /// What the agent is asked when it ended with checks unreported.
 pub(crate) fn reminder(missing: &[CheckId]) -> String {
     let ids: Vec<&str> = missing.iter().map(CheckId::as_str).collect();

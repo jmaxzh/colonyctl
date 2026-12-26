@@ -447,6 +447,17 @@ pub struct ResourceDef {
     /// How long `probe` and `pre_use` may run, in seconds.
     #[serde(default = "default_probe_timeout_s")]
     pub probe_timeout_s: u32,
+    /// Whether this is the machine's own desktop: no job gets it while the screen is locked,
+    /// and the screen stays on while a job has it. Unset: only the resource named `screen` is.
+    #[serde(default)]
+    pub desktop: Option<bool>,
+}
+
+impl ResourceDef {
+    /// Whether the resource, declared as `name`, is the machine's own desktop.
+    pub fn is_desktop(&self, name: &ResourceName) -> bool {
+        self.desktop.unwrap_or(name.as_str() == "screen")
+    }
 }
 
 fn default_probe_timeout_s() -> u32 {

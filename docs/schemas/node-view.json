@@ -487,6 +487,10 @@
             }
           ]
         },
+        "locked": {
+          "description": "Whether it is busy because the screen is locked.",
+          "type": "boolean"
+        },
         "name": {
           "description": "The resource.",
           "$ref": "#/$defs/ResourceName"
@@ -498,7 +502,8 @@
       },
       "required": [
         "name",
-        "state"
+        "state",
+        "locked"
       ]
     },
     "RuntimeId": {

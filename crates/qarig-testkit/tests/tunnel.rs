@@ -86,13 +86,15 @@ impl Setup {
         let token = self.hub.provision_node(&NodeName::new(NODE)).await?;
         let mut config = NodeConfig::default();
         config.node.telemetry = false;
-        let options = NodeOptions::new(
+        let mut options = NodeOptions::new(
             self.dir.path().join("node"),
             format!("ws://127.0.0.1:{}{NODE_WS_PATH}", self.port),
             token,
             config,
             RuntimeRegistry::default(),
         );
+        // Not of the machine the test runs on.
+        options.screen_lock = qarig_node::ScreenLock::new(|| Some(false));
         Ok(Node::start(options).await?)
     }
 

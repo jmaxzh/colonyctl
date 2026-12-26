@@ -211,7 +211,7 @@ away from the job, and when no node is left the job finishes as `infra_error` wi
 `lastActivityAt` is the node time of the latest step. The hub decides quietness: `quietSince` (hub clock) is set when
 a running job has had no activity for `[hub] quiet_after_s`, counting only time while its node is online, and the hub
 sends a `job` event when it changes. `waitingFor` explains why a queued job waits (`resource`, `capacity`, `quota`,
-`node_offline`, `rejected`, `draining`); for `quota`, `resetsAt` says when the node's quota resets, if known.
+`node_offline`, `rejected`, `draining`, `screen_locked`, `logged_out`); for `quota`, `resetsAt` says when the node's quota resets, if known.
 
 `targetNode` is the node the dispatch named. `workingDirectory` is where the latest attempt runs on its node, once the
 agent started, and `commit` the commit the node checked out there for a `git_worktree` workspace.
@@ -249,7 +249,8 @@ are unfinished when the request arrives). `mode: any` returns as soon as at leas
 are pending.
 
 With `attention` (a cursor, 0 at first) it also returns when a pending job needs you: its agent asks something (`question`), it is `quiet`
-(§3.2), or its node has been `offline` for a minute. `attention` in the response lists what holds now, also what an earlier
+(§3.2), its node has been `offline` for a minute, or it is queued until somebody does something at the machine (`person_needed`; its `waitingFor` says
+what: `screen_locked` or `logged_out`). `attention` in the response lists what holds now, also what an earlier
 response said; pass its `attentionCursor` next time, and only something new wakes you. `null` leaves all this out.
 
 **To keep waiting, call again with `jobs` set to the previous response's `pending`.** Use `task` for the first call

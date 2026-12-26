@@ -1,6 +1,6 @@
 # Node protocol
 
-> Version 1.6. The protocol between the hub and the node programs
+> Version 1.7. The protocol between the hub and the node programs
 > ([architecture §6](architecture.md#6-node-protocol), ADRs [0013](adr/0013-sqlite-outbox-and-reconciliation.md),
 > [0014](adr/0014-security-boundary.md), [0015](adr/0015-execution-semantics.md),
 > [0017](adr/0017-adapter-points.md), [0019](adr/0019-m1a-interface-review.md),
@@ -326,6 +326,16 @@ Version 1.6 ([ADR 0031](adr/0031-models-and-fewer-calls.md)) adds what models a 
 
 A definition in `start_job` without `model` leaves the choice to the node, which makes it while it prepares the attempt; the
 model a session runs with is in `session_info`. The hub takes a node without `models` for one that may have any.
+
+### 5.7 What 1.7 adds
+
+Version 1.7 ([ADR 0032](adr/0032-waiting-for-a-person.md)), optional for receivers of 1.6:
+
+| Where | What |
+|---|---|
+| `heartbeat.resources`, `probe_result.resources` | `locked`: the resource is the machine's desktop and `busy` because its screen is locked or another user's desktop is shown. Left out when `false` |
+
+A node sends a heartbeat at once when that changes, and `node_info` when an agent was installed or logged in to since.
 
 ## 6. Node → hub: the outbox
 

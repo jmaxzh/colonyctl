@@ -315,6 +315,14 @@
           ],
           "default": null
         },
+        "desktop": {
+          "description": "Whether this is the machine's own desktop: no job gets it while the screen is locked,\nand the screen stays on while a job has it. Unset: only the resource named `screen` is.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
         "pre_use": {
           "description": "A command run before a job takes the resource; a non-zero exit rejects the job\nwith `resource_busy`.",
           "type": [

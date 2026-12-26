@@ -352,24 +352,27 @@ pub(crate) async fn probe_resource(def: &ResourceDef) -> ProbeOutcome {
 /// are the resources other attempts on this node hold.
 pub(crate) async fn take_resources(
     config: &NodeConfig,
+    screen_locked: bool,
     wanted: &[ResourceName],
     held: &[ResourceName],
 ) -> Result<(), Rejection> {
-    probe_resources(config, wanted, held, true).await
+    probe_resources(config, screen_locked, wanted, held, true).await
 }
 
 /// Probes the resources an attempt needs without taking them: before work that takes long
 /// and would be for nothing.
 pub(crate) async fn check_resources(
     config: &NodeConfig,
+    screen_locked: bool,
     wanted: &[ResourceName],
     held: &[ResourceName],
 ) -> Result<(), Rejection> {
-    probe_resources(config, wanted, held, false).await
+    probe_resources(config, screen_locked, wanted, held, false).await
 }
 
 async fn probe_resources(
     config: &NodeConfig,
+    screen_locked: bool,
     wanted: &[ResourceName],
     held: &[ResourceName],
     take: bool,
@@ -385,6 +388,16 @@ async fn probe_resources(
             return Err(Rejection::new(
                 RejectReason::ResourceBusy,
                 format!("resource `{name}` is held by another attempt"),
+            ));
+        }
+        // Locked since the last heartbeat.
+        if screen_locked && def.is_desktop(name) {
+            return Err(Rejection::new(
+                RejectReason::ResourceBusy,
+                format!(
+                    "resource `{name}` is in use: {}",
+                    crate::info::SCREEN_LOCKED
+                ),
             ));
         }
         let probe = probe_resource(def).await;
@@ -688,17 +701,19 @@ mod tests {
                 probe: None,
                 pre_use: None,
                 probe_timeout_s: 1,
+                desktop: None,
             },
         );
         let phone = ResourceName::new("phone");
         assert!(
-            take_resources(&config, std::slice::from_ref(&phone), &[])
+            take_resources(&config, false, std::slice::from_ref(&phone), &[])
                 .await
                 .is_ok()
         );
         assert_eq!(
             take_resources(
                 &config,
+                false,
                 std::slice::from_ref(&phone),
                 std::slice::from_ref(&phone)
             )
@@ -708,11 +723,26 @@ mod tests {
             Some(RejectReason::ResourceBusy)
         );
         assert_eq!(
-            take_resources(&config, &[ResourceName::new("screen")], &[])
+            take_resources(&config, false, &[ResourceName::new("screen")], &[])
                 .await
                 .err()
                 .map(|r| r.reason),
             Some(RejectReason::ResourceMissing)
         );
+    }
+
+    /// Only the desktop depends on the screen: a resource named `screen`, or one that says so.
+    #[tokio::test]
+    async fn a_locked_screen_keeps_the_desktop_from_being_taken() {
+        let config = NodeConfig::from_toml_str(
+            "[resources.screen]\n[resources.phone]\n[resources.tv]\ndesktop = true\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        for (name, taken) in [("screen", false), ("phone", true), ("tv", false)] {
+            let wanted = [ResourceName::new(name)];
+            let locked = take_resources(&config, true, &wanted, &[]).await;
+            assert_eq!(locked.is_ok(), taken, "{name}");
+            assert!(take_resources(&config, false, &wanted, &[]).await.is_ok());
+        }
     }
 }

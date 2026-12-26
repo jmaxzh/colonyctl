@@ -603,6 +603,7 @@ fn node_view(
                         name: ResourceName::new(r.name.as_str()),
                         state: live.map_or(ResourceState::Unknown, |s| s.state),
                         held_by: live.and_then(|s| s.held_by).or(leased_by.map(JobId::new)),
+                        locked: live.is_some_and(|s| s.locked),
                     }
                 })
                 .collect()

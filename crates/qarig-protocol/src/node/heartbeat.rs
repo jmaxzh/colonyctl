@@ -108,6 +108,10 @@ pub struct ResourceStatus {
     pub state: ResourceState,
     /// The job holding it, when `held`.
     pub held_by: Option<JobId>,
+    /// Whether it is `busy` because the machine's screen is locked, or another user's desktop
+    /// is shown (protocol 1.7): somebody has to unlock it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// Probe output or an explanation.
     pub detail: Option<String>,
     /// When it was last probed (node clock).

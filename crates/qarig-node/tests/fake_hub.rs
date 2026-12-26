@@ -720,6 +720,8 @@ impl Setup {
             config,
             runtimes,
         );
+        // Not of the machine the test runs on.
+        options.screen_lock = qarig_node::ScreenLock::new(|| Some(false));
         options.hubs_own = self.hubs_own;
         if let Some(interval) = self.cleanup_interval {
             options.cleanup_interval = interval;

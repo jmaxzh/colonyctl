@@ -544,6 +544,7 @@ async fn a_worktree_is_removed_when_its_attempt_is_rejected_after_all() {
                 probe: None,
                 pre_use: Some(vec!["no-such-program".into()]),
                 probe_timeout_s: 5,
+                desktop: None,
             },
         );
     });

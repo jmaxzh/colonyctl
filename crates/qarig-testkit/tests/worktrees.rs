@@ -99,6 +99,7 @@ impl Fixture {
                     self.go().to_string_lossy().into_owned(),
                 ]),
                 probe_timeout_s: 300,
+                desktop: None,
             },
         );
         std::fs::write(node_dir.join("node.toml"), toml::to_string(&node)?)?;
