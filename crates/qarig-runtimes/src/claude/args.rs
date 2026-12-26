@@ -845,6 +845,8 @@ mod tests {
             "--verbose",
             "--session-id",
             &session.session_id,
+            "--model",
+            "sonnet",
             "--append-system-prompt-file",
             &at(INSTRUCTIONS_FILE),
             "--mcp-config",

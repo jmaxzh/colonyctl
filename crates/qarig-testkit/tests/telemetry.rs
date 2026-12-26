@@ -336,7 +336,7 @@ async fn a_codex_job_records_its_environment_session_and_quota() -> TestResult {
     )?;
     assert_eq!(
         (cli.as_str(), model.as_str(), billing.as_str()),
-        (FAKE_CODEX_VERSION, "gpt-fake", "subscription")
+        (FAKE_CODEX_VERSION, "gpt-6.2-sol", "subscription")
     );
 
     let quota_end: serde_json::Value = serde_json::from_str(&quota_end)?;
