@@ -978,6 +978,10 @@
           "description": "Whether it takes new work.",
           "type": "boolean"
         },
+        "commands": {
+          "description": "Whether it runs commands without an agent.",
+          "type": "boolean"
+        },
         "draining": {
           "description": "Whether it is draining (`qarig node drain`), online or not: it takes no new work\nuntil `node resume`. Jobs that run on it go on; `running` counts them.",
           "type": "boolean"
@@ -1109,6 +1113,7 @@
         "draining",
         "labels",
         "resources",
+        "commands",
         "runtimes",
         "rateLimits",
         "quota"
@@ -1583,9 +1588,9 @@
       ]
     },
     "RuntimeId": {
-      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`; `command` runs none.",
       "type": "string",
-      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+      "pattern": "^(codex|claude-code|command|acp:[a-z0-9][a-z0-9._-]{0,63})$"
     },
     "RuntimeView": {
       "description": "A runtime on a node.",

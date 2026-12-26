@@ -1,14 +1,19 @@
 //! Dispatch, stop and cancel (`docs/api.md` §3.1, §3.3).
 
+use std::collections::BTreeMap;
+
 use qarig_protocol::api::{
     CheckView, ContinueRequest, DispatchRequest, DispatchResponse, ErrorDetail, JobActionResponse,
-    JobReport, RequirementKind, StopRequest,
+    JobReport, RequirementKind, RunRequest, StopRequest,
 };
 use qarig_protocol::domain::{
     AgentDefSnapshot, CheckSpec, CheckStatus, Dispatcher, Effort, JobFile, JobState, LocalCode,
-    Outcome, Requirements, RuntimeId, WorkspaceSpec, model_name_problem,
+    Outcome, Permissions, Requirements, ResolvedAgentDef, RuntimeId, SnapshotRequirements,
+    VerdictMode, WorkspaceSpec, model_name_problem,
 };
-use qarig_protocol::ids::{AttemptNo, ClientRequestId, JobId, LeaseEpoch, NodeName, TaskId};
+use qarig_protocol::ids::{
+    AgentName, AttemptNo, ClientRequestId, JobId, LeaseEpoch, NodeName, TaskId,
+};
 use qarig_protocol::node::blob::BlobRef;
 use qarig_protocol::node::limits::{MAX_FRAME_BYTES, MAX_PROMPT_BYTES};
 use qarig_protocol::node::{
@@ -184,6 +189,107 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         },
     )
 }
+
+/// The longest command line, all its parts together.
+const MAX_COMMAND_BYTES: usize = 24 * 1024;
+
+/// `POST /api/v1/commands`: a command as a job, without an agent.
+pub(crate) fn run(core: &Core, request: &RunRequest) -> Result<Dispatched, Fail> {
+    let hash = request.idempotency_hash()?.to_hex();
+    if let Some(found) =
+        core.read(|conn| dedupe(conn, request.client_request_id.as_ref(), &hash))?
+    {
+        return Ok(found);
+    }
+    let refuse = |field: &str, why: &str| Err(Fail::invalid(Some(field), why.to_owned()));
+    if request
+        .command
+        .first()
+        .is_none_or(|program| program.trim().is_empty())
+    {
+        return refuse(
+            "command",
+            "`command` must name a program, then its arguments",
+        );
+    }
+    if request.command.iter().any(|part| part.contains('\0'))
+        || request.command.iter().map(String::len).sum::<usize>() > MAX_COMMAND_BYTES
+    {
+        return refuse(
+            "command",
+            "`command` must not contain NUL and have at most 24 KiB",
+        );
+    }
+    if request.timeout_s == Some(0) {
+        return refuse("timeoutS", "timeoutS must be at least 1");
+    }
+    if let WorkspaceSpec::GitWorktree {
+        git_ref: Some(git_ref),
+        ..
+    } = &request.workspace
+        && (git_ref.is_empty() || git_ref.len() > MAX_REF_BYTES)
+    {
+        return Err(Fail::invalid(
+            Some("workspace"),
+            format!("`ref` must have 1 to {MAX_REF_BYTES} bytes"),
+        ));
+    }
+    let definition = ResolvedAgentDef {
+        runtime: RuntimeId::Command,
+        model: None,
+        effort: None,
+        instructions: None,
+        skills: Vec::new(),
+        mcp: BTreeMap::new(),
+        // What it can do is what the machine's user can do.
+        permissions: Permissions::FullAccess,
+        requires: SnapshotRequirements::default(),
+        verdict: VerdictMode::Structured,
+        user_plugins: false,
+    };
+    let snapshot = AgentDefSnapshot::new(AgentName::new(COMMAND_AGENT), false, definition)
+        .map_err(|e| Fail::Other(e.to_string()))?;
+    let requires = Requirements {
+        resources: request.resources.clone(),
+        ..Requirements::default()
+    };
+    let needs = Needs::new(
+        &snapshot.definition,
+        requires.clone(),
+        &request.workspace,
+        Some(request.node.as_str()),
+    );
+    let title = request
+        .title
+        .clone()
+        .unwrap_or_else(|| cut(&request.command.join(" "), TITLE_BYTES).0);
+    create(
+        core,
+        &NewJob {
+            snapshot: &snapshot,
+            bundles: Vec::new(),
+            contents: &[],
+            prompt: &serde_json::to_string(&request.command)?,
+            title: Some(&title),
+            task: request.task.as_ref(),
+            task_title: None,
+            dispatcher: &request.dispatcher,
+            workspace: &request.workspace,
+            requires: &requires,
+            timeout_s: request.timeout_s.or(core.config.hub.default_timeout_s),
+            checks: &[],
+            needs,
+            client_request_id: request.client_request_id.as_ref(),
+            hash: &hash,
+            continues: None,
+            local: None,
+            files: &[],
+        },
+    )
+}
+
+/// The agent name of commands.
+const COMMAND_AGENT: &str = "command";
 
 /// Refuses a model or effort that no machine could have.
 fn check_model(model: Option<&str>, effort: Option<&Effort>) -> Result<(), Fail> {
@@ -443,6 +549,16 @@ pub(crate) fn continue_job(
             .optional()?;
         Ok((earlier, attempt, started, session, title, ran_with))
     })?;
+    if earlier.agent == COMMAND_AGENT
+        && !core
+            .config
+            .agents
+            .contains_key(&AgentName::new(COMMAND_AGENT))
+    {
+        return Err(conflict(
+            "a command has nothing to go on from: run it again",
+        ));
+    }
     if !started {
         return Err(conflict("the job's agent never started: dispatch it again"));
     }

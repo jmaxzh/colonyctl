@@ -4,4 +4,4 @@
  * A kind of requirement. Clients read a kind they do not know (one a later hub
  * produces) as [`RequirementKind::Other`] and rely on the value and the message.
  */
-export type RequirementKind = "runtime" | "resource" | "platform" | "label" | "permissions" | "mcp_command" | "workspace" | "skills" | "mcp_url" | "mcp_secret" | "node" | "repo" | "user_plugins" | "checks" | "continue" | "files" | "model" | "other";
+export type RequirementKind = "runtime" | "resource" | "platform" | "label" | "permissions" | "mcp_command" | "workspace" | "skills" | "mcp_url" | "mcp_secret" | "node" | "repo" | "user_plugins" | "checks" | "continue" | "files" | "model" | "commands" | "other";

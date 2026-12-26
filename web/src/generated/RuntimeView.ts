@@ -8,7 +8,7 @@ export type RuntimeView = {
 /**
  * The runtime.
  */
-runtime: "codex" | "claude-code" | `acp:${string}`, 
+runtime: "codex" | "claude-code" | "command" | `acp:${string}`, 
 /**
  * Whether it is installed.
  */

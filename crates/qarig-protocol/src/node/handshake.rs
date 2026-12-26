@@ -398,6 +398,10 @@ pub struct NodeInfo {
     /// `StartJob.files`; protocol 1.5).
     #[serde(default)]
     pub files: bool,
+    /// Whether the node runs commands without an agent (protocol 1.8, `[policy]
+    /// allow_commands`).
+    #[serde(default)]
+    pub commands: bool,
 }
 
 /// A repository registered on a node (protocol 1.2).

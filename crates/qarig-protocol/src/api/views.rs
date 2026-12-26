@@ -324,6 +324,8 @@ pub struct NodeView {
     pub labels: Vec<Label>,
     /// Its resources.
     pub resources: Vec<ResourceView>,
+    /// Whether it runs commands without an agent.
+    pub commands: bool,
     /// Its runtimes.
     pub runtimes: Vec<RuntimeView>,
     /// Its agent accounts' quotas.

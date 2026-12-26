@@ -13,8 +13,8 @@ use qarig_protocol::Sha256Digest;
 use qarig_protocol::api::{
     AddNodeRequest, ContinueRequest, DispatchRequest, ErrorDetail, HEALTH_CHALLENGE_PARAM,
     HubChallenge, JobList, ListJobsQuery, ListTasksQuery, NodeActionRequest, ReviewCheckRequest,
-    SendMessageRequest, StepList, StepsQuery, StopRequest, TaskList, UploadQuery, UploadStatus,
-    WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
+    RunRequest, SendMessageRequest, StepList, StepsQuery, StopRequest, TaskList, UploadQuery,
+    UploadStatus, WaitMode, WaitRequest, WaitRequestError, WaitResponse, hub_proof,
 };
 use qarig_protocol::domain::JobState;
 use qarig_protocol::ids::JobId;
@@ -249,6 +249,17 @@ pub(crate) async fn dispatch(
     token_only(caller, "dispatch")?;
     let request: DispatchRequest = parse_body(&body)?;
     Ok(dispatched(jobs::dispatch(&core, request)?))
+}
+
+/// `POST /api/v1/commands`.
+pub(crate) async fn run(
+    State(core): State<Arc<Core>>,
+    caller: Option<Extension<Caller>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    token_only(caller, "run commands")?;
+    let request: RunRequest = parse_body(&body)?;
+    Ok(dispatched(jobs::run(&core, &request)?))
 }
 
 fn dispatched(dispatched: jobs::Dispatched) -> Response {

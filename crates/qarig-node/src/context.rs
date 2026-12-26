@@ -39,6 +39,8 @@ pub(crate) struct Context {
     pub data_dir: PathBuf,
     /// The runtimes the node offers.
     pub runtimes: RuntimeRegistry,
+    /// Whether commands may run without an agent on this machine.
+    pub commands: bool,
     /// The hub's blob endpoint.
     pub blobs: BlobClient,
     /// The telemetry receiver, unless `[node] telemetry = false` or it could not start.
@@ -88,6 +90,7 @@ impl Context {
             bundles: BundleCache::new(&data_dir),
             data_dir,
             runtimes,
+            commands: false,
             blobs,
             telemetry: None,
             reports: None,
@@ -110,6 +113,14 @@ impl Context {
     /// Uses `reports` for jobs with checks.
     pub fn with_reports(mut self, reports: Arc<report::Server>) -> Self {
         self.reports = Some(reports);
+        self
+    }
+
+    /// Lets commands run, if the owner allows it: on the hub's own machine only when it says so
+    /// for that one.
+    pub fn with_commands(mut self, hubs_own: bool) -> Self {
+        let policy = &self.config.policy;
+        self.commands = policy.allow_commands && (!hubs_own || policy.allow_commands_on_hub);
         self
     }
 

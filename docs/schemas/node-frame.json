@@ -1649,6 +1649,11 @@
           "type": "boolean",
           "default": false
         },
+        "commands": {
+          "description": "Whether the node runs commands without an agent (protocol 1.8, `[policy]\nallow_commands`).",
+          "type": "boolean",
+          "default": false
+        },
         "continues": {
           "description": "Whether the node can continue the work of an earlier job (protocol 1.4).",
           "type": "boolean",
@@ -2788,9 +2793,9 @@
       }
     },
     "RuntimeId": {
-      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`.",
+      "description": "The runtime that drives an agent: `codex`, `claude-code` or `acp:<name>`; `command` runs none.",
       "type": "string",
-      "pattern": "^(codex|claude-code|acp:[a-z0-9][a-z0-9._-]{0,63})$"
+      "pattern": "^(codex|claude-code|command|acp:[a-z0-9][a-z0-9._-]{0,63})$"
     },
     "RuntimeInfo": {
       "description": "A runtime as detected on a node.",

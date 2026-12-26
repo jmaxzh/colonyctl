@@ -9,7 +9,7 @@ export type RateLimitSnapshot = {
 /**
  * The runtime whose account this is.
  */
-runtime: "codex" | "claude-code" | `acp:${string}`, 
+runtime: "codex" | "claude-code" | "command" | `acp:${string}`, 
 /**
  * The vendor's identifier of the limit (for example `primary`, `secondary`).
  */

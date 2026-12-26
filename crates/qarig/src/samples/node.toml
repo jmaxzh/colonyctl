@@ -30,6 +30,10 @@ mcp_urls = []
 # Names of the ${node:NAME} secrets (values in node/secrets.toml) that MCP server
 # definitions may use, for example "MOBILE_TOKEN". Empty allows none.
 mcp_secrets = []
+# Whether commands may run without an agent (`qarig run`). They run as you, without a
+# sandbox, whatever `max_permissions` says. This machine's own hub needs
+# `allow_commands_on_hub = true` as well, since it keeps the token for every machine.
+allow_commands = true
 # Whether agents with `user_plugins` may run: with every plugin and MCP server of this
 # machine's own Codex configuration, whatever the lists above say.
 # allow_user_plugins = false

@@ -91,7 +91,7 @@ pub fn default_registry(config: &NodeConfig) -> RuntimeRegistry {
             RuntimeId::ClaudeCode => {
                 registry.register(Arc::new(ClaudeCodeRuntime::new(claude_options(config))));
             }
-            RuntimeId::Acp(_) => {}
+            RuntimeId::Acp(_) | RuntimeId::Command => {}
         }
     }
     registry

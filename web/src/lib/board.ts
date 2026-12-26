@@ -354,6 +354,7 @@ export function applyEvent(
 /** `codex` → `Codex`, `claude-code` → `Claude`, `acp:gemini` → `Gemini`. */
 export function runtimeLabel(runtime: string): string {
   if (runtime === 'claude-code') return 'Claude';
+  if (runtime === 'command') return 'Command';
   const name = runtime.startsWith('acp:') ? runtime.slice(4) : runtime;
   return name.charAt(0).toUpperCase() + name.slice(1);
 }

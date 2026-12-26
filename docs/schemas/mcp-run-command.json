@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunCommandParams",
+  "description": "Parameters of `run_command`.",
+  "type": "object",
+  "properties": {
+    "client_request_id": {
+      "description": "Idempotency key for a retried call: use a UUID.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClientRequestId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "command": {
+      "description": "The program and its arguments, for example `[\"git\", \"log\", \"-1\"]`. No shell reads them;\nfor pipes, variables or several commands name one: `[\"pwsh\", \"-NoProfile\", \"-Command\",\n\"...\"]`, `[\"bash\", \"-c\", \"...\"]`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "node": {
+      "description": "The node that runs it (see `list_nodes`: `commands` says whether it does).",
+      "$ref": "#/$defs/NodeName"
+    },
+    "ref": {
+      "description": "With `repo`: the branch, tag or commit to check out in a new worktree.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "repo": {
+      "description": "A git repository registered on the node. The command runs in the node's own checkout as it\nis, or with `ref` in a new worktree.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RepoName"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "resources": {
+      "description": "Exclusive resources it needs, for example `[\"screen\"]` for a screenshot.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ResourceName"
+      }
+    },
+    "task": {
+      "description": "The task to join, as for `dispatch_job`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "timeout_s": {
+      "description": "When to end it, in seconds.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "default": null,
+      "minimum": 0
+    },
+    "title": {
+      "description": "A short title for the board.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "wait_s": {
+      "description": "How long this call waits for the end, in seconds (default 60, at most 280). A command\nthat takes longer goes on: wait for it with `wait_jobs`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "default": null,
+      "minimum": 0
+    },
+    "workspace": {
+      "description": "Where it runs, as for `dispatch_job`: this or `repo`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "node",
+    "command"
+  ],
+  "$defs": {
+    "ClientRequestId": {
+      "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "NodeName": {
+      "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
+      "type": "string"
+    },
+    "RepoName": {
+      "description": "The name of a repository registered on nodes (`[repos.<name>]`): `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "ResourceName": {
+      "description": "The name of an exclusive resource on a node: `[a-z0-9][a-z0-9._-]{0,63}`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "TaskId": {
+      "description": "A task: one unit of an orchestrator's work that groups jobs. Defaults to the\ndispatching session (`<dispatcher kind>:<session id>`) and can be set explicitly.",
+      "type": "string"
+    },
+    "WorkspaceSpec": {
+      "description": "How the job's working directory is prepared on the node.",
+      "oneOf": [
+        {
+          "description": "Run in an existing directory on the node. Jobs sharing a directory are not\nisolated from each other.\n\nThe node resolves the path (symbolic links, junctions, case) and refuses it with\n`policy_denied` unless it lies under one of the node's `workspace_roots` and does\nnot overlap the node's data directory, qarig's configuration or a runtime's\nconfiguration and credentials (`~/.codex`, `~/.claude`).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "directory"
+            },
+            "path": {
+              "description": "Absolute path on the node.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "description": "Create a git worktree of a registered repository under the node's `worktree_root`\nand run in it (protocol 1.2). The node fetches the repository first and checks the\ncommit out detached, on no branch.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "git_worktree"
+            },
+            "ref": {
+              "description": "The branch of the remote, tag or commit to check out; `None` takes the remote's\ndefault branch.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "repo": {
+              "description": "The repository's name in the node's `node.toml` (`[repos.<name>]`); never a\npath or a URL. Only nodes that report the repository get the job.",
+              "$ref": "#/$defs/RepoName"
+            }
+          },
+          "required": [
+            "kind",
+            "repo"
+          ]
+        },
+        {
+          "description": "Run in the registered checkout of a repository itself, without a worktree\n(protocol 1.2). Jobs that do so are not isolated from each other or from the\nmachine's owner, and nothing is fetched.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "repository"
+            },
+            "repo": {
+              "description": "The repository's name in the node's `node.toml` (`[repos.<name>]`).",
+              "$ref": "#/$defs/RepoName"
+            }
+          },
+          "required": [
+            "kind",
+            "repo"
+          ]
+        }
+      ]
+    }
+  }
+}

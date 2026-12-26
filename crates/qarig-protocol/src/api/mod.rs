@@ -24,7 +24,8 @@ pub use board::{
 };
 pub use dispatch::{
     DISPATCH_HASH_DOMAIN, DispatchRequest, DispatchResponse, JobActionResponse, JobList,
-    ListJobsQuery, ListTasksQuery, StepKindList, StepList, StepsQuery, StopRequest, TaskList,
+    ListJobsQuery, ListTasksQuery, RunRequest, StepKindList, StepList, StepsQuery, StopRequest,
+    TaskList,
 };
 pub use error::{ApiError, EXIT_WAIT_TIMED_OUT, ErrorDetail, MissingRequirement, RequirementKind};
 pub use files::{MAX_UPLOAD_CHUNK_BYTES, UNUSED_UPLOAD_HOURS, UploadQuery, UploadStatus};
@@ -71,6 +72,8 @@ pub mod routes {
     /// `GET`: [`super::JobList`] ([`super::ListJobsQuery`]); `POST`: dispatch
     /// ([`super::DispatchRequest`]).
     pub const JOBS: &str = "/api/v1/jobs";
+    /// `POST`: run a command ([`RunRequest`](super::RunRequest)).
+    pub const COMMANDS: &str = "/api/v1/commands";
     /// `GET`: one [`super::JobView`].
     pub const JOB: &str = "/api/v1/jobs/{job}";
     /// `GET`: [`super::StepList`] ([`super::StepsQuery`]).

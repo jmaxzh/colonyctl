@@ -10,7 +10,9 @@ use crate::Sha256Digest;
 use crate::domain::{
     CheckSpec, Dispatcher, Effort, JobFile, JobState, LocalCode, Requirements, WorkspaceSpec,
 };
-use crate::ids::{AgentName, AttemptNo, ClientRequestId, JobId, NodeName, SessionId, TaskId};
+use crate::ids::{
+    AgentName, AttemptNo, ClientRequestId, JobId, NodeName, ResourceName, SessionId, TaskId,
+};
 use crate::steps::StepKind;
 
 /// The domain of [`DispatchRequest::idempotency_hash`].
@@ -93,6 +95,51 @@ impl DispatchRequest {
         }
         forget_bundle(&mut value);
         Ok(Sha256Digest::of_json(DISPATCH_HASH_DOMAIN, &value))
+    }
+}
+
+/// The domain of [`RunRequest::idempotency_hash`].
+pub const RUN_HASH_DOMAIN: &str = "qarig run v1";
+
+/// `POST /api/v1/commands`: run a command on a node, without an agent. The answer is a
+/// [`DispatchResponse`]: the command is a job like any other, with the agent `command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRequest {
+    /// The program and its arguments. No shell reads them.
+    pub command: Vec<String>,
+    /// The node that runs it.
+    pub node: NodeName,
+    /// Where it runs.
+    #[serde(deserialize_with = "WorkspaceSpec::deserialize_strict")]
+    pub workspace: WorkspaceSpec,
+    /// A short title for the board; defaults to the command.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The task to join, as for a dispatch.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    /// Exclusive resources it needs, for example `screen`.
+    #[serde(default)]
+    pub resources: Vec<ResourceName>,
+    /// Timeout in seconds; `None` uses the hub's default.
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+    /// Idempotency key, as for a dispatch.
+    #[serde(default)]
+    pub client_request_id: Option<ClientRequestId>,
+    /// Who runs it.
+    pub dispatcher: Dispatcher,
+}
+
+impl RunRequest {
+    /// The hash a repeated `clientRequestId` is compared by, like a dispatch's.
+    pub fn idempotency_hash(&self) -> Result<Sha256Digest, serde_json::Error> {
+        let mut value = serde_json::to_value(self)?;
+        if let Some(dispatcher) = value["dispatcher"].as_object_mut() {
+            dispatcher.remove("turnId");
+        }
+        Ok(Sha256Digest::of_json(RUN_HASH_DOMAIN, &value))
     }
 }
 

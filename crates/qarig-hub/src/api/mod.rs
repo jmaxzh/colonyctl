@@ -71,6 +71,7 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         .route(paths::NODE_RESUME, post(routes::resume_node))
         .route(paths::NODE_FORGET, post(routes::forget_node))
         .route(paths::JOBS, get(routes::list_jobs).post(routes::dispatch))
+        .route(paths::COMMANDS, post(routes::run))
         .route(paths::JOB, get(routes::job))
         .route(paths::JOB_STEPS, get(routes::steps))
         .route(paths::JOB_REPORT, get(routes::job_report))

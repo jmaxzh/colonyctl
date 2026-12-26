@@ -21,7 +21,7 @@ description: string | null,
 /**
  * Its runtime.
  */
-runtime: "codex" | "claude-code" | `acp:${string}`, 
+runtime: "codex" | "claude-code" | "command" | `acp:${string}`, 
 /**
  * Its model; `None`: the newest suitable one on the machine (`RuntimeView.automaticModel`).
  */

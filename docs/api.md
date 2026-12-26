@@ -104,6 +104,7 @@ in the data directory and start the hub again; `qarig up` creates a new token.
 | `POST` | `/api/v1/nodes/{name}/forget` | `NodeActionRequest` (API token only) | `ForgetNodeResponse` | `not_found`, `invalid_request`, `forbidden` |
 | `GET` | `/api/v1/jobs` | query `ListJobsQuery` (`task`, `state`, `limit` ≤ 500, `before`) | `JobList` (newest first, `nextBefore`) | `invalid_request` |
 | `POST` | `/api/v1/jobs` | `DispatchRequest` | `201 DispatchResponse`, or `200` when deduplicated | `invalid_request`, `unknown_agent`, `unsatisfiable_requirements`, `task_job_limit`, `job_limit`, `conflict`, `payload_too_large`, `forbidden` |
+| `POST` | `/api/v1/commands` | `RunRequest` | `DispatchResponse` | as for a dispatch |
 | `GET` | `/api/v1/jobs/{job}` | | `JobView` | `not_found` |
 | `GET` | `/api/v1/jobs/{job}/steps` | query `StepsQuery` (`attempt`, `afterSeq`, `tail`, `kinds` comma-separated, `limit` ≤ 1000) | `StepList` (`nextAfterSeq`) | `not_found`, `invalid_request` |
 | `POST` | `/api/v1/jobs/{job}/stop` | `StopRequest` | `JobActionResponse` | `not_found` |
@@ -187,6 +188,14 @@ it was started in the desktop session); with no other node the job finishes as `
 advised against on the hub's machine, where they can read the API token (architecture §10). So with the `node.toml`
 that `init` writes, a node in session 0 runs no Codex job. The node's Codex runtime also reports the problem as a
 warning in `node_info`, and `qarig doctor` shows it.
+
+### 3.1.1 Commands
+
+`RunRequest {command, node, workspace, title, task, resources, timeoutS, clientRequestId, dispatcher}` runs `command`, a program and its
+arguments, on `node`, without an agent ([ADR 0033](adr/0033-commands-without-an-agent.md)). It is a job with the agent `command`:
+`untrusted.finalMessage` starts with the exit code, followed by the end of the output (at most 32 KiB), and `verdict` is `passed` for exit
+code 0. The node's owner must allow it (`[policy] allow_commands`, on the hub's own machine `allow_commands_on_hub` too), otherwise it
+fails with `unsatisfiable_requirements` (`commands`). It cannot be continued.
 
 ### 3.2 Jobs and outcomes
 
@@ -426,6 +435,7 @@ API types above, serialised as JSON text. Schemas: `schemas/mcp-*.json`.
 | `get_job` | `job` | `JobView` |
 | `get_job_steps` | `job`, `attempt?`, `after_seq?`, `tail?` (≤ 1000), `kinds?`, `limit?` (default 20, or `tail` when given) | `StepList`; text fields cut to 4 KiB (`truncated`) |
 | `dispatch_job` | `agent`, `prompt`, `title?`, `task?`, `task_title?`, `client_request_id?`, `workspace` or `repo` (with `ref?` or `no_worktree?`), `node?`, `requires?`, `timeout_s?`, `checks?`, `model?`, `effort?`, with `repo` also `local?` instead of `ref`, and `files?` | `DispatchResponse`, with `local` (`changes`, §3.7) or the `commit` tested when `local` was given |
+| `run_command` | `node`, `command`, `workspace` or `repo` (with `ref?`), `resources?`, `timeout_s?`, `wait_s?` (default 60, ≤ 280), `title?`, `task?`, `client_request_id?` | `JobView`; still `running` when it takes longer than `wait_s` |
 | `wait_jobs` | `jobs?` or `task?`, `mode?` (`any`/`all`), `cursor?`, `timeout_s` (≤ 280) | `WaitResponse`; always with `attention` (§3.4) |
 | `stop_job` | `job`, `reason?` | `JobActionResponse` |
 | `cancel_job` | `job`, `reason?` | `JobActionResponse` |
@@ -474,6 +484,7 @@ parsed too: `invalid_request`, exit 2; `--help` and `--version` still print text
 | `qarig status <job>` | `get_job` | `GET /api/v1/jobs/{job}` |
 | `qarig logs <job> [--tail N] [--kinds K]` | `get_job_steps` | `GET /api/v1/jobs/{job}/steps` |
 | `qarig dispatch` (`--repo R` with `--ref R`, or `--local[=DIR]`; `--file PATH`; `--model M`, `--effort E`) | `dispatch_job` | `POST /api/v1/jobs`, before it `PUT /api/v1/uploads/{sha256}` |
+| `qarig run --node N (--repo R [--ref R] \| --workspace DIR) -- <command>` | `run_command` | `POST /api/v1/commands`; ends with the command's exit code |
 | `qarig wait [--any \| --all] [--attention[=CURSOR]] <jobs \| --task T>` | `wait_jobs` | `POST /api/v1/wait` |
 | `qarig stop <job>` | `stop_job` | `POST /api/v1/jobs/{job}/stop` |
 | `qarig report <job>` or `--task <task>` (`--out <dir>` writes Markdown and the evidence) | `get_report` | `GET /api/v1/jobs/{job}/report`, `GET /api/v1/tasks/{task}/report` |

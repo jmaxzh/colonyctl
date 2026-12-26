@@ -10,7 +10,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::dispatch::{DispatchRequest, ListJobsQuery, StepKindList, StepsQuery, StopRequest};
+use super::dispatch::{
+    DispatchRequest, ListJobsQuery, RunRequest, StepKindList, StepsQuery, StopRequest,
+};
 use super::message::{ContinueRequest, SendMessageRequest};
 use super::report::ReviewCheckRequest;
 use super::wait::{WaitMode, WaitRequest};
@@ -18,7 +20,7 @@ use crate::domain::{
     CheckSpec, CheckStatus, Dispatcher, Effort, JobState, Requirements, WorkspaceSpec,
 };
 use crate::ids::{
-    AgentName, AttemptNo, CheckId, ClientRequestId, JobId, NodeName, RepoName, TaskId,
+    AgentName, AttemptNo, CheckId, ClientRequestId, JobId, NodeName, RepoName, ResourceName, TaskId,
 };
 use crate::steps::StepKind;
 
@@ -51,6 +53,8 @@ pub mod tools {
     pub const GET_JOB_STEPS: &str = "get_job_steps";
     /// Dispatch a named agent ([`super::DispatchJobParams`]); returns `DispatchResponse`.
     pub const DISPATCH_JOB: &str = "dispatch_job";
+    /// Run a command without an agent ([`super::RunCommandParams`]); returns the `JobView`.
+    pub const RUN_COMMAND: &str = "run_command";
     /// Wait for jobs ([`super::WaitJobsParams`]); returns `WaitResponse`.
     pub const WAIT_JOBS: &str = "wait_jobs";
     /// Stop a job ([`super::StopJobParams`]); returns `JobActionResponse`.
@@ -269,6 +273,76 @@ impl DispatchJobParams {
             effort: self.effort,
             local: None,
             files: Vec::new(),
+        })
+    }
+}
+
+/// Parameters of `run_command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunCommandParams {
+    /// The node that runs it (see `list_nodes`: `commands` says whether it does).
+    pub node: NodeName,
+    /// The program and its arguments, for example `["git", "log", "-1"]`. No shell reads them;
+    /// for pipes, variables or several commands name one: `["pwsh", "-NoProfile", "-Command",
+    /// "..."]`, `["bash", "-c", "..."]`.
+    pub command: Vec<String>,
+    /// Where it runs, as for `dispatch_job`: this or `repo`.
+    #[serde(default, deserialize_with = "optional_workspace")]
+    pub workspace: Option<WorkspaceSpec>,
+    /// A git repository registered on the node. The command runs in the node's own checkout as it
+    /// is, or with `ref` in a new worktree.
+    #[serde(default)]
+    pub repo: Option<RepoName>,
+    /// With `repo`: the branch, tag or commit to check out in a new worktree.
+    #[serde(rename = "ref", default)]
+    pub git_ref: Option<String>,
+    /// Exclusive resources it needs, for example `["screen"]` for a screenshot.
+    #[serde(default)]
+    pub resources: Vec<ResourceName>,
+    /// When to end it, in seconds.
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+    /// How long this call waits for the end, in seconds (default 60, at most 280). A command
+    /// that takes longer goes on: wait for it with `wait_jobs`.
+    #[serde(default)]
+    pub wait_s: Option<u32>,
+    /// A short title for the board.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The task to join, as for `dispatch_job`.
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    /// Idempotency key for a retried call: use a UUID.
+    #[serde(default)]
+    pub client_request_id: Option<ClientRequestId>,
+}
+
+/// How long `run_command` waits when it is not told.
+pub const DEFAULT_RUN_WAIT_S: u32 = 60;
+
+impl RunCommandParams {
+    /// The API request; an error says what does not go together.
+    pub fn into_request(self, dispatcher: Dispatcher) -> Result<RunRequest, &'static str> {
+        let workspace = match (self.workspace, self.repo) {
+            (Some(_), Some(_)) | (None, None) => return Err("give either workspace or repo"),
+            (Some(_), None) if self.git_ref.is_some() => return Err("ref needs repo"),
+            (Some(workspace), None) => workspace,
+            (None, Some(repo)) => {
+                let own = self.git_ref.is_none();
+                WorkspaceSpec::of_repo(repo, self.git_ref, own).ok_or("ref cannot be used here")?
+            }
+        };
+        Ok(RunRequest {
+            command: self.command,
+            node: self.node,
+            workspace,
+            title: self.title,
+            task: self.task,
+            resources: self.resources,
+            timeout_s: self.timeout_s,
+            client_request_id: self.client_request_id,
+            dispatcher,
         })
     }
 }

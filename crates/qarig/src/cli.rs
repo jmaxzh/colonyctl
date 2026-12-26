@@ -53,6 +53,9 @@ pub enum Command {
     },
     /// Dispatch a named agent.
     Dispatch(Box<DispatchArgs>),
+    /// Run a command on a machine, without an agent, and print what it printed. No shell reads
+    /// it. Ends with the command's exit code.
+    Run(Box<RunCommandArgs>),
     /// Wait for jobs to finish.
     Wait(WaitArgs),
     /// Stop a job: interrupt the agent and end its process tree.
@@ -311,6 +314,48 @@ pub struct DispatchArgs {
         conflicts_with = "no_worktree"
     )]
     pub files: Vec<PathBuf>,
+}
+
+/// `run`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("place").required(true).args(["workspace", "repo"]))]
+pub struct RunCommandArgs {
+    /// The machine (see `status --nodes`).
+    #[arg(long, value_name = "NAME")]
+    pub node: NodeName,
+    /// The directory on that machine it runs in, under one of its `workspace_roots`.
+    #[arg(long, short, value_name = "DIR")]
+    pub workspace: Option<String>,
+    /// Run it in the machine's checkout of this repository, as it is, or with `--ref` in a new
+    /// worktree.
+    #[arg(long, value_name = "NAME", value_parser = parse_checked::<RepoName>)]
+    pub repo: Option<RepoName>,
+    /// The branch, tag or commit to check out in a new worktree.
+    #[arg(long = "ref", value_name = "REF", requires = "repo")]
+    pub git_ref: Option<String>,
+    /// An exclusive resource it needs, for example `screen` (repeatable).
+    #[arg(long = "resource", value_name = "NAME", value_parser = parse_checked::<ResourceName>)]
+    pub resources: Vec<ResourceName>,
+    /// When to end it, in seconds (default: `[hub] default_timeout_s`).
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout_s: Option<u64>,
+    /// A short title for the board (default: the command).
+    #[arg(long)]
+    pub title: Option<String>,
+    /// The task to join.
+    #[arg(long)]
+    pub task: Option<TaskId>,
+    /// Print the job and do not wait for its end.
+    #[arg(long)]
+    pub detach: bool,
+    /// The program and its arguments, after `--`.
+    #[arg(
+        value_name = "COMMAND",
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub command: Vec<String>,
 }
 
 /// `report`.
