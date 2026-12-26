@@ -9,9 +9,12 @@ use std::time::Duration;
 use qarig_node::ScreenLock;
 use qarig_protocol::ids::ResourceName;
 use qarig_testkit::{
-    FAKE_CODEX_SCENARIO_FILE_NAME, TEST_AGENT, TestCluster, TestResult, fake_codex, hub_config,
+    FAKE_CODEX_SCENARIO_FILE_NAME, TEST_AGENT, TestCluster, TestResult, eventually, fake_codex,
+    hub_config,
 };
 use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(30);
 
 fn write_login(codex_home: &Path, logged_in: bool) -> TestResult {
     std::fs::create_dir_all(codex_home)?;
@@ -59,6 +62,12 @@ async fn a_job_waits_for_a_locked_screen() -> TestResult {
     let locked = Arc::new(AtomicBool::new(true));
     let (cluster, repo) = cluster(&locked, true).await?;
     let api = cluster.api()?;
+    // With its first heartbeat; until then the node itself turns the job away.
+    eventually(WAIT, || async {
+        let nodes = api.get("/api/v1/nodes").await.ok()?;
+        (nodes[0]["resources"][0]["locked"] == true).then_some(())
+    })
+    .await?;
     let more = json!({
         "requires": { "resources": ["screen"] },
         "checks": [{ "id": "A1", "title": "Opens" }],
