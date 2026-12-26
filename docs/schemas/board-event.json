@@ -980,7 +980,8 @@
         },
         "commands": {
           "description": "Whether it runs commands without an agent.",
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "draining": {
           "description": "Whether it is draining (`qarig node drain`), online or not: it takes no new work\nuntil `node resume`. Jobs that run on it go on; `running` counts them.",
@@ -1113,7 +1114,6 @@
         "draining",
         "labels",
         "resources",
-        "commands",
         "runtimes",
         "rateLimits",
         "quota"

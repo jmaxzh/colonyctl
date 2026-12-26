@@ -82,7 +82,8 @@ async fn a_command_brings_back_its_output_and_exit_code() -> TestResult {
     let message = view["untrusted"]["finalMessage"]
         .as_str()
         .unwrap_or_default();
-    assert!(message.contains("fatal:"), "{message}");
+    // git says it in the language of the machine.
+    assert!(message.contains(".git"), "{message}");
     let steps = api.steps(job).await?;
     let result = steps
         .iter()
