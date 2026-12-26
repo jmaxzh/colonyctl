@@ -201,11 +201,15 @@ impl CodexRuntime {
         job: &JobSpec,
     ) -> Result<args::UserConfig, RuntimeError> {
         let cwd = qarig_platform::paths::plain(&job.working_dir);
-        let mut requests = vec![("config/read", json!({ "cwd": cwd, "includeLayers": false }))];
+        let mut requests = vec![(
+            "config/read",
+            json!({ "cwd": cwd, "includeLayers": false }),
+            session::PROBE_TIMEOUT,
+        )];
         // Asked for every job, so that the newest model is the newest when the job starts.
         let choose = job.definition().model.is_none();
         if choose {
-            requests.push((MODEL_LIST, model_list_params()));
+            requests.push((MODEL_LIST, model_list_params(), session::EXTRA_TIMEOUT));
         }
         let mut answers = session::app_server_calls(
             program,
@@ -419,9 +423,17 @@ impl Runtime for CodexRuntime {
             self.options.codex_home.as_deref(),
             Self::probe_args(),
             vec![
-                ("account/read", json!({ "refreshToken": false })),
-                ("config/read", json!({ "cwd": cwd, "includeLayers": false })),
-                (MODEL_LIST, model_list_params()),
+                (
+                    "account/read",
+                    json!({ "refreshToken": false }),
+                    session::PROBE_TIMEOUT,
+                ),
+                (
+                    "config/read",
+                    json!({ "cwd": cwd, "includeLayers": false }),
+                    session::EXTRA_TIMEOUT,
+                ),
+                (MODEL_LIST, model_list_params(), session::EXTRA_TIMEOUT),
             ],
         )
         .await;
