@@ -6,8 +6,9 @@
 //! ```json
 //! { "scenario": "script", "turns": [
 //!   [ { "write": "a.png", "hex": "89504e47" },
-//!     { "tool": "report_check", "args": { "id": "A1", "status": "passed", "observation": "…",
-//!                                         "evidence": [{ "path": "{cwd}/a.png", "description": "…" }] } },
+//!     { "tool": "report_checks", "args": { "results": [
+//!       { "id": "A1", "status": "passed", "observation": "…",
+//!         "evidence": [{ "path": "{cwd}/a.png", "description": "…" }] } ] } },
 //!     { "final": "done", "verdict": "passed" } ] ] }
 //! ```
 //!

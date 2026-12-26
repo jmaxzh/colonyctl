@@ -218,6 +218,8 @@ pub fn dispatch_request(env: &Environment, args: DispatchArgs) -> Result<Dispatc
         },
         timeout_s: args.timeout_s,
         checks: args.checks,
+        model: args.model,
+        effort: args.effort,
         local: None,
         files: Vec::new(),
     })
@@ -474,6 +476,8 @@ pub async fn continue_job(
         only_unfinished: args.only.is_some(),
         new_session: args.fresh,
         agent: args.agent,
+        model: args.model,
+        effort: args.effort,
         title: args.title,
         timeout_s: args.timeout_s,
         client_request_id: args.client_request_id,

@@ -201,7 +201,7 @@ async fn code_that_is_not_pushed_is_tested_and_tested_again() -> TestResult {
     write_fake_codex_script(
         &f.cluster.codex_home(),
         json!([[
-            { "tool": "report_check", "args": { "id": "A1", "status": "failed", "baseline": "passed", "observation": "no" } },
+            { "tool": "report_checks", "args": { "results": [{ "id": "A1", "status": "failed", "baseline": "passed", "observation": "no" }] } },
             { "final": "A1 fails" }
         ]]),
     )?;
@@ -279,7 +279,7 @@ async fn code_that_is_not_pushed_is_tested_and_tested_again() -> TestResult {
     write_fake_codex_script(
         &f.cluster.codex_home(),
         json!([[
-            { "tool": "report_check", "args": { "id": "A1", "status": "passed", "observation": "yes" } },
+            { "tool": "report_checks", "args": { "results": [{ "id": "A1", "status": "passed", "observation": "yes" }] } },
             { "final": "fixed" }
         ]]),
     )?;

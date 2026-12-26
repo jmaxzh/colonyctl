@@ -13,7 +13,8 @@ use qarig_platform::paths::portable_name_problem;
 use qarig_protocol::Sha256Digest;
 use qarig_protocol::config::HubConfig;
 use qarig_protocol::domain::{
-    AgentDef, AgentDefSnapshot, ResolvedAgentDef, SkillRef, SnapshotMcpServer, SnapshotRequirements,
+    AgentDef, AgentDefSnapshot, Effort, ResolvedAgentDef, SkillRef, SnapshotMcpServer,
+    SnapshotRequirements,
 };
 use qarig_protocol::ids::AgentName;
 use qarig_protocol::node::blob::BlobRef;
@@ -132,6 +133,26 @@ fn build_def(
     let snapshot =
         AgentDefSnapshot::new(name.clone(), false, definition).map_err(|e| e.to_string())?;
     Ok(Built { snapshot, bundles })
+}
+
+/// A definition with another model or effort. It is a definition of its own, with its own hash:
+/// analysis tells the two apart.
+pub(crate) fn with_model(
+    snapshot: AgentDefSnapshot,
+    model: Option<&str>,
+    effort: Option<&Effort>,
+) -> Result<AgentDefSnapshot, String> {
+    if model.is_none() && effort.is_none() {
+        return Ok(snapshot);
+    }
+    let mut definition = snapshot.definition;
+    if let Some(model) = model {
+        definition.model = Some(model.to_owned());
+    }
+    if let Some(effort) = effort {
+        definition.effort = Some(effort.clone());
+    }
+    AgentDefSnapshot::new(snapshot.name, snapshot.inline, definition).map_err(|e| e.to_string())
 }
 
 /// Builds every agent's snapshot: the configuration check done at start.

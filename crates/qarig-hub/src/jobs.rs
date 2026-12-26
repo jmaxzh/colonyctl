@@ -2,11 +2,11 @@
 
 use qarig_protocol::api::{
     CheckView, ContinueRequest, DispatchRequest, DispatchResponse, ErrorDetail, JobActionResponse,
-    JobReport, StopRequest,
+    JobReport, RequirementKind, StopRequest,
 };
 use qarig_protocol::domain::{
-    AgentDefSnapshot, CheckSpec, CheckStatus, Dispatcher, JobFile, JobState, LocalCode, Outcome,
-    Requirements, WorkspaceSpec,
+    AgentDefSnapshot, CheckSpec, CheckStatus, Dispatcher, Effort, JobFile, JobState, LocalCode,
+    Outcome, Requirements, RuntimeId, WorkspaceSpec, model_name_problem,
 };
 use qarig_protocol::ids::{AttemptNo, ClientRequestId, JobId, LeaseEpoch, NodeName, TaskId};
 use qarig_protocol::node::blob::BlobRef;
@@ -22,7 +22,7 @@ use crate::blobs;
 use crate::core::{Core, Effects, Fail};
 use crate::files;
 use crate::reports;
-use crate::sched::{self, Needs};
+use crate::sched::{self, Needs, NodeCaps};
 use crate::store::{self, Continues, Ending};
 use crate::util::{cut, enum_str, i64_of, now_ms, u64_of};
 use crate::views;
@@ -138,23 +138,32 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
         .requires
         .merged(&request.requires)
         .map_err(|e| Fail::invalid(Some("requires"), e.to_string()))?;
+    check_model(request.model.as_deref(), request.effort.as_ref())?;
     let built: Built =
         agents::build(&core.config, &core.data_dir, &request.agent).map_err(Fail::Other)?;
     if let Ok(mut hashes) = core.agent_hashes.lock() {
         hashes.insert(request.agent.to_string(), built.snapshot.hash);
     }
+    let snapshot = agents::with_model(
+        built.snapshot.clone(),
+        request.model.as_deref(),
+        request.effort.as_ref(),
+    )
+    .map_err(Fail::Other)?;
     let mut needs = Needs::new(
-        &built.snapshot.definition,
+        &snapshot.definition,
         requires.clone(),
         &request.workspace,
         request.node.as_ref().map(NodeName::as_str),
     );
     needs.checks = !request.checks.is_empty();
     needs.files = request.local.is_some() || !request.files.is_empty();
+    needs.model_listed = request.model.is_some();
+    needs.effort_listed = request.effort.is_some();
     create(
         core,
         &NewJob {
-            snapshot: &built.snapshot,
+            snapshot: &snapshot,
             bundles: built.bundle_refs(),
             contents: &built.bundles,
             prompt: &request.prompt,
@@ -174,6 +183,30 @@ pub(crate) fn dispatch(core: &Core, request: DispatchRequest) -> Result<Dispatch
             files: &request.files,
         },
     )
+}
+
+/// Refuses a model or effort that no machine could have.
+fn check_model(model: Option<&str>, effort: Option<&Effort>) -> Result<(), Fail> {
+    for (field, name) in [("model", model), ("effort", effort.map(Effort::as_str))] {
+        if let Some(why) = name.and_then(model_name_problem) {
+            return Err(Fail::invalid(Some(field), format!("`{field}` {why}")));
+        }
+    }
+    Ok(())
+}
+
+/// The models the nodes list for a runtime, each once, as part of an error message.
+fn listed_models(caps: &[NodeCaps], runtime: &RuntimeId) -> String {
+    let mut ids: Vec<&str> = caps
+        .iter()
+        .filter_map(|node| node.info.as_ref())
+        .flat_map(|info| &info.runtimes)
+        .filter(|r| r.runtime == *runtime)
+        .flat_map(|r| r.models.iter().map(|m| m.id.as_str()))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.join(", ")
 }
 
 /// A job about to be created.
@@ -212,9 +245,20 @@ fn create(core: &Core, new: &NewJob<'_>) -> Result<Dispatched, Fail> {
         }
         let caps = sched::load_caps(core, tx)?;
         if let Some(missing) = sched::unsatisfiable(&caps, &new.needs) {
+            let mut message = "no node can satisfy the job's requirements".to_owned();
+            let model = missing
+                .iter()
+                .any(|m| m.requirement == RequirementKind::Model && m.nodes_with_it.is_empty());
+            if model {
+                let listed = listed_models(&caps, &new.needs.runtime);
+                message.push_str(&format!(
+                    ": none has the model or effort asked for. Models: {listed}. Leave both out to \
+                     get the newest suitable model"
+                ));
+            }
             return Err(Fail::api(
                 ErrorDetail::UnsatisfiableRequirements { missing },
-                "no node can satisfy the job's requirements",
+                message,
             ));
         }
         let unfinished: i64 =
@@ -367,7 +411,14 @@ pub(crate) fn continue_job(
             why,
         )
     };
-    let (earlier, attempt, started, session, title) = core.read(|conn| {
+    check_model(request.model.as_deref(), request.effort.as_ref())?;
+    if request.model.is_some() && !request.new_session {
+        return Err(Fail::invalid(
+            Some("model"),
+            "a session goes on with the model it ran with: for another one continue with a new session",
+        ));
+    }
+    let (earlier, attempt, started, session, title, ran_with) = core.read(|conn| {
         let earlier = store::job(conn, job)?.ok_or_else(|| Fail::not_found("job", job))?;
         if earlier.state != JobState::Finished {
             return Err(conflict(
@@ -383,7 +434,14 @@ pub(crate) fn continue_job(
         )?;
         let title: String =
             conn.query_row("SELECT title FROM jobs WHERE id = ?1", [i64_of(job)], |r| r.get(0))?;
-        Ok((earlier, attempt, started, session, title))
+        let ran_with: Option<String> = conn
+            .query_row(
+                "SELECT model FROM sessions WHERE job = ?1 AND attempt = ?2 AND model IS NOT NULL",
+                params![i64_of(job), attempt.attempt],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok((earlier, attempt, started, session, title, ran_with))
     })?;
     if !started {
         return Err(conflict("the job's agent never started: dispatch it again"));
@@ -454,6 +512,13 @@ pub(crate) fn continue_job(
                 (snapshot, bundles, &[])
             }
         };
+    // A session whose model was picked by its machine goes on with that model, also when there is
+    // a newer one now.
+    let model = request.model.clone().or_else(|| {
+        ran_with.filter(|_| !request.new_session && snapshot.definition.model.is_none())
+    });
+    let snapshot = agents::with_model(snapshot, model.as_deref(), request.effort.as_ref())
+        .map_err(Fail::Other)?;
     let report = core.read(|conn| reports::job_report(conn, job, now_ms()))?;
     let left = |check: &&CheckView| {
         let status = check.review.as_ref().map(|r| r.status).or(check.status);
@@ -510,6 +575,8 @@ pub(crate) fn continue_job(
     needs.checks = !checks.is_empty();
     needs.continues = true;
     needs.files = request.local.is_some() || !request.files.is_empty();
+    needs.model_listed = request.model.is_some();
+    needs.effort_listed = request.effort.is_some();
     create(
         core,
         &NewJob {

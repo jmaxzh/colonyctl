@@ -32,6 +32,17 @@
       "description": "Who continues it.",
       "$ref": "#/$defs/Dispatcher"
     },
+    "effort": {
+      "description": "Another reasoning effort than the earlier job's.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "files": {
       "description": "Files and directories of the dispatching machine the agent gets, at most 32, each\nuploaded before (`PUT /api/v1/uploads/{sha256}`). Only for a `git_worktree` workspace.",
       "type": "array",
@@ -48,6 +59,13 @@
         {
           "type": "null"
         }
+      ]
+    },
+    "model": {
+      "description": "Another model; only with `newSession`. A session goes on with the model it ran with.",
+      "type": [
+        "string",
+        "null"
       ]
     },
     "newSession": {
@@ -164,6 +182,10 @@
           "const": "other"
         }
       ]
+    },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
+      "type": "string"
     },
     "JobFile": {
       "description": "A file or directory of the dispatching machine that goes with a job into the job's\nworktree. Its content was uploaded before the dispatch.",

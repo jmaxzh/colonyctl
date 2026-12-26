@@ -69,6 +69,9 @@ use crate::plan::{EnvValue, LaunchPlan, PlannedCopy, PlannedFile};
 pub(crate) const SESSION_NAMESPACE: Uuid =
     Uuid::from_u128(0xac52_2a70_6e09_4f49_990f_9e07_2dba_7d60);
 
+/// The model of a definition that names none: Claude Code's alias for the newest Sonnet.
+pub(crate) const AUTOMATIC_MODEL: &str = "sonnet";
+
 /// The `--effort` values the CLI reference lists. Others are refused, not approximated.
 pub(crate) const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultracode"];
 
@@ -322,9 +325,8 @@ pub(crate) fn build_plan(
     } else {
         args.extend(["--session-id".to_owned(), session_id.clone()]);
     }
-    if let Some(model) = &definition.model {
-        args.extend(["--model".to_owned(), model.clone()]);
-    }
+    let model = definition.model.as_deref().unwrap_or(AUTOMATIC_MODEL);
+    args.extend(["--model".to_owned(), model.to_owned()]);
     if let Some(effort) = &definition.effort {
         if !EFFORTS.contains(&effort.as_str()) {
             return Err(unsupported(
@@ -476,7 +478,7 @@ pub(crate) fn build_plan(
         fork: job.fork.is_some(),
         fork_usage: job.fork.as_ref().and_then(|f| f.usage),
         version: version.map(str::to_owned),
-        model: definition.model.clone(),
+        model: Some(model.to_owned()),
         permission_mode: mode.to_owned(),
         mcp_servers: definition.mcp.keys().cloned().collect(),
         verdict,
@@ -843,6 +845,8 @@ mod tests {
             "--verbose",
             "--session-id",
             &session.session_id,
+            "--model",
+            "sonnet",
             "--append-system-prompt-file",
             &at(INSTRUCTIONS_FILE),
             "--mcp-config",

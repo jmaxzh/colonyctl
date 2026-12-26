@@ -2,7 +2,7 @@
 //!
 //! It answers `--version` and speaks the subset of the `app-server` JSON-RPC protocol the
 //! Codex runtime uses (`initialize`, `skills/extraRoots/set`, `thread/start`,
-//! `thread/fork`, `mcpServerStatus/list`, `turn/start`, `turn/steer`, `turn/interrupt`, `account/read`,
+//! `thread/fork`, `mcpServerStatus/list`, `turn/start`, `turn/steer`, `turn/interrupt`, `account/read`, `model/list`,
 //! `account/rateLimits/read`), with message shapes taken from the app-server JSON Schema of
 //! Codex 0.179.0.
 //!
@@ -20,7 +20,7 @@
 //!
 //! The `success` scenario reports the account's quota (`account/rateLimits/updated`)
 //! after its last response, as Codex does. `rateLimits` in `fake-codex.json` replaces what
-//! `account/rateLimits/read` answers.
+//! `account/rateLimits/read` answers, `models` what `model/list` does.
 //!
 //! Like Codex, it refuses `-c` keys with quotes. Like Codex 0.180 without a thread,
 //! `mcpServerStatus/list` lists every MCP server of its `-c` overrides and of its
@@ -536,6 +536,25 @@ fn run_id() -> String {
     format!("{:x}{:x}", now_nanos(), std::process::id())
 }
 
+/// What `model/list` answers unless fake-codex.json has `models`: as Codex 0.180 lists them,
+/// where the default is not of the Sol family.
+fn default_models() -> Value {
+    let model = |id: &str, default: bool, hidden: bool| {
+        let effort = |e: &str| json!({ "reasoningEffort": e, "description": e });
+        json!({
+            "id": id, "model": id, "displayName": id, "description": id,
+            "isDefault": default, "hidden": hidden, "defaultReasoningEffort": "low",
+            "supportedReasoningEfforts": [effort("low"), effort("medium"), effort("high")],
+        })
+    };
+    json!([
+        model("gpt-6.3-astra", true, false),
+        model("gpt-6-sol", false, false),
+        model("gpt-6.2-sol", false, false),
+        model("gpt-6.9-sol", false, true),
+    ])
+}
+
 impl Fake {
     fn append_log(&self, entry: &Value) {
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -712,6 +731,11 @@ impl Fake {
                     "rateLimitsByLimitId": null
                 }),
             ),
+            "model/list" => {
+                let models = self.settings["models"].clone();
+                let data = if models.is_array() { models } else { default_models() };
+                self.respond(&id, json!({ "data": data, "nextCursor": null }));
+            }
             _ => self.send(&json!({
                 "jsonrpc": "2.0",
                 "id": id,

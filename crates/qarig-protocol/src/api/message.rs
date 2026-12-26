@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::domain::{Dispatcher, JobFile, LocalCode, MessageState};
+use crate::domain::{Dispatcher, Effort, JobFile, LocalCode, MessageState};
 use crate::ids::{AgentName, ClientRequestId, JobId, MessageId};
 use crate::{Sha256Digest, Timestamp};
 
@@ -83,6 +83,12 @@ pub struct ContinueRequest {
     /// Another agent than the earlier job's; only with `newSession`.
     #[serde(default)]
     pub agent: Option<AgentName>,
+    /// Another model; only with `newSession`. A session goes on with the model it ran with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Another reasoning effort than the earlier job's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     /// A short title; defaults to the earlier job's.
     #[serde(default)]
     pub title: Option<String>,

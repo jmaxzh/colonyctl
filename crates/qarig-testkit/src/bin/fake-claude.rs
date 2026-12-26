@@ -45,7 +45,7 @@ const SCENARIO_ENV_VAR: &str = "FAKE_CLAUDE_SCENARIO";
 const LOG_ENV_VAR: &str = "FAKE_CLAUDE_LOG";
 /// The file in `CLAUDE_CONFIG_DIR` where a grandchild writes its pid and start time.
 const GRANDCHILD_PID_FILE: &str = "grandchild.pid";
-/// The model reported when no `--model` is given.
+/// The model reported when no `--model` or the alias `sonnet` is given.
 const DEFAULT_MODEL: &str = "claude-fake-5";
 /// The model of the `tools` scenario's subagent.
 const SUBAGENT_MODEL: &str = "claude-fake-haiku-5";
@@ -773,7 +773,10 @@ impl Run {
             }),
         );
         let run = Self {
-            model: one("--model").unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
+            // An alias stands for the newest model of its family.
+            model: one("--model")
+                .filter(|model| model != "sonnet")
+                .unwrap_or_else(|| DEFAULT_MODEL.to_owned()),
             settings,
             session_id,
             permission_mode,

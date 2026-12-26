@@ -10,7 +10,7 @@ use super::heartbeat::RunningAttempt;
 use super::open_enum_schema;
 use crate::Timestamp;
 use crate::config::McpCommandRule;
-use crate::domain::{Permissions, Platform, RuntimeId};
+use crate::domain::{ModelInfo, Permissions, Platform, RuntimeId};
 use crate::ids::{
     BootId, Generation, InstanceId, JobId, Label, LeaseEpoch, NodeName, RepoName, ResourceName,
     Seq, StreamId,
@@ -294,6 +294,15 @@ pub struct RuntimeInfo {
     /// means none of it.
     #[serde(default)]
     pub capabilities: Option<RuntimeCapabilities>,
+    /// The models its account can use, as the CLI lists them, without hidden ones (protocol
+    /// 1.6). Empty when that is not known: a node of an older version, a runtime without such
+    /// a list, or an own model provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelInfo>,
+    /// The model a job gets for which neither its dispatch nor its definition names one
+    /// (protocol 1.6). `None`: whatever the CLI is configured to use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_model: Option<String>,
 }
 
 /// What a node can do with a runtime (protocol 1.1). A capability that is `false` or

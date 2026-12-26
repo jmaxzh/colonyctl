@@ -13,10 +13,13 @@ use qarig_protocol::api::{
 };
 use qarig_protocol::config::mcp_url_allowed;
 use qarig_protocol::domain::{
-    JobState, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, WorkspaceSpec,
+    Effort, JobState, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId,
+    WorkspaceSpec,
 };
 use qarig_protocol::ids::{JobId, Label, NodeName, ResourceName};
-use qarig_protocol::node::{NodeInfo, RejectHandling, RejectReason, ResourceState, StopReason};
+use qarig_protocol::node::{
+    NodeInfo, RejectHandling, RejectReason, ResourceState, RuntimeInfo, StopReason,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::LOCAL_NODE_NAME;
@@ -87,6 +90,15 @@ pub(crate) struct Needs {
     pub continues: bool,
     /// Whether code or files of the dispatching machine go along with the job.
     pub files: bool,
+    /// The definition's model; `None`: the one the node's runtime picks.
+    pub model: Option<String>,
+    /// The definition's effort.
+    pub effort: Option<Effort>,
+    /// Whether the node must list the model. A model that only the configuration names may be
+    /// one the CLI does not list.
+    pub model_listed: bool,
+    /// Whether the model must take the effort, when the node lists the model.
+    pub effort_listed: bool,
 }
 
 impl Needs {
@@ -141,6 +153,52 @@ impl Needs {
             checks: false,
             continues: false,
             files: false,
+            model: def.model.clone(),
+            effort: def.effort.clone(),
+            model_listed: false,
+            effort_listed: false,
+        }
+    }
+
+    /// Asks for a node that is known to have the model, if there is one among `nodes`.
+    fn prefer_listed_model(&mut self, nodes: &[NodeCaps]) {
+        self.model_listed = self.model.is_some();
+        self.effort_listed = self.effort.is_some();
+        if unsatisfiable(nodes, self).is_some() {
+            self.model_listed = false;
+            self.effort_listed = false;
+        }
+    }
+
+    /// The model and effort, as a requirement's value.
+    fn model_text(&self) -> String {
+        match (&self.model, &self.effort) {
+            (Some(model), Some(effort)) => format!("{model} with effort {effort}"),
+            (Some(model), None) => model.clone(),
+            (None, Some(effort)) => format!("effort {effort}"),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// Whether a runtime of a node has the model and the model takes the effort. A node that
+    /// does not know its models may have it.
+    fn model_offered(&self, runtime: &RuntimeInfo) -> bool {
+        if runtime.models.is_empty() {
+            return true;
+        }
+        let Some(id) = self.model.as_ref().or(runtime.automatic_model.as_ref()) else {
+            return true;
+        };
+        match runtime.models.iter().find(|m| m.id == *id) {
+            None => !self.model_listed,
+            Some(model) => {
+                !self.effort_listed
+                    || model.efforts.is_empty()
+                    || self
+                        .effort
+                        .as_ref()
+                        .is_none_or(|effort| model.efforts.contains(effort))
+            }
         }
     }
 
@@ -194,6 +252,9 @@ impl Needs {
                 "of the dispatching machine".to_owned(),
             ));
         }
+        if self.model_listed || self.effort_listed {
+            all.push((RequirementKind::Model, self.model_text()));
+        }
         all
     }
 }
@@ -246,6 +307,10 @@ fn satisfies(node: &NodeCaps, kind: RequirementKind, value: &str, needs: &Needs)
         RequirementKind::Continue => info.continues,
         // A node of protocol 1.4 would test other code and say nothing of the files.
         RequirementKind::Files => info.files,
+        RequirementKind::Model => info
+            .runtimes
+            .iter()
+            .any(|r| r.runtime == needs.runtime && needs.model_offered(r)),
         // A node of protocol 1.1 reports none.
         RequirementKind::Repo => info.repos.iter().any(|repo| repo.name.as_str() == value),
         RequirementKind::Workspace => {
@@ -847,9 +912,10 @@ pub(crate) fn assign(core: &Core) -> Result<(), Fail> {
         let mut states = node_states(core, tx)?;
         let mut waiting = HashMap::new();
         for job in store::queued_jobs(tx)? {
-            let Some(needs) = job_needs(tx, &job)? else {
+            let Some(mut needs) = job_needs(tx, &job)? else {
                 continue;
             };
+            needs.prefer_listed_model(&caps);
             let rejections = rejections(tx, job.id)?;
             if let Some(node) = awaiting_reconciliation(&rejections, &states, now) {
                 waiting.insert(
@@ -1312,6 +1378,8 @@ mod tests {
                 billing_mode: None,
                 warnings: vec![],
                 capabilities: None,
+                models: vec![],
+                automatic_model: None,
             }],
             resources: resources
                 .iter()

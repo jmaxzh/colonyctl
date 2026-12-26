@@ -18,9 +18,10 @@ use qarig_protocol::api::{
 use qarig_protocol::config::McpCommandRule;
 use qarig_protocol::domain::{
     AgentDefSnapshot, Baseline, CheckOutcome, CheckSpec, CheckStatus, Dispatcher, DispatcherKind,
-    Effort, JobFile, JobState, LocalChanges, LocalCode, MessageState, Outcome, ParseRuntimeIdError,
-    Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId, SkillRef, SnapshotMcpServer,
-    SnapshotRequirements, Verdict, VerdictMode, VerdictReport, WorkspaceSpec,
+    Effort, JobFile, JobState, LocalChanges, LocalCode, MessageState, ModelInfo, Outcome,
+    ParseRuntimeIdError, Permissions, Platform, Requirements, ResolvedAgentDef, RuntimeId,
+    SkillRef, SnapshotMcpServer, SnapshotRequirements, Verdict, VerdictMode, VerdictReport,
+    WorkspaceSpec,
 };
 use qarig_protocol::ids::{
     AgentName, ArtifactName, AttemptNo, BootId, CheckId, ClientRequestId, Generation, InstanceId,
@@ -187,6 +188,12 @@ fn runtime_info() -> RuntimeInfo {
             telemetry: false,
             structured_verdict: true,
         }),
+        models: vec![ModelInfo {
+            id: "gpt-6.2-sol".into(),
+            efforts: vec![Effort::new("low"), Effort::new("medium")],
+            default_effort: Some(Effort::new("low")),
+        }],
+        automatic_model: Some("gpt-6.2-sol".into()),
     }
 }
 
@@ -975,7 +982,7 @@ fn mcp_command_entries_match_commands_and_argument_prefixes() {
 
 #[test]
 fn version_gating() {
-    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 5));
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 6));
     let v1_0 = ProtocolVersion::new(1, 0);
     let v1_1 = ProtocolVersion::new(1, 1);
     for kind in ["session_info", "usage_summary", "otel"] {
@@ -1426,6 +1433,8 @@ fn node_view() -> NodeView {
             version: Some("0.179.0".into()),
             logged_in: Some(true),
             billing_mode: Some("subscription".into()),
+            models: runtime_info().models,
+            automatic_model: Some("gpt-6.2-sol".into()),
         }],
         rate_limits: vec![rate_limit()],
         quota: vec![QuotaView {
@@ -1474,12 +1483,21 @@ fn api_types_round_trip() {
         },
         timeout_s: Some(3_600),
         checks: vec![],
+        model: None,
+        effort: None,
         local: None,
         files: vec![],
     };
     let value = round_trip(&request);
     // A request without them hashes as it did before there were any.
-    assert_eq!((value.get("local"), value.get("files")), (None, None));
+    for field in ["local", "files", "model", "effort"] {
+        assert_eq!(value.get(field), None, "{field}");
+    }
+    round_trip(&DispatchRequest {
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some(Effort::new("high")),
+        ..request.clone()
+    });
     let with = |bundle: &[u8]| DispatchRequest {
         local: Some(local_code(bundle)),
         files: vec![job_file()],
@@ -1552,6 +1570,7 @@ fn api_types_round_trip() {
         permissions: Permissions::WorkspaceWrite,
         requires: Requirements::default(),
         verdict: VerdictMode::Structured,
+        nodes: vec![NodeName::new("win-laptop")],
         definition_hash: Sha256Digest::of(b"def"),
     });
     round_trip(&WaitRequest {
@@ -1599,6 +1618,8 @@ fn api_types_round_trip() {
         only_unfinished: true,
         new_session: false,
         agent: None,
+        model: None,
+        effort: Some(Effort::new("low")),
         title: None,
         timeout_s: None,
         client_request_id: None,

@@ -54,6 +54,9 @@ agent's built-in sub-agents are simpler. If you need a hosted service or multi-u
   from the results, so "everything passed" with two checks left out does not count as passed.
 - **It asks before it gives up.** An agent that lacks an account or a decision asks you or the agent that dispatched it, and
   goes on with the answer (`qarig answer 57 "Use the test account"`). You can tell it something while it works (`qarig message`).
+- **The newest suitable model by itself.** Without a model in the agent's definition, every job takes the newest GPT Sol its
+  machine has when it starts (for Claude Code, Sonnet), not Codex's own default, which is its most expensive one. A dispatch can set
+  `--effort high` or name a `--model`.
 - **Fix, then check again.** `qarig continue 57 --ref fix/login --only unfinished --prompt "The cookie is kept now"` runs on the same
   machine, in the same directory, with an agent that remembers the last round, for just the checks that had not passed.
 - **No lost events, no double runs.** Nodes store events before they send them, and the hub acknowledges only what it

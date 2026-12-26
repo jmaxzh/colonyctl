@@ -8,6 +8,7 @@ mod check;
 mod files;
 mod job;
 mod message;
+mod model;
 mod runtime;
 mod secret;
 
@@ -28,5 +29,6 @@ pub use job::{
     Dispatcher, DispatcherKind, JobState, Outcome, Verdict, VerdictReport, WorkspaceSpec,
 };
 pub use message::MessageState;
+pub use model::{MAX_MODEL_BYTES, ModelInfo, model_name_problem, newest_sol};
 pub use runtime::{ParseRuntimeIdError, RuntimeId};
 pub use secret::{NODE_SECRET_PREFIX, SecretRefError, node_secret_refs};

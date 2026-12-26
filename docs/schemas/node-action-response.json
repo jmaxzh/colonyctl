@@ -36,6 +36,10 @@
         "unlimited"
       ]
     },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
+      "type": "string"
+    },
     "JobId": {
       "description": "A job, assigned by the hub in dispatch order starting at 1. Shown to people as `#N`.",
       "type": "integer",
@@ -46,6 +50,39 @@
       "description": "A scheduling label: `[a-z0-9][a-z0-9._-]{0,63}`.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "ModelInfo": {
+      "description": "A model an agent account can use.",
+      "type": "object",
+      "properties": {
+        "defaultEffort": {
+          "description": "The effort it uses when none is given.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "efforts": {
+          "description": "The reasoning efforts it takes, from the least to the most.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Effort"
+          }
+        },
+        "id": {
+          "description": "Its name, as a dispatch gives it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
     },
     "NodeName": {
       "description": "A node's name. Assigned by the hub when the node's token is created; the node never\nchooses its own name on the wire. Generic names such as `win-laptop` or `mac-mini`\nare typical.",
@@ -491,6 +528,13 @@
       "description": "A runtime on a node.",
       "type": "object",
       "properties": {
+        "automaticModel": {
+          "description": "The model of jobs for which none is named; `None`: the CLI's own setting.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "billingMode": {
           "description": "How its account is billed as the node reports it (`subscription` or `api`), if known.",
           "type": [
@@ -509,6 +553,13 @@
             "null"
           ]
         },
+        "models": {
+          "description": "The models its account can use; empty when the node does not know.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelInfo"
+          }
+        },
         "runtime": {
           "description": "The runtime.",
           "$ref": "#/$defs/RuntimeId"
@@ -523,7 +574,8 @@
       },
       "required": [
         "runtime",
-        "installed"
+        "installed",
+        "models"
       ]
     },
     "Timestamp": {

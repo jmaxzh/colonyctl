@@ -28,6 +28,18 @@
       ],
       "default": null
     },
+    "effort": {
+      "description": "How hard the agent thinks, for example `low` when the steps are clear and the results easy\nto tell, `medium` for most tests, `high` when it has to find out why something fails.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "files": {
       "description": "Files and directories of the machine you run on that the agent needs, as absolute\npaths: an installer, test scripts. The agent is told where they are. Do not send\nsecrets it does not need. With `repo`, not with\n`no_worktree`.",
       "type": "array",
@@ -38,6 +50,14 @@
     },
     "local": {
       "description": "Test the code of this directory of the machine you run on (an absolute path) as it is\nnow, with commits that are not pushed and changes that are not committed; ignored files\nstay out. With `repo`, instead of `ref`. Nothing in the directory changes.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "model": {
+      "description": "The model for this job. Leave it out: the newest suitable one is taken. Only for a reason\nyou can name; `list_nodes` has the models of each machine.",
       "type": [
         "string",
         "null"
@@ -181,6 +201,10 @@
     },
     "ClientRequestId": {
       "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
       "type": "string"
     },
     "Label": {

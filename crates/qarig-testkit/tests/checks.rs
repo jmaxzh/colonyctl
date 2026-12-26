@@ -63,7 +63,7 @@ fn report_call(id: &str, status: &str, more: Value) -> Value {
     if let (Some(args), Some(more)) = (args.as_object_mut(), more.as_object()) {
         args.extend(more.clone());
     }
-    json!({ "tool": "report_check", "args": args })
+    json!({ "tool": "report_checks", "args": { "results": [args] } })
 }
 
 fn passed(id: &str) -> Value {
@@ -243,11 +243,68 @@ async fn mistakes_are_answered_and_gaps_asked_for_once() -> TestResult {
             texts[n]
         );
     }
-    assert_eq!(texts[4], "Recorded A1: passed. Without a result: A2, A3.");
+    assert_eq!(texts[4], "Recorded A1: passed.\nWithout a result: A2, A3.");
     let report = report(&cluster, job).await?;
     assert_eq!(report["checks"][1]["status"], "passed");
     assert_eq!(report["checks"][2]["status"], Value::Null);
     assert_eq!(report["counts"]["notTested"], 1);
+    cluster.shutdown().await
+}
+
+/// Several results in one call: each is recorded on its own, and what is wrong with one is said
+/// without losing the others.
+#[tokio::test]
+async fn results_are_reported_together() -> TestResult {
+    let cluster = TestCluster::start_with(&fake_codex!(), hub_config()?).await?;
+    let result = |id: &str, status: &str, more: Value| {
+        report_call(id, status, more)["args"]["results"][0].clone()
+    };
+    let all = |results: Value| json!({ "tool": "report_checks", "args": { "results": results } });
+    write_fake_codex_script(
+        &cluster.codex_home(),
+        json!([[
+            all(json!([result("A1", "passed", json!({})), result("A2", "failed", json!({})), result("A3", "passed", json!({}))])),
+            all(json!([])),
+            all(json!([{ "status": "passed" }])),
+            all(json!([result("A2", "failed", json!({ "baseline": "passed" }))])),
+            { "final": "done" }
+        ]]),
+    )?;
+    let job = dispatch(&cluster, TEST_AGENT, checks(&["A1", "A2", "A3"])).await?;
+    assert_eq!(cluster.api()?.finished(job).await?["verdict"], "failed");
+    let answers = answers(&cluster);
+    let text = |n: usize| {
+        answers[n]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+    };
+    // What went wrong comes first; the call as a whole is no error.
+    assert_eq!(answers[0]["isError"], false, "{}", text(0));
+    let lines: Vec<&str> = text(0).lines().collect();
+    assert!(
+        lines[0].starts_with("A2: Not recorded:") && lines[0].contains("`baseline`"),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(
+        lines[1..],
+        [
+            "Recorded A1: passed.",
+            "Recorded A3: passed.",
+            "Without a result: A2."
+        ]
+    );
+    for n in [1, 2] {
+        assert_eq!(answers[n]["isError"], true, "{}", text(n));
+    }
+    assert!(
+        text(3).ends_with("Every check has a result."),
+        "{}",
+        text(3)
+    );
+    let report = report(&cluster, job).await?;
+    let statuses: Vec<&Value> = (0..3).map(|n| &report["checks"][n]["status"]).collect();
+    assert_eq!(statuses, ["passed", "failed", "passed"]);
     cluster.shutdown().await
 }
 

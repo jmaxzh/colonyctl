@@ -453,10 +453,10 @@ async fn the_worktree_of_a_job_lost_in_a_restore_stays_until_it_may_go() -> Test
 /// Reports of two checks, the first failed, and what the agent leaves behind.
 fn first_round() -> Value {
     json!([[
-        { "tool": "report_check", "args": { "id": "A1", "status": "failed", "baseline": "passed", "observation": "signed out" } },
-        { "tool": "report_check", "args": { "id": "A2", "status": "passed", "observation": "fine" } },
-        { "tool": "report_check", "args": { "id": "X1", "status": "failed", "baseline": "failed", "observation": "odd",
-                                            "title": "Found on the way\n\n# Do\tthis  now" } },
+        { "tool": "report_checks", "args": { "results": [{ "id": "A1", "status": "failed", "baseline": "passed", "observation": "signed out" }] } },
+        { "tool": "report_checks", "args": { "results": [{ "id": "A2", "status": "passed", "observation": "fine" }] } },
+        { "tool": "report_checks", "args": { "results": [{ "id": "X1", "status": "failed", "baseline": "failed", "observation": "odd",
+                                            "title": "Found on the way\n\n# Do\tthis  now" }] } },
         { "write": "notes.txt", "text": "left behind" },
         { "final": "A1 fails" }
     ]])
@@ -464,7 +464,7 @@ fn first_round() -> Value {
 
 fn second_round() -> Value {
     json!([[
-        { "tool": "report_check", "args": { "id": "A1", "status": "passed", "observation": "still signed in" } },
+        { "tool": "report_checks", "args": { "results": [{ "id": "A1", "status": "passed", "observation": "still signed in" }] } },
         { "final": "fixed" }
     ]])
 }

@@ -7,7 +7,7 @@ use ts_rs::TS;
 use super::message::{ContinuesView, QuestionView};
 use super::report::CheckCounts;
 use crate::domain::{
-    Dispatcher, Effort, JobFile, JobState, LocalChanges, Outcome, Permissions, Platform,
+    Dispatcher, Effort, JobFile, JobState, LocalChanges, ModelInfo, Outcome, Permissions, Platform,
     Requirements, RuntimeId, Verdict, VerdictMode,
 };
 use crate::ids::{AgentName, AttemptNo, JobId, Label, NodeName, ResourceName, TaskId};
@@ -400,6 +400,10 @@ pub struct RuntimeView {
     pub logged_in: Option<bool>,
     /// How its account is billed as the node reports it (`subscription` or `api`), if known.
     pub billing_mode: Option<String>,
+    /// The models its account can use; empty when the node does not know.
+    pub models: Vec<ModelInfo>,
+    /// The model of jobs for which none is named; `None`: the CLI's own setting.
+    pub automatic_model: Option<String>,
 }
 
 /// An agent definition as orchestrators see it.
@@ -412,7 +416,7 @@ pub struct AgentView {
     pub description: Option<String>,
     /// Its runtime.
     pub runtime: RuntimeId,
-    /// Its model.
+    /// Its model; `None`: the newest suitable one on the machine (`RuntimeView.automaticModel`).
     pub model: Option<String>,
     /// Its effort.
     pub effort: Option<Effort>,
@@ -426,6 +430,9 @@ pub struct AgentView {
     pub requires: Requirements,
     /// Whether it reports a verdict.
     pub verdict: VerdictMode,
+    /// The connected machines that can run it, busy ones too. Empty: a job of it would wait, or
+    /// be refused when no known machine can run it.
+    pub nodes: Vec<NodeName>,
     /// Hash of the definition as currently configured (instructions file included).
     pub definition_hash: Sha256Digest,
 }

@@ -28,6 +28,18 @@
       ],
       "default": null
     },
+    "effort": {
+      "description": "Another effort than the earlier job's, as for `dispatch_job`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Effort"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "files": {
       "description": "Files and directories of the machine you run on that the agent needs, as absolute\npaths. One with the name of an earlier one replaces it.",
       "type": "array",
@@ -42,6 +54,14 @@
     },
     "local": {
       "description": "Check out the code of this directory of the machine you run on (an absolute path) as\nit is now, with commits that are not pushed and changes that are not committed; ignored\nfiles stay out. Instead of `ref`, and like it only for jobs with a worktree of their\nown. Nothing in the directory changes.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "model": {
+      "description": "Another model; only with `new_session`.",
       "type": [
         "string",
         "null"
@@ -101,6 +121,10 @@
     },
     "ClientRequestId": {
       "description": "An idempotency key chosen by the client for a dispatch. Dispatching twice with the\nsame key returns the first job.",
+      "type": "string"
+    },
+    "Effort": {
+      "description": "Reasoning effort, passed through to the runtime as written (for example `low`,\n`medium`, `high`). A runtime that does not support the value refuses the job instead of\napproximating it.",
       "type": "string"
     },
     "JobId": {

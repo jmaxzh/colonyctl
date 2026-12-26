@@ -305,6 +305,8 @@ pub fn node_info(resources: &[&str]) -> NodeInfo {
             billing_mode: None,
             warnings: vec![],
             capabilities: None,
+            models: vec![],
+            automatic_model: None,
         }],
         resources: resources
             .iter()

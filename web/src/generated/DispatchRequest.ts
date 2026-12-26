@@ -3,6 +3,7 @@ import type { AgentName } from "./AgentName";
 import type { CheckSpec } from "./CheckSpec";
 import type { ClientRequestId } from "./ClientRequestId";
 import type { Dispatcher } from "./Dispatcher";
+import type { Effort } from "./Effort";
 import type { JobFile } from "./JobFile";
 import type { LocalCode } from "./LocalCode";
 import type { NodeName } from "./NodeName";
@@ -67,6 +68,15 @@ timeoutS: number | null,
  * each result with its evidence, and the job's verdict follows from them.
  */
 checks: Array<CheckSpec>, 
+/**
+ * The model for this job, instead of the definition's. `None` and none in the definition:
+ * the newest one the runtime picks on the machine (see `RuntimeView.automaticModel`).
+ */
+model?: string | null, 
+/**
+ * The reasoning effort for this job, instead of the definition's.
+ */
+effort?: Effort | null, 
 /**
  * The code to test instead of a `ref`: a working directory of the dispatching machine.
  * Only for a `git_worktree` workspace without `ref`.

@@ -86,7 +86,7 @@ A failed test is `outcome = completed, verdict = failed`. A crashed agent is `ou
 ```toml
 [agents.android-tester]
 runtime = "codex"                          # or "claude-code", or "acp:gemini"
-model = "gpt-6.2-sol"
+# model = "gpt-6.2-sol"                    # left out: the newest suitable one (ADR 0031)
 effort = "medium"
 instructions = "prompts/android-tester.md"
 skills = ["api-test-kit"]
@@ -105,7 +105,7 @@ How a definition is applied per job (items marked *spike* are verified before im
 
 | | Codex (`codex app-server`) | Claude Code (user's `claude -p`) | ACP agents |
 |---|---|---|---|
-| Model, effort | `thread/start.model`, `turn/start.effort` | `--model`, `--effort` | `session/set_config_option`, if the agent offers the option |
+| Model, effort | `thread/start.model`, `turn/start.effort`; without a model in the definition or the dispatch the newest Sol in `model/list` | `--model`, `--effort`; without a model `sonnet` | `session/set_config_option`, if the agent offers the option |
 | Instructions | `developerInstructions` | `--append-system-prompt-file` | `session/new.systemPrompt` if the agent advertises it, otherwise prepended to the first prompt |
 | MCP | `-c mcp_servers.<name>…` with `default_tools_approval_mode="approve"` (otherwise MCP calls are rejected under the `never` approval policy); servers of Codex's effective configuration that are not part of the job get `enabled=false` (`config/read` from the job's working directory, so user, system, managed and trusted project layers count as Codex loads them) (bare TOML keys — quoting the name creates a new, invalid entry); ChatGPT apps and plugins are switched off (`features.apps/plugins/computer_use=false`, `apps._default.enabled=false`, `plugins._default.enabled=false`) | always `--mcp-config <job file> --strict-mcp-config` (an empty table without servers), so the user's, the project's and plugins' servers stay off; secrets as `${QARIG_MCP_<SERVER>_<VAR>}` references that Claude Code expands from its environment, and every other `env` or `headers` value holding `$` passed the same way as literal text, so that Claude Code's `${VAR}` expansion never reads the node's environment (a `${` in `command`, `args` or `url` is refused); the job's servers pre-approved with `--allowedTools mcp__<server>__*` | `session/new.mcpServers` |
 | Skills | `skills/extraRoots/set` plus a `skill` input item | copied into a plugin directory `plugin/` of the job (`qarig-job`), `--plugin-dir` (skills are named `qarig-job:<skill>`) | placed where the agent looks in the working dir |

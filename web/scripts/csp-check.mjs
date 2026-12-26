@@ -185,7 +185,7 @@ async function dispatchJobs(dirs, env) {
   const crashed = await dispatch('Build it.', TASK);
   await finished(crashed);
   // Reports checks, one with an image as evidence.
-  const report = (id, args) => ({ tool: 'report_check', args: { id, observation: `<b>${id}</b>`, ...args } });
+  const report = (id, args) => ({ tool: 'report_checks', args: { results: [{ id, observation: `<b>${id}</b>`, ...args }] } });
   const evidence = [{ path: 'shot.png', description: 'The page' }, { path: 'client.log', description: 'The log' }];
   const turn = [
     { write: 'shot.png', hex: PNG },

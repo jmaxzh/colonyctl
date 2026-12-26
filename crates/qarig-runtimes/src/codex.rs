@@ -45,7 +45,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use qarig_protocol::Timestamp;
-use qarig_protocol::domain::{Permissions, RuntimeId};
+use qarig_protocol::domain::{
+    Effort, ModelInfo, Permissions, RuntimeId, model_name_problem, newest_sol,
+};
 use qarig_protocol::ids::ArtifactName;
 use qarig_protocol::node::{ArtifactKind, RuntimeCapabilities};
 use serde_json::{Value, json};
@@ -120,6 +122,8 @@ pub struct CodexRuntime {
     options: CodexOptions,
     /// The executable found by the last discovery, when no override is set.
     discovered: Arc<Mutex<Option<PathBuf>>>,
+    /// The models Codex listed last, for when it cannot list them.
+    models: Arc<Mutex<Vec<ModelInfo>>>,
 }
 
 impl CodexRuntime {
@@ -129,6 +133,7 @@ impl CodexRuntime {
         Self {
             options,
             discovered: Arc::new(Mutex::new(None)),
+            models: Arc::default(),
         }
     }
 
@@ -185,7 +190,6 @@ impl CodexRuntime {
         path.ok_or(RuntimeError::NotInstalled { runtime: self.id() })
     }
 
-    /// The arguments of a short-lived app-server for `detect` and `quota`.
     /// The user's configuration as this job's Codex will see it: `config/read` from the
     /// job's working directory returns every layer Codex loads (user, system, managed,
     /// the trusted project's `.codex/` directories between the working directory and the
@@ -197,16 +201,42 @@ impl CodexRuntime {
         job: &JobSpec,
     ) -> Result<args::UserConfig, RuntimeError> {
         let cwd = qarig_platform::paths::plain(&job.working_dir);
-        let answer = session::app_server_call(
+        let mut requests = vec![(
+            "config/read",
+            json!({ "cwd": cwd, "includeLayers": false }),
+            session::PROBE_TIMEOUT,
+        )];
+        // Asked for every job, so that the newest model is the newest when the job starts.
+        let choose = job.definition().model.is_none();
+        if choose {
+            requests.push((MODEL_LIST, model_list_params(), session::EXTRA_TIMEOUT));
+        }
+        let mut answers = session::app_server_calls(
             program,
             self.options.codex_home.as_deref(),
             Self::probe_args(),
-            "config/read",
-            json!({ "cwd": cwd, "includeLayers": false }),
+            requests,
         )
-        .await;
+        .await
+        .unwrap_or_default()
+        .into_iter();
+        let config = answers.next();
+        let models = self.note_models(answers.next());
+        let mut user = self.config_of(config, job)?;
+        if choose && !user.own_provider {
+            user.automatic_model = newest_sol(&models).map(|model| model.id.clone());
+        }
+        Ok(user)
+    }
+
+    /// What `config/read` answered, or what the configuration files say.
+    fn config_of(
+        &self,
+        answer: Option<Result<Value, RuntimeError>>,
+        job: &JobSpec,
+    ) -> Result<args::UserConfig, RuntimeError> {
         match answer {
-            Ok(answer) if answer["config"].is_object() => {
+            Some(Ok(answer)) if answer["config"].is_object() => {
                 Ok(args::UserConfig::from_effective(&answer["config"]))
             }
             _ => {
@@ -219,6 +249,20 @@ impl CodexRuntime {
         }
     }
 
+    /// The models in an answer to `model/list`; without a usable one, those listed last.
+    fn note_models(&self, answer: Option<Result<Value, RuntimeError>>) -> Vec<ModelInfo> {
+        let mut known = self.models.lock().unwrap_or_else(PoisonError::into_inner);
+        // Not from a Codex that is too old for it, or one that is offline.
+        if let Some(Ok(answer)) = answer {
+            let listed = listed_models(&answer);
+            if !listed.is_empty() {
+                *known = listed;
+            }
+        }
+        known.clone()
+    }
+
+    /// The arguments of a short-lived app-server for `detect`, `prepare` and `quota`.
     fn probe_args() -> Vec<String> {
         let mut args = args::isolation_args();
         args.push(args::APP_SERVER.to_owned());
@@ -257,6 +301,43 @@ fn sandbox_refusal(interactive: Option<bool>, permissions: Permissions) -> Optio
              out; start the node in the desktop session"
         ),
     })
+}
+
+/// The request that lists the models an account can use.
+const MODEL_LIST: &str = "model/list";
+
+/// All of them at once: there are about a dozen.
+fn model_list_params() -> Value {
+    json!({ "limit": 200, "includeHidden": false })
+}
+
+/// The models in a `model/list` answer that are not hidden.
+fn listed_models(answer: &Value) -> Vec<ModelInfo> {
+    let effort = |value: &Value| {
+        value
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .map(|e| Effort::new(e.to_owned()))
+    };
+    answer["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["hidden"].as_bool() != Some(true))
+        .filter_map(|model| {
+            let id = model["model"].as_str().or_else(|| model["id"].as_str())?;
+            model_name_problem(id).is_none().then(|| ModelInfo {
+                id: id.to_owned(),
+                efforts: model["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| effort(&e["reasoningEffort"]))
+                    .collect(),
+                default_effort: effort(&model["defaultReasoningEffort"]),
+            })
+        })
+        .collect()
 }
 
 /// Login state and billing from an `account/read` answer. The account's e-mail address
@@ -336,19 +417,47 @@ impl Runtime for CodexRuntime {
         if self.interactive_session() == Some(false) {
             info.warnings.push(SESSION_0_WARNING.to_owned());
         }
-        match session::app_server_call(
+        let cwd = std::env::temp_dir();
+        let answers = session::app_server_calls(
             &found.path,
             self.options.codex_home.as_deref(),
             Self::probe_args(),
-            "account/read",
-            json!({ "refreshToken": false }),
+            vec![
+                (
+                    "account/read",
+                    json!({ "refreshToken": false }),
+                    session::PROBE_TIMEOUT,
+                ),
+                (
+                    "config/read",
+                    json!({ "cwd": cwd, "includeLayers": false }),
+                    session::EXTRA_TIMEOUT,
+                ),
+                (MODEL_LIST, model_list_params(), session::EXTRA_TIMEOUT),
+            ],
         )
-        .await
-        {
-            Ok(answer) => (info.login, info.billing) = account_state(&answer),
-            Err(e) => info
+        .await;
+        let (account, config, models) = match answers {
+            Ok(answers) => {
+                let mut answers = answers.into_iter();
+                (answers.next(), answers.next(), answers.next())
+            }
+            Err(e) => (Some(Err(e)), None, None),
+        };
+        match account {
+            Some(Ok(answer)) => (info.login, info.billing) = account_state(&answer),
+            Some(Err(e)) => info
                 .warnings
                 .push(format!("cannot read Codex's login state: {e}")),
+            None => {}
+        }
+        let own_provider = config
+            .and_then(Result::ok)
+            .is_some_and(|c| args::UserConfig::from_effective(&c["config"]).own_provider);
+        // The names of another provider's models are not in Codex's list.
+        if !own_provider {
+            info.models = self.note_models(models);
+            info.automatic_model = newest_sol(&info.models).map(|model| model.id.clone());
         }
         info.executable = Some(found.path);
         info
