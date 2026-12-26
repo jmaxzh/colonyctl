@@ -13,6 +13,8 @@ use qarig_protocol::usage::RateLimitSnapshot;
 use qarig_runtimes::{Redactor, RuntimeInfo, RuntimeRegistry};
 use tokio::sync::Notify;
 
+use crate::node::ScreenLock;
+
 use crate::blob::BlobClient;
 use crate::bundle::BundleCache;
 use crate::layout::WORKTREES_DIR_NAME;
@@ -58,6 +60,10 @@ pub(crate) struct Context {
     pub attempt_ended: Notify,
     /// The hub should hear the news before the next heartbeat is due.
     pub heartbeat_due: Notify,
+    /// What the node offers changed: `node_info` is sent again.
+    pub info_due: Notify,
+    /// Asks whether the machine's screen is locked.
+    pub screen_lock: ScreenLock,
 }
 
 impl Context {
@@ -90,6 +96,8 @@ impl Context {
             rate_limits: Mutex::new(BTreeMap::new()),
             attempt_ended: Notify::new(),
             heartbeat_due: Notify::new(),
+            info_due: Notify::new(),
+            screen_lock: ScreenLock::default(),
         }
     }
 
@@ -103,6 +111,17 @@ impl Context {
     pub fn with_reports(mut self, reports: Arc<report::Server>) -> Self {
         self.reports = Some(reports);
         self
+    }
+
+    /// Asks `screen_lock` instead of the operating system.
+    pub fn with_screen_lock(mut self, screen_lock: ScreenLock) -> Self {
+        self.screen_lock = screen_lock;
+        self
+    }
+
+    /// Whether the machine's desktop cannot be used, because its screen is locked.
+    pub fn screen_locked(&self) -> bool {
+        self.screen_lock.locked() == Some(true)
     }
 
     /// Records the account HMAC key of the hub just connected (`None` from a hub of 1.0).

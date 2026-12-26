@@ -389,6 +389,8 @@ impl TestCluster {
             node_config(&cluster.workspace()),
             fake_codex_registry(fake_codex, &cluster.codex_home()),
         );
+        // Not of the machine the test runs on.
+        options.screen_lock = qarig_node::ScreenLock::new(|| Some(false));
         options.hubs_own = true;
         node(&mut options, &cluster.codex_home());
         cluster.node = Some(Node::start(options).await?);

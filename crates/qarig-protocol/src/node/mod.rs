@@ -65,7 +65,7 @@ pub const NODE_WS_PATH: &str = "/v1/node";
 pub const DEFAULT_NODE_PORT: u16 = 7601;
 
 /// The protocol version this crate implements.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 6);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 7);
 
 /// Byte and count limits of the node protocol (`docs/protocol.md` §10).
 pub mod limits {

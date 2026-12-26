@@ -18,4 +18,8 @@ state: ResourceState,
 /**
  * The job holding it.
  */
-heldBy: JobId | null, };
+heldBy: JobId | null, 
+/**
+ * Whether it is busy because the screen is locked.
+ */
+locked: boolean, };

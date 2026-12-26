@@ -86,6 +86,12 @@ describe('currentActivity', () => {
       currentActivity(makeJob({ id: 1, state: 'queued', waitingFor })).text;
     const base = { resource: null, node: 'mac-mini', heldBy: null, resetsAt: null };
     expect(waiting({ ...base, reason: 'draining' })).toBe('Waiting for mac-mini to be resumed · it is draining');
+    expect(waiting({ ...base, reason: 'screen_locked', resource: 'screen' })).toBe(
+      'The screen of mac-mini is locked · starts once somebody unlocks it',
+    );
+    expect(waiting({ ...base, reason: 'logged_out' })).toBe(
+      'The agent is not logged in on mac-mini · starts once somebody logs in there',
+    );
     expect(waiting({ ...base, reason: 'quota' })).toBe('Waiting for agent quota on mac-mini');
     expect(waiting({ ...base, reason: 'quota', resetsAt: '2026-12-27T10:00:00Z' })).toMatch(
       /^Waiting for agent quota on mac-mini · resets .*\d\d:\d\d$/,

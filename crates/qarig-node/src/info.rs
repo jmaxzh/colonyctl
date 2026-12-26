@@ -107,29 +107,36 @@ pub(crate) fn mcp_commands_for(
         .collect()
 }
 
+/// What a desktop resource says while nobody could work with it.
+pub(crate) const SCREEN_LOCKED: &str = "the screen is locked";
+
 /// The state of every declared resource as far as the node knows without probing: held
 /// by an attempt, busy while an ended attempt's process tree still runs, free if it has
 /// no probe, unknown otherwise.
 fn resource_states(ctx: &Context, executor: &Executor) -> Vec<ResourceStatus> {
     let now = Timestamp::now();
     executor.check_lingering();
+    let screen_locked = ctx.screen_locked();
     ctx.config
         .resources
         .iter()
         .map(|(name, def)| {
             let lingering = executor.lingering_holder_of(name);
             let holder = executor.holder_of(name);
+            let locked = screen_locked && holder.is_none() && def.is_desktop(name);
             let (state, detail) = match (holder, lingering, &def.probe) {
                 (_, Some(_), _) => (
                     ResourceState::Busy,
                     Some("processes of an ended attempt still run".to_owned()),
                 ),
                 (Some(_), None, _) => (ResourceState::Held, None),
+                _ if locked => (ResourceState::Busy, Some(SCREEN_LOCKED.to_owned())),
                 (None, None, None) => (ResourceState::Free, None),
                 (None, None, Some(_)) => (ResourceState::Unknown, None),
             };
             ResourceStatus {
                 name: name.clone(),
+                locked: locked && lingering.is_none(),
                 state,
                 held_by: holder,
                 detail,
@@ -194,6 +201,7 @@ async fn probe_one(
             name: name.clone(),
             state: ResourceState::Busy,
             held_by: Some(job),
+            locked: false,
             detail: Some("processes of an ended attempt still run".to_owned()),
             checked_at: Timestamp::now(),
         };
@@ -203,15 +211,22 @@ async fn probe_one(
             name: name.clone(),
             state: ResourceState::Held,
             held_by: Some(job),
+            locked: false,
             detail: None,
             checked_at: Timestamp::now(),
         };
     }
     let outcome = policy::probe_resource(def).await;
+    let locked = def.is_desktop(name) && executor.screen_locked();
     ResourceStatus {
         name: name.clone(),
-        state: outcome.state,
+        state: if locked {
+            ResourceState::Busy
+        } else {
+            outcome.state
+        },
         held_by: None,
+        locked,
         detail: outcome.detail,
         checked_at: Timestamp::now(),
     }

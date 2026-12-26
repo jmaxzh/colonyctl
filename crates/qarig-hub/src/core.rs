@@ -276,8 +276,8 @@ impl NodeLive {
     /// `unknown` replaces `held` and a `busy` that names a job: the heartbeat would still
     /// report those if they were still true.
     pub(crate) fn take_heartbeat_resources(&mut self, reported: &[ResourceStatus]) -> bool {
-        fn key(r: &ResourceStatus) -> (&ResourceName, ResourceState, Option<JobId>) {
-            (&r.name, r.state, r.held_by)
+        fn key(r: &ResourceStatus) -> (&ResourceName, ResourceState, Option<JobId>, bool) {
+            (&r.name, r.state, r.held_by, r.locked)
         }
         let probed = std::mem::take(&mut self.probed);
         let merged: Vec<ResourceStatus> = reported
@@ -600,6 +600,7 @@ mod tests {
             state,
             held_by: held_by.map(JobId::new),
             detail: None,
+            locked: false,
             checked_at: Timestamp::now(),
         }
     }

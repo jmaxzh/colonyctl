@@ -80,6 +80,11 @@
           "description": "Its node has been offline for a minute or more.",
           "type": "string",
           "const": "offline"
+        },
+        {
+          "description": "It is queued until somebody does something at the machine: `waitingFor` says what. It\nstarts by itself afterwards. Tell the user, and go on waiting.",
+          "type": "string",
+          "const": "person_needed"
         }
       ]
     },
@@ -104,6 +109,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/QuestionView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waitingFor": {
+          "description": "What it waits for, for `person_needed`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitingFor"
             },
             {
               "type": "null"
@@ -978,6 +994,21 @@
           "description": "Every eligible node is draining (`qarig node drain`).",
           "type": "string",
           "const": "draining"
+        },
+        {
+          "description": "The screen of the machine is locked. The job starts by itself once somebody unlocks it.",
+          "type": "string",
+          "const": "screen_locked"
+        },
+        {
+          "description": "The agent is not logged in on the machine. The job starts by itself once somebody\nlogged in there.",
+          "type": "string",
+          "const": "logged_out"
+        },
+        {
+          "description": "A reason this version does not know. Read only; the hub never produces it.",
+          "type": "string",
+          "const": "other"
         }
       ]
     },

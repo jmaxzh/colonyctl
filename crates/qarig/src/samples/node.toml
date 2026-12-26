@@ -35,7 +35,10 @@ mcp_secrets = []
 # allow_user_plugins = false
 # `qarig doctor` lists every agent MCP server this policy refuses and what to add.
 
-# An exclusive resource: only one job uses it at a time.
+# An exclusive resource: only one job uses it at a time. The one named `screen` is this
+# machine's desktop: jobs wait for it while the screen is locked.
+# [resources.screen]
+# description = "desktop"
 # [resources.phone]
 # description = "Android test phone"
 # probe = ["adb", "get-state"]       # exit 0: present and free

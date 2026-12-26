@@ -38,6 +38,35 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often it looks.
 const CLOSE_POLL: Duration = Duration::from_millis(5);
 
+/// How the node finds out whether the machine's screen is locked: by asking the operating
+/// system, or what a test says.
+#[derive(Clone)]
+pub struct ScreenLock(Arc<dyn Fn() -> Option<bool> + Send + Sync>);
+
+impl ScreenLock {
+    /// Asks `answer`; `None` when it cannot be told.
+    pub fn new(answer: impl Fn() -> Option<bool> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(answer))
+    }
+
+    /// Whether the screen is locked now.
+    pub fn locked(&self) -> Option<bool> {
+        (self.0)()
+    }
+}
+
+impl Default for ScreenLock {
+    fn default() -> Self {
+        Self::new(qarig_platform::screen_locked)
+    }
+}
+
+impl std::fmt::Debug for ScreenLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScreenLock")
+    }
+}
+
 /// What [`Node::start`] needs.
 ///
 /// The options are authoritative: `[node] hub_url`, `token_file` and `data_dir` in
@@ -68,6 +97,12 @@ pub struct NodeOptions {
     /// How often the node removes what is no longer needed; an hour. Something is removed for
     /// its age when two looks this far apart both find it old. Shorter only in tests.
     pub cleanup_interval: Duration,
+    /// Whether the machine's screen is locked; the operating system knows. Tests say it, so that
+    /// they do not depend on the machine they run on.
+    pub screen_lock: ScreenLock,
+    /// How often an agent that is missing or logged out is looked for again; a minute. Shorter
+    /// only in tests.
+    pub look_again: Duration,
 }
 
 impl NodeOptions {
@@ -87,6 +122,8 @@ impl NodeOptions {
             runtimes,
             hubs_own: false,
             cleanup_interval: cleanup::INTERVAL,
+            screen_lock: ScreenLock::default(),
+            look_again: crate::connection::UNUSABLE_INTERVAL,
         }
     }
 }
@@ -125,6 +162,8 @@ impl Node {
             runtimes,
             hubs_own,
             cleanup_interval,
+            screen_lock,
+            look_again,
         } = options;
         let url = Url::parse(&hub_url)
             .map_err(|e| NodeError::InvalidOptions(format!("hub_url `{hub_url}`: {e}")))?;
@@ -171,7 +210,8 @@ impl Node {
         let (events, writer) = EventQueue::start(store.clone());
         let blobs = BlobClient::new(&url);
         let telemetry = config.node.telemetry;
-        let mut ctx = Context::new(store.clone(), events, config, data_dir, runtimes, blobs);
+        let mut ctx = Context::new(store.clone(), events, config, data_dir, runtimes, blobs)
+            .with_screen_lock(screen_lock);
         if telemetry {
             match otlp::Receiver::start(ctx.events.clone(), store, ctx.account_hmac_key.clone())
                 .await
@@ -221,7 +261,7 @@ impl Node {
         ));
 
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let connector = Connector::new(ctx.clone(), executor.clone(), url, token);
+        let connector = Connector::new(ctx.clone(), executor.clone(), url, token, look_again);
         let connection = tokio::spawn(connector.run(shutdown_rx));
         Ok(NodeHandle {
             shutdown,
@@ -347,13 +387,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let mut config = NodeConfig::default();
         config.policy.workspace_roots = vec![dir.path().to_path_buf()];
-        let options = NodeOptions::new(
+        let mut options = NodeOptions::new(
             dir.path().join("node"),
             "ws://127.0.0.1:9/v1/node",
             NodeToken::generate(),
             config,
             RuntimeRegistry::new(),
         );
+        // Not of the machine the test runs on.
+        options.screen_lock = ScreenLock::new(|| Some(false));
         let node = Node::start(options).await.unwrap_or_else(|e| panic!("{e}"));
         let (Some(ctx), Some(executor)) = (node.ctx.clone(), node.executor.clone()) else {
             panic!("the node does not run");

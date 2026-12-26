@@ -1138,6 +1138,7 @@ async fn resources_of_a_lingering_tree_stay_busy_until_it_is_gone() {
                 probe: None,
                 pre_use: None,
                 probe_timeout_s: 1,
+                desktop: None,
             },
         );
     });

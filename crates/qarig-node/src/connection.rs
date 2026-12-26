@@ -90,6 +90,8 @@ pub(crate) struct Connector {
     url: Url,
     token: NodeToken,
     key: NodeAuthKey,
+    /// How often an agent that cannot be used is looked for again.
+    look_again: Duration,
 }
 
 enum Next {
@@ -100,7 +102,13 @@ enum Next {
 type WsError = tungstenite::Error;
 
 impl Connector {
-    pub fn new(ctx: Arc<Context>, executor: Arc<Executor>, url: Url, token: NodeToken) -> Self {
+    pub fn new(
+        ctx: Arc<Context>,
+        executor: Arc<Executor>,
+        url: Url,
+        token: NodeToken,
+        look_again: Duration,
+    ) -> Self {
         let key = token.auth_key();
         Self {
             ctx,
@@ -108,6 +116,7 @@ impl Connector {
             url,
             token,
             key,
+            look_again,
         }
     }
 
@@ -119,9 +128,11 @@ impl Connector {
             return;
         }
         let mut stop = shutdown.clone();
+        let mut watching = shutdown.clone();
         tokio::join!(
             self.keep_connected(&mut shutdown),
             quota::keep_fresh(&self.ctx, &self.executor, &mut stop),
+            watch_machine(&self.ctx, &self.executor, self.look_again, &mut watching),
         );
     }
 
@@ -361,6 +372,12 @@ impl Connector {
                         return Closed::Established;
                     }
                 }
+                () = self.ctx.info_due.notified() => {
+                    let frame = NodeFrame::NodeInfo(info::node_info(&self.ctx, negotiated));
+                    if send(&mut sink, &frame).await.is_err() {
+                        return Closed::Established;
+                    }
+                }
                 () = self.ctx.heartbeat_due.notified() => {
                     let frame = NodeFrame::Heartbeat(info::heartbeat(&self.ctx, &self.executor));
                     if send(&mut sink, &frame).await.is_err() {
@@ -484,6 +501,62 @@ impl Connector {
             _ => {}
         }
         Next::Continue
+    }
+}
+
+/// How often the node looks whether the screen was locked or unlocked.
+const SCREEN_INTERVAL: Duration = Duration::from_secs(3);
+
+/// How often a runtime that cannot be used, because it is missing or logged out, is looked for.
+pub(crate) const UNUSABLE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the runtimes are looked at otherwise while no attempt runs: versions and models
+/// change.
+const DETECT_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Tells the hub at once when the screen is locked or unlocked, and soon when an agent was
+/// installed or logged in, until `shutdown` turns true: jobs that wait for it start then.
+async fn watch_machine(
+    ctx: &Context,
+    executor: &Executor,
+    look_again: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    let mut locked = ctx.screen_locked();
+    let mut detected = Instant::now();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(SCREEN_INTERVAL) => {}
+            () = stopped(shutdown) => return,
+        }
+        let now = ctx.screen_locked();
+        if now != locked {
+            locked = now;
+            tracing::info!(locked, "the screen was locked or unlocked");
+            ctx.heartbeat_due.notify_one();
+        }
+        let unusable = ctx
+            .detected()
+            .iter()
+            .any(|info| ctx.config.policy.allows_runtime(&info.runtime) && !info.is_usable());
+        let due = if unusable {
+            look_again
+        } else {
+            DETECT_INTERVAL
+        };
+        if detected.elapsed() < due || !executor.running().is_empty() {
+            continue;
+        }
+        // Not given up when the node stops: it starts the agent's program and ends it again.
+        if ctx.detect_runtimes().await {
+            ctx.info_due.notify_one();
+            // Whoever just logged in has a quota.
+            if !quota::refresh_unless_stopped(ctx, shutdown).await {
+                return;
+            }
+            ctx.heartbeat_due.notify_one();
+        }
+        detected = Instant::now();
     }
 }
 

@@ -247,7 +247,11 @@ probe = ["adb", "get-state"]
 ```
 
 `probe` is a command of yours that says whether the device can be used now: exit code 0 means yes, 1 means it is in use
-by someone else, anything else that it is missing. Without a `probe` the node takes the device for free. An agent asks
+by someone else, anything else that it is missing. Without a `probe` the node takes the device for free.
+
+The resource named `screen` is the machine's desktop. While its screen is locked, jobs that need it wait, no agent is started,
+and they start by themselves once somebody unlocks it; whoever waits for the job is told. While a job has it, the screen stays on.
+ An agent asks
 for what it needs in its definition:
 
 ```toml

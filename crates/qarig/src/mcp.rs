@@ -57,7 +57,8 @@ accounts you know already. The agent sees nothing of this conversation.
 
 Waiting: call wait_jobs (at most 280 s per call; again with jobs = the result's pending) and do \
 not look at a job in between, it costs you tokens and changes nothing. wait_jobs returns early \
-when a job needs you: answer a question with send_message.
+when a job needs you: answer a question with send_message; on `person_needed` tell the user what to \
+do at which machine (unlock the screen, log in) and go on waiting, the job then starts by itself.
 
 Afterwards read get_report (get_job for a job without checks) and look at the evidence of what \
 failed before you tell anybody. After a fix use continue_job with only_unfinished, not a new job.
@@ -412,7 +413,8 @@ pub fn tool_list() -> Vec<Tool> {
             tools::WAIT_JOBS,
             "Wait until jobs finish: `any` (default) returns when one has, `all` when all have. \
              timeout_s is at most 280. It also returns when a pending job needs you (`attention`): answer a `question` with \
-             send_message, look at the steps of a `quiet` one. Returns the finished jobs, the \
+             send_message, look at the steps of a `quiet` one, on `person_needed` tell the user what \
+             `waitingFor` says and wait again. Returns the finished jobs, the \
              pending ids and timedOut; to keep waiting call again with jobs = pending and cursor = \
              attentionCursor (use `task` for the first call only). hub_unreachable or unavailable means the hub may be restarting: call \
              again with the same jobs; the jobs keep running meanwhile.",

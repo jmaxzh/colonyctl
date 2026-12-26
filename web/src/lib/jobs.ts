@@ -130,6 +130,10 @@ export function waitingText(wait: WaitingFor | null): string {
       const resets = wait.resetsAt === null ? '' : ` · resets ${formatStarted(wait.resetsAt, Date.now())}`;
       return `Waiting for agent quota${on}${resets}`;
     }
+    case 'screen_locked':
+      return `The screen of ${wait.node ?? 'the machine'} is locked · starts once somebody unlocks it`;
+    case 'logged_out':
+      return `The agent is not logged in on ${wait.node ?? 'the machine'} · starts once somebody logs in there`;
     case 'draining':
       return `Waiting for ${wait.node ?? 'a node'} to be resumed · it is draining`;
     case 'node_offline':

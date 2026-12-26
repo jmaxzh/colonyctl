@@ -148,7 +148,7 @@ impl Executor {
         let place = self.place(command, &working_dir).await;
         let files = files::bring(&self.ctx, command, &working_dir).await?;
         let held = self.held_resources(Some(command.lease_epoch));
-        policy::take_resources(config, &command.resources, &held).await?;
+        policy::take_resources(config, self.screen_locked(), &command.resources, &held).await?;
 
         let dir = JobDir::for_attempt(
             &self.ctx.data_dir,
@@ -284,6 +284,9 @@ impl Executor {
             evidence.as_deref(),
             question_wait(command).is_some(),
         ));
+        if self.takes_desktop(command) {
+            spec.prompt.push_str(report::ON_A_LOCKED_SCREEN);
+        }
         Ok(Some(registration))
     }
 
@@ -333,7 +336,8 @@ impl Executor {
         if let WorkspaceSpec::GitWorktree { repo, git_ref } = &command.workspace {
             // Not minutes of fetching for a job whose device is in use.
             let held = self.held_resources(Some(command.lease_epoch));
-            policy::check_resources(config, &command.resources, &held).await?;
+            policy::check_resources(config, self.screen_locked(), &command.resources, &held)
+                .await?;
             let code = self.code(command).await?;
             let version = Version::new(git_ref.as_deref(), code.as_ref());
             let created = worktree::create(&self.ctx, command, repo, version, note_dir).await?;

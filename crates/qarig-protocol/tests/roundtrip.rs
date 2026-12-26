@@ -171,6 +171,7 @@ fn resource_status() -> ResourceStatus {
         state: ResourceState::Held,
         held_by: Some(JobId::new(1042)),
         detail: Some("device".into()),
+        locked: false,
         checked_at: ts("2026-12-22T15:00:01Z"),
     }
 }
@@ -982,7 +983,7 @@ fn mcp_command_entries_match_commands_and_argument_prefixes() {
 
 #[test]
 fn version_gating() {
-    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 6));
+    assert_eq!(PROTOCOL_VERSION, ProtocolVersion::new(1, 7));
     let v1_0 = ProtocolVersion::new(1, 0);
     let v1_1 = ProtocolVersion::new(1, 1);
     for kind in ["session_info", "usage_summary", "otel"] {
@@ -1426,6 +1427,7 @@ fn node_view() -> NodeView {
             name: ResourceName::new("phone"),
             state: ResourceState::Held,
             held_by: Some(JobId::new(1042)),
+            locked: false,
         }],
         runtimes: vec![RuntimeView {
             runtime: RuntimeId::Codex,
@@ -1590,6 +1592,7 @@ fn api_types_round_trip() {
             kind: AttentionKind::Question,
             at: ts("2026-12-22T15:01:00Z"),
             question: Some(question()),
+            waiting_for: None,
         }],
         attention_cursor: 5,
     });
